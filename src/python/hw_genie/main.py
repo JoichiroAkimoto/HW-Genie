@@ -20,6 +20,10 @@ from hw_genie.commands.hero_shopping import run_hero_shopping
 from hw_genie.commands.daily_raid import run_daily_raid
 from hw_genie.commands.auth_server import run_server
 from hw_genie.commands.titan_arena import AUTO_RIVAL_SCORE_THRESHOLD
+from hw_genie.commands.power_tournament import (
+    DEFAULT_TOP as POWER_TOURNAMENT_DEFAULT_TOP,
+    MAX_TOP as POWER_TOURNAMENT_MAX_TOP,
+)
 from hw_genie.runner import (
     _is_toe_interrupt_exc,
     _toe_real_errors,
@@ -743,14 +747,16 @@ def cmd_seers_game(args):
 def cmd_power_tournament(args):
     """Power Tournament の状態・グループ上位・受取可能報酬を表示/受取する。"""
     from hw_genie.commands.power_tournament import (
-        MAX_TOP,
         render_power_tournament,
         run_power_tournament,
     )
 
     top = int(args.top)
-    if not 1 <= top <= MAX_TOP:
-        print(f"Error: --top must be between 1 and {MAX_TOP}", file=sys.stderr)
+    if not 1 <= top <= POWER_TOURNAMENT_MAX_TOP:
+        print(
+            f"Error: --top must be between 1 and {POWER_TOURNAMENT_MAX_TOP}",
+            file=sys.stderr,
+        )
         sys.exit(2)
 
     headers = _ensure_session(args)
@@ -1826,12 +1832,10 @@ def cmd_multi(args):
         # dry-run は read-only の計画表示のため逐次実行
         max_parallel = 1 if dry_run else args.parallel
     elif mode == "power-tournament":
-        from hw_genie.commands.power_tournament import MAX_TOP as _PT_MAX_TOP
-
-        _top = int(getattr(args, "top", 5))
-        if not 1 <= _top <= _PT_MAX_TOP:
+        _top = int(getattr(args, "top", POWER_TOURNAMENT_DEFAULT_TOP))
+        if not 1 <= _top <= POWER_TOURNAMENT_MAX_TOP:
             print(
-                f"Error: --top must be between 1 and {_PT_MAX_TOP}",
+                f"Error: --top must be between 1 and {POWER_TOURNAMENT_MAX_TOP}",
                 file=sys.stderr,
             )
             sys.exit(2)
@@ -2603,8 +2607,12 @@ def main():
     p_pt.add_argument(
         "--top",
         type=int,
-        default=5,
-        help="Group ranking rows to show (default: 5, max: 50)",
+        default=POWER_TOURNAMENT_DEFAULT_TOP,
+        help=(
+            f"Group ranking rows to show "
+            f"(default: {POWER_TOURNAMENT_DEFAULT_TOP}, "
+            f"max: {POWER_TOURNAMENT_MAX_TOP})"
+        ),
     )
     p_pt.set_defaults(func=cmd_power_tournament)
 
@@ -3268,8 +3276,12 @@ def main():
     p_multi.add_argument(
         "--top",
         type=int,
-        default=5,
-        help="Group ranking rows for the 'power-tournament' mode (default: 5, max: 50)",
+        default=POWER_TOURNAMENT_DEFAULT_TOP,
+        help=(
+            f"Group ranking rows for the 'power-tournament' mode "
+            f"(default: {POWER_TOURNAMENT_DEFAULT_TOP}, "
+            f"max: {POWER_TOURNAMENT_MAX_TOP})"
+        ),
     )
     p_multi.add_argument(
         "accounts",

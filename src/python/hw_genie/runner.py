@@ -23,7 +23,13 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, Iterable, Sequence
 
-from hw_genie.core.client import HWAuthError, HWClient, get_header, load_session_headers
+from hw_genie.core.client import (
+    Emojis,
+    HWAuthError,
+    HWClient,
+    get_header,
+    load_session_headers,
+)
 from hw_genie.core.session_manager import SessionManager
 from hw_genie.core.utils import display_width, pad, rank_color, style
 
@@ -570,14 +576,16 @@ def asgard_raid_routine(dry_run: bool = False) -> Callable[[HWClient, str], obje
 
 
 def power_tournament_routine(
-    top: int = 5, dry_run: bool = False
+    top: int | None = None, dry_run: bool = False
 ) -> Callable[[HWClient, str], object]:
     """Build a routine that reads the Power Tournament state and claims rewards."""
-    from hw_genie.commands.power_tournament import run_power_tournament
+    from hw_genie.commands.power_tournament import DEFAULT_TOP, run_power_tournament
+
+    resolved_top = DEFAULT_TOP if top is None else top
 
     def run(client: HWClient, account: str) -> object:
         return run_power_tournament(
-            client, account_alias=account, top=top, dry_run=dry_run
+            client, account_alias=account, top=resolved_top, dry_run=dry_run
         )
 
     return run
@@ -1638,11 +1646,17 @@ def summarize_power_tournament(
     """Print each account's Power Tournament block and return the failed count."""
     from hw_genie.commands.power_tournament import (
         PowerTournamentResult,
+        format_reward_summary,
         render_power_tournament,
+        reward_counts,
     )
 
     ok = 0
     failed: list[str] = []
+    received_total = 0
+    unreceived_total = 0
+    claimable_total = 0
+    counted = 0
     for account, (res, err) in results:
         if err is not None:
             print(f"\n❌ Power Tournament — {account}: {err}")
@@ -1653,7 +1667,13 @@ def summarize_power_tournament(
             failed.append(f"{account} (result unavailable)")
             continue
 
-        render_power_tournament(res)
+        render_power_tournament(res, dry_run=dry_run)
+        received, unreceived, claimable = reward_counts(res, dry_run=dry_run)
+        received_total += received
+        unreceived_total += unreceived
+        claimable_total += claimable
+        if res.state is not None:
+            counted += 1
         reasons: list[str] = []
         if res.error:
             reasons.append(res.error)
@@ -1669,6 +1689,14 @@ def summarize_power_tournament(
     width = 60
     print("\n" + "=" * width)
     print("📊 --- Multi power-tournament summary ---")
+    if counted:
+        rewards = format_reward_summary(
+            received_total,
+            unreceived_total,
+            claimable=claimable_total,
+            dry_run=dry_run,
+        )
+        print(f"{Emojis.INFO}{rewards}")
     if failed:
         print("-" * width)
         print(f"❌ Failed ({len(failed)}): {', '.join(failed)}")
