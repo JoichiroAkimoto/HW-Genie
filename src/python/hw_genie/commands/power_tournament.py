@@ -44,7 +44,7 @@ from hw_genie.core.utils import (
     style,
 )
 
-DEFAULT_TOP = 5
+DEFAULT_TOP = 3
 MAX_TOP = 50
 CLAN_STATS_BATCH = 10
 POWER_BATCH = 10
@@ -913,10 +913,39 @@ def _display_timezone() -> timezone | ZoneInfo:
 
 
 def _format_epoch(ts: int | None) -> str:
+    """Format a timestamp as ``MM-DD HH:MM`` in the display timezone.
+
+    The year is omitted to keep the ranking table narrow; day-level recency is
+    enough to judge whether a player is still active.
+    """
     if ts is None:
         return "-"
     zone = _display_timezone()
-    return datetime.fromtimestamp(ts, zone).strftime("%Y-%m-%d %H:%M")
+    return datetime.fromtimestamp(ts, zone).strftime("%m-%d %H:%M")
+
+
+def _remaining(deadline_ts: int | None, *, now: int | None = None) -> str:
+    """Format the time left until ``deadline_ts``.
+
+    Returns ``-`` when no deadline is known, ``ended`` at/past the deadline,
+    days + hours when at least a day remains, hours + minutes when at least an
+    hour remains, and ``<1m`` for the final minute.
+    """
+    if deadline_ts is None:
+        return "-"
+    current = int(now if now is not None else time.time())
+    delta = deadline_ts - current
+    if delta <= 0:
+        return "ended"
+    days, remainder = divmod(delta, 86400)
+    hours, remainder = divmod(remainder, 3600)
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {remainder // 60}m"
+    if remainder < 60:
+        return "<1m"
+    return f"{remainder // 60}m"
 
 
 def _age(ts: int | None, *, now: int | None = None) -> str:
@@ -963,12 +992,15 @@ _RANK_HEADERS = (
     "Points",
     "Power",
     "Srv",
-    "Act T/W",
-    "Tit T/W",
-    "Pre T/W",
+    "⚡Activity T/W",
+    "💎Titanite T/W",
+    "⭐Prestige T/W",
     "Last login",
-    "Seen",
 )
+
+_PLACE_COL = _RANK_HEADERS.index("#")
+_POINTS_COL = _RANK_HEADERS.index("Points")
+_LAST_LOGIN_COL = _RANK_HEADERS.index("Last login")
 
 #: Hard cap for the Name column; wider names are clipped before measuring.
 _RANK_NAME_WIDTH = 18
@@ -996,6 +1028,9 @@ def _stats_values(entry: TournamentRankEntry) -> tuple[str, str, str]:
 def _rank_cells(entry: TournamentRankEntry, *, now: int | None) -> tuple[str, ...]:
     """Unpadded cell strings for one ranking row (narrow-ambiguous policy)."""
     activity, titanite, prestige = _stats_values(entry)
+    last_login = _format_epoch(entry.last_login_ts)
+    if entry.last_login_ts is not None:
+        last_login += f" ({_age(entry.last_login_ts, now=now)})"
     return (
         str(entry.place),
         _clip(entry.name, _RANK_NAME_WIDTH),
@@ -1005,8 +1040,7 @@ def _rank_cells(entry: TournamentRankEntry, *, now: int | None) -> tuple[str, ..
         activity,
         titanite,
         prestige,
-        _format_epoch(entry.last_login_ts),
-        _age(entry.last_login_ts, now=now),
+        last_login,
     )
 
 
@@ -1041,41 +1075,48 @@ def _render_rank_table(entries: list[TournamentRankEntry], *, now: int | None) -
     for entry, cells in zip(entries, rows):
         padded = [
             pad(cell, width, ambiguous_wide=False)
-            for cell, width in zip(cells[:-1], widths[:-1])
+            for cell, width in zip(cells, widths)
         ]
-        # Rank color follows the shared arena convention (1 gold, 2-14 green);
-        # the own row is cyan/bold so it stands out even when it is appended
-        # below the top N.
-        padded[0] = style(
-            padded[0],
+        # Rank color follows the shared arena convention (1 gold, 2-14 green).
+        # The own row highlights only its Points cell in cyan/bold; the Name
+        # cell stays plain.
+        padded[_PLACE_COL] = style(
+            padded[_PLACE_COL],
             fg=rank_color(entry.place),
             bold=entry.place == 1,
         )
-        padded[1] = style(
-            padded[1],
+        padded[_POINTS_COL] = style(
+            padded[_POINTS_COL],
             fg="cyan" if entry.is_self else rank_color(entry.place),
             bold=entry.is_self or entry.place == 1,
         )
-        # ``← you`` is appended after the padded Seen cell, so it never widens
-        # the table (and is excluded from the measured column widths).
-        seen = style(
-            pad(cells[-1], widths[-1], ambiguous_wide=False),
+        padded[_LAST_LOGIN_COL] = style(
+            padded[_LAST_LOGIN_COL],
             fg=_age_color(entry.last_login_ts, now=now),
         )
+        # ``← you`` is appended after the padded Last login cell, so it never
+        # widens the table (and is excluded from the measured column widths).
         marker = style(" ← you", bold=True, fg="cyan") if entry.is_self else ""
-        print("  " + " | ".join(padded) + " | " + seen + marker)
+        print("  " + " | ".join(padded) + marker)
 
 
-def _reward_counts(
+def reward_counts(
     result: PowerTournamentResult,
+    *,
+    dry_run: bool | None = None,
 ) -> tuple[int, int, int]:
-    """Return ``(received, unreceived, claimable)`` for the current-day rewards."""
+    """Return ``(received, unreceived, claimable)`` for the current-day rewards.
+
+    ``dry_run`` overrides ``result.dry_run`` so a caller aggregating several
+    results can apply one authoritative mode.
+    """
     state = result.state
     if state is None:
         return 0, 0, 0
+    planning = result.dry_run if dry_run is None else dry_run
     total = len(state.rewards)
     farmed = sum(1 for reward in state.rewards if reward.is_farmed)
-    if result.dry_run:
+    if planning:
         claimable = sum(1 for reward in state.rewards if reward.claimable)
         return farmed, total - farmed, claimable
 
@@ -1090,36 +1131,64 @@ def _reward_counts(
     return received, total - received, 0
 
 
+def format_reward_summary(
+    received: int,
+    unreceived: int,
+    *,
+    claimable: int = 0,
+    dry_run: bool = False,
+    failed: int = 0,
+) -> str:
+    """Build the shared ``Rewards: received / unreceived`` summary text."""
+    summary = f"Rewards: received {received} / unreceived {unreceived}"
+    if dry_run:
+        summary += f" (claimable {claimable})"
+    elif failed:
+        summary += f" (failed {failed})"
+    return summary
+
+
 def render_power_tournament(
-    result: PowerTournamentResult, *, now: int | None = None
+    result: PowerTournamentResult,
+    *,
+    now: int | None = None,
+    dry_run: bool | None = None,
 ) -> None:
-    """Print one account's state, top ranking and claim outcome."""
-    prefix = f"[{result.account}] " if result.account else ""
-    print(f"\n{Emojis.START}{prefix}Power Tournament")
+    """Print one account's state, top ranking and claim outcome.
+
+    ``dry_run`` overrides ``result.dry_run`` so a caller rendering several
+    results can apply one authoritative mode to the block and any aggregate.
+    """
+    planning = result.dry_run if dry_run is None else dry_run
+    label = (
+        f"[{result.account}] Power Tournament"
+        if result.account
+        else "Power Tournament"
+    )
     if result.error:
-        print(f"  {Emojis.ERROR}{result.error}")
+        print(f"\n{Emojis.ERROR}{label}: {result.error}")
         return
     state = result.state
     if state is None:
-        print(f"  {Emojis.INFO}Power Tournament is not active.")
+        print(f"\n{Emojis.INFO}{label} is not active.")
         return
 
-    ends = _format_epoch(state.end_ts)
-    print(f"  {Emojis.INFO}Type: {state.type_label} | Ends: {ends}")
-    own_place = f"#{result.own_place}" if result.own_place else "-"
-    total = (
-        format_number_with_suffix(state.total_points)
-        if state.total_points is not None
-        else "-"
+    received, unreceived, claimable = reward_counts(result, dry_run=planning)
+    own_place = (
+        f"#{result.own_place}" if result.own_place is not None else "-"
     )
-    today = (
-        format_number_with_suffix(state.daily_points)
-        if state.daily_points is not None
-        else "-"
+    remaining = _remaining(state.end_ts, now=now)
+    rewards = format_reward_summary(
+        received,
+        unreceived,
+        claimable=claimable,
+        dry_run=planning,
+        failed=result.failed_claims,
     )
     print(
-        f"  {Emojis.INFO}{result.account or '?'}: "
-        f"rank {own_place} | points {total} (today {today})"
+        f"\n  {Emojis.INFO}{label} ({state.type_label}) "
+        f"{own_place} | ⌛{remaining} | "
+        f"Today's Points: {_number(state.daily_points)} | {rewards}"
     )
 
     if result.ranking:
@@ -1139,16 +1208,7 @@ def render_power_tournament(
             f"{result.enrichment_error}"
         )
 
-    received, unreceived, claimable = _reward_counts(result)
-    reward_line = (
-        f"  {Emojis.INFO}Rewards: received {received} / unreceived {unreceived}"
-    )
-    if result.dry_run:
-        reward_line += f" (claimable {claimable})"
-    elif result.failed_claims:
-        reward_line += f" (failed {result.failed_claims})"
-    print(reward_line)
-    if result.dry_run:
+    if planning:
         print(f"  {Emojis.INFO}Dry-run: rewards were not claimed.")
 
     if state.ended:
