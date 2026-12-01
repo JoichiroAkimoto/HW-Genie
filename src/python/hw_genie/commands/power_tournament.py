@@ -1161,7 +1161,7 @@ def render_power_tournament(
     """
     planning = result.dry_run if dry_run is None else dry_run
     label = (
-        f"{result.account} Power Tournament"
+        f"[{result.account}] Power Tournament"
         if result.account
         else "Power Tournament"
     )
@@ -1192,7 +1192,6 @@ def render_power_tournament(
     )
 
     if result.ranking:
-        print("ーランキングー")
         _render_rank_table(result.ranking, now=now)
         if result.own_user_id is None:
             print(

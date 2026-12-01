@@ -462,7 +462,7 @@ def test_render_shows_top_and_claims(capsys):
     out = capsys.readouterr().out
     assert "Power Tournament" in out
     assert "Power Tournament (Titan)" in out
-    assert "Alice Power Tournament" in out
+    assert "[Alice] Power Tournament" in out
     assert "Last login" in out
     assert "UserID" not in out
     assert "Bob" in out
@@ -575,13 +575,12 @@ def test_render_consolidates_header_into_one_line(capsys):
     lines = capsys.readouterr().out.splitlines()
 
     header = next(line for line in lines if "Power Tournament" in line)
-    assert "Alice Power Tournament (Titan) #1" in header
+    assert "[Alice] Power Tournament (Titan) #1" in header
     assert "⌛13h 53m" in header
     assert "Today's Points: 900" in header
     assert "Rewards: received 3 / unreceived 1" in header
     assert "Type:" not in header
     assert "Ends:" not in header
-    assert "ーランキングー" in lines
 
 
 def test_render_last_login_omits_year_and_keeps_age(monkeypatch, capsys):
@@ -607,7 +606,7 @@ def test_render_last_login_omits_year_and_keeps_age(monkeypatch, capsys):
     assert "2023-" not in out
 
 
-def test_render_omits_ranking_heading_when_unavailable(capsys):
+def test_render_reports_ranking_unavailable(capsys):
     from hw_genie.commands.power_tournament import (
         PowerTournamentResult,
         parse_state,
@@ -622,10 +621,9 @@ def test_render_omits_ranking_heading_when_unavailable(capsys):
     out = capsys.readouterr().out
 
     assert "Ranking unavailable: boom" in out
-    assert "ーランキングー" not in out
 
 
-def test_render_omits_ranking_heading_when_empty(capsys):
+def test_render_reports_empty_ranking(capsys):
     from hw_genie.commands.power_tournament import (
         PowerTournamentResult,
         parse_state,
@@ -638,7 +636,6 @@ def test_render_omits_ranking_heading_when_empty(capsys):
     out = capsys.readouterr().out
 
     assert "No group ranking entries returned." in out
-    assert "ーランキングー" not in out
 
 
 def test_render_error_and_inactive_lines_name_the_command(capsys):
@@ -655,8 +652,8 @@ def test_render_error_and_inactive_lines_name_the_command(capsys):
     )
     out = capsys.readouterr().out
 
-    assert "❌ Alice Power Tournament: boom" in out
-    assert "ℹ️  Alice Power Tournament is not active." in out
+    assert "❌ [Alice] Power Tournament: boom" in out
+    assert "ℹ️  [Alice] Power Tournament is not active." in out
 
 
 def test_render_last_login_missing_shows_dash(capsys):
@@ -2081,6 +2078,22 @@ def test_summarize_omits_rewards_without_state(capsys):
     out = capsys.readouterr().out
     assert "Multi power-tournament summary" in out
     assert "Rewards:" not in out
+
+
+def test_summarize_uses_bracketed_account_on_failures(capsys):
+    from hw_genie.runner import summarize_power_tournament
+
+    failed = summarize_power_tournament(
+        [
+            ("Alice", (None, RuntimeError("boom"))),
+            ("Bob", (object(), None)),
+        ]
+    )
+
+    out = capsys.readouterr().out
+    assert failed == 2
+    assert "❌ [Alice] Power Tournament: boom" in out
+    assert "❌ [Bob] Power Tournament: result unavailable" in out
 
 
 def test_summarize_counts_ranking_failure(mock_client, mock_sleep, capsys):

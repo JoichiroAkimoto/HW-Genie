@@ -1659,11 +1659,11 @@ def summarize_power_tournament(
     counted = 0
     for account, (res, err) in results:
         if err is not None:
-            print(f"\n❌ Power Tournament — {account}: {err}")
+            print(f"\n❌ [{account}] Power Tournament: {err}")
             failed.append(account)
             continue
         if not isinstance(res, PowerTournamentResult):
-            print(f"\n❌ Power Tournament — {account}: result unavailable")
+            print(f"\n❌ [{account}] Power Tournament: result unavailable")
             failed.append(f"{account} (result unavailable)")
             continue
 
