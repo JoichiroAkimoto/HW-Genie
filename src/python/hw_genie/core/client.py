@@ -573,9 +573,13 @@ class HWClient:
         """チャット履歴を取得する（chatGetAll）。
 
         Args:
-            chat_type: チャット種別（``clan``/``training``/``xgvg``/``server``/``personal``）。
-            count: 取得件数（1-200 にクランプ、既定 50）。
+            chat_type: チャット種別（``clan``/``training``/``xgvg``/``server``/
+                ``clanDomination``（AoC の参加者チャット）/``personal``）。
+            count: 取得件数（1-200 にクランプ、既定 50）。``clanDomination`` は
+                サーバーが件数を無視して常に最新50件を返す。
             last_id: ページネーション用（指定 ID 以前のメッセージを取得。CLI では ``--last-id`` で指定）。
+                ``clanDomination`` はサーバーが ``lastId`` を無視して常に最新50件を返すため、
+                CLI では指定を受け付けない。
             user_id: 個人チャット（``personal``）の相手 userId。
                 省略時は ``userId`` を送らないだけで、会話一覧は返らない
                 （一覧は ``chat_get_talks()`` / ``chatGetTalks`` を使う）。
