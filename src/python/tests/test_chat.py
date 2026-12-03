@@ -54,6 +54,46 @@ MOCK_CHAT_RESPONSE = {
 }
 
 
+MOCK_AOC_RESPONSE = {
+    # chatGetAll は新しい順で返す（表示時に古い→新しいへ並べ替える）
+    "chat": [
+        {
+            "id": "4004",
+            "userId": "7001",
+            "messageType": "text",
+            "ctime": "4000",
+            "data": {"ids": [], "text": "newest message"},
+        },
+        {
+            "id": "4003",
+            "userId": "7002",
+            "messageType": "text",
+            "ctime": "3000",
+            "data": {"ids": [], "text": "third message"},
+        },
+        {
+            "id": "4002",
+            "userId": "7001",
+            "messageType": "sticker",
+            "ctime": "2000",
+            "data": {"ids": [], "stickerId": 5},
+        },
+        {
+            "id": "4001",
+            "userId": "7002",
+            "messageType": "text",
+            "ctime": "1000",
+            "data": {"ids": [], "text": "oldest message"},
+        },
+    ],
+    "users": {
+        "7001": {"id": "7001", "name": "Alice", "level": "130", "serverId": "161"},
+        "7002": {"id": "7002", "name": "Alice", "level": "125", "serverId": "161"},
+    },
+    "clans": [],
+}
+
+
 MOCK_TALKS_RESPONSE = {
     "talks": [
         {"userId": "111", "lastMessage": "older msg", "lastMessageType": "text", "utime": "1000", "seen": "0", "read": "0"},
@@ -193,6 +233,16 @@ def test_summarize_chat_all_stickers():
     assert "All messages are stickers" in summary["summary_text"]
 
 
+def test_summarize_chat_keeps_same_name_speakers_separate():
+    # AoC などでは同名の別プレイヤーが参加し得る。userId で区別して集計する。
+    messages = parse_chat_response(MOCK_AOC_RESPONSE)
+    summary = summarize_chat(messages)
+    assert summary["count"] == 4
+    assert summary["participants"] == 2
+    assert [name for name, _ in summary["top_speakers"]] == ["Alice (7002)", "Alice (7001)"]
+    assert [cnt for _, cnt in summary["top_speakers"]] == [2, 2]
+
+
 # --- run_chat ---
 
 def test_run_chat_success_table_and_summary(capsys, monkeypatch):
@@ -217,6 +267,36 @@ def test_run_chat_success_table_and_summary(capsys, monkeypatch):
     # メッセージ内容が表示される
     assert "Alice" in out
     assert "メッセージ内容テスト" in out
+
+
+def test_run_chat_clan_domination_returns_latest(capsys, monkeypatch):
+    monkeypatch.setenv("HWGENIE_TZ", "UTC")
+    _register_session("TestUserAoC")
+    client = _make_client(response=MOCK_AOC_RESPONSE)
+    result = run_chat(client, account_alias="TestUserAoC", chat_type="clanDomination", count=2)
+    assert result.success
+    client.chat_get_all.assert_called_once_with(
+        chat_type="clanDomination", count=2, last_id=None, user_id=None
+    )
+    # サーバーの新しい順レスポンスを古い→新しいへ並べ替えたうえで、最新 count 件を残す
+    assert [m.id for m in result] == ["4003", "4004"]
+    out = capsys.readouterr().out
+    assert "AoC / clanDomination" in out
+    assert "TestUserAoC" in out
+    # 同名の別プレイヤーは userId 付きで表示する
+    assert "Alice (7001)" in out
+    assert "Alice (7002)" in out
+
+
+def test_run_chat_clan_domination_rejects_last_id(capsys):
+    _register_session("TestUserAoC2")
+    client = _make_client(response=MOCK_AOC_RESPONSE)
+    result = run_chat(
+        client, account_alias="TestUserAoC2", chat_type="clanDomination", last_id="4002"
+    )
+    assert not result.success
+    assert "--last-id" in capsys.readouterr().err
+    client.chat_get_all.assert_not_called()
 
 
 def test_run_chat_raw(capsys):
@@ -521,6 +601,10 @@ def test_client_chat_get_all_payload():
     assert called["payload"]["calls"][0]["args"]["lastId"] == "123"
     assert called["payload"]["calls"][0]["args"]["chatType"] == "server"
 
+    # AoC（Area of Conquest）のサーバー横断チャットも同じ chatGetAll で取得する
+    client.chat_get_all(chat_type="clanDomination", count=50)
+    assert called["payload"]["calls"][0]["args"]["chatType"] == "clanDomination"
+
     # 空文字の user_id は payload に userId を載せない
     client.chat_get_all(chat_type="clan", user_id="")
     assert "userId" not in called["payload"]["calls"][0]["args"]
@@ -552,6 +636,26 @@ def test_client_talk_methods_payload():
     call = called["payload"]["calls"][0]
     assert call["name"] == ApiAction.USER_GET_INFO_BY_IDS
     assert call["args"] == {"ids": ["111", "222"]}
+
+
+def test_chat_parser_accepts_clan_domination(monkeypatch):
+    import sys
+
+    import hw_genie.main as main_mod
+
+    captured: dict = {}
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["hw-genie", "chat", "-a", "Alice", "--type", "clanDomination", "--count", "20"],
+    )
+    monkeypatch.setattr(main_mod, "cmd_chat", lambda args: captured.update(vars(args)))
+    monkeypatch.setattr("hw_genie.core.database.init_db", lambda: None)
+    monkeypatch.setattr("hw_genie.core.database.install_token_masking_filter", lambda: None)
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False: None)
+    main_mod.main()
+    assert captured["type"] == "clanDomination"
+    assert captured["count"] == 20
 
 
 def test_chat_parser_accepts_personal_user_id(monkeypatch):

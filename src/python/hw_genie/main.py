@@ -2751,19 +2751,19 @@ def main():
         "--type",
         choices=_CHAT_TYPES,
         default="clan",
-        help="Chat type (default: clan; personal without --user-id lists recent talks)",
+        help="Chat type (default: clan; clanDomination = Area of Conquest (AoC); personal without --user-id lists recent talks)",
     )
     p_chat.add_argument(
         "--count",
         type=_positive_int,
         default=50,
-        help="Number of messages (or talks for --type personal) to fetch (default: 50, clamp 1-200)",
+        help="Number of messages to display (talks for --type personal; default: 50, clamp 1-200; clanDomination always returns the latest 50)",
     )
     p_chat.add_argument(
         "--last-id",
         dest="last_id",
         default=None,
-        help="Pagination: fetch messages before this ID (chatGetAll only; not supported for the personal talk list)",
+        help="Pagination: fetch messages before this ID (chatGetAll only; not supported for the personal talk list or clanDomination)",
     )
     p_chat.add_argument(
         "--user-id",
