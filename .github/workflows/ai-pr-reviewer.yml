@@ -223,7 +223,7 @@ jobs:
       # コメント投稿が失敗しても生成済みレビューを回収できるようにする
       - name: Upload AI review artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ai-review
           path: review.md
