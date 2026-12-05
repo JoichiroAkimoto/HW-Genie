@@ -3,8 +3,9 @@ Description=Daily Firefox restart for HW-Genie at 11:00 JST
 
 [Timer]
 OnCalendar=*-*-* 11:00:00 Asia/Tokyo
-# If the machine is asleep at 11:00, skip that day instead of restarting
-# Firefox on wake.
+# An active OnCalendar timer also fires on resume, so Persistent=false alone
+# cannot skip a day where the machine was asleep at 11:00. The script enforces
+# an explicit 11:00-11:01 JST window and exits without restarting outside it.
 Persistent=false
 AccuracySec=1s
 Unit=hw-genie-firefox-restart.service
