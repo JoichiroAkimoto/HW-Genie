@@ -2,8 +2,6 @@
 
 from datetime import datetime, timedelta, timezone
 
-import pytest
-
 from hw_genie.core.client import PlayerStatus
 from hw_genie.core.reload_schedule import (
     DAY_SECONDS,
