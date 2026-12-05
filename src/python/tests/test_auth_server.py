@@ -4,6 +4,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from hw_genie.commands.auth_server import create_app, AuthServer, run_server, validate_auth_headers
+from hw_genie.core.client import PlayerStatus
 
 
 VALID_HEADERS = {
@@ -110,6 +111,30 @@ class TestAuthServerEndpoints:
         assert data["player"]["name"] == "TestPlayer"
         # userscript は account を送らないため None が渡され、実名で保存される
         mock_update.assert_called_once_with(VALID_HEADERS, None)
+
+    @patch("hw_genie.commands.auth_server.build_reload_schedule")
+    @patch("hw_genie.commands.auth_server.update_session_with_headers")
+    def test_post_auth_success_includes_reload_schedule(
+        self, mock_update, mock_build, client
+    ):
+        player = PlayerStatus(name="TestPlayer", level=100, next_day_ts=1786287600)
+        mock_update.return_value = {"status": "success", "player": player}
+        schedule = {
+            "game_day_reset_at": 1786287600,
+            "event_update_at": 1786327200,
+            "margin_seconds": 90,
+            "server_now": 1786320000,
+        }
+        mock_build.return_value = schedule
+
+        nonce = client.get("/nonce").json()["nonce"]
+        response = client.post("/auth", json={"nonce": nonce, "headers": VALID_HEADERS})
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "success"
+        assert data["reload_schedule"] == schedule
+        mock_build.assert_called_once_with(player)
 
     @patch("hw_genie.commands.auth_server.update_session_with_headers")
     def test_post_auth_api_error(self, mock_update, client, caplog):
