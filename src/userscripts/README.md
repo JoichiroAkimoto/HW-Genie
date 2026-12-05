@@ -269,6 +269,8 @@ auth-server の `/auth` レスポンスに `reload_schedule` が含まれます�
   ゲームデイ境界。0時のアカウントも2時のアカウントも追加設定なしで扱える。
 - `event_update_at`: 次の JST 11:00。`HW_GENIE_EVENT_UPDATE_TIME`（既定 `11:00`）で変更可能。
 - `margin_seconds`: 境界後の待ち時間。既定 90 秒。`HW_GENIE_RELOAD_MARGIN_SECONDS` で変更可能。
+- `HW_GENIE_EVENT_UPDATE_TIME` はこの userscript のイベントリロード時刻だけを変えます。
+  Firefox の日次再起動タイマーと 11:00 JST ウィンドウは固定で、互いに独立です。
 - userscript は 60 秒間隔 + `visibilitychange` / `focus` で判定し、境界 + margin を
   過ぎたら `location.reload()` します。
 - 処理済み境界はタブ単位の `sessionStorage` に記録して二重リロードを防ぎます。
@@ -288,11 +290,12 @@ Firefox を再起動し、ピン留めしたゲームタブを即時復元しま
 
 - 有効な `OnCalendar=` タイマーはスリープ復帰時にも発火するため、
   `Persistent=false` だけでは「11:00 に寝ていた日はスキップ」になりません。
-  スクリプト側が JST 11:00〜11:01 のウィンドウを検査し、外部なら Firefox に
+  スクリプト側が JST 11:00 のウィンドウを検査し、外部なら Firefox に
   触れずログを出して exit 0 します。
-- 手動実行（systemd の `INVOCATION_ID` が無い場合）と `--force` はこの
-  ウィンドウ検査をバイパスします。`--dry-run` はウィンドウ外でも現在の JST
-  時刻と再起動可否を表示します。
+- 手動実行（systemd の `INVOCATION_ID` が無い場合）はこのウィンドウ検査を
+  自動的にバイパスします。systemd 経由の実行（タイマーや
+  `systemctl --user start`）をウィンドウ外に走らせたい場合だけ `--force` を
+  使います。`--dry-run` はウィンドウ外でも現在の JST 時刻と再起動可否を表示します。
 
 ```bash
 mkdir -p ~/.local/bin ~/.config/systemd/user
@@ -311,10 +314,10 @@ systemctl --user enable --now hw-genie-firefox-restart.timer
   systemd が止めないようにします。
 - systemd user service からディスプレイが見えない場合は、タイマー有効化前に
   `systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY`
-  （または環境に応じた同等の設定）を実行してください。`DISPLAY` も
-  `WAYLAND_DISPLAY` も無い場合、スクリプトは Firefox を止めずにエラー終了します。
+  （または環境に応じた同等の設定）を実行してください。Wayland ソケットや
+  `xset q` で表示先の到達性を確認できない場合、スクリプトは Firefox を止めずに
+  エラー終了します（`xset` が無い環境では確認を省略します）。
 - 手動確認: `./scripts/hw-genie-firefox-restart.sh --dry-run`
-  ウィンドウ外で手動実行する場合は `--force` を付けます。
 - ログ: `journalctl --user -u hw-genie-firefox-restart`
 - 11:00 に操作中でも再起動します。ToE の live job を実行している場合は中断されるので、
   11:00 前後の ToE 実行は避けてください。
