@@ -284,7 +284,15 @@ auth-server の `/auth` レスポンスに `reload_schedule` が含まれます�
 
 `scripts/hw-genie-firefox-restart.sh` と systemd user timer を使います。JST 11:00 に
 Firefox を再起動し、ピン留めしたゲームタブを即時復元します。11:00 に PC が
-スリープしていた日はスキップします（`Persistent=false`）。
+スリープしていた日はスキップします。
+
+- 有効な `OnCalendar=` タイマーはスリープ復帰時にも発火するため、
+  `Persistent=false` だけでは「11:00 に寝ていた日はスキップ」になりません。
+  スクリプト側が JST 11:00〜11:01 のウィンドウを検査し、外部なら Firefox に
+  触れずログを出して exit 0 します。
+- 手動実行（systemd の `INVOCATION_ID` が無い場合）と `--force` はこの
+  ウィンドウ検査をバイパスします。`--dry-run` はウィンドウ外でも現在の JST
+  時刻と再起動可否を表示します。
 
 ```bash
 mkdir -p ~/.local/bin ~/.config/systemd/user
@@ -301,7 +309,12 @@ systemctl --user enable --now hw-genie-firefox-restart.timer
   `restore_pinned_tabs_on_demand=false`）。
 - `KillMode=process` は必須です。oneshot サービス終了時に、起動した Firefox を
   systemd が止めないようにします。
+- systemd user service からディスプレイが見えない場合は、タイマー有効化前に
+  `systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY`
+  （または環境に応じた同等の設定）を実行してください。`DISPLAY` も
+  `WAYLAND_DISPLAY` も無い場合、スクリプトは Firefox を止めずにエラー終了します。
 - 手動確認: `./scripts/hw-genie-firefox-restart.sh --dry-run`
+  ウィンドウ外で手動実行する場合は `--force` を付けます。
 - ログ: `journalctl --user -u hw-genie-firefox-restart`
 - 11:00 に操作中でも再起動します。ToE の live job を実行している場合は中断されるので、
   11:00 前後の ToE 実行は避けてください。
@@ -319,6 +332,7 @@ bun test tests/
 - `tests/session.test.js`: セッション送信の状態機械を検証します。
 - `tests/auth-recovery.test.js`: セッション失効判定と自動リロード可否を検証します。
 - `tests/reload-schedule.test.js`: 時刻リロードの境界計算・margin・catch-up・二重リロード防止を検証します。
+- `tests/reload-controller.test.js`: スケジュールの永続化・復元、kill-switch、storage 不調時の suppress、時計補正、壊れた境界値のログを検証します。
 
 ## 既知の制限
 
@@ -396,4 +410,5 @@ bun test tests/
 - `session.ts` — セッション送信の状態機械（共有モジュール。テストからも import）
 - `auth-recovery.ts` — セッション失効判定と自動リロード可否（共有モジュール。テストからも import）
 - `reload-schedule.ts` — 時刻リロードの境界計算・catch-up 判定（共有モジュール。テストからも import）
+- `reload-controller.ts` — スケジュール永続化・kill-switch・時計補正の配線層（共有モジュール。テストからも import）
 - `tests/` — 回帰テスト・メタデータテスト
