@@ -74,6 +74,13 @@ def test_game_day_reset_at_now_is_returned_as_is():
     assert schedule["game_day_reset_at"] == int(now.timestamp())
 
 
+def test_game_day_reset_exactly_one_day_past_returns_now():
+    now = _now_utc(hour=0)
+    past = int(now.timestamp()) - DAY_SECONDS
+    schedule = build_reload_schedule(PlayerStatus(next_day_ts=past), now=now)
+    assert schedule["game_day_reset_at"] == int(now.timestamp())
+
+
 def test_missing_next_day_ts_is_none():
     now = _now_utc(hour=0)
     schedule = build_reload_schedule(PlayerStatus(next_day_ts=0), now=now)
@@ -96,6 +103,7 @@ def test_invalid_next_day_ts_is_treated_as_missing():
 
 def test_margin_default_and_override(monkeypatch):
     now = _now_utc(hour=0)
+    monkeypatch.delenv("HW_GENIE_RELOAD_MARGIN_SECONDS", raising=False)
     assert (
         build_reload_schedule(PlayerStatus(), now=now)["margin_seconds"]
         == DEFAULT_MARGIN_SECONDS

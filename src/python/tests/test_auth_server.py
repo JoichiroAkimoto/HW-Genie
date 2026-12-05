@@ -137,6 +137,24 @@ class TestAuthServerEndpoints:
         mock_build.assert_called_once_with(player)
 
     @patch("hw_genie.commands.auth_server.update_session_with_headers")
+    def test_post_auth_success_builds_real_reload_schedule(
+        self, mock_update, client
+    ):
+        next_day = 4102444800  # 2100-01-01, safely in the future
+        player = PlayerStatus(name="TestPlayer", level=100, next_day_ts=next_day)
+        mock_update.return_value = {"status": "success", "player": player}
+
+        nonce = client.get("/nonce").json()["nonce"]
+        response = client.post("/auth", json={"nonce": nonce, "headers": VALID_HEADERS})
+
+        assert response.status_code == 200
+        schedule = response.json()["reload_schedule"]
+        assert schedule is not None
+        assert schedule["game_day_reset_at"] == next_day
+        assert isinstance(schedule["event_update_at"], int)
+        assert schedule["event_update_at"] > 0
+
+    @patch("hw_genie.commands.auth_server.update_session_with_headers")
     def test_post_auth_api_error(self, mock_update, client, caplog):
         mock_update.return_value = {
             "status": "error",

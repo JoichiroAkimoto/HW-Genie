@@ -47,10 +47,16 @@ def _next_event_update_at(now: datetime, hhmm: str) -> int:
 
 
 def _next_occurrence(base_ts: int, now_ts: int, step: int = DAY_SECONDS) -> int:
-    """Return ``base_ts`` itself if it is not in the past, else the next step."""
+    """Return ``base_ts`` itself if it is not in the past, else the next step.
+
+    Ceiling division keeps the result at ``now_ts`` when it is an exact whole
+    step past ``base_ts`` (the TypeScript userscript behaves the same way).
+    """
     if base_ts >= now_ts:
         return base_ts
-    return base_ts + ((now_ts - base_ts) // step + 1) * step
+    delta = now_ts - base_ts
+    steps = (delta + step - 1) // step
+    return base_ts + steps * step
 
 
 def _read_player_value(player: Any, key: str) -> Any:
