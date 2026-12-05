@@ -12,9 +12,8 @@ export interface ReloadSchedule {
   event_update_at: number;
   margin_seconds: number;
   /**
-   * Server time when the schedule was produced. Used to distinguish a
-   * boundary that passed while the tab was open (catch up once) from a page
-   * that was loaded after the boundary (already fresh).
+   * Server time when the schedule was produced. Used by the userscript to
+   * correct client clock skew.
    */
   server_now?: number;
 }
@@ -114,8 +113,8 @@ export function previousOccurrence(
  * - ``lastHandledAtSeconds`` is the boundary already handled by this tab
  *   (sessionStorage). A boundary is handled once, even across reloads.
  * - A boundary that passed while this page was open is caught up once. A
- *   schedule fetched by a previous page does not trigger a catch-up, because
- *   that page load already refreshed the game.
+ *   boundary that passed before this page loaded is treated as already
+ *   refreshed by the page load itself.
  * - When the event update and the game-day reset coincide, only the earlier
  *   boundary is returned; one reload covers both.
  */
@@ -144,9 +143,7 @@ export function evaluateScheduledReload(
     if (
       previous !== null &&
       previous > lastHandledAtSeconds &&
-      schedule.server_now !== undefined &&
-      schedule.server_now * 1000 >= pageLoadedAtMs &&
-      schedule.server_now < previous
+      previous >= Math.floor(pageLoadedAtMs / 1000)
     ) {
       candidates.push({ at: previous, reason });
     }

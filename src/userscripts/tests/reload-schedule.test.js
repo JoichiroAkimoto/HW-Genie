@@ -200,7 +200,7 @@ test("evaluate: ページロード前の古いキャッシュでは catch-up し
   assert.strictEqual(decision.boundary, boundary + DAY_SECONDS);
 });
 
-test("evaluate: server_now が無いキャッシュは catch-up しない", () => {
+test("evaluate: server_now が無くても、ページロード後に跨いだ境界は catch-up する", () => {
   const s = schedule({ game_day_reset_at: null, server_now: undefined });
   const boundary = BASE + 7200;
   const decision = evaluateScheduledReload(
@@ -210,8 +210,8 @@ test("evaluate: server_now が無いキャッシュは catch-up しない", () =
     false,
     BASE * 1000,
   );
-  assert.strictEqual(decision.action, "skip");
-  assert.strictEqual(decision.boundary, boundary + DAY_SECONDS);
+  assert.strictEqual(decision.action, "reload");
+  assert.strictEqual(decision.boundary, boundary);
 });
 
 test("evaluate: kill-switch 中は reload しない", () => {
