@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HW-Genie Auth Capture
 // @namespace    https://github.com/JoichiroAkimoto/HW-Genie
-// @version      1.0.38
+// @version      1.0.39
 // @description  Automatically capture auth headers and send to HW-Genie auth server
 // @author       JoichiroAkimoto
 // @license      MIT
@@ -63,12 +63,8 @@ import {
   createApiResponseHandler,
   isAutoReloadDisabled,
 } from "./auth-recovery";
-// 時刻リロードの判定（純関数モジュール。詳細は reload-schedule.ts）。
-import {
-  evaluateScheduledReload,
-  parseReloadSchedule,
-} from "./reload-schedule";
-import type { ReloadSchedule } from "./reload-schedule";
+// 時刻リロードの storage/配線層（純関数 + 注入可能な storage。詳細は reload-controller.ts）。
+import { createReloadController } from "./reload-controller";
 // ToE ブリッジ: Titan Arena のバトル計算を本物のゲームエンジンに委譲する
 // ポーラー。DEV 版でのみ有効（通常版は TOE_ENABLED=false で不実行。
 // Goodwin 干渉の分離 #134）。auth server の /toe/* キューを介して
@@ -117,9 +113,6 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
   // 時刻リロードの判定間隔。背景タブではタイマーが間引かれることがあるため、
   // 境界を過ぎた後の catch-up も同じ判定で拾う。
   const SCHEDULE_CHECK_INTERVAL_MS = 60_000;
-  const SCHEDULE_STORAGE_PREFIX = "hw-genie-reload-schedule:";
-  const LAST_HANDLED_STORAGE_PREFIX = "hw-genie-reload-last-handled:";
-  const ACTIVE_SCHEDULE_USER_KEY = "hw-genie-reload-user-id";
   // このページのロード時刻。前ページのキャッシュで過去の境界を catch-up
   // しないための基準（ページロード自体が最新化を兼ねる）。
   const PAGE_LOADED_AT_MS =
@@ -142,151 +135,35 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
     lastAttemptAt: 0,
   };
   let sending = false;
-  // 時刻リロードの状態。アカウントごとのスケジュールは localStorage に、
-  // 処理済み境界はタブ単位の sessionStorage に保存する。
-  let currentSchedule: ReloadSchedule | null = null;
-  let currentUserId: string | null = null;
-  let serverOffsetMs = 0;
-  let reloading = false;
 
   function log(msg: string, ...args: unknown[]) {
     console.log(`[HW-Genie] ${msg}`, ...args);
   }
 
-  function applySchedule(
-    userId: string,
-    schedule: ReloadSchedule,
-    persist: boolean,
-  ): void {
-    currentUserId = userId;
-    currentSchedule = schedule;
-    // キャッシュ済みスケジュールの server_now は受信時刻ではないため、
-    // 時計ずれ補正には使わない（使うと現在時刻が過去に固定される）。
-    serverOffsetMs =
-      persist && schedule.server_now !== undefined
-        ? schedule.server_now * 1000 - Date.now()
-        : 0;
-    if (persist) {
-      try {
-        localStorage.setItem(
-          SCHEDULE_STORAGE_PREFIX + userId,
-          JSON.stringify(schedule),
-        );
-      } catch {}
-      try {
-        sessionStorage.setItem(ACTIVE_SCHEDULE_USER_KEY, userId);
-      } catch {}
-    }
-    const reset = schedule.game_day_reset_at
-      ? new Date(schedule.game_day_reset_at * 1000).toISOString()
-      : "none";
-    const event = new Date(schedule.event_update_at * 1000).toISOString();
-    log(
-      `Reload schedule: game_day=${reset}, event=${event}, margin=${schedule.margin_seconds}s`,
-    );
-  }
-
-  function restoreCachedSchedule(): void {
-    let userId: string | null = null;
-    try {
-      userId = sessionStorage.getItem(ACTIVE_SCHEDULE_USER_KEY);
-    } catch {
-      return;
-    }
-    if (!userId) {
-      return;
-    }
-    let raw: string | null = null;
-    try {
-      raw = localStorage.getItem(SCHEDULE_STORAGE_PREFIX + userId);
-    } catch {
-      return;
-    }
-    if (!raw) {
-      return;
-    }
-    try {
-      const schedule = parseReloadSchedule(JSON.parse(raw));
-      if (schedule) {
-        applySchedule(userId, schedule, false);
-        log("Restored cached reload schedule.");
-      }
-    } catch {}
-  }
-
-  function readLastHandled(userId: string): number | null {
-    try {
-      const raw = sessionStorage.getItem(LAST_HANDLED_STORAGE_PREFIX + userId);
-      if (raw === null) {
-        return 0;
-      }
-      const value = Number(raw);
-      return Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
-    } catch {
-      return null;
-    }
-  }
-
-  function writeLastHandled(userId: string, boundary: number): boolean {
-    try {
-      sessionStorage.setItem(
-        LAST_HANDLED_STORAGE_PREFIX + userId,
-        String(boundary),
-      );
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  function isScheduledReloadDisabled(): boolean {
-    try {
-      return isAutoReloadDisabled(localStorage.getItem(DISABLE_KEY));
-    } catch {
-      // 読めない＝止める（既存のセッション失効リロードと同じ fail-closed）。
-      return true;
-    }
-  }
-
-  function checkScheduledReload(): void {
-    if (reloading || currentSchedule === null || currentUserId === null) {
-      return;
-    }
-    if (isScheduledReloadDisabled()) {
-      return;
-    }
-    const lastHandled = readLastHandled(currentUserId);
-    if (lastHandled === null) {
-      log("Scheduled reload suppressed: sessionStorage unavailable.");
-      return;
-    }
-    const decision = evaluateScheduledReload(
-      currentSchedule,
-      Date.now() + serverOffsetMs,
-      lastHandled,
-      false,
-      PAGE_LOADED_AT_MS + serverOffsetMs,
-    );
-    if (decision.action !== "reload" || decision.boundary === null) {
-      return;
-    }
-    if (!writeLastHandled(currentUserId, decision.boundary)) {
-      log("Scheduled reload suppressed: cannot persist handled boundary.");
-      return;
-    }
-    reloading = true;
-    const reason = decision.next?.reason ?? "unknown";
-    const boundary = new Date(decision.boundary * 1000).toISOString();
-    log(`Scheduled reload (${reason}) for boundary ${boundary}. Reloading...`);
-    location.reload();
-  }
+  // 時刻リロードの storage/配線層。永続化・kill-switch・時計補正・
+  // 二重リロード防止は reload-controller.ts が持ち、ここは実 storage と
+  // location.reload を注入してタイマー/イベントに繋ぐだけにする。
+  const reloadController = createReloadController({
+    local: {
+      getItem: (key: string) => localStorage.getItem(key),
+      setItem: (key: string, value: string) => localStorage.setItem(key, value),
+    },
+    session: {
+      getItem: (key: string) => sessionStorage.getItem(key),
+      setItem: (key: string, value: string) => sessionStorage.setItem(key, value),
+    },
+    now: () => Date.now(),
+    reload: () => location.reload(),
+    pageLoadedAtMs: PAGE_LOADED_AT_MS,
+    log: (msg: string) => log(msg),
+  });
 
   function startScheduledReloads(): void {
-    restoreCachedSchedule();
-    setInterval(checkScheduledReload, SCHEDULE_CHECK_INTERVAL_MS);
-    document.addEventListener("visibilitychange", checkScheduledReload);
-    window.addEventListener("focus", checkScheduledReload);
-    checkScheduledReload();
+    reloadController.restoreCachedSchedule();
+    setInterval(() => reloadController.check(), SCHEDULE_CHECK_INTERVAL_MS);
+    document.addEventListener("visibilitychange", () => reloadController.check());
+    window.addEventListener("focus", () => reloadController.check());
+    reloadController.check();
   }
 
   function captureHeaders(name: string, value: string): void {
@@ -359,8 +236,8 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
         if (result.ok) {
           const userId = snapshot["x-auth-user-id"];
           if (userId && result.reloadSchedule) {
-            applySchedule(userId, result.reloadSchedule, true);
-            checkScheduledReload();
+            reloadController.applySchedule(userId, result.reloadSchedule, true);
+            reloadController.check();
           }
           // ローテーション時の連続送信を抑えるため、成功後のバックオフは
           // MIN_SEND_INTERVAL_MS にする（再ログイン検知は pendingIdentityJson
@@ -440,13 +317,15 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
     document.addEventListener("DOMContentLoaded", () => {
       installInterceptor();
       startPolling();
-      startToeBridge();
+      // Start scheduled reloads before the ToE bridge: a bridge installation
+      // exception must not prevent the reload scheduler from starting.
       startScheduledReloads();
+      startToeBridge();
     });
   } else {
     installInterceptor();
     startPolling();
-    startToeBridge();
     startScheduledReloads();
+    startToeBridge();
   }
 })();

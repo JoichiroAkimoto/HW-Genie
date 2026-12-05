@@ -7,7 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert";
 import {
   DAY_SECONDS,
-  DEFAULT_MARGIN_SECONDS,
+  MAX_EPOCH_SECONDS,
   evaluateScheduledReload,
   nextOccurrence,
   parseReloadSchedule,
@@ -28,7 +28,7 @@ function schedule(overrides = {}) {
 
 test("定数が仕様値である", () => {
   assert.strictEqual(DAY_SECONDS, 86400);
-  assert.strictEqual(DEFAULT_MARGIN_SECONDS, 90);
+  assert.strictEqual(MAX_EPOCH_SECONDS, 4102444800);
 });
 
 test("parseReloadSchedule: 正しい値をそのまま返す", () => {
@@ -59,6 +59,32 @@ test("parseReloadSchedule: 不正値を拒否する", () => {
   );
   assert.strictEqual(
     parseReloadSchedule({ event_update_at: BASE, margin_seconds: 0, server_now: -1 }),
+    null,
+  );
+});
+
+test("parseReloadSchedule: server_now の null は欠落として扱う", () => {
+  const parsed = parseReloadSchedule(schedule({ server_now: null }));
+  const expected = schedule();
+  delete expected.server_now;
+  assert.deepStrictEqual(parsed, expected);
+});
+
+test("parseReloadSchedule: 上限を超える epoch を拒否する", () => {
+  assert.strictEqual(
+    parseReloadSchedule(
+      schedule({ event_update_at: MAX_EPOCH_SECONDS + 1 }),
+    ),
+    null,
+  );
+  assert.strictEqual(
+    parseReloadSchedule(
+      schedule({ game_day_reset_at: MAX_EPOCH_SECONDS + 1 }),
+    ),
+    null,
+  );
+  assert.strictEqual(
+    parseReloadSchedule(schedule({ server_now: MAX_EPOCH_SECONDS + 1 })),
     null,
   );
 });

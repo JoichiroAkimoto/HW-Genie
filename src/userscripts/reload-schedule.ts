@@ -5,15 +5,18 @@
 // supplies storage, the clock, and location.reload().
 
 export const DAY_SECONDS = 86400;
-export const DEFAULT_MARGIN_SECONDS = 90;
+// Upper bound for schedule timestamps (2100-01-01). Corrupt values must never
+// reach ``new Date(...).toISOString()``.
+export const MAX_EPOCH_SECONDS = 4102444800;
 
 export interface ReloadSchedule {
   game_day_reset_at: number | null;
   event_update_at: number;
   margin_seconds: number;
   /**
-   * Server time when the schedule was produced. Used by the userscript to
-   * correct client clock skew.
+   * Time reported by the local auth server when the schedule was produced.
+   * Used to correct skew between the browser and the auth-server host; it is
+   * not the game server clock.
    */
   server_now?: number;
 }
@@ -50,15 +53,26 @@ export function parseReloadSchedule(raw: unknown): ReloadSchedule | null {
   if (!isInteger(data.event_update_at) || data.event_update_at <= 0) {
     return null;
   }
+  if (data.event_update_at > MAX_EPOCH_SECONDS) {
+    return null;
+  }
   if (!isInteger(data.margin_seconds) || data.margin_seconds < 0) {
     return null;
   }
   const reset = data.game_day_reset_at;
-  if (reset !== null && reset !== undefined && (!isInteger(reset) || reset <= 0)) {
+  if (
+    reset !== null &&
+    reset !== undefined &&
+    (!isInteger(reset) || reset <= 0 || reset > MAX_EPOCH_SECONDS)
+  ) {
     return null;
   }
   const serverNow = data.server_now;
-  if (serverNow !== undefined && (!isInteger(serverNow) || serverNow <= 0)) {
+  if (
+    serverNow !== null &&
+    serverNow !== undefined &&
+    (!isInteger(serverNow) || serverNow <= 0 || serverNow > MAX_EPOCH_SECONDS)
+  ) {
     return null;
   }
 
@@ -68,7 +82,7 @@ export function parseReloadSchedule(raw: unknown): ReloadSchedule | null {
     event_update_at: data.event_update_at,
     margin_seconds: data.margin_seconds,
   };
-  if (serverNow !== undefined) {
+  if (serverNow !== undefined && serverNow !== null) {
     schedule.server_now = serverNow as number;
   }
   return schedule;
