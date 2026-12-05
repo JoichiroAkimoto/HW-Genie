@@ -1,0 +1,11 @@
+[Unit]
+Description=Restart Firefox for the HW-Genie daily refresh
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+# Install the script at this path (see src/userscripts/README.md).
+ExecStart=%h/.local/bin/hw-genie-firefox-restart.sh
+# The launched Firefox is a child of this oneshot service. Without
+# KillMode=process systemd would stop it when the service exits.
+KillMode=process
