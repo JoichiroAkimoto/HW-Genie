@@ -19,7 +19,8 @@ for arg in "$@"; do
     -h|--help)
       echo "Usage: $0 [--dry-run] [--force]"
       echo "  --dry-run  Show what would happen without touching Firefox."
-      echo "  --force    Run outside the 11:00-11:01 JST window (manual runs bypass the window anyway)."
+      echo "  --force    Run outside the 11:00 JST window for a service run."
+      echo "             Manual runs (no INVOCATION_ID) bypass the window automatically."
       exit 0
       ;;
     *)
@@ -33,13 +34,17 @@ log() {
   echo "hw-genie-firefox-restart: $*"
 }
 
+firefox_pids() {
+  pgrep -u "$(id -u)" -x 'firefox|firefox-esr|firefox-bin' || true
+}
+
 # The timer is active, so systemd also fires it on resume from suspend.
 # Persistent=false alone cannot skip those runs, so enforce the window here:
-# only 11:00 and 11:01 JST are accepted for timer-invoked runs. Manual runs
-# (no INVOCATION_ID) and --force skip this guard.
+# only 11:00 JST is accepted for timer-invoked runs. Manual runs (no
+# INVOCATION_ID) and --force skip this guard.
 jst_hhmm="$(TZ=Asia/Tokyo date +%H%M)"
 window_open=0
-if (( 10#$jst_hhmm >= 1100 && 10#$jst_hhmm <= 1101 )); then
+if (( 10#$jst_hhmm == 1100 )); then
   window_open=1
 fi
 
@@ -48,9 +53,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
     log "dry-run: firefox command not found"
     exit 1
   fi
-  log "dry-run: JST ${jst_hhmm} (window 11:00-11:01): $([ "$window_open" -eq 1 ] && echo "would allow restart" || echo "would skip outside window")"
+  log "dry-run: JST ${jst_hhmm} (window 11:00 JST): $([ "$window_open" -eq 1 ] && echo "would allow restart" || echo "would skip outside window")"
   log "dry-run: firefox=$(command -v firefox)"
-  pids="$(pgrep -u "$(id -u)" -x firefox | tr '\n' ' ' || true)"
+  pids="$(firefox_pids | tr '\n' ' ')"
   if [ -n "$pids" ]; then
     log "dry-run: running firefox pids: ${pids% }"
     log "dry-run: would send SIGTERM, wait up to 15s, then SIGKILL if needed"
@@ -62,7 +67,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 if [ -n "${INVOCATION_ID:-}" ] && [ "$FORCE" -eq 0 ] && [ "$window_open" -eq 0 ]; then
-  log "outside the 11:00-11:01 JST window (now ${jst_hhmm}); skipping"
+  log "outside the 11:00 JST window (now ${jst_hhmm}); skipping"
   exit 0
 fi
 
@@ -71,22 +76,37 @@ if ! command -v firefox >/dev/null 2>&1; then
   exit 1
 fi
 
-# A relaunch without a display session cannot work; fail before killing the
-# running browser so the user keeps a usable Firefox.
-if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-  log "error: neither DISPLAY nor WAYLAND_DISPLAY is set; cannot restart Firefox"
+# The lock lives in the runtime directory; it is also the base for the Wayland
+# socket path checked below.
+lock_dir="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}"
+
+# Best-effort check that the display session is reachable. A relaunch without
+# a usable display cannot work, and killing the running browser first would
+# leave the user with no Firefox.
+display_ok=0
+if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]; then
+  display_ok=1
+elif [ -n "${DISPLAY:-}" ] && command -v xset >/dev/null 2>&1; then
+  if xset q >/dev/null 2>&1; then
+    display_ok=1
+  fi
+elif [ -n "${DISPLAY:-}" ]; then
+  # xset is unavailable, so reachability cannot be verified; proceed.
+  display_ok=1
+fi
+if [ "$display_ok" -ne 1 ]; then
+  log "error: display session is not reachable (DISPLAY/WAYLAND_DISPLAY); cannot restart Firefox"
   exit 1
 fi
 
 # Serialise overlapping timer/service invocations.
-lock_dir="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}"
 exec 9>"${lock_dir}/hw-genie-firefox-restart.lock"
 if ! flock -n 9; then
   log "another restart is already running; exiting"
   exit 0
 fi
 
-main_pids="$(pgrep -u "$(id -u)" -x firefox || true)"
+main_pids="$(firefox_pids)"
 if [ -n "$main_pids" ]; then
   if command -v notify-send >/dev/null 2>&1; then
     notify-send -a "HW-Genie" "Firefox を再起動します" "11:00 の日次再起動" || true
@@ -95,12 +115,12 @@ if [ -n "$main_pids" ]; then
   # shellcheck disable=SC2086
   kill -TERM $main_pids || true
   for _ in $(seq 1 30); do
-    if ! pgrep -u "$(id -u)" -x firefox >/dev/null 2>&1; then
+    if [ -z "$(firefox_pids)" ]; then
       break
     fi
     sleep 0.5
   done
-  remaining="$(pgrep -u "$(id -u)" -x firefox || true)"
+  remaining="$(firefox_pids)"
   if [ -n "$remaining" ]; then
     log "graceful shutdown timed out; SIGKILL pids: $(echo "$remaining" | tr '\n' ' ')"
     # shellcheck disable=SC2086
@@ -127,8 +147,8 @@ fi
 # Verify the relaunch before reporting success, so a failed launch is visible
 # in the service status instead of being logged as a successful restart.
 started=0
-for _ in $(seq 1 30); do
-  if pgrep -u "$(id -u)" -x firefox >/dev/null 2>&1; then
+for _ in $(seq 1 100); do
+  if [ -n "$(firefox_pids)" ]; then
     started=1
     break
   fi
