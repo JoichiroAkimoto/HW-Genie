@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HW-Genie Auth Capture
 // @namespace    https://github.com/JoichiroAkimoto/HW-Genie
-// @version      1.0.38
+// @version      1.0.39
 // @description  Automatically capture auth headers and send to HW-Genie auth server
 // @author       JoichiroAkimoto
 // @license      MIT
@@ -54,6 +54,7 @@ import {
 
 // 認証サーバーへの送信クライアント（fetch 注入可能。テストから検証）。
 import { sendHeadersToServer } from "./auth-client";
+import type { SendResult } from "./auth-client";
 import type { SessionState } from "./session";
 // セッション失効時の自動リロード判定（純関数モジュール。詳細は auth-recovery.ts）。
 import {
@@ -61,6 +62,8 @@ import {
   STORAGE_KEY,
   createApiResponseHandler,
 } from "./auth-recovery";
+// 時刻リロードの storage/配線層（純関数 + 注入可能な storage。詳細は reload-controller.ts）。
+import { createReloadController } from "./reload-controller";
 // ToE ブリッジ: Titan Arena のバトル計算を本物のゲームエンジンに委譲する
 // ポーラー。DEV 版でのみ有効（通常版は TOE_ENABLED=false で不実行。
 // Goodwin 干渉の分離 #134）。auth server の /toe/* キューを介して
@@ -106,6 +109,15 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
   // Bounded timeout for the (local) auth server calls so a stalled fetch can
   // never wedge `sending` and block re-captures after a re-login.
   const FETCH_TIMEOUT_MS = 5000;
+  // 時刻リロードの判定間隔。背景タブではタイマーが間引かれることがあるため、
+  // 境界を過ぎた後の catch-up も同じ判定で拾う。
+  const SCHEDULE_CHECK_INTERVAL_MS = 60_000;
+  // このページのロード時刻。前ページのキャッシュで過去の境界を catch-up
+  // しないための基準（ページロード自体が最新化を兼ねる）。
+  const PAGE_LOADED_AT_MS =
+    typeof performance !== "undefined" && Number.isFinite(performance.timeOrigin)
+      ? performance.timeOrigin
+      : Date.now();
 
   // セッション状態は単一の SessionState オブジェクトで管理する。
   // pollAndMaybeSend / markSendSuccess / markSendFailure はこのオブジェクトを
@@ -127,6 +139,32 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
     console.log(`[HW-Genie] ${msg}`, ...args);
   }
 
+  // 時刻リロードの storage/配線層。永続化・kill-switch・時計補正・
+  // 二重リロード防止は reload-controller.ts が持ち、ここは実 storage と
+  // location.reload を注入してタイマー/イベントに繋ぐだけにする。
+  const reloadController = createReloadController({
+    local: {
+      getItem: (key: string) => localStorage.getItem(key),
+      setItem: (key: string, value: string) => localStorage.setItem(key, value),
+    },
+    session: {
+      getItem: (key: string) => sessionStorage.getItem(key),
+      setItem: (key: string, value: string) => sessionStorage.setItem(key, value),
+    },
+    now: () => Date.now(),
+    reload: () => location.reload(),
+    pageLoadedAtMs: PAGE_LOADED_AT_MS,
+    log: (msg: string) => log(msg),
+  });
+
+  function startScheduledReloads(): void {
+    reloadController.restoreCachedSchedule();
+    setInterval(() => reloadController.check(), SCHEDULE_CHECK_INTERVAL_MS);
+    document.addEventListener("visibilitychange", () => reloadController.check());
+    window.addEventListener("focus", () => reloadController.check());
+    reloadController.check();
+  }
+
   function captureHeaders(name: string, value: string): void {
     const lowerName = name.toLowerCase();
     if (!lowerName.startsWith("x-auth-")) {
@@ -146,7 +184,9 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
     }
   }
 
-  async function sendHeaders(headers: Record<string, string>): Promise<boolean> {
+  async function sendHeaders(
+    headers: Record<string, string>,
+  ): Promise<SendResult> {
     const result = await sendHeadersToServer(
       AUTH_SERVER_URL,
       headers,
@@ -163,7 +203,7 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
     } else {
       log(`Auth headers sent (Player: ${result.playerName ?? "unknown"})`);
     }
-    return result.ok;
+    return result;
   }
 
   function trySend(): void {
@@ -185,16 +225,23 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
     if (!decision.shouldSend || !decision.snapshot || !decision.serialized) {
       return;
     }
+    const snapshot = decision.snapshot;
+    const serialized = decision.serialized;
     sending = true;
 
-    sendHeaders(decision.snapshot).then(
-      (success) => {
+    sendHeaders(snapshot).then(
+      (result) => {
         sending = false;
-        if (success) {
+        if (result.ok) {
+          const userId = snapshot["x-auth-user-id"];
+          if (userId && result.reloadSchedule) {
+            reloadController.applySchedule(userId, result.reloadSchedule, true);
+            reloadController.check();
+          }
           // ローテーション時の連続送信を抑えるため、成功後のバックオフは
           // MIN_SEND_INTERVAL_MS にする（再ログイン検知は pendingIdentityJson
           // 確定パスで 500ms に戻るため、即送信は維持される）。
-          markSendSuccess(state, decision.serialized!, MIN_SEND_INTERVAL_MS);
+          markSendSuccess(state, serialized, MIN_SEND_INTERVAL_MS);
           // 成功ログは sendHeaders 内で出力済み（Player 名入り）
         } else {
           // The send failed (stale session, server down, ...). Keep the
@@ -269,11 +316,15 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
     document.addEventListener("DOMContentLoaded", () => {
       installInterceptor();
       startPolling();
+      // Start scheduled reloads before the ToE bridge: a bridge installation
+      // exception must not prevent the reload scheduler from starting.
+      startScheduledReloads();
       startToeBridge();
     });
   } else {
     installInterceptor();
     startPolling();
+    startScheduledReloads();
     startToeBridge();
   }
 })();

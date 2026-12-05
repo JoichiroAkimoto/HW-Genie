@@ -30,6 +30,9 @@ services:
       TURSO_WRITE_REMOTE: "true"
       HW_GENIE_AUTH_PORT: 8765
       HW_GENIE_AUTH_HOST: 0.0.0.0
+      # 時刻リロードのスケジュール値（未設定時はスクリプト既定値）
+      HW_GENIE_EVENT_UPDATE_TIME: ${HW_GENIE_EVENT_UPDATE_TIME:-11:00}
+      HW_GENIE_RELOAD_MARGIN_SECONDS: ${HW_GENIE_RELOAD_MARGIN_SECONDS:-90}
     volumes:
       # マウント先をディレクトリにすることで、SQLite のジャーナルファイル作成等でのトラブルを防ぐ
       # :z は SELinux Enforcing 環境 (Podman等) でコンテナからの読み書きに必須

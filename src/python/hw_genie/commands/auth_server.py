@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 from hw_genie.core.auth import update_session_with_headers
 from hw_genie.core.database import init_db
+from hw_genie.core.reload_schedule import build_reload_schedule
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,7 @@ class NonceResponse(BaseModel):
 class AuthSuccessResponse(BaseModel):
     status: str
     player: dict
+    reload_schedule: Optional[dict[str, Any]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -285,9 +287,14 @@ def create_app() -> FastAPI:
 
         if result["status"] == "success":
             player_data = result["player"]
+            reload_schedule = build_reload_schedule(player_data)
             if hasattr(player_data, "to_dict"):
                 player_data = player_data.to_dict()
-            return AuthSuccessResponse(status="success", player=player_data)
+            return AuthSuccessResponse(
+                status="success",
+                player=player_data,
+                reload_schedule=reload_schedule,
+            )
         else:
             message = result.get("message", "Failed to update session")
             # 500 のレスポンス detail は userscript 側でしか見えないため、
