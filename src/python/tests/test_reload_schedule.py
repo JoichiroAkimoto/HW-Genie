@@ -6,6 +6,7 @@ from hw_genie.core.client import PlayerStatus
 from hw_genie.core.reload_schedule import (
     DAY_SECONDS,
     DEFAULT_MARGIN_SECONDS,
+    MAX_SCHEDULE_EPOCH,
     build_reload_schedule,
 )
 
@@ -79,6 +80,17 @@ def test_game_day_reset_exactly_one_day_past_returns_now():
     past = int(now.timestamp()) - DAY_SECONDS
     schedule = build_reload_schedule(PlayerStatus(next_day_ts=past), now=now)
     assert schedule["game_day_reset_at"] == int(now.timestamp())
+
+
+def test_next_day_ts_above_max_is_dropped_but_event_kept():
+    now = _now_utc(hour=0)
+    schedule = build_reload_schedule(
+        PlayerStatus(next_day_ts=MAX_SCHEDULE_EPOCH + 1), now=now
+    )
+    assert schedule["game_day_reset_at"] is None
+    assert schedule["event_update_at"] == int(
+        datetime(2026, 12, 6, 11, 0, 0, tzinfo=JST).timestamp()
+    )
 
 
 def test_missing_next_day_ts_is_none():

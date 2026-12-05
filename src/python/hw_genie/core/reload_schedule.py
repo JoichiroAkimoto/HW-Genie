@@ -19,6 +19,9 @@ JST = timezone(timedelta(hours=9))
 DAY_SECONDS = 86400
 DEFAULT_EVENT_UPDATE_TIME = "11:00"
 DEFAULT_MARGIN_SECONDS = 90
+# Matches the userscript bound (2100-01-01). Corrupt per-account reset values
+# beyond it are dropped without rejecting the rest of the schedule.
+MAX_SCHEDULE_EPOCH = 4102444800
 
 
 def _parse_hhmm(value: str) -> tuple[int, int]:
@@ -120,7 +123,11 @@ def build_reload_schedule(
     except (TypeError, ValueError):
         reset_ts = 0
 
-    game_day_reset_at = _next_occurrence(reset_ts, now_ts) if reset_ts > 0 else None
+    game_day_reset_at = (
+        _next_occurrence(reset_ts, now_ts)
+        if 0 < reset_ts <= MAX_SCHEDULE_EPOCH
+        else None
+    )
 
     return {
         "game_day_reset_at": game_day_reset_at,
