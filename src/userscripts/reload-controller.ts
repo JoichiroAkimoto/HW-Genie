@@ -198,12 +198,12 @@ export function createReloadController(
       return;
     }
     const reason = decision.next?.reason ?? "unknown";
+    reloading = true;
     log(
       `Scheduled reload (${reason}) for boundary ${formatBoundary(
         decision.boundary,
       )}. Reloading...`,
     );
-    reloading = true;
     deps.reload();
   }
 

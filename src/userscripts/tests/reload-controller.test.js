@@ -209,13 +209,35 @@ test("storage 不調: 処理済み境界を書けない場合は reload しな�
   );
 });
 
-test("時計補正: 新規スケジュールは auth-server 時刻とのずれを補正する", () => {
-  const clientNow = (BASE + 3600) * 1000;
-  const env = makeController({ now: () => clientNow, pageLoadedAtMs: clientNow });
-  // server_now はクライアントより1時間遅れ。補正しなければ境界を過ぎている。
+test("時計補正: 新規スケジュールは auth-server 時刻で境界を判定する（reload）", () => {
+  const serverNow = BASE + 1000;
+  const clientNow = (serverNow + 3600) * 1000; // client is 1h ahead
+  const boundary = BASE + 100; // already past on the server clock
+  const env = makeController({
+    now: () => clientNow,
+    // Corrected page load (pageLoadedAtMs + offset) stays before the boundary.
+    pageLoadedAtMs: BASE * 1000,
+  });
   env.controller.applySchedule(
     "u1",
-    schedule({ event_update_at: BASE + 100, server_now: BASE }),
+    schedule({ event_update_at: boundary, server_now: serverNow }),
+    true,
+  );
+
+  env.controller.check();
+  assert.strictEqual(env.reloads(), 1);
+});
+
+test("時計補正: server 時刻が境界前なら、クライアント時計が進んでいても skip", () => {
+  const serverNow = BASE;
+  const clientNow = (BASE + 3600) * 1000;
+  const boundary = BASE + 100; // still in the future on the server clock
+  // pageLoadedAtMs is not shifted with the client clock: without the offset,
+  // the client time would place the boundary after page load and reload.
+  const env = makeController({ now: () => clientNow, pageLoadedAtMs: 0 });
+  env.controller.applySchedule(
+    "u1",
+    schedule({ event_update_at: boundary, server_now: serverNow }),
     true,
   );
 
@@ -256,4 +278,79 @@ test("壊れた境界値でもログで例外を投げず、reload を実行す�
   assert.strictEqual(env.reloads(), 1);
   assert.strictEqual(env.controller.isReloading(), true);
   assert.ok(env.logs.some((line) => line.includes("invalid(")));
+});
+
+test("restoreCachedSchedule: 壊れたキャッシュ JSON は無視して例外を投げない", () => {
+  const local = memoryStorage({
+    [SCHEDULE_STORAGE_PREFIX + "u1"]: "{not valid json",
+  });
+  const session = memoryStorage({ [ACTIVE_SCHEDULE_USER_KEY]: "u1" });
+  const env = makeController({
+    local,
+    session,
+    now: () => (BASE + 100 + 90 + 10) * 1000,
+  });
+
+  assert.doesNotThrow(() => env.controller.restoreCachedSchedule());
+  env.controller.check();
+  assert.strictEqual(env.reloads(), 0);
+});
+
+test("applySchedule: localStorage 書き込み失敗でもメモリ上のスケジュールで動く", () => {
+  const local = {
+    getItem() {
+      return null;
+    },
+    setItem() {
+      throw new Error("localStorage write failed");
+    },
+  };
+  const session = memoryStorage();
+  const env = makeController({
+    local,
+    session,
+    now: () => (BASE + 100 + 90 + 10) * 1000,
+  });
+
+  assert.doesNotThrow(() => {
+    env.controller.applySchedule("u1", schedule(), true);
+  });
+  env.controller.check();
+  assert.strictEqual(env.reloads(), 1);
+});
+
+test("applySchedule: sessionStorage のアクティブユーザー書き込み失敗でも動く", () => {
+  const session = {
+    getItem() {
+      return null;
+    },
+    setItem(key) {
+      if (key === ACTIVE_SCHEDULE_USER_KEY) {
+        throw new Error("sessionStorage write failed");
+      }
+    },
+  };
+  const env = makeController({
+    session,
+    now: () => (BASE + 100 + 90 + 10) * 1000,
+  });
+
+  assert.doesNotThrow(() => {
+    env.controller.applySchedule("u1", schedule(), true);
+  });
+  env.controller.check();
+  assert.strictEqual(env.reloads(), 1);
+});
+
+test("kill-switch: applySchedule 後に切り替えても reload しない", () => {
+  const local = memoryStorage();
+  const env = makeController({
+    local,
+    now: () => (BASE + 100 + 90 + 10) * 1000,
+  });
+  env.controller.applySchedule("u1", schedule(), false);
+  local.setItem(DISABLE_KEY, "1");
+
+  env.controller.check();
+  assert.strictEqual(env.reloads(), 0);
 });

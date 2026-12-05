@@ -61,7 +61,6 @@ import {
   DISABLE_KEY,
   STORAGE_KEY,
   createApiResponseHandler,
-  isAutoReloadDisabled,
 } from "./auth-recovery";
 // 時刻リロードの storage/配線層（純関数 + 注入可能な storage。詳細は reload-controller.ts）。
 import { createReloadController } from "./reload-controller";
