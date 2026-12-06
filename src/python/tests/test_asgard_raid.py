@@ -5,14 +5,21 @@ from unittest.mock import MagicMock
 import pytest
 
 from hw_genie.commands.asgard_raid import (
+    DAMAGE_REWARD_THRESHOLDS,
+    REWARD_KIND_BOSS,
+    REWARD_KIND_DAMAGE,
+    REWARD_KIND_STANDING,
     REWARD_STANDING_CLAN,
     REWARD_STANDING_USER,
+    AsgardPendingRewards,
     AsgardRaidError,
     AsgardRaidRunResult,
     AsgardRaidTeamResult,
     AsgardRewardResult,
     AsgardTeam,
+    claim_pending_rewards,
     detect_boss,
+    detect_pending_rewards,
     import_teams_from_log,
     list_asgard_raid_teams,
     parse_end_detail,
@@ -70,16 +77,25 @@ def _info(
     attempts: int = 5,
     damage: int = 0,
     points: int = 920,
+    boss_killed: dict | None = None,
+    boss_reward: dict | None = None,
+    damage_reward: dict | None = None,
 ) -> dict:
     buff_ids = [113, 114, 115] if maestro else [63, 64]
     shop = {str(index + 6): {"buffId": buff_id} for index, buff_id in enumerate(buff_ids)}
-    return {
-        "response": {
-            "shop": shop,
-            "bossAttempts": attempts,
-            "userStats": {"damage": str(damage), "points": str(points)},
-        }
+    user_stats: dict = {"damage": str(damage), "points": str(points)}
+    if boss_reward is not None:
+        user_stats["bossReward"] = boss_reward
+    if damage_reward is not None:
+        user_stats["damageReward"] = damage_reward
+    response: dict = {
+        "shop": shop,
+        "bossAttempts": attempts,
+        "userStats": user_stats,
     }
+    if boss_killed is not None:
+        response["stats"] = {"bossKilled": boss_killed}
+    return {"response": response}
 
 
 def _ok(detail: dict) -> MagicMock:
@@ -594,6 +610,356 @@ def test_parse_end_detail_tolerates_empty_detail():
     assert parse_end_detail(None) == (0, False, 0, None, False)
 
 
+# --- boss victory / damage rewards ---------------------------------------
+
+
+def test_detect_pending_rewards_filters_claimed_and_unreached():
+    response = {
+        "stats": {"bossKilled": {"65": 1, "75": "2", "85": 0, "95": None}},
+        "userStats": {
+            "damage": "200000",
+            "bossReward": {"65": [{"consumable": {"159": 1}}]},
+            "damageReward": {"15000": {"consumable": {"159": 1}}, "75000": {}},
+        },
+    }
+
+    assert detect_pending_rewards(response) == AsgardPendingRewards(
+        boss_levels=(75,),
+        damage_thresholds=(40000, 120000, 180000),
+    )
+
+
+def test_detect_pending_rewards_empty_without_bosses_or_damage():
+    assert detect_pending_rewards({}) == AsgardPendingRewards()
+    assert detect_pending_rewards(
+        {"stats": {"bossKilled": {}}, "userStats": {"damage": "0"}}
+    ) == AsgardPendingRewards()
+
+
+def test_detect_pending_rewards_uses_inclusive_damage_threshold():
+    response = {
+        "userStats": {
+            "damage": str(DAMAGE_REWARD_THRESHOLDS[2]),
+            "damageReward": {},
+        }
+    }
+
+    assert detect_pending_rewards(response).damage_thresholds == (
+        DAMAGE_REWARD_THRESHOLDS[0],
+        DAMAGE_REWARD_THRESHOLDS[1],
+        DAMAGE_REWARD_THRESHOLDS[2],
+    )
+
+
+def test_claim_pending_rewards_claims_each_tier_without_retry(mock_client):
+    client, mock_call = mock_client
+    mock_call.side_effect = [_reward_ok(), _reward_ok(), _reward_ok()]
+
+    results = claim_pending_rewards(
+        client, AsgardPendingRewards(boss_levels=(65, 75), damage_thresholds=(15000,))
+    )
+
+    assert [result.label for result in results] == [
+        "bossReward:65",
+        "bossReward:75",
+        "damageReward:15000",
+    ]
+    assert all(result.status == ResponseStatus.SUCCESS for result in results)
+    calls = [call.args[0]["calls"][0] for call in mock_call.call_args_list]
+    assert [call["name"] for call in calls] == [
+        "clanRaid_farmBossReward",
+        "clanRaid_farmBossReward",
+        "clanRaid_farmBossDamageReward",
+    ]
+    assert calls[0]["args"] == {"level": 65}
+    assert calls[1]["args"] == {"level": 75}
+    assert calls[2]["args"] == {"damage": 15000}
+    assert all(call.kwargs == {"max_retries": 0} for call in mock_call.call_args_list)
+
+
+def test_claim_pending_rewards_skips_non_auth_errors(mock_client):
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _err("AlreadyReceived"),
+        RuntimeError("bridge down"),
+        _reward_ok(),
+    ]
+
+    results = claim_pending_rewards(
+        client,
+        AsgardPendingRewards(boss_levels=(65,), damage_thresholds=(15000, 40000)),
+    )
+
+    assert [result.status for result in results] == [
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SUCCESS,
+    ]
+    assert results[0].error == "AlreadyReceived"
+    assert "bridge down" in (results[1].error or "")
+
+
+def test_claim_pending_rewards_auth_error_propagates(mock_client):
+    client, mock_call = mock_client
+    mock_call.side_effect = [HWAuthError("session expired")]
+
+    with pytest.raises(HWAuthError):
+        claim_pending_rewards(client, AsgardPendingRewards(boss_levels=(65,)))
+
+
+def test_detect_pending_rewards_accepts_empty_lists_as_unclaimed():
+    response = {
+        "stats": {"bossKilled": {"65": 1}},
+        "userStats": {
+            "damage": "15000",
+            "bossReward": [],
+            "damageReward": [],
+        },
+    }
+
+    assert detect_pending_rewards(response) == AsgardPendingRewards(
+        boss_levels=(65,), damage_thresholds=(15_000,)
+    )
+
+
+def test_detect_pending_rewards_warns_on_malformed_shapes(caplog):
+    response = {
+        "stats": {"bossKilled": ["65"]},
+        "userStats": {
+            "damage": "not-a-number",
+            "bossReward": ["unexpected"],
+            "damageReward": ["unexpected"],
+        },
+    }
+
+    with caplog.at_level(logging.WARNING):
+        pending = detect_pending_rewards(response)
+
+    assert pending == AsgardPendingRewards()
+    assert "stats.bossKilled is not a map" in caplog.text
+    assert "userStats.bossReward is not a map" in caplog.text
+    assert "userStats.damageReward is not a map" in caplog.text
+    assert "userStats.damage is not numeric" in caplog.text
+
+
+def test_detect_pending_rewards_warns_on_nested_boss_count(caplog):
+    response = {
+        "stats": {"bossKilled": {"65": {"count": 1}}},
+        "userStats": {"damage": "0", "bossReward": {}, "damageReward": {}},
+    }
+
+    with caplog.at_level(logging.WARNING):
+        pending = detect_pending_rewards(response)
+
+    assert pending.boss_levels == ()
+    assert "stats.bossKilled['65'] is not numeric" in caplog.text
+
+
+def test_run_claims_pre_run_rewards_when_refresh_fails(mock_client, capsys):
+    client, mock_call = mock_client
+    _register_alice()
+    set_asgard_raid_team("Alice", _team(slot=1))
+    initial = _info(
+        attempts=5,
+        damage=15_000,
+        boss_killed={"65": 1},
+        boss_reward={},
+        damage_reward={},
+    )
+    mock_call.side_effect = [
+        _ok(initial),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _reward_ok(),
+        _reward_ok(),
+        RuntimeError("refresh down"),
+        _reward_ok(),
+        _reward_ok(),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.claim_targets == AsgardPendingRewards(
+        boss_levels=(65,), damage_thresholds=(15_000,)
+    )
+    assert [reward.kind for reward in result.rewards] == [
+        REWARD_KIND_STANDING,
+        REWARD_KIND_STANDING,
+        REWARD_KIND_BOSS,
+        REWARD_KIND_DAMAGE,
+    ]
+    assert all(
+        reward.status == ResponseStatus.SUCCESS for reward in result.rewards
+    )
+    out = capsys.readouterr().out
+    assert "Could not refresh raid info" in out
+
+
+def test_run_keeps_pre_run_targets_when_refresh_is_partial(mock_client):
+    client, mock_call = mock_client
+    _register_alice()
+    set_asgard_raid_team("Alice", _team(slot=1))
+    initial = _info(
+        attempts=5,
+        damage=15_000,
+        boss_killed={"65": 1},
+        boss_reward={},
+        damage_reward={},
+    )
+    # bossKilled is present but the claimed maps are missing: the refresh is
+    # not authoritative and must not erase the pre-run targets.
+    partial = _info(attempts=4, damage=15_000, boss_killed={"75": 1})
+    mock_call.side_effect = [
+        _ok(initial),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(partial),
+        _reward_ok(),
+        _reward_ok(),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.claim_targets == AsgardPendingRewards(
+        boss_levels=(65,), damage_thresholds=(15_000,)
+    )
+    assert [reward.label for reward in result.rewards[2:]] == [
+        "bossReward:65",
+        "damageReward:15000",
+    ]
+
+
+def test_run_claims_pending_boss_rewards_after_refresh(mock_client, capsys):
+    client, mock_call = mock_client
+    _register_alice()
+    set_asgard_raid_team("Alice", _team(slot=1))
+    refresh = _info(
+        attempts=4,
+        damage=200_000,
+        boss_killed={"65": 1, "75": 1},
+        boss_reward={},
+        damage_reward={"15000": {"consumable": {"159": 1}}},
+    )
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(refresh),
+        _reward_ok(),
+        _reward_ok(),
+        _reward_ok(),
+        _reward_ok(),
+        _reward_ok(),
+        _reward_ok(),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.claim_targets == AsgardPendingRewards(
+        boss_levels=(65, 75),
+        damage_thresholds=(40_000, 75_000, 120_000, 180_000),
+    )
+    assert [reward.label for reward in result.rewards] == [
+        REWARD_STANDING_CLAN,
+        REWARD_STANDING_USER,
+        "bossReward:65",
+        "bossReward:75",
+        "damageReward:40000",
+        "damageReward:75000",
+        "damageReward:120000",
+        "damageReward:180000",
+    ]
+    assert all(
+        reward.status == ResponseStatus.SUCCESS for reward in result.rewards
+    )
+    calls = [call.args[0]["calls"][0] for call in mock_call.call_args_list]
+    assert [call["name"] for call in calls[5:]] == [
+        "clanRaid_getInfo",
+        "clanRaid_farmBossReward",
+        "clanRaid_farmBossReward",
+        "clanRaid_farmBossDamageReward",
+        "clanRaid_farmBossDamageReward",
+        "clanRaid_farmBossDamageReward",
+        "clanRaid_farmBossDamageReward",
+    ]
+    out = capsys.readouterr().out
+    assert "boss victory rewards: 2 claimed" in out
+    assert "boss damage rewards: 4 claimed" in out
+
+
+def test_run_dry_run_shows_unclaimed_boss_rewards_without_claiming(
+    mock_client, capsys
+):
+    client, mock_call = mock_client
+    _register_alice()
+    set_asgard_raid_team("Alice", _team(slot=1))
+    mock_call.side_effect = [
+        _ok(
+            _info(
+                attempts=5,
+                damage=200_000,
+                boss_killed={"65": 1},
+                boss_reward={},
+                damage_reward={"15000": {}},
+            )
+        )
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice", dry_run=True)
+
+    assert mock_call.call_count == 1
+    assert result.rewards == []
+    assert result.claim_targets == AsgardPendingRewards(
+        boss_levels=(65,),
+        damage_thresholds=(40_000, 75_000, 120_000, 180_000),
+    )
+    out = capsys.readouterr().out
+    assert "unclaimed boss rewards (level): 65" in out
+    assert "unclaimed damage rewards (damage): 40000, 75000, 120000, 180000" in out
+    assert "Dry-run: these rewards are not claimed." in out
+
+
+def test_run_unknown_week_still_claims_pending_boss_rewards(mock_client):
+    client, mock_call = mock_client
+    _register_alice()
+    unknown = {
+        "response": {
+            "shop": {},
+            "buffs": {},
+            "userStats": {},
+        }
+    }
+    refresher = {
+        "response": {
+            "shop": {},
+            "buffs": {},
+            "stats": {"bossKilled": {"65": 1}},
+            "userStats": {"damage": "0", "bossReward": {}},
+        }
+    }
+    mock_call.side_effect = [
+        _ok(unknown),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(refresher),
+        _reward_ok(),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [reward.label for reward in result.rewards] == [
+        REWARD_STANDING_CLAN,
+        REWARD_STANDING_USER,
+        "bossReward:65",
+    ]
+    assert result.claim_targets.boss_levels == (65,)
+    assert mock_call.call_count == 5
+
+
 # --- run flow -------------------------------------------------------------
 
 
@@ -1045,9 +1411,12 @@ def test_summarize_asgard_raid_shows_score_and_rewards(capsys):
             )
         ],
         rewards=[
-            AsgardRewardResult(REWARD_STANDING_CLAN, ResponseStatus.SUCCESS),
+            AsgardRewardResult(REWARD_KIND_STANDING, REWARD_STANDING_CLAN, ResponseStatus.SUCCESS),
             AsgardRewardResult(
-                REWARD_STANDING_USER, ResponseStatus.SKIPPED, "NotAvailable"
+                REWARD_KIND_STANDING,
+                REWARD_STANDING_USER,
+                ResponseStatus.SKIPPED,
+                "NotAvailable",
             ),
         ],
         damage_after=1234,
@@ -1057,6 +1426,37 @@ def test_summarize_asgard_raid_shows_score_and_rewards(capsys):
     assert "clan✓" in out
     assert "user⏭" in out
     assert "1.2K" in out
+
+
+def test_summarize_asgard_raid_aggregates_boss_and_damage_rewards(capsys):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        teams=[],
+        rewards=[
+            AsgardRewardResult(
+                REWARD_KIND_STANDING, REWARD_STANDING_CLAN, ResponseStatus.SUCCESS
+            ),
+            AsgardRewardResult(
+                REWARD_KIND_STANDING, REWARD_STANDING_USER, ResponseStatus.SUCCESS
+            ),
+            AsgardRewardResult(REWARD_KIND_BOSS, 65, ResponseStatus.SUCCESS),
+            AsgardRewardResult(REWARD_KIND_BOSS, 75, ResponseStatus.SUCCESS),
+            AsgardRewardResult(REWARD_KIND_DAMAGE, 15000, ResponseStatus.SUCCESS),
+            AsgardRewardResult(
+                REWARD_KIND_DAMAGE, 40000, ResponseStatus.SKIPPED, "NotAvailable"
+            ),
+        ],
+    )
+
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "clan✓" in out
+    assert "user✓" in out
+    assert "boss2✓" in out
+    assert "dmg1✓1⏭" in out
+    assert out.count("user✓") == 1
+    assert "user⏭" not in out
 
 
 def test_summarize_asgard_raid_notes_non_auto_end(capsys):
