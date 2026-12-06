@@ -69,6 +69,15 @@ Arena の順位・攻撃回数・保存チームを確認し、名前付きチ�
    uv run hw-genie arena attack -a Alice --from-snapshot --rank 10 --team atk1 --dry-run
    uv run hw-genie arena attack -a Alice --from-snapshot --rank 10 --team atk1
    ```
+7. 全アカウントで out-of-band を待ち受ける（各アカウントで手順6の `find-enemies` を先に実行）:
+   ```bash
+   # 既定 dry-run。--target-heroes 省略時は各アカウントの最上位候補1件を監視
+   uv run hw-genie multi arena-watch --team atk1 --once
+   # 防衛一致の上位3件を監視し、out-of-band で実攻撃（--yes 必須）
+   uv run hw-genie multi arena-watch --team atk1 \
+     --target-heroes 46 62 71 35 70 --interval 60 --max-polls 240 --execute --yes
+   ```
+   `multi arena-watch` はアカウントごとの `arena_snapshot` を使い、`arenaFindEnemies` を再取得しません。攻撃するのは現在の順位の最大攻撃幅を超えた（out-of-band）ときだけです。`--dry-run` は `--execute` より優先し、`no-attack` / `dry-run` / 受理拒否は失敗に数えません。
 
 ## 事前計算（読み取り）とメンテナンス（書き込み）
 
@@ -147,5 +156,5 @@ uv run hw-genie battle prune --days 90
 - **`arena attack --from-snapshot` は実験用**: `arenaFindEnemies` を呼ばず、保存済み候補に `arenaAttack` を送ります。`--rank N` / `--user-id ID` は**保存済みスナップショットの順位・候補**に対して解決されるため、現在の `arena top` と一致するとは限りません（攻撃前に `arena snapshot` で確認してください）。上位のみは常に現在の `topGet` で再チェックし、対象が現在のトップ50にいない場合は順位を検証できないため攻撃しません。`arenaCheckTargetRange` が false の場合は既定で停止します。検証で必要な時だけ `--force` を付けてください（`--from-snapshot` との併用時のみ有効）。`--candidate-retries` は使いません。
 - **スナップショットの保存先**: アカウントごとに `account_configs` の `config_key="arena_snapshot"`。`arena snapshot` は `topGet`（トップ50）で現在順位を表示するだけで、候補リストは更新しません。`OOB` 列は現在順位の最大攻撃幅を超えているかの診断用（固定ルールではない）。
 - **攻撃回数**: `NotEnough` / `Refillable` は攻撃せず警告して exit 0 です（`Refillable 5` はクールダウン、`Refillable 6` は回数切れとして扱い、クールダウン時は残り時間も表示）。`arena status` で残回数とクールダウンを確認できます。
-- **常駐サービスは未対応**: `multi arena` による常駐の自動周回はありません。`arena auto` は明示実行の単発コマンド、`arena target-watch` は明示実行の監視ループ（既定60秒間隔、`--once` で1ポーリング）で、どちらも既定は dry-run です。常駐サービスとしては提供しません。
+- **常駐サービスは未対応**: 常駐の自動周回は提供しません。`arena auto` は明示実行の単発コマンド、`arena target-watch` は明示実行の監視ループ（既定60秒間隔、`--once` で1ポーリング）、`multi arena-watch` は全アカウントの保存候補を1プロセスで監視する明示実行コマンド（既定 dry-run、`--execute` は `--yes` 必須）です。
 - API 仕様の詳細は `docs/api/ARENA_API.md` を参照してください。

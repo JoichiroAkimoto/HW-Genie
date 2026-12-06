@@ -2358,3 +2358,117 @@ def test_arena_target_watch_parser_maps_flags(monkeypatch, flags, expected):
     # omitting both is a dry run. This mirrors the handler-level contract.
     effective_execute = captured["execute"] and not captured["dry_run"]
     assert effective_execute is expected
+
+
+def test_multi_arena_watch_parser_maps_flags(monkeypatch):
+    captured = _parse_arena_args(
+        monkeypatch,
+        [
+            "multi",
+            "arena-watch",
+            "--team",
+            "atk1",
+            "--target-heroes",
+            "46",
+            "62",
+            "71",
+            "35",
+            "70",
+            "--interval",
+            "30",
+            "--max-polls",
+            "5",
+            "--once",
+            "--dry-run",
+        ],
+        "cmd_multi",
+    )
+    assert captured["mode"] == "arena-watch"
+    assert captured["team"] == "atk1"
+    assert captured["target_heroes"] == [46, 62, 71, 35, 70]
+    assert captured["interval"] == 30
+    assert captured["max_polls"] == 5
+    assert captured["once"] is True
+    assert captured["execute"] is False
+    assert captured["dry_run"] is True
+    assert captured["yes"] is False
+
+
+def test_multi_arena_watch_parser_omits_optional_flags(monkeypatch):
+    captured = _parse_arena_args(
+        monkeypatch, ["multi", "arena-watch", "--team", "atk1"], "cmd_multi"
+    )
+    assert captured["target_heroes"] is None
+    assert captured["interval"] == 60
+    assert captured["max_polls"] is None
+    assert captured["once"] is False
+    assert captured["execute"] is False
+
+
+def test_multi_arena_watch_execute_without_yes_exits_2(monkeypatch, capsys):
+    import hw_genie.main as main_mod
+
+    args = argparse.Namespace(
+        mode="arena-watch",
+        accounts=["Alice"],
+        dry_run=False,
+        yes=False,
+        team="atk1",
+        execute=True,
+    )
+    with pytest.raises(SystemExit) as exc:
+        main_mod.cmd_multi(args)
+    assert exc.value.code == 2
+    assert "--yes" in capsys.readouterr().err
+
+
+def test_multi_arena_watch_execute_with_dry_run_needs_no_yes(monkeypatch, capsys):
+    import hw_genie.main as main_mod
+
+    monkeypatch.setattr(
+        main_mod, "_preflight_multi_accounts", lambda accounts: (list(accounts), {})
+    )
+    captured: dict = {}
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        captured["execute"] = routine.keywords["execute"]
+        captured["max_parallel"] = max_parallel
+        return {
+            "Alice": (
+                {
+                    "account": "Alice",
+                    "state": "dry-run",
+                    "target_user_id": None,
+                    "target_place": None,
+                    "gap": None,
+                    "win": None,
+                    "dry_run": True,
+                    "message": "ok",
+                },
+                None,
+            )
+        }
+
+    monkeypatch.setattr(main_mod, "run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", lambda **_k: 1)
+
+    args = argparse.Namespace(
+        mode="arena-watch",
+        accounts=["Alice"],
+        dry_run=True,
+        yes=False,
+        team="atk1",
+        target_heroes=None,
+        interval=60,
+        max_polls=None,
+        once=False,
+        execute=True,
+        parallel=4,
+    )
+    main_mod.cmd_multi(args)
+
+    # --dry-run wins over --execute, so no --yes is required and workers run
+    # with execute=False. The watch keeps the requested parallelism in both
+    # modes: a sequential dry-run would stagger accounts by hours.
+    assert captured == {"execute": False, "max_parallel": 4}
+    assert "Error" not in capsys.readouterr().err

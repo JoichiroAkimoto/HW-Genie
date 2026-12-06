@@ -63,6 +63,15 @@ def reset_cancel() -> None:
     _cancel_event.clear()
 
 
+def wait_for_cancel(timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for a cancellation request.
+
+    Returns True when cancelled during the wait, False when the timeout
+    elapsed without a request.
+    """
+    return _cancel_event.wait(timeout)
+
+
 def list_account_aliases() -> list[str]:
     """Return all registered account aliases in registration order.
 
@@ -660,6 +669,53 @@ def challenge_routine(
         )
 
     return run
+
+
+def arena_watch_routine(
+    client: HWClient,
+    account: str,
+    *,
+    team_name: str,
+    target_heroes: list[int] | None = None,
+    interval: int = 60,
+    max_polls: int | None = None,
+    once: bool = False,
+    execute: bool = False,
+) -> dict:
+    """Watch this account's saved Arena candidates for one out-of-band attack.
+
+    Thin wrapper over :func:`hw_genie.commands.arena.run_multi_arena_watch`.
+    ``execute=False`` is a dry-run (no ``arenaAttack``). A setup error
+    (missing preset/snapshot, no usable candidate) becomes the account's
+    ``error`` row instead of raising, so one account never stops the others.
+    """
+    from hw_genie.commands.arena import run_multi_arena_watch
+
+    try:
+        return run_multi_arena_watch(
+            client,
+            account,
+            team_name=team_name,
+            target_heroes=target_heroes,
+            interval=interval,
+            max_polls=max_polls,
+            once=once,
+            execute=execute,
+        )
+    except Exception as exc:  # noqa: BLE001 - one account's error must not stop the run
+        message = str(exc).strip().splitlines()
+        text = message[0] if message else type(exc).__name__
+        return {
+            "account": account,
+            "state": "error",
+            "target_user_id": None,
+            "target_place": None,
+            "gap": None,
+            "win": None,
+            "dry_run": not execute,
+            "message": text,
+            "error": text,
+        }
 
 
 def full_routine(
@@ -1964,6 +2020,85 @@ def summarize_challenge(
     return len(failed)
 
 
+_ARENA_WATCH_HEADERS = ["Account", "State", "Target", "Rank", "Result"]
+
+
+def _arena_watch_cell_styler(i: int, cell: str, padded: str, dim: bool) -> str:
+    """Cell styling for the multi arena-watch summary table."""
+    if i == 0:
+        return style(padded, bold=True, dim=dim)
+    if i == len(_ARENA_WATCH_HEADERS) - 1 and cell.startswith("error:"):
+        return style(padded, fg="red", dim=False)
+    return style(padded, dim=dim)
+
+
+def summarize_arena_watch(
+    results: Iterable[tuple[str, tuple[object | None, BaseException | None]]],
+    dry_run: bool = False,
+) -> int:
+    """Print a per-account Arena watch table and return the failed count.
+
+    Results come from :func:`arena_watch_routine`: per account a dict with
+    ``state`` (``attacked`` / ``rejected`` / ``no-attack`` / ``dry-run``) or
+    an ``error`` row. Only routine errors, a missing result, or an explicit
+    ``error`` row count as failed: a server refusal (``rejected``), an
+    out-of-band target that never appeared (``no-attack``), and a verified
+    dry-run are not failures, matching ``arena target-watch``'s exit 0 paths.
+    """
+    ok = 0
+    failed: list[str] = []
+    rows: list[list[str]] = []
+    for account, (res, err) in results:
+        if err is not None:
+            message = str(err).strip().splitlines()
+            note = message[0] if message else type(err).__name__
+            rows.append([account, "error", "-", "-", f"error: {note}"])
+            failed.append(account)
+            continue
+        if not isinstance(res, dict):
+            rows.append(
+                [account, "error", "-", "-", "error: arena-watch result unavailable"]
+            )
+            failed.append(account)
+            continue
+        state = str(res.get("state") or "error")
+        target = res.get("target_user_id")
+        rank = res.get("target_place")
+        message = str(res.get("message") or "-")
+        if state == "error" or res.get("error"):
+            result_cell = f"error: {res.get('error') or message}"
+            failed.append(account)
+        elif state == "attacked":
+            win = res.get("win")
+            result_cell = "win=unknown" if win is None else f"win={win}"
+            ok += 1
+        else:
+            result_cell = message
+            ok += 1
+        rows.append(
+            [
+                account,
+                state,
+                "-" if target is None else str(target),
+                "-" if rank is None else str(rank),
+                result_cell,
+            ]
+        )
+
+    width = _table_layout(_ARENA_WATCH_HEADERS, rows)[1] if rows else 48
+    print("\n" + "=" * width)
+    print("📊 --- Multi arena-watch summary ---")
+    if rows:
+        print(_render_table(_ARENA_WATCH_HEADERS, rows, _arena_watch_cell_styler))
+    if failed:
+        print("-" * width)
+        print(f"❌ Failed ({len(failed)}): {', '.join(failed)}")
+    print("=" * width)
+    verb = "watched" if dry_run else "processed"
+    print(f"✅ {ok} account(s) {verb}, ❌ {len(failed)} failed.\n")
+    return len(failed)
+
+
 def _is_toe_interrupt_exc(err: BaseException | None) -> bool:
     """True when ``err`` is a cooperative user cancel (not a real failure)."""
     if err is None:
@@ -2127,6 +2262,7 @@ __all__ = [
     "run_all_accounts",
     "request_cancel",
     "is_cancelled",
+    "wait_for_cancel",
     "reset_cancel",
     "ToeProgressDashboard",
     "sanitize_progress_log",
@@ -2146,8 +2282,10 @@ __all__ = [
     "consumable_routine",
     "gift_up_routine",
     "gift_reset_routine",
+    "arena_watch_routine",
     "toe_routine",
     "summarize_toe",
+    "summarize_arena_watch",
     "summarize",
     "summarize_quests",
     "summarize_asgard_shop",

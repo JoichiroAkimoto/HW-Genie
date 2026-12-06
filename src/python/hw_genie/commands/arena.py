@@ -2923,6 +2923,8 @@ def _watch_loop(
     rank_check: Callable[[_WatchPoll, ArenaTarget, int], str],
     send: Callable[[ArenaStatus, ArenaTarget, bool, set[int]], ArenaAttackResult],
     attack_kind: str,
+    should_stop: Callable[[], bool] | None = None,
+    wait: Callable[[float], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Poll, gate, and attack from one shared loop.
 
@@ -2933,6 +2935,13 @@ def _watch_loop(
     or live attack. Every stop condition and exit path is shared by both
     watchers, and the dry-run path goes through the same preflight retry
     counters as a live attack.
+
+    ``should_stop`` and ``wait`` adapt the loop to cooperative cancellation:
+    ``should_stop`` is checked at the top of every iteration and again right
+    before a send (a cancelled run never calls ``send``), and ``wait`` returns
+    True when the interval wait was interrupted. Both default to a plain
+    ``time.sleep`` with ``KeyboardInterrupt`` handling, which is the
+    single-account behavior.
 
     Exit contract: a preflight that fails 3 times for the same target, or a
     dry-run whose preflight failures left no verified target, raises
@@ -2956,7 +2965,21 @@ def _watch_loop(
     dry_run_failures = 0
     poll_errors = 0
     polls = 0
+
+    def pause() -> bool:
+        """Wait one interval; True when the wait was interrupted."""
+        if wait is not None:
+            return wait(float(interval))
+        try:
+            time.sleep(interval)
+        except KeyboardInterrupt:
+            print(f"\n{Emojis.INFO}Stopped.")
+            return True
+        return False
+
     while True:
+        if should_stop is not None and should_stop():
+            break
         polls += 1
         try:
             poll = load_poll(polls)
@@ -2971,10 +2994,7 @@ def _watch_loop(
             if max_polls is not None and polls >= max_polls:
                 print(f"{Emojis.INFO}Reached --max-polls {max_polls}; stopping.")
                 break
-            try:
-                time.sleep(interval)
-            except KeyboardInterrupt:
-                print(f"\n{Emojis.INFO}Stopped.")
+            if pause():
                 break
             continue
         poll_errors = 0
@@ -3016,6 +3036,7 @@ def _watch_loop(
                 power=match.entry.power,
                 candidate=match.entry,
             )
+            existed = target.user_id in records
             record = _watch_record(
                 history,
                 records,
@@ -3027,6 +3048,15 @@ def _watch_loop(
                 dry_run=not execute,
             )
             print(rank_check(poll, target, match.gap))
+            if should_stop is not None and should_stop():
+                # A cooperative cancel between the poll and the send must not
+                # fire the attack. Drop the record this iteration created so
+                # the summary reports no attack instead of a dry-run pass.
+                if not existed:
+                    history.remove(record)
+                    records.pop(target.user_id, None)
+                print(f"\n{Emojis.INFO}Cancelled; stopped before sending.")
+                break
             pre_defense = (
                 _defense_signature(poll.status.defense_team) if execute else None
             )
@@ -3110,10 +3140,7 @@ def _watch_loop(
             print(f"{Emojis.INFO}Reached --max-polls {max_polls}; stopping.")
             break
         print(f"{Emojis.INFO}Waiting {interval}s for the next poll...")
-        try:
-            time.sleep(interval)
-        except KeyboardInterrupt:
-            print(f"\n{Emojis.INFO}Stopped.")
+        if pause():
             break
 
     if preflight_exhausted:
@@ -3136,7 +3163,7 @@ def _run_snapshot_target_watch(
     account: str,
     *,
     targets: list[ArenaTopEntry],
-    target_set: frozenset[int],
+    expected_by_user: dict[int, frozenset[int]],
     team: ArenaTeam,
     missing: list[int],
     excluded_ids: set[int],
@@ -3145,12 +3172,18 @@ def _run_snapshot_target_watch(
     max_polls: int | None,
     execute: bool,
     mode: ArenaMode = ARENA_MODE,
+    should_stop: Callable[[], bool] | None = None,
+    wait: Callable[[float], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Watch saved candidates without ever calling ``*FindEnemies``.
 
     Attacks only when the saved target has moved **beyond** the current
     rank's maximum attackable width (out-of-band). Ranks and defenses come
     from ``topGet`` (top 50) and status from ``arenaGetAll``.
+    ``expected_by_user`` maps each watched target to the defense set that is
+    used both to detect a change and as the attack's required heroes.
+    ``should_stop`` / ``wait`` forward the cooperative-cancel hooks of
+    :func:`_watch_loop`.
     """
     print(f"\n{Emojis.STEP}--- Arena snapshot target watch ({account}) ---")
     print(f"  {Emojis.INFO}Attack team: {_format_team(team)}")
@@ -3209,7 +3242,7 @@ def _run_snapshot_target_watch(
                     "return a 5-hero defense"
                 )
                 continue
-            if frozenset(live.heroes) != target_set:
+            if frozenset(live.heroes) != expected_by_user[entry.user_id]:
                 print(
                     f"  {Emojis.INFO}{label}: rank {live.place}, "
                     f"defense {heroes} (does not match)"
@@ -3257,7 +3290,7 @@ def _run_snapshot_target_watch(
             target,
             team,
             dry_run=dry_run,
-            required_heroes=target_set,
+            required_heroes=expected_by_user[target.user_id],
             excluded_user_ids=excluded,
             excluded_loader=_excluded_loader_for(client, status.user_id),
             require_out_of_band=True,
@@ -3282,6 +3315,8 @@ def _run_snapshot_target_watch(
         rank_check=rank_check,
         send=send,
         attack_kind="Snapshot attack",
+        should_stop=should_stop,
+        wait=wait,
     )
 
 
@@ -3405,7 +3440,7 @@ def run_arena_target_watch(
             client,
             account,
             targets=targets,
-            target_set=target_set,
+            expected_by_user={entry.user_id: target_set for entry in targets},
             team=team,
             missing=missing,
             excluded_ids=excluded_ids,
@@ -3565,6 +3600,185 @@ def run_arena_target_watch(
     )
 
 
+def _multi_watch_summary(
+    account: str, history: list[dict[str, Any]], *, execute: bool
+) -> dict[str, Any]:
+    """Reduce a snapshot-watch history to the one per-account result dict.
+
+    ``state`` is ``"attacked"`` (the server accepted the attack),
+    ``"rejected"`` (the send reached the server but was refused / not sent),
+    ``"dry-run"`` (a dry-run preflight was verified), or ``"no-attack"`` (no
+    target reached out-of-band, or a preflight failed once without a verified
+    dry-run). The summary reports the last record with a terminal outcome
+    (``attacked`` or ``warning``); otherwise it uses the last record, so an
+    earlier preflight error never masks a later success. Only the
+    setup/routine errors raise; this dict never marks ``no-attack`` /
+    ``dry-run`` as a failure.
+    """
+    record = None
+    for candidate in reversed(history):
+        if candidate.get("attacked") or candidate.get("warning"):
+            record = candidate
+            break
+    if record is None:
+        # No terminal outcome: the last record carries the final error, or the
+        # watch never created one.
+        record = history[-1] if history else None
+    if record is None:
+        return {
+            "account": account,
+            "state": "no-attack",
+            "target_user_id": None,
+            "target_place": None,
+            "gap": None,
+            "win": None,
+            "dry_run": not execute,
+            "message": "No watched target reached out-of-band; nothing was sent.",
+        }
+
+    warning = record.get("warning")
+    error = record.get("error")
+    if record.get("attacked"):
+        state = "attacked"
+    elif warning:
+        state = "rejected"
+    elif error is None and record.get("dry_run"):
+        state = "dry-run"
+    else:
+        state = "no-attack"
+
+    if warning or error:
+        message = str(warning or error)
+    elif state == "attacked":
+        message = "arenaAttack accepted."
+    elif state == "dry-run":
+        message = "Dry-run: preflight passed; no arenaAttack was sent."
+    else:
+        message = "No watched target reached out-of-band; nothing was sent."
+
+    return {
+        "account": account,
+        "state": state,
+        "target_user_id": record.get("target_user_id"),
+        "target_place": record.get("target_place"),
+        "gap": record.get("gap"),
+        "win": record.get("win"),
+        "dry_run": bool(record.get("dry_run", not execute)),
+        "message": message,
+    }
+
+
+def run_multi_arena_watch(
+    client: HWClient,
+    account: str,
+    *,
+    team_name: str,
+    target_heroes: list[int] | None,
+    interval: int = 60,
+    once: bool = False,
+    max_polls: int | None = None,
+    execute: bool = False,
+    mode: ArenaMode = ARENA_MODE,
+) -> dict[str, Any]:
+    """Watch this account's saved candidates for one out-of-band opportunity.
+
+    Each account uses its own ``arena find-enemies`` snapshot (never
+    ``*FindEnemies``). With ``target_heroes`` the saved candidates whose
+    defense matches are watched (up to 3, highest rank first) using that set
+    as the change-detection baseline. Without it, the highest saved 5-hero
+    candidate is watched and its own saved defense is the baseline. The
+    attack fires only when the target moves beyond the current rank's maximum
+    attackable width (out-of-band); ``execute=False`` is a dry-run.
+
+    Raises ``ArenaError`` for a missing preset, an unknown player id, a missing
+    snapshot, or no usable saved candidate (the multi routine turns that into
+    the account's error row). Returns the one-row summary built by
+    :func:`_multi_watch_summary`.
+    """
+    # Imported lazily so ``hw_genie.commands.arena`` does not import the
+    # runner module (which imports the routine registry) at load time.
+    from hw_genie.runner import is_cancelled, wait_for_cancel
+
+    _require_arena_mode(mode)
+    if interval < 1:
+        raise ArenaError("--interval must be >= 1 second")
+    if max_polls is not None and max_polls < 1:
+        raise ArenaError("--max-polls must be >= 1")
+    target_set: frozenset[int] | None = None
+    if target_heroes is not None:
+        _validate_hero_ids(list(target_heroes))
+        target_set = frozenset(target_heroes)
+
+    preset = load_arena_presets(account, mode).get(team_name)
+    if preset is None:
+        raise ArenaError(
+            f"Arena team preset {team_name!r} was not found for {account!r}. "
+            "Create it with `hw-genie arena team set`."
+        )
+    initial_status = fetch_arena_status(client, mode)
+    if initial_status.user_id is None:
+        raise ArenaError(
+            "Could not read your player id; aborting automated attacks "
+            "because own/guild exclusions cannot be applied."
+        )
+    team, missing = resolve_team(preset=preset, saved=initial_status.saved_team)
+    excluded_ids = _read_excluded_user_ids(client, initial_status.user_id)
+
+    snapshot = load_arena_snapshot(account, mode)
+    if snapshot is None:
+        raise ArenaError(
+            f"No saved Arena snapshot for {account!r}. Run "
+            f"`hw-genie arena find-enemies -a {account}` first."
+        )
+
+    usable = [
+        entry
+        for entry in snapshot.candidates
+        if entry.user_id not in excluded_ids and len(entry.heroes) == 5
+    ]
+    if target_set is not None:
+        usable = [entry for entry in usable if frozenset(entry.heroes) == target_set]
+    usable = sorted(usable, key=lambda entry: entry.place)
+    if not usable:
+        detail = (
+            "no saved 5-hero candidate"
+            if target_set is None
+            else "no saved candidate whose defense matches --target-heroes"
+        )
+        raise ArenaError(
+            f"The saved Arena snapshot for {account!r} has {detail} (after "
+            f"excluding own/guild accounts). Re-run `hw-genie arena find-enemies "
+            f"-a {account}` to capture current candidates, then retry."
+        )
+
+    if target_set is not None:
+        targets = usable[:3]
+        expected_by_user = {entry.user_id: target_set for entry in targets}
+    else:
+        targets = usable[:1]
+        expected_by_user = {
+            entry.user_id: frozenset(entry.heroes) for entry in targets
+        }
+
+    history = _run_snapshot_target_watch(
+        client,
+        account,
+        targets=targets,
+        expected_by_user=expected_by_user,
+        team=team,
+        missing=missing,
+        excluded_ids=excluded_ids,
+        interval=interval,
+        once=once,
+        max_polls=max_polls,
+        execute=execute,
+        mode=mode,
+        should_stop=is_cancelled,
+        wait=wait_for_cancel,
+    )
+    return _multi_watch_summary(account, history, execute=execute)
+
+
 def run_arena_team_set(
     account: str,
     name: str,
@@ -3673,6 +3887,7 @@ __all__ = [
     "run_arena_team_remove",
     "run_arena_team_set",
     "run_arena_top",
+    "run_multi_arena_watch",
     "save_arena_preset",
     "save_arena_snapshot",
     "select_auto_targets",

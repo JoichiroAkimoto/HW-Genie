@@ -9,6 +9,7 @@ import pytest
 
 from hw_genie.commands import arena as arena_mod
 from hw_genie.commands.arena import (
+    ArenaAttackRejected,
     ArenaAttackResult,
     ArenaError,
     ArenaSnapshot,
@@ -18,6 +19,7 @@ from hw_genie.commands.arena import (
     ArenaTop,
     ArenaTopEntry,
     run_arena_target_watch,
+    run_multi_arena_watch,
 )
 from hw_genie.core.client import ApiAction
 
@@ -1410,3 +1412,218 @@ def test_snapshot_watch_stops_without_attempts(monkeypatch, capsys):
     assert history == []
     assert calls == []
     assert "No arena attack attempts left" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# multi arena-watch (per-account snapshot watch summary)
+# ---------------------------------------------------------------------------
+
+
+def test_multi_arena_watch_requires_saved_snapshot(monkeypatch):
+    _patch_snapshot_watch(monkeypatch, snapshot=None)
+
+    with pytest.raises(ArenaError, match="arena find-enemies"):
+        run_multi_arena_watch(
+            MagicMock(), "Alice", team_name="auto", target_heroes=None, once=True
+        )
+
+
+def test_multi_arena_watch_omitted_heroes_watches_highest_and_dry_runs(
+    monkeypatch,
+):
+    calls = _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(40, 222), _entry(20, 333)),
+        top=_top(_entry(20, 333), _entry(40, 222), own_place=100),
+    )
+
+    summary = run_multi_arena_watch(
+        MagicMock(), "Bob", team_name="auto", target_heroes=None, once=True
+    )
+
+    # Highest saved candidate (place 20) is the only watched target.
+    assert [call["target"].user_id for call in calls] == [333]
+    assert calls[0]["dry_run"] is True
+    assert calls[0]["required_heroes"] == frozenset(TARGET_HEROES)
+    assert summary["account"] == "Bob"
+    assert summary["state"] == "dry-run"
+    assert summary["target_user_id"] == 333
+    assert summary["target_place"] == 20
+    assert summary["dry_run"] is True
+
+
+def test_multi_arena_watch_target_heroes_watches_up_to_three(monkeypatch, capsys):
+    entries = [_entry(place, 200 + place) for place in (10, 20, 30, 40)]
+    calls = _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(*entries),
+        top=_top(*entries, own_place=100),
+    )
+
+    summary = run_multi_arena_watch(
+        MagicMock(),
+        "Carol",
+        team_name="auto",
+        target_heroes=TARGET_HEROES,
+        once=True,
+    )
+
+    assert "Watching 3 saved target(s)" in capsys.readouterr().out
+    # Out-of-band places 10/20/30 qualify; the lowest place is attacked first
+    # and a verified dry-run ends the watch.
+    assert [call["target"].user_id for call in calls] == [210]
+    assert summary["state"] == "dry-run"
+    assert summary["target_place"] == 10
+
+
+def test_multi_arena_watch_rejected_is_not_an_error(monkeypatch):
+    def reject(*_args, **_kwargs):
+        raise ArenaAttackRejected("NotAvailable")
+
+    _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(20, 333)),
+        top=_top(_entry(20, 333), own_place=100),
+        attack=reject,
+    )
+
+    summary = run_multi_arena_watch(
+        MagicMock(),
+        "Dave",
+        team_name="auto",
+        target_heroes=None,
+        once=True,
+        execute=True,
+    )
+
+    assert summary["state"] == "rejected"
+    assert summary["target_user_id"] == 333
+    assert "NotAvailable" in summary["message"]
+
+
+def test_watch_loop_returns_without_polling_when_cancelled():
+    history = arena_mod._watch_loop(
+        targets=[_entry(20, 333)],
+        team=ATTACK_TEAM,
+        interval=1,
+        once=True,
+        max_polls=None,
+        execute=True,
+        record_mode="snapshot",
+        attempts_check_first=True,
+        load_poll=lambda _index: pytest.fail("cancelled loop must not poll"),
+        read_status=lambda: pytest.fail("cancelled loop must not read status"),
+        announce=None,
+        evaluate=lambda *_args: pytest.fail("cancelled loop must not evaluate"),
+        rank_check=lambda *_args: "",
+        send=lambda *_args: pytest.fail("cancelled loop must not send"),
+        attack_kind="Snapshot attack",
+        should_stop=lambda: True,
+        wait=lambda _timeout: False,
+    )
+
+    assert history == []
+
+
+def test_watch_loop_skips_send_when_cancelled_before_attack(capsys):
+    decisions = iter([False, True])
+    sends: list = []
+
+    def load_poll(_index):
+        return arena_mod._WatchPoll(
+            status=_status(),
+            entries={333: _entry(20, 333)},
+            own_place=100,
+            excluded=set(),
+        )
+
+    def evaluate(_poll, _targets):
+        return [
+            arena_mod._WatchMatch(
+                place=20,
+                entry=_entry(20, 333),
+                gap=80,
+                record_extra={"max_gap": 30, "out_of_band": True},
+            )
+        ]
+
+    history = arena_mod._watch_loop(
+        targets=[_entry(20, 333)],
+        team=ATTACK_TEAM,
+        interval=1,
+        once=True,
+        max_polls=None,
+        execute=True,
+        record_mode="snapshot",
+        attempts_check_first=True,
+        load_poll=load_poll,
+        read_status=lambda: _status(),
+        announce=None,
+        evaluate=evaluate,
+        rank_check=lambda *_args: "",
+        send=lambda *_args: sends.append(_args) or ArenaAttackResult(
+            dry_run=False, accepted=True
+        ),
+        attack_kind="Snapshot attack",
+        should_stop=lambda: next(decisions, True),
+        wait=lambda _timeout: False,
+    )
+
+    assert sends == []
+    assert history == []
+    assert "stopped before sending" in capsys.readouterr().out
+
+
+def test_multi_arena_watch_cancelled_returns_without_sending(monkeypatch):
+    from hw_genie import runner
+
+    calls = _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(20, 333)),
+        top=_top(_entry(20, 333), own_place=100),
+    )
+    runner.request_cancel()
+    try:
+        summary = run_multi_arena_watch(
+            MagicMock(),
+            "Alice",
+            team_name="auto",
+            target_heroes=None,
+            once=True,
+            execute=True,
+        )
+    finally:
+        runner.reset_cancel()
+
+    assert calls == []
+    assert summary["state"] == "no-attack"
+    assert summary["message"] == (
+        "No watched target reached out-of-band; nothing was sent."
+    )
+
+
+def test_multi_watch_summary_uses_the_terminal_outcome():
+    history = [
+        {
+            "target_user_id": 111,
+            "target_place": 40,
+            "attacked": False,
+            "win": None,
+            "dry_run": False,
+            "error": "preflight failed",
+        },
+        {
+            "target_user_id": 222,
+            "target_place": 20,
+            "attacked": True,
+            "win": True,
+            "dry_run": False,
+        },
+    ]
+
+    summary = arena_mod._multi_watch_summary("Alice", history, execute=True)
+
+    assert summary["state"] == "attacked"
+    assert summary["win"] is True
+    assert summary["target_user_id"] == 222
+    assert summary["target_place"] == 20

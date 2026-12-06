@@ -2035,6 +2035,7 @@ def cmd_multi(args):
 
     from hw_genie.core.run_log import OutputCapture, record_run_log
     from hw_genie.runner import (
+        arena_watch_routine,
         asgard_raid_routine,
         asgard_shop_routine,
         battle_import_routine,
@@ -2051,6 +2052,7 @@ def cmd_multi(args):
         request_cancel,
         reset_cancel,
         seers_game_routine,
+        summarize_arena_watch,
         summarize_asgard_raid,
         summarize_asgard_shop,
         summarize_battle,
@@ -2083,10 +2085,21 @@ def cmd_multi(args):
     accounts = deduped
 
     dry_run = bool(getattr(args, "dry_run", False))
-    if mode not in ("quests", "consumable", "seers-game", "gift-up", "gift-reset", "challenge", "asgard-raid", "power-tournament") and dry_run:
+    if mode not in (
+        "quests",
+        "consumable",
+        "seers-game",
+        "gift-up",
+        "gift-reset",
+        "challenge",
+        "asgard-raid",
+        "power-tournament",
+        "arena-watch",
+    ) and dry_run:
         print(
             "Error: --dry-run is only supported with the 'quests', 'consumable', 'seers-game', "
-            "'gift-up', 'gift-reset', 'challenge', 'asgard-raid' and 'power-tournament' modes "
+            "'gift-up', 'gift-reset', 'challenge', 'asgard-raid', 'power-tournament' and "
+            "'arena-watch' modes "
             "(daily/full/asgard-shop/toe/battle routines always execute their operations).",
             file=sys.stderr,
         )
@@ -2121,6 +2134,25 @@ def cmd_multi(args):
             file=sys.stderr,
         )
         sys.exit(2)
+
+    # 既定は dry-run。``--dry-run`` は引数順に関係なく ``--execute`` より優先する。
+    arena_execute = bool(getattr(args, "execute", False)) and not dry_run
+    if mode == "arena-watch":
+        if not getattr(args, "team", None):
+            print(
+                "Error: multi arena-watch requires --team <preset>.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if arena_execute and not getattr(args, "yes", False):
+            # 各アカウントで arenaAttack を送るため、gift/challenge と同じ
+            # 明示ゲートを要求する（--dry-run は送信しない）。
+            print(
+                "Error: multi arena-watch sends arenaAttack from every selected account. "
+                "Add --yes to run it, or --dry-run to see the plan first.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
 
     if mode == "challenge" and getattr(args, "challenge_user_id", None) is not None:
         from hw_genie.commands.challenge import ChallengeError, validate_user_id
@@ -2198,6 +2230,24 @@ def cmd_multi(args):
     elif mode == "asgard-raid":
         routine = asgard_raid_routine(dry_run=dry_run)
         max_parallel = 1 if dry_run else args.parallel
+    elif mode == "arena-watch":
+        routine = partial(
+            arena_watch_routine,
+            team_name=args.team,
+            target_heroes=(
+                list(args.target_heroes)
+                if getattr(args, "target_heroes", None)
+                else None
+            ),
+            interval=int(getattr(args, "interval", 60) or 60),
+            max_polls=getattr(args, "max_polls", None),
+            once=bool(getattr(args, "once", False)),
+            execute=arena_execute,
+        )
+        # A watch runs for hours, so dry-run and live share the same
+        # parallel setting; running dry-run sequentially would stagger the
+        # accounts by hours and defeat the comparison.
+        max_parallel = args.parallel
     elif mode == "consumable":
         routine = consumable_routine(
             lib_ids=args.lib, method_override=args.method, dry_run=dry_run
@@ -2371,7 +2421,7 @@ def cmd_multi(args):
                         routine,
                         accounts=ready_accounts,
                         max_parallel=max_parallel,
-                        cooperative_wait=(mode in ("toe", "asgard-raid")),
+                        cooperative_wait=(mode in ("toe", "asgard-raid", "arena-watch")),
                     )
                     results.update(worker_results)
                 # Preserve the original (registration/request) account order.
@@ -2449,6 +2499,10 @@ def cmd_multi(args):
                     failed = summarize_battle(results.items())
                 elif mode == "challenge":
                     failed = summarize_challenge(results.items(), dry_run=dry_run)
+                elif mode == "arena-watch":
+                    failed = summarize_arena_watch(
+                        results.items(), dry_run=not arena_execute
+                    )
                 elif mode in ("gift-up", "gift-reset"):
                     failed = summarize_gift(
                         results.items(),
@@ -2703,6 +2757,13 @@ def _run_log_account_failure(
                 return None
             return None if result.battle is not None else "battle result unavailable"
         return "challenge result unavailable"
+    if mode == "arena-watch":
+        if isinstance(result, dict):
+            error = result.get("error")
+            if error:
+                return str(error)
+            return None
+        return "arena-watch result unavailable"
     # daily / full: 最終ステータスが取れない場合のみ失敗（summarize と同様）。
     from hw_genie.core.client import PlayerStatus
 
@@ -4179,10 +4240,11 @@ def main():
             "gift-reset",
             "challenge",
             "battle",
+            "arena-watch",
         ],
         nargs="?",
         default="daily",
-        help="Routine to run: 'daily' (default), 'full' (raid+shop+daily), 'quests' (daily quest auto-completion), 'asgard-shop' (Osh/Maestro Guild Raid merchant auto-buy), 'asgard-raid' (run the registered Asgard boss teams, requires --yes), 'consumable' (consume all registered consumables), 'toe' (Titan Arena tier clear), 'seers-game' (play Seer's Game until coins run out), 'power-tournament' (show the group top and claim available rewards), 'gift-up' (max every hero's element gift, requires --yes), 'gift-reset' (drop low-power heroes' gifts to refund the coins, requires --yes), 'challenge' (send + self-battle one challenge per account, requires --yes) or 'battle' (import arena/grand replays; add --prune to also delete battles older than --keep-days, corpus-wide)",
+        help="Routine to run: 'daily' (default), 'full' (raid+shop+daily), 'quests' (daily quest auto-completion), 'asgard-shop' (Osh/Maestro Guild Raid merchant auto-buy), 'asgard-raid' (run the registered Asgard boss teams, requires --yes), 'consumable' (consume all registered consumables), 'toe' (Titan Arena tier clear), 'seers-game' (play Seer's Game until coins run out), 'power-tournament' (show the group top and claim available rewards), 'gift-up' (max every hero's element gift, requires --yes), 'gift-reset' (drop low-power heroes' gifts to refund the coins, requires --yes), 'challenge' (send + self-battle one challenge per account, requires --yes), 'battle' (import arena/grand replays; add --prune to also delete battles older than --keep-days, corpus-wide) or 'arena-watch' (watch each account's saved arena candidates and attack only when a target moves out-of-band; default dry-run, --execute requires --yes and a prior `arena find-enemies -a <acct>`)",
     )
     p_multi.add_argument(
         "--engine",
@@ -4298,7 +4360,7 @@ def main():
     p_multi.add_argument(
         "--yes",
         action="store_true",
-        help="Required to actually run the non-interactive 'gift-up' / 'gift-reset' / 'challenge' / 'asgard-raid' modes",
+        help="Required to actually run the non-interactive 'gift-up' / 'gift-reset' / 'challenge' / 'asgard-raid' modes and 'arena-watch --execute'",
     )
     p_multi.add_argument(
         "--user-id",
@@ -4343,6 +4405,50 @@ def main():
         ),
     )
     p_multi.add_argument(
+        "--team",
+        default=None,
+        help="Arena team preset for the 'arena-watch' mode (required there; create it with `arena team set`)",
+    )
+    p_multi.add_argument(
+        "--target-heroes",
+        nargs=5,
+        type=_positive_int,
+        default=None,
+        metavar=("H1", "H2", "H3", "H4", "H5"),
+        help=(
+            "Defense hero IDs to watch for the 'arena-watch' mode (optional; "
+            "without it each account watches its highest saved find-enemies candidate)"
+        ),
+    )
+    p_multi.add_argument(
+        "--interval",
+        type=_positive_int,
+        default=60,
+        help="Seconds between polls for the 'arena-watch' mode (default: 60)",
+    )
+    p_multi.add_argument(
+        "--max-polls",
+        type=_positive_int,
+        default=None,
+        help=(
+            "Stop after N polls for the 'arena-watch' mode (default: unlimited "
+            "until a target reaches out-of-band)"
+        ),
+    )
+    p_multi.add_argument(
+        "--once",
+        action="store_true",
+        help="Run one poll and exit for the 'arena-watch' mode",
+    )
+    p_multi.add_argument(
+        "--execute",
+        action="store_true",
+        help=(
+            "Send arenaAttack when a watched target moves out-of-band in the "
+            "'arena-watch' mode (default: dry-run; requires --yes)"
+        ),
+    )
+    p_multi.add_argument(
         "accounts",
         nargs="*",
         help="Optional account aliases to limit the run (default: all)",
@@ -4357,7 +4463,7 @@ def main():
     p_multi.add_argument(
         "--dry-run",
         action="store_true",
-        help="Show the execution plan without running anything (quests/consumable/seers-game/power-tournament/gift-up/gift-reset/challenge/asgard-raid modes only)",
+        help="Show the execution plan without running anything (quests/consumable/seers-game/power-tournament/gift-up/gift-reset/challenge/asgard-raid/arena-watch modes only)",
     )
     p_multi.add_argument(
         "--iterations",
