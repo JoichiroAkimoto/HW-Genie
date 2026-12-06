@@ -45,6 +45,15 @@ if [ "$DRY_RUN" -eq 0 ] && [ -n "${INVOCATION_ID:-}" ] && [ "$window_open" -eq 0
   exit 0
 fi
 
+if ! command -v flock >/dev/null 2>&1; then
+  log "error: flock not found; cannot serialise restart runs"
+  exit 1
+fi
+if ! command -v timeout >/dev/null 2>&1; then
+  log "error: timeout not found; cannot verify the display session"
+  exit 1
+fi
+
 if ! command -v pgrep >/dev/null 2>&1; then
   log "error: pgrep not found; cannot inspect or verify Firefox processes"
   exit 1
