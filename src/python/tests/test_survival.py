@@ -239,8 +239,9 @@ def test_missing_mission_team_is_an_error():
     client.mission_start.assert_not_called()
 
 
-def test_mission_start_failure_is_reported():
+def test_mission_start_failure_is_reported(monkeypatch):
     client = _client(mission_start=_response({"name": "NotEnough"}, success=False, error_name="NotEnough"))
+    monkeypatch.setattr("hw_genie.commands.survival._bridge_health_ok", lambda *a, **k: True)
     result = run_survival(client, "The Best", confirm=True)
     assert result.status == ResponseStatus.ERROR
     assert "missionStart failed" in result.error
