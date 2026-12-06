@@ -17,7 +17,9 @@ logger = logging.getLogger(__name__)
 # because the game itself only exposes integer timezone offsets (no DST).
 JST = timezone(timedelta(hours=9))
 DAY_SECONDS = 86400
-DEFAULT_EVENT_UPDATE_TIME = "11:00"
+# Hero Wars updates events globally at 02:00 UTC (11:00 JST). This is a
+# game-side constant, not a user setting.
+EVENT_UPDATE_TIME_JST = "11:00"
 DEFAULT_MARGIN_SECONDS = 90
 # Matches the userscript bound (2100-01-01). Corrupt per-account reset values
 # beyond it are dropped without rejecting the rest of the schedule.
@@ -96,7 +98,8 @@ def build_reload_schedule(
     Args:
         player: ``PlayerStatus`` or a dict containing ``next_day_ts``.
         now: Override for tests. Naive values are treated as UTC.
-        event_update_time: Override for ``HW_GENIE_EVENT_UPDATE_TIME``.
+        event_update_time: Test-only override. Production uses the game
+            constant ``EVENT_UPDATE_TIME_JST``.
         margin_seconds: Override for ``HW_GENIE_RELOAD_MARGIN_SECONDS``.
     """
     current = now or datetime.now(timezone.utc)
@@ -104,18 +107,16 @@ def build_reload_schedule(
         current = current.replace(tzinfo=timezone.utc)
     now_ts = int(current.timestamp())
 
-    hhmm = event_update_time or os.environ.get(
-        "HW_GENIE_EVENT_UPDATE_TIME", DEFAULT_EVENT_UPDATE_TIME
-    )
+    hhmm = event_update_time or EVENT_UPDATE_TIME_JST
     try:
         event_update_at = _next_event_update_at(current, hhmm)
     except ValueError:
         logger.warning(
-            "invalid HW_GENIE_EVENT_UPDATE_TIME=%r; using default %s",
+            "invalid event_update_time=%r; using game constant %s",
             hhmm,
-            DEFAULT_EVENT_UPDATE_TIME,
+            EVENT_UPDATE_TIME_JST,
         )
-        event_update_at = _next_event_update_at(current, DEFAULT_EVENT_UPDATE_TIME)
+        event_update_at = _next_event_update_at(current, EVENT_UPDATE_TIME_JST)
 
     raw_reset = _read_player_value(player, "next_day_ts")
     try:

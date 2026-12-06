@@ -6,6 +6,7 @@ from hw_genie.core.client import PlayerStatus
 from hw_genie.core.reload_schedule import (
     DAY_SECONDS,
     DEFAULT_MARGIN_SECONDS,
+    EVENT_UPDATE_TIME_JST,
     MAX_SCHEDULE_EPOCH,
     build_reload_schedule,
 )
@@ -34,16 +35,28 @@ def test_event_update_rolls_to_tomorrow_after_boundary():
     )
 
 
-def test_event_update_time_can_be_overridden(monkeypatch):
-    monkeypatch.setenv("HW_GENIE_EVENT_UPDATE_TIME", "12:30")
+def test_event_update_time_can_be_overridden_for_tests():
     now = _now_utc(hour=1)  # 10:00 JST
-    schedule = build_reload_schedule(PlayerStatus(next_day_ts=0), now=now)
+    schedule = build_reload_schedule(
+        PlayerStatus(next_day_ts=0), now=now, event_update_time="12:30"
+    )
     assert schedule["event_update_at"] == int(
         datetime(2026, 12, 6, 12, 30, 0, tzinfo=JST).timestamp()
     )
 
 
-def test_invalid_event_update_time_falls_back_to_default(caplog):
+def test_event_update_time_env_is_ignored(monkeypatch):
+    monkeypatch.setenv("HW_GENIE_EVENT_UPDATE_TIME", "12:30")
+    now = _now_utc(hour=1)  # 10:00 JST
+    schedule = build_reload_schedule(PlayerStatus(next_day_ts=0), now=now)
+    expected = int(
+        datetime(2026, 12, 6, 11, 0, 0, tzinfo=JST).timestamp()
+    )
+    assert EVENT_UPDATE_TIME_JST == "11:00"
+    assert schedule["event_update_at"] == expected
+
+
+def test_invalid_event_update_time_falls_back_to_game_constant(caplog):
     now = _now_utc(hour=1)  # 10:00 JST
     schedule = build_reload_schedule(
         PlayerStatus(next_day_ts=0), now=now, event_update_time="not-a-time"
@@ -51,6 +64,7 @@ def test_invalid_event_update_time_falls_back_to_default(caplog):
     assert schedule["event_update_at"] == int(
         datetime(2026, 12, 6, 11, 0, 0, tzinfo=JST).timestamp()
     )
+    assert "game constant" in caplog.text
 
 
 def test_game_day_reset_keeps_future_value():
