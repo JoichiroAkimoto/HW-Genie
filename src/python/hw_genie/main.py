@@ -1600,7 +1600,7 @@ def cmd_survival(args):
         dry_run=args.dry_run,
         auth_server_url=args.bridge_url,
         bridge_timeout=args.bridge_timeout,
-        battle_config=args.battle_config,
+        battle_config=args.battle_config.strip(),
         confirm=args.yes,
     )
     print_survival_result(result)

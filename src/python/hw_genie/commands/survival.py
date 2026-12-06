@@ -146,7 +146,7 @@ def _load_mission_team(client: HWClient) -> SurvivalTeam:
     if missing:
         print(
             f"  {Emojis.WARNING}teamGetFavor.mission has no entry for heroes {missing}; "
-            "starting without favor for them.",
+            "the mission will start without favor for them.",
             flush=True,
         )
     return SurvivalTeam(heroes=heroes, pet=pet, favor=favor)
@@ -178,8 +178,8 @@ def _simulate_battle(
     return result
 
 
-def _mission_end_error(detail: Any) -> str | None:
-    """missionEnd の 200 応答内エラー（``response.error``）を取り出す。"""
+def _embedded_response_error(detail: Any) -> str | None:
+    """200 応答内の ``response.error``（missionStart / missionEnd 共通）を取り出す。"""
     if not isinstance(detail, dict):
         return None
     response = detail.get("response")
@@ -289,7 +289,7 @@ def run_survival(
         print(f"  {Emojis.ERROR}{result.error}", flush=True)
         return result
 
-    start_error = _mission_end_error(start_res.detail)
+    start_error = _embedded_response_error(start_res.detail)
     if start_error:
         result.error = f"missionStart returned an error: {start_error}"
         print(f"  {Emojis.ERROR}{result.error}", flush=True)
@@ -368,7 +368,7 @@ def run_survival(
         print(f"  {Emojis.ERROR}{result.error}", flush=True)
         return result
 
-    embedded_error = _mission_end_error(end_res.detail)
+    embedded_error = _embedded_response_error(end_res.detail)
     if embedded_error:
         result.error = f"missionEnd rejected the battle: {embedded_error}"
         print(f"  {Emojis.ERROR}{result.error}", flush=True)
@@ -384,6 +384,7 @@ def run_survival(
     result.win = estimate.win
     result.stars = estimate.stars
 
+    client.sleep()
     try:
         after = _mission_entry(client, mission_id)
     except RuntimeError as exc:

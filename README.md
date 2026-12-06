@@ -82,7 +82,7 @@ uv run hw-genie survival -a Alice
 uv run hw-genie survival -a Alice --yes
 ```
 
-`missionEnd` の `progress` はサーバーがクライアント戦闘ログとして検証するため、ToE と同じ auth-server ブリッジ（userscript）でゲーム内エンジンに計算させます。ブリッジが応答しない場合やシミュレーションに失敗した場合（dummy loss を含む）は `missionEnd` を送らず、当日の挑戦回数を消費しません。空 progress・他アカウントのログ・手組みの値は `Invalid battle` になります。既定のバトル設定は `get_pve` で、ゲーム更新で `Invalid battle` になる場合は `--battle-config get_missionBoss` などを試せます。
+`missionEnd` の `progress` はサーバーがクライアント戦闘ログとして検証するため、ToE と同じ auth-server ブリッジ（userscript）でゲーム内エンジンに計算させます。ブリッジが応答しない場合やシミュレーションに失敗した場合（dummy loss を含む）は `missionEnd` を送らず、当日の挑戦回数を消費しません。空 progress・他アカウントのログ・手組みの値は `Invalid battle` になります。既定のバトル設定は `get_pve` で、ゲーム更新で `Invalid battle` になる場合は `--battle-config get_missionBoss` などを試せます（`battle.battleConfig` に対応した userscript が必要です）。
 
 `missionStart` 後にブリッジが失敗した場合、ゲーム内ではミッションが開始されたまま残ることがあります。その状態では次の `missionStart` が失敗するため、ゲームタブを再読み込みしてから再実行してください。`/health` は auth-server 自体の応答だけを確認するもので、userscript がポーリングしているかまでは判定しません。そのため最初の試行は `--bridge-timeout` の満了まで待つことがあります。
 
