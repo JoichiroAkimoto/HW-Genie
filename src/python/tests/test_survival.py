@@ -69,6 +69,7 @@ class FakeEngine:
 
 def _client(**overrides):
     client = HWClient(headers={"x-auth-user-id": "26754937", "x-auth-token": "t"})
+    client.sleep = MagicMock()
     client.mission_get_all = MagicMock(side_effect=overrides.get("mission_get_all", [_mission_get_all(0)]))
     client.team_get_all = MagicMock(return_value=overrides.get("team_get_all", _team_get_all()))
     client.team_get_favor = MagicMock(return_value=overrides.get("team_get_favor", _team_get_favor()))

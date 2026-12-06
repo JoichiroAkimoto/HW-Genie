@@ -238,6 +238,7 @@ def run_survival(
         print(f"  {Emojis.ERROR}{result.error}", flush=True)
         return result
 
+    client.sleep()
     start_res = client.mission_start(
         mission_id,
         team.heroes,
@@ -303,6 +304,7 @@ def run_survival(
         f"rounds={len(estimate.progress)}",
         flush=True,
     )
+    client.sleep()
     end_res = client.mission_end(
         mission_id,
         {"win": estimate.win, "stars": estimate.stars},
