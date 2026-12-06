@@ -28,6 +28,10 @@ description: HW-Genie を使用して、キャンペーンの一日一回ミッ�
    uv run hw-genie survival -a Alice --yes \
      --bridge-url http://127.0.0.1:8765 --bridge-timeout 180
    ```
+4. ゲーム更新で `Invalid battle` になる場合はバトル設定を切り替えて再試行します（既定は `get_pve`）。
+   ```bash
+   uv run hw-genie survival -a Alice --yes --battle-config get_missionBoss
+   ```
 
 ## 前提
 - `auth-server` が起動し、対象アカウントのゲームタブで userscript が動作している必要があります（ToE の hybrid と同じブリッジ）。ブリッジが無い場合は実行せず、当日の挑戦回数は減りません。

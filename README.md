@@ -82,7 +82,7 @@ uv run hw-genie survival -a Alice
 uv run hw-genie survival -a Alice --yes
 ```
 
-`missionEnd` の `progress` はサーバーがクライアント戦闘ログとして検証するため、ToE と同じ auth-server ブリッジ（userscript）でゲーム内エンジンに計算させます。ブリッジが応答しない場合や計算結果が空の場合は `missionEnd` を送らず、当日の挑戦回数を消費しません。空 progress・他アカウントのログ・手組みの値は `Invalid battle` になります。
+`missionEnd` の `progress` はサーバーがクライアント戦闘ログとして検証するため、ToE と同じ auth-server ブリッジ（userscript）でゲーム内エンジンに計算させます。ブリッジが応答しない場合や計算結果が空の場合は `missionEnd` を送らず、当日の挑戦回数を消費しません。空 progress・他アカウントのログ・手組みの値は `Invalid battle` になります。既定のバトル設定は `get_pve` で、ゲーム更新で `Invalid battle` になる場合は `--battle-config get_missionBoss` などを試せます。
 
 ### Arena（上位プレイヤーへの指定攻撃）
 

@@ -1590,6 +1590,7 @@ def cmd_survival(args):
         dry_run=args.dry_run,
         auth_server_url=args.bridge_url,
         bridge_timeout=args.bridge_timeout,
+        battle_config=args.battle_config,
         confirm=args.yes,
     )
     print_survival_result(result)
@@ -3120,6 +3121,11 @@ def main():
         type=float,
         default=120.0,
         help="Seconds to wait for the userscript battle simulation (default: 120)",
+    )
+    p_survival.add_argument(
+        "--battle-config",
+        default="get_pve",
+        help="BattleConfigStorage getter for the bridge (default: get_pve; try get_missionBoss if the game update changes it)",
     )
     p_survival.set_defaults(func=cmd_survival)
 

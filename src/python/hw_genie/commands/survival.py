@@ -34,6 +34,8 @@ from hw_genie.core.signing import get_header
 DEFAULT_SURVIVAL_MISSION_ID = 219
 #: ブリッジの既定 URL（userscript / auth-server と同じ）。
 DEFAULT_BRIDGE_URL = "http://127.0.0.1:8765"
+#: キャンペーン戦の既定バトル設定。MissionBattleThread の通常ミッション経路。
+DEFAULT_BATTLE_CONFIG = "get_pve"
 
 
 @dataclass
@@ -170,6 +172,7 @@ def run_survival(
     dry_run: bool = False,
     auth_server_url: str = DEFAULT_BRIDGE_URL,
     bridge_timeout: float = 120.0,
+    battle_config: str = DEFAULT_BATTLE_CONFIG,
     engine_factory: Callable[..., JsBridgeBattleEngine] | None = None,
     confirm: bool = False,
 ) -> SurvivalResult:
@@ -258,7 +261,7 @@ def run_survival(
         return result
     # CampaignMissionBattleThread falls back to the PvE config. The bridge
     # defaults non-ToE battles to the titan manual config, so pin it here.
-    battle["battleConfig"] = "get_pve"
+    battle["battleConfig"] = battle_config
     print(
         f"  {Emojis.SUCCESS}Started (seed={battle.get('seed')}, "
         f"waves={len(battle.get('defenders') or [])})",
@@ -319,6 +322,12 @@ def run_survival(
     if embedded_error:
         result.error = f"missionEnd rejected the battle: {embedded_error}"
         print(f"  {Emojis.ERROR}{result.error}", flush=True)
+        if embedded_error == "Invalid battle":
+            print(
+                f"  {Emojis.INFO}If the game updated, retry with a different "
+                "--battle-config (e.g. get_missionBoss).",
+                flush=True,
+            )
         return result
 
     result.status = ResponseStatus.SUCCESS

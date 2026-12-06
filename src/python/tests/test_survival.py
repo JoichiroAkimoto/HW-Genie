@@ -135,6 +135,23 @@ def test_success_starts_simulates_and_ends(monkeypatch):
     )
 
 
+def test_custom_battle_config_is_forwarded_to_bridge(monkeypatch):
+    client = _client(mission_get_all=[_mission_get_all(0), _mission_get_all(1)])
+    engine = FakeEngine(BattleEstimate(win=True, stars=3, progress=[{"seed": 1}]))
+    monkeypatch.setattr("hw_genie.commands.survival._bridge_health_ok", lambda *a, **k: True)
+
+    result = run_survival(
+        client,
+        "The Best",
+        confirm=True,
+        battle_config="get_missionBoss",
+        engine_factory=lambda **kwargs: engine,
+    )
+
+    assert result.status == ResponseStatus.SUCCESS
+    assert engine.calls[0]["battleConfig"] == "get_missionBoss"
+
+
 def test_bridge_timeout_does_not_send_mission_end(monkeypatch):
     client = _client()
     engine = FakeEngine(error=BridgeTimeoutError("userscript did not answer"))
