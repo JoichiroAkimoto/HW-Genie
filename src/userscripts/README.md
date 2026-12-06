@@ -273,7 +273,12 @@ auth-server の `/auth` レスポンスに `reload_schedule` が含まれます�
 - userscript は 60 秒間隔 + `visibilitychange` / `focus` で判定し、境界 + margin を
   過ぎたら `location.reload()` します。
 - 処理済み境界はタブ単位の `sessionStorage` に記録して二重リロードを防ぎます。
-- スケジュールは `x-auth-user-id` ごとに `localStorage` にキャッシュします。
+- スケジュールは `x-auth-user-id` ごとに `localStorage` にキャッシュします。新しいタブ
+  では `x-auth-user-id` を捕捉した時点でそのアカウントのキャッシュを復元し、
+  アクティブユーザーとして記録するため、auth-server 停止中でも復元できます。
+- 時刻リロードは `nextDayTs` の境界でゲームタブを再読み込みするため、ToE の live job
+  や Goodwin の自動操作を一日のどの時刻でも中断し得ます（live job ガードは置かない
+  という意図的な決定です）。
 - kill-switch `hw-genie-auto-reload-disabled` は、セッション失効リロードと時刻リロードの
   両方を止めます。
 - `sessionStorage` が使えない環境では、二重リロードを防げないため時刻リロードを
@@ -292,12 +297,21 @@ Firefox を再起動し、ピン留めしたゲームタブを即時復元しま
   スクリプト側が JST 11:00:00〜11:00:30 のウィンドウを検査し、外部なら Firefox に
   触れずログを出して exit 0 します。
 - 手動実行（systemd の `INVOCATION_ID` が無い場合）はこのウィンドウ検査を
-  自動的にバイパスします。systemd 経由の実行（タイマーや
-  `systemctl --user start`）をウィンドウ外に走らせたい場合だけ `--force` を
-  使います。`--dry-run` はウィンドウ外でも現在の JST 時刻と再起動可否を表示します。
+  自動的にバイパスします。タイマーや `systemctl --user start` による systemd 経由の
+  実行は、11:00:00〜11:00:30 JST の内側でのみ再起動します。`--dry-run` は
+  ウィンドウ外でも現在の JST 時刻と再起動可否、表示先の到達性、ロックの空き、
+  Firefox の有無を表示します（ロックは取得しません）。
+
+`systemctl --user import-environment` は現在の user manager にだけ環境を渡します。
+GUI ログイン後に一度実行し、再ログイン後は再実行するか、`environment.d` や
+autostart で永続化してください。表示先の環境変数が無い、または Wayland ソケット /
+X11 の `xset`・`xdpyinfo` で到達性を確認できない場合、スクリプトは Firefox を
+止めずに fail-closed で終了します。X11 では `xset` か `xdpyinfo` のどちらかを
+インストールしてください。
 
 ```bash
 mkdir -p ~/.local/bin ~/.config/systemd/user
+systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY
 ln -sf "$(git rev-parse --show-toplevel)/scripts/hw-genie-firefox-restart.sh" \
   ~/.local/bin/hw-genie-firefox-restart.sh
 cp scripts/systemd/hw-genie-firefox-restart.service ~/.config/systemd/user/
@@ -311,14 +325,8 @@ systemctl --user enable --now hw-genie-firefox-restart.timer
   `restore_pinned_tabs_on_demand=false`）。
 - `KillMode=process` は必須です。oneshot サービス終了時に、起動した Firefox を
   systemd が止めないようにします。
-- systemd user service からディスプレイが見えない場合は、タイマー有効化前に
-  `systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY`
-  （または環境に応じた同等の設定）を実行してください。Wayland はソケット、
-  X11 は `xset q`（無ければ `xdpyinfo`）で表示先の到達性を確認し、確認できない
-  場合は Firefox を止めずにエラー終了します。X11 では `xset` か `xdpyinfo` の
-  どちらかをインストールしてください（どちらも無い場合は確認できないため
-  再起動しません）。
 - 手動確認: `./scripts/hw-genie-firefox-restart.sh --dry-run`
+- スクリプトの回帰テスト: `bash scripts/tests/firefox_restart_test.sh`
 - ログ: `journalctl --user -u hw-genie-firefox-restart`
 - 11:00 に操作中でも再起動します。ToE の live job を実行している場合は中断されるので、
   11:00 前後の ToE 実行は避けてください。
