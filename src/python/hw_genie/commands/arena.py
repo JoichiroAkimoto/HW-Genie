@@ -3678,22 +3678,30 @@ def run_multi_arena_watch(
     once: bool = False,
     max_polls: int | None = None,
     execute: bool = False,
+    capture: bool = False,
     mode: ArenaMode = ARENA_MODE,
 ) -> dict[str, Any]:
-    """Watch this account's saved candidates for one out-of-band opportunity.
+    """Watch this account's candidates for one out-of-band opportunity.
 
-    Each account uses its own ``arena find-enemies`` snapshot (never
-    ``*FindEnemies``). With ``target_heroes`` the saved candidates whose
-    defense matches are watched (up to 3, highest rank first) using that set
-    as the change-detection baseline. Without it, the highest saved 5-hero
-    candidate is watched and its own saved defense is the baseline. The
+    Each account uses one ``*FindEnemies`` capture (never during polling).
+    With ``capture`` the candidates are captured and saved once before the
+    watch starts: ``capture_arena_snapshot`` + ``save_arena_snapshot`` are
+    read-only and never send ``arenaAttack``. Without it the previously saved
+    ``arena find-enemies`` snapshot is required. Capture happens once at start
+    only; the watch does not re-fetch while polling, because the attack relies
+    on a candidate set captured before rank drift.
+
+    With ``target_heroes`` the captured candidates whose defense matches are
+    watched (up to 3, highest rank first) using that set as the
+    change-detection baseline. Without it, the highest captured 5-hero
+    candidate is watched and its own captured defense is the baseline. The
     attack fires only when the target moves beyond the current rank's maximum
     attackable width (out-of-band); ``execute=False`` is a dry-run.
 
     Raises ``ArenaError`` for a missing preset, an unknown player id, a missing
-    snapshot, or no usable saved candidate (the multi routine turns that into
-    the account's error row). Returns the one-row summary built by
-    :func:`_multi_watch_summary`.
+    snapshot (without ``capture``), or no usable candidate (the multi routine
+    turns that into the account's error row). Returns the one-row summary built
+    by :func:`_multi_watch_summary`.
     """
     # Imported lazily so ``hw_genie.commands.arena`` does not import the
     # runner module (which imports the routine registry) at load time.
@@ -3724,12 +3732,20 @@ def run_multi_arena_watch(
     team, missing = resolve_team(preset=preset, saved=initial_status.saved_team)
     excluded_ids = _read_excluded_user_ids(client, initial_status.user_id)
 
-    snapshot = load_arena_snapshot(account, mode)
-    if snapshot is None:
-        raise ArenaError(
-            f"No saved Arena snapshot for {account!r}. Run "
-            f"`hw-genie arena find-enemies -a {account}` first."
+    if capture:
+        snapshot = capture_arena_snapshot(client, mode)
+        save_arena_snapshot(account, snapshot, mode)
+        print(
+            f"{Emojis.INFO}Captured and saved {len(snapshot.candidates)} "
+            f"candidate(s) for {account!r}; the watch does not re-fetch."
         )
+    else:
+        snapshot = load_arena_snapshot(account, mode)
+        if snapshot is None:
+            raise ArenaError(
+                f"No saved Arena snapshot for {account!r}. Run "
+                f"`hw-genie arena find-enemies -a {account}` first, or add --capture."
+            )
 
     usable = [
         entry

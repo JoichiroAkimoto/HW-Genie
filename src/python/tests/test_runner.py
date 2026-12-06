@@ -2964,6 +2964,25 @@ def test_arena_watch_routine_converts_error_row(monkeypatch):
     assert result["error"] == "no snapshot"
 
 
+def test_arena_watch_routine_forwards_capture(monkeypatch):
+    from hw_genie import runner
+
+    captured: dict = {}
+
+    def fake(*_args, **kwargs):
+        captured.update(kwargs)
+        return {"account": "Alice", "state": "no-attack"}
+
+    monkeypatch.setattr("hw_genie.commands.arena.run_multi_arena_watch", fake)
+
+    result = runner.arena_watch_routine(
+        MagicMock(), "Alice", team_name="auto", capture=True
+    )
+
+    assert captured["capture"] is True
+    assert result["account"] == "Alice"
+
+
 def test_summarize_arena_watch_error_row_exits_1(capsys):
     from hw_genie.runner import summarize_arena_watch
 
@@ -3095,6 +3114,7 @@ def test_cmd_multi_arena_watch_threads_execute_and_parallel(monkeypatch):
             "max_polls": 5,
             "once": True,
             "execute": True,
+            "capture": True,
         },
     )()
     main.cmd_multi(args)
@@ -3104,6 +3124,7 @@ def test_cmd_multi_arena_watch_threads_execute_and_parallel(monkeypatch):
     assert captured["keywords"]["max_polls"] == 5
     assert captured["keywords"]["once"] is True
     assert captured["keywords"]["execute"] is True
+    assert captured["keywords"]["capture"] is True
     assert captured["max_parallel"] == 3
 
 

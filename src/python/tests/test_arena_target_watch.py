@@ -1428,6 +1428,88 @@ def test_multi_arena_watch_requires_saved_snapshot(monkeypatch):
         )
 
 
+def test_multi_arena_watch_capture_fetches_and_saves_once(monkeypatch, capsys):
+    entries = [_entry(20, 333)]
+    calls = _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=None,
+        top=_top(_entry(20, 333), own_place=100),
+    )
+    monkeypatch.setattr(
+        arena_mod,
+        "load_arena_snapshot",
+        lambda *_a, **_k: pytest.fail("--capture must not load a saved snapshot"),
+    )
+    monkeypatch.setattr(arena_mod, "fetch_own_place", lambda *_a, **_k: 100)
+    find_calls = {"n": 0}
+
+    def fake_candidates(*_args, **_kwargs):
+        find_calls["n"] += 1
+        return list(entries)
+
+    # The snapshot watch itself must not call findEnemies; only the single
+    # capture at start does.
+    monkeypatch.setattr(arena_mod, "fetch_arena_candidates", fake_candidates)
+    saved: list[tuple] = []
+    monkeypatch.setattr(
+        arena_mod,
+        "save_arena_snapshot",
+        lambda account, snapshot, mode=None: saved.append((account, snapshot))
+        or snapshot,
+    )
+
+    summary = run_multi_arena_watch(
+        MagicMock(),
+        "Alice",
+        team_name="auto",
+        target_heroes=None,
+        once=True,
+        capture=True,
+    )
+
+    assert find_calls["n"] == 1
+    assert len(saved) == 1
+    assert saved[0][0] == "Alice"
+    assert [entry.user_id for entry in saved[0][1].candidates] == [333]
+    assert saved[0][1].own_place == 100
+    assert "the watch does not re-fetch" in capsys.readouterr().out
+    # The captured snapshot is the one watched, and the capture never attacks.
+    assert [call["target"].user_id for call in calls] == [333]
+    assert calls[0]["dry_run"] is True
+    assert summary["state"] == "dry-run"
+    assert summary["target_user_id"] == 333
+
+
+def test_multi_arena_watch_capture_without_candidates_raises(monkeypatch):
+    _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=None,
+        top=_top(_entry(20, 333), own_place=100),
+    )
+    monkeypatch.setattr(arena_mod, "fetch_own_place", lambda *_a, **_k: 100)
+    monkeypatch.setattr(arena_mod, "fetch_arena_candidates", lambda *_a, **_k: [])
+    saved: list[tuple] = []
+    monkeypatch.setattr(
+        arena_mod,
+        "save_arena_snapshot",
+        lambda account, snapshot, mode=None: saved.append((account, snapshot))
+        or snapshot,
+    )
+
+    with pytest.raises(ArenaError, match="no saved 5-hero candidate"):
+        run_multi_arena_watch(
+            MagicMock(),
+            "Alice",
+            team_name="auto",
+            target_heroes=None,
+            once=True,
+            capture=True,
+        )
+
+    # The empty capture is still saved before the existing candidate error.
+    assert len(saved) == 1
+
+
 def test_multi_arena_watch_omitted_heroes_watches_highest_and_dry_runs(
     monkeypatch,
 ):

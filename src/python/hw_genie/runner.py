@@ -681,13 +681,16 @@ def arena_watch_routine(
     max_polls: int | None = None,
     once: bool = False,
     execute: bool = False,
+    capture: bool = False,
 ) -> dict:
     """Watch this account's saved Arena candidates for one out-of-band attack.
 
     Thin wrapper over :func:`hw_genie.commands.arena.run_multi_arena_watch`.
-    ``execute=False`` is a dry-run (no ``arenaAttack``). A setup error
-    (missing preset/snapshot, no usable candidate) becomes the account's
-    ``error`` row instead of raising, so one account never stops the others.
+    ``execute=False`` is a dry-run (no ``arenaAttack``). ``capture=True``
+    captures and saves the candidates once before the watch starts; polling
+    never re-fetches. A setup error (missing preset/snapshot, no usable
+    candidate) becomes the account's ``error`` row instead of raising, so one
+    account never stops the others.
     """
     from hw_genie.commands.arena import run_multi_arena_watch
 
@@ -701,6 +704,7 @@ def arena_watch_routine(
             max_polls=max_polls,
             once=once,
             execute=execute,
+            capture=capture,
         )
     except Exception as exc:  # noqa: BLE001 - one account's error must not stop the run
         message = str(exc).strip().splitlines()

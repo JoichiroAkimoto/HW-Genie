@@ -2243,6 +2243,7 @@ def cmd_multi(args):
             max_polls=getattr(args, "max_polls", None),
             once=bool(getattr(args, "once", False)),
             execute=arena_execute,
+            capture=bool(getattr(args, "capture", False)),
         )
         # A watch runs for hours, so dry-run and live share the same
         # parallel setting; running dry-run sequentially would stagger the
@@ -4244,7 +4245,7 @@ def main():
         ],
         nargs="?",
         default="daily",
-        help="Routine to run: 'daily' (default), 'full' (raid+shop+daily), 'quests' (daily quest auto-completion), 'asgard-shop' (Osh/Maestro Guild Raid merchant auto-buy), 'asgard-raid' (run the registered Asgard boss teams, requires --yes), 'consumable' (consume all registered consumables), 'toe' (Titan Arena tier clear), 'seers-game' (play Seer's Game until coins run out), 'power-tournament' (show the group top and claim available rewards), 'gift-up' (max every hero's element gift, requires --yes), 'gift-reset' (drop low-power heroes' gifts to refund the coins, requires --yes), 'challenge' (send + self-battle one challenge per account, requires --yes), 'battle' (import arena/grand replays; add --prune to also delete battles older than --keep-days, corpus-wide) or 'arena-watch' (watch each account's saved arena candidates and attack only when a target moves out-of-band; default dry-run, --execute requires --yes and a prior `arena find-enemies -a <acct>`)",
+        help="Routine to run: 'daily' (default), 'full' (raid+shop+daily), 'quests' (daily quest auto-completion), 'asgard-shop' (Osh/Maestro Guild Raid merchant auto-buy), 'asgard-raid' (run the registered Asgard boss teams, requires --yes), 'consumable' (consume all registered consumables), 'toe' (Titan Arena tier clear), 'seers-game' (play Seer's Game until coins run out), 'power-tournament' (show the group top and claim available rewards), 'gift-up' (max every hero's element gift, requires --yes), 'gift-reset' (drop low-power heroes' gifts to refund the coins, requires --yes), 'challenge' (send + self-battle one challenge per account, requires --yes), 'battle' (import arena/grand replays; add --prune to also delete battles older than --keep-days, corpus-wide) or 'arena-watch' (watch each account's saved arena candidates and attack only when a target moves out-of-band; default dry-run, --execute requires --yes and a prior `arena find-enemies -a <acct>`, or --capture to fetch and save them once at start)",
     )
     p_multi.add_argument(
         "--engine",
@@ -4439,6 +4440,15 @@ def main():
         "--once",
         action="store_true",
         help="Run one poll and exit for the 'arena-watch' mode",
+    )
+    p_multi.add_argument(
+        "--capture",
+        action="store_true",
+        help=(
+            "Capture and save each account's candidates once before the "
+            "'arena-watch' mode starts (one find-enemies plus a save; the "
+            "watch does not re-fetch while polling)"
+        ),
     )
     p_multi.add_argument(
         "--execute",

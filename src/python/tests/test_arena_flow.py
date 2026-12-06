@@ -2379,6 +2379,7 @@ def test_multi_arena_watch_parser_maps_flags(monkeypatch):
             "--max-polls",
             "5",
             "--once",
+            "--capture",
             "--dry-run",
         ],
         "cmd_multi",
@@ -2389,6 +2390,7 @@ def test_multi_arena_watch_parser_maps_flags(monkeypatch):
     assert captured["interval"] == 30
     assert captured["max_polls"] == 5
     assert captured["once"] is True
+    assert captured["capture"] is True
     assert captured["execute"] is False
     assert captured["dry_run"] is True
     assert captured["yes"] is False
@@ -2402,6 +2404,7 @@ def test_multi_arena_watch_parser_omits_optional_flags(monkeypatch):
     assert captured["interval"] == 60
     assert captured["max_polls"] is None
     assert captured["once"] is False
+    assert captured["capture"] is False
     assert captured["execute"] is False
 
 

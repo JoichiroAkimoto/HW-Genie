@@ -69,15 +69,15 @@ Arena の順位・攻撃回数・保存チームを確認し、名前付きチ�
    uv run hw-genie arena attack -a Alice --from-snapshot --rank 10 --team atk1 --dry-run
    uv run hw-genie arena attack -a Alice --from-snapshot --rank 10 --team atk1
    ```
-7. 全アカウントで out-of-band を待ち受ける（各アカウントで手順6の `find-enemies` を先に実行）:
+7. 全アカウントで out-of-band を待ち受ける（`--capture` で開始時に取得→監視を1コマンドで実行。付けない場合は各アカウントで手順6の `find-enemies` を先に実行）:
    ```bash
-   # 既定 dry-run。--target-heroes 省略時は各アカウントの最上位候補1件を監視
-   uv run hw-genie multi arena-watch --team atk1 --once
+   # 開始前に各アカウントで候補を1回取得・保存して監視（既定 dry-run）
+   uv run hw-genie multi arena-watch --team atk1 --capture --once
    # 防衛一致の上位3件を監視し、out-of-band で実攻撃（--yes 必須）
-   uv run hw-genie multi arena-watch --team atk1 \
+   uv run hw-genie multi arena-watch --team atk1 --capture \
      --target-heroes 46 62 71 35 70 --interval 60 --max-polls 240 --execute --yes
    ```
-   `multi arena-watch` はアカウントごとの `arena_snapshot` を使い、`arenaFindEnemies` を再取得しません。攻撃するのは現在の順位の最大攻撃幅を超えた（out-of-band）ときだけです。`--dry-run` は `--execute` より優先し、`no-attack` / `dry-run` / 受理拒否は失敗に数えません。
+   `multi arena-watch` はアカウントごとの `arena_snapshot` を使い、`arenaFindEnemies` を再取得しません。`--capture` は監視開始前に `find-enemies` を1回実行して保存するだけで攻撃せず、監視中の再取得もしません。攻撃するのは現在の順位の最大攻撃幅を超えた（out-of-band）ときだけです。`--dry-run` は `--execute` より優先し、`no-attack` / `dry-run` / 受理拒否は失敗に数えません。
 
 ## 事前計算（読み取り）とメンテナンス（書き込み）
 
