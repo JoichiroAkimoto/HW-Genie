@@ -19,7 +19,7 @@ for arg in "$@"; do
     -h|--help)
       echo "Usage: $0 [--dry-run] [--force]"
       echo "  --dry-run  Show what would happen without touching Firefox."
-      echo "  --force    Run outside the 11:00 JST window for a service run."
+      echo "  --force    Run outside the 11:00:00-11:00:30 JST window for a service run."
       echo "             Manual runs (no INVOCATION_ID) bypass the window automatically."
       exit 0
       ;;
@@ -34,27 +34,44 @@ log() {
   echo "hw-genie-firefox-restart: $*"
 }
 
+if ! command -v pgrep >/dev/null 2>&1; then
+  log "error: pgrep not found; cannot inspect or verify Firefox processes"
+  exit 1
+fi
+
 firefox_pids() {
   pgrep -u "$(id -u)" -x 'firefox|firefox-esr|firefox-bin' || true
 }
 
+resolve_firefox() {
+  for candidate in firefox firefox-esr firefox-bin; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      command -v "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # The timer is active, so systemd also fires it on resume from suspend.
 # Persistent=false alone cannot skip those runs, so enforce the window here:
-# only 11:00 JST is accepted for timer-invoked runs. Manual runs (no
-# INVOCATION_ID) and --force skip this guard.
-jst_hhmm="$(TZ=Asia/Tokyo date +%H%M)"
+# only 11:00:00-11:00:30 JST is accepted for timer-invoked runs. Manual runs
+# (no INVOCATION_ID) and --force skip this guard.
+jst_hms="$(TZ=Asia/Tokyo date +%H%M%S)"
 window_open=0
-if (( 10#$jst_hhmm == 1100 )); then
+if (( 10#$jst_hms >= 110000 && 10#$jst_hms <= 110030 )); then
   window_open=1
 fi
 
+if ! firefox_cmd="$(resolve_firefox)"; then
+  log "error: firefox, firefox-esr, and firefox-bin are all missing"
+  exit 1
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
-  if ! command -v firefox >/dev/null 2>&1; then
-    log "dry-run: firefox command not found"
-    exit 1
-  fi
-  log "dry-run: JST ${jst_hhmm} (window 11:00 JST): $([ "$window_open" -eq 1 ] && echo "would allow restart" || echo "would skip outside window")"
-  log "dry-run: firefox=$(command -v firefox)"
+  log "dry-run: JST ${jst_hms} (window 11:00:00-11:00:30 JST, timer/service runs only): $([ "$window_open" -eq 1 ] && echo "would allow restart" || echo "would skip outside window")"
+  log "dry-run: manual runs (no INVOCATION_ID) bypass the window; --force is for service invocations"
+  log "dry-run: firefox=${firefox_cmd}"
   pids="$(firefox_pids | tr '\n' ' ')"
   if [ -n "$pids" ]; then
     log "dry-run: running firefox pids: ${pids% }"
@@ -62,18 +79,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
   else
     log "dry-run: firefox is not running"
   fi
-  log "dry-run: would launch: firefox"
+  log "dry-run: would launch: ${firefox_cmd}"
   exit 0
 fi
 
 if [ -n "${INVOCATION_ID:-}" ] && [ "$FORCE" -eq 0 ] && [ "$window_open" -eq 0 ]; then
-  log "outside the 11:00 JST window (now ${jst_hhmm}); skipping"
+  log "outside the 11:00:00-11:00:30 JST window (now ${jst_hms}); skipping"
   exit 0
-fi
-
-if ! command -v firefox >/dev/null 2>&1; then
-  log "firefox command not found"
-  exit 1
 fi
 
 # The lock lives in the runtime directory; it is also the base for the Wayland
@@ -82,20 +94,30 @@ lock_dir="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}"
 
 # Best-effort check that the display session is reachable. A relaunch without
 # a usable display cannot work, and killing the running browser first would
-# leave the user with no Firefox.
+# leave the user with no Firefox. X11 needs xset or xdpyinfo; without either,
+# reachability cannot be verified and the restart fails closed.
 display_ok=0
-if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]; then
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  case "$WAYLAND_DISPLAY" in
+    /*) wayland_socket="$WAYLAND_DISPLAY" ;;
+    *) wayland_socket="${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ;;
+  esac
+else
+  wayland_socket=""
+fi
+if [ -n "$wayland_socket" ] && [ -S "$wayland_socket" ]; then
   display_ok=1
 elif [ -n "${DISPLAY:-}" ] && command -v xset >/dev/null 2>&1; then
-  if xset q >/dev/null 2>&1; then
+  if timeout 5 xset q >/dev/null 2>&1; then
     display_ok=1
   fi
-elif [ -n "${DISPLAY:-}" ]; then
-  # xset is unavailable, so reachability cannot be verified; proceed.
-  display_ok=1
+elif [ -n "${DISPLAY:-}" ] && command -v xdpyinfo >/dev/null 2>&1; then
+  if timeout 5 xdpyinfo >/dev/null 2>&1; then
+    display_ok=1
+  fi
 fi
 if [ "$display_ok" -ne 1 ]; then
-  log "error: display session is not reachable (DISPLAY/WAYLAND_DISPLAY); cannot restart Firefox"
+  log "error: display session is not reachable (Wayland socket or an X11 xset/xdpyinfo check is required); cannot restart Firefox"
   exit 1
 fi
 
@@ -139,26 +161,33 @@ fi
 # stays held until Firefox exits, so the next run would skip as "already
 # running".
 if command -v setsid >/dev/null 2>&1; then
-  setsid firefox >/dev/null 2>&1 9>&- &
+  setsid "$firefox_cmd" >/dev/null 2>&1 9>&- &
 else
-  nohup firefox >/dev/null 2>&1 9>&- &
+  nohup "$firefox_cmd" >/dev/null 2>&1 9>&- &
 fi
 
 # Verify the relaunch before reporting success, so a failed launch is visible
 # in the service status instead of being logged as a successful restart.
 started=0
-for _ in $(seq 1 100); do
+for _ in $(seq 1 300); do
   if [ -n "$(firefox_pids)" ]; then
     started=1
     break
   fi
   sleep 0.1
 done
+if [ "$started" -eq 1 ]; then
+  # A profile-lock crash can exit shortly after the first process appears.
+  sleep 2
+  if [ -z "$(firefox_pids)" ]; then
+    started=0
+  fi
+fi
 if [ "$started" -ne 1 ]; then
   if command -v notify-send >/dev/null 2>&1; then
     notify-send -a "HW-Genie" "Firefox の再起動に失敗しました" "起動を確認できませんでした" || true
   fi
-  log "error: firefox did not start after relaunch"
+  log "error: firefox did not start or exited during the relaunch check"
   exit 1
 fi
 log "firefox launched"
