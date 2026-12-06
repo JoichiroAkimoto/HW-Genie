@@ -120,6 +120,7 @@ def test_success_starts_simulates_and_ends(monkeypatch):
     assert result.win is True
     assert result.stars == 3
     assert result.tries_spent == 1
+    assert engine.calls[0]["battleConfig"] == "get_pve"
     client.mission_start.assert_called_once_with(
         219,
         [46, 58, 13, 37, 60],

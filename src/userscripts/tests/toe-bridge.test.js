@@ -216,6 +216,10 @@ test("battleConfigFor maps titan_arena to clan PvP (client TitanArenaBattleThrea
   assert.strictEqual(battleConfigFor("titan_arena"), "get_titanClanPvp");
   assert.strictEqual(battleConfigFor("titan_arena_wall"), "get_titanClanPvp");
   assert.strictEqual(battleConfigFor("mission"), "get_titanPvpManual");
+  // Campaign callers can pin the client's MissionBattleThread fallback.
+  assert.strictEqual(battleConfigFor("mission", "get_pve"), "get_pve");
+  assert.strictEqual(battleConfigFor("titan_arena", "get_pve"), "get_pve");
+  assert.strictEqual(battleConfigFor("mission", ""), "get_titanPvpManual");
 });
 
 test("safeGameOf swallows cross-origin access throws", () => {

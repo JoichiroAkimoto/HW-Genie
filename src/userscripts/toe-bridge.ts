@@ -638,15 +638,22 @@ export function resolveSignalKey(
 }
 
 /**
- * Battle ``type`` -> ``BattleConfigStorage`` getter. This bridge only runs ToE.
+ * Battle ``type`` -> ``BattleConfigStorage`` getter.
  *
  * The game's own ``TitanArenaBattleThread`` builds its presets with
  * ``get_titanClanPvp`` (``BattleThreadFactory`` maps ``titan_arena`` to
  * ``I.qj.f7a()``). The 2026-11-26 update (serverVersion 302) started
  * rejecting ``get_titanPvpManual`` progress as ``Invalid battle``, so the
  * offline sim must use the same config as the client.
+ *
+ * Callers that know the client's config (e.g. campaign missions, whose
+ * ``MissionBattleThread`` falls back to ``get_pve``) may pass an explicit
+ * ``battle.battleConfig`` override. Unknown types keep the legacy default.
  */
-export function battleConfigFor(battleType: unknown): string {
+export function battleConfigFor(battleType: unknown, override?: unknown): string {
+  if (typeof override === "string" && override.length > 0) {
+    return override;
+  }
   if (typeof battleType === "string" && battleType.includes("titan_arena")) {
     return "get_titanClanPvp";
   }
@@ -749,14 +756,14 @@ async function computeBattle(battle: unknown): Promise<BattleResultPayload | nul
     // client's isReplay flag; the instant play reports via a Haxe signal
     // (NOT DOM addEventListener), and results come from MultiBattleResult
     // getters.
-    const b = battle as { progress?: unknown; type?: unknown };
+    const b = battle as { progress?: unknown; type?: unknown; battleConfig?: unknown };
     const dataStorage = game["DataStorage"] as Record<string, unknown>;
     log("computeBattle: resolving config");
     let configStorageKey: string;
     let configGetter: string;
     try {
       configStorageKey = getFn(dataStorage, 25);
-      configGetter = getF(game["BattleConfigStorage"], battleConfigFor(b.type));
+      configGetter = getF(game["BattleConfigStorage"], battleConfigFor(b.type, b.battleConfig));
     } catch (e) {
       // Ordinal drift after a game update lands here — the key names above
       // identify which resolver broke, so compare with HerowarsHelper.

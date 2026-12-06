@@ -177,7 +177,8 @@ def run_survival(
 
     ``dry_run=True`` は可用性とチームの表示だけを行う。実行時は
     missionStart → ブリッジで progress 計算 → missionEnd の順に進み、
-    途中で失敗したら missionEnd を送らない（挑戦回数を温存する）。
+    progress を取得できなかった場合は missionEnd を送らない（挑戦回数を
+    温存する）。
     """
     result = SurvivalResult(account=account, mission_id=mission_id, dry_run=dry_run)
 
@@ -249,11 +250,14 @@ def run_survival(
         return result
 
     response = start_res.detail.get("response") if isinstance(start_res.detail, dict) else None
-    battle = response if isinstance(response, dict) else None
+    battle = dict(response) if isinstance(response, dict) else None
     if battle is None:
         result.error = "missionStart returned an unexpected response (missing battle)"
         print(f"  {Emojis.ERROR}{result.error}", flush=True)
         return result
+    # CampaignMissionBattleThread falls back to the PvE config. The bridge
+    # defaults non-ToE battles to the titan manual config, so pin it here.
+    battle["battleConfig"] = "get_pve"
     print(
         f"  {Emojis.SUCCESS}Started (seed={battle.get('seed')}, "
         f"waves={len(battle.get('defenders') or [])})",
@@ -319,7 +323,14 @@ def run_survival(
     result.win = estimate.win
     result.stars = estimate.stars
 
-    after = _mission_entry(client, mission_id)
+    try:
+        after = _mission_entry(client, mission_id)
+    except RuntimeError as exc:
+        print(
+            f"  {Emojis.WARNING}missionEnd succeeded but the post-check failed: {exc}",
+            flush=True,
+        )
+        return result
     after_tries = _tries_spent(after)
     result.tries_spent = after_tries
     if after_tries == 0:
