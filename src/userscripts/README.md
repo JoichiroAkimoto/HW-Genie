@@ -257,6 +257,81 @@ gh release create "$TAG" --prerelease \
 > 注意: バージョン固定 URL のため DEV 版の自動更新はかかりません。
 > 新しい DEV 版が出たら入れ直してください。
 
+## 時刻リロードと Firefox 日次再起動
+
+### userscript の時刻リロード
+
+auth-server の `/auth` レスポンスに `reload_schedule` が含まれます。userscript は
+これを使って、アカウント別のゲームデイリセットと、ゲームが 02:00 UTC（11:00 JST）に
+行うグローバルイベント更新に合わせてゲームタブをリロードします。
+
+- `game_day_reset_at`: ゲームの `userGetInfo.nextDayTs` から算出したアカウント別の
+  ゲームデイ境界。0時のアカウントも2時のアカウントも追加設定なしで扱える。
+- `event_update_at`: ゲームが 02:00 UTC（11:00 JST）にイベントを更新する固定時刻。
+  ゲーム側の定数であり、ユーザー設定ではない。
+- `margin_seconds`: 境界後の待ち時間。既定 90 秒。`HW_GENIE_RELOAD_MARGIN_SECONDS` で変更可能。
+- userscript は 60 秒間隔 + `visibilitychange` / `focus` で判定し、境界 + margin を
+  過ぎたら `location.reload()` します。
+- 処理済み境界はタブ単位の `sessionStorage` に記録して二重リロードを防ぎます。
+- スケジュールは `x-auth-user-id` ごとに `localStorage` にキャッシュします。新しいタブ
+  では `x-auth-user-id` を捕捉した時点でそのアカウントのキャッシュを復元し、
+  アクティブユーザーとして記録するため、auth-server 停止中でも復元できます。
+- 時刻リロードは `nextDayTs` の境界でゲームタブを再読み込みするため、ToE の live job
+  や Goodwin の自動操作を一日のどの時刻でも中断し得ます（live job ガードは置かない
+  という意図的な決定です）。
+- kill-switch `hw-genie-auto-reload-disabled` は、セッション失効リロードと時刻リロードの
+  両方を止めます。
+- `sessionStorage` が使えない環境では、二重リロードを防げないため時刻リロードを
+  suppress します（fail-closed）。
+- 背景タブのタイマーは Firefox に間引かれることがあります。厳密な時刻保証が必要な
+  場合は拡張機能（`browser.alarms` + `tabs.reload`）を使ってください。
+
+### Firefox 日次再起動
+
+`scripts/hw-genie-firefox-restart.sh` と systemd user timer を使います。JST 11:00 に
+Firefox を再起動し、ピン留めしたゲームタブを即時復元します。11:00 に PC が
+スリープしていた日はスキップします。
+
+- 有効な `OnCalendar=` タイマーはスリープ復帰時にも発火するため、
+  `Persistent=false` だけでは「11:00 に寝ていた日はスキップ」になりません。
+  スクリプト側が JST 11:00:00〜11:00:30 のウィンドウを検査し、外部なら Firefox に
+  触れずログを出して exit 0 します。
+- 手動実行（systemd の `INVOCATION_ID` が無い場合）はこのウィンドウ検査を
+  自動的にバイパスします。タイマーや `systemctl --user start` による systemd 経由の
+  実行は、11:00:00〜11:00:30 JST の内側でのみ再起動します。`--dry-run` は
+  ウィンドウ外でも現在の JST 時刻と再起動可否、表示先の到達性、ロックの空き、
+  Firefox の有無を表示します（ロックは保持しません。空き確認のため一瞬だけ
+  取得して解放します）。
+
+`systemctl --user import-environment` は現在の user manager にだけ環境を渡します。
+GUI ログイン後に一度実行し、再ログイン後は再実行するか、`environment.d` や
+autostart で永続化してください。表示先の環境変数が無い、または Wayland ソケット /
+X11 の `xset`・`xdpyinfo` で到達性を確認できない場合、スクリプトは Firefox を
+止めずに fail-closed で終了します。X11 では `xset` か `xdpyinfo` のどちらかを
+インストールしてください。
+
+```bash
+mkdir -p ~/.local/bin ~/.config/systemd/user
+systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY
+ln -sf "$(git rev-parse --show-toplevel)/scripts/hw-genie-firefox-restart.sh" \
+  ~/.local/bin/hw-genie-firefox-restart.sh
+cp scripts/systemd/hw-genie-firefox-restart.service ~/.config/systemd/user/
+cp scripts/systemd/hw-genie-firefox-restart.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now hw-genie-firefox-restart.timer
+```
+
+- **ゲームタブはピン留めしてください。** Firefox の既定では、再起動後に即時ロード
+  されるのはピン留めタブだけです（`browser.sessionstore.restore_on_demand=true` /
+  `restore_pinned_tabs_on_demand=false`）。
+- `KillMode=process` は必須です。oneshot サービス終了時に、起動した Firefox を
+  systemd が止めないようにします。
+- 手動確認: `./scripts/hw-genie-firefox-restart.sh --dry-run`
+- スクリプトの回帰テスト: `bash scripts/tests/firefox_restart_test.sh`
+- ログ: `journalctl --user -u hw-genie-firefox-restart`
+- 11:00 に操作中でも再起動します。ToE の live job を実行している場合は中断されるので、
+  11:00 前後の ToE 実行は避けてください。
+
 ## テスト
 
 ```bash
@@ -269,6 +344,8 @@ bun test tests/
 - `tests/xhr-interceptor.test.js`: XHR インターセプタの挙動を検証します。他のユーザースクリプト（例: HW Goodwin）と共存できること、同一 XHR の再利用でラッパーが積み重ならないことなどを回帰テストとして固定しています。
 - `tests/session.test.js`: セッション送信の状態機械を検証します。
 - `tests/auth-recovery.test.js`: セッション失効判定と自動リロード可否を検証します。
+- `tests/reload-schedule.test.js`: 時刻リロードの境界計算・margin・catch-up・二重リロード防止を検証します。
+- `tests/reload-controller.test.js`: スケジュールの永続化・復元、kill-switch、storage 不調時の suppress、時計補正、壊れた境界値のログを検証します。
 
 ## 既知の制限
 
@@ -316,6 +393,11 @@ bun test tests/
   kill-switch の localStorage は同一オリジンで全タブ共有のため、1 タブでの
   設定が全タブに適用されます。localStorage が読めない場合も安全側に倒して
   リロードしません（fail-closed）。
+- 時刻リロードは `nextDayTs` が取れないアカウントではゲームデイリセットを
+  行いません（JST 11:00 の Firefox 再起動は動きます）。auth-server が落ちている
+  場合は最後のキャッシュを使い、キャッシュもなければ 11:00 再起動のみになります。
+- 時刻リロードは、ページロード後に跨いだ境界を1回だけ catch-up します。
+  ページロード前に過ぎた境界は、ページロード自体で最新化済みとして扱います。
 - 実機確認（HW Goodwin 併用時）:
   1. HW-Genie のみ有効 → 認証成功ログが出る
   2. HW Goodwin のみ有効 → Goodwin の UI が表示される
@@ -329,6 +411,9 @@ bun test tests/
   動くこと（Goodwin の UI・自動操作が壊れないこと）。
   (c) 複数タブ挙動: カウンタはタブスコープ（合算されない）こと、kill-switch
   は全タブ共有（1 タブの設定が全タブに効く）ことを確認する。
+  (d) 時刻リロード: auth-server の `/auth` レスポンスに `reload_schedule` が入り、
+  コンソールに `Reload schedule:` が出ること。境界をまたぐと
+  `Scheduled reload (...)` の後にリロードすること。kill-switch で止まることを確認する。
 
 ## 構成
 
@@ -337,4 +422,6 @@ bun test tests/
 - `xhr-interceptor.ts` — XHR インターセプタ（共有モジュール。テストからも import）
 - `session.ts` — セッション送信の状態機械（共有モジュール。テストからも import）
 - `auth-recovery.ts` — セッション失効判定と自動リロード可否（共有モジュール。テストからも import）
+- `reload-schedule.ts` — 時刻リロードの境界計算・catch-up 判定（共有モジュール。テストからも import）
+- `reload-controller.ts` — スケジュール永続化・kill-switch・時計補正の配線層（共有モジュール。テストからも import）
 - `tests/` — 回帰テスト・メタデータテスト
