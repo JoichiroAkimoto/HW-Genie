@@ -189,6 +189,7 @@ test("evaluate: 同時刻なら1回だけ reload 対象になる", () => {
   );
   assert.strictEqual(decision.action, "reload");
   assert.strictEqual(decision.boundary, same);
+  assert.strictEqual(decision.next.reason, "event_update");
 });
 
 test("evaluate: 処理済み境界は再リロードしない", () => {
