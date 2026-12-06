@@ -181,6 +181,11 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
         // Shared with the ToE bridge's live own-tab guard (toe-bridge.ts).
         localStorage.setItem(AUTH_USER_ID_STORAGE_KEY, value);
       } catch {}
+      // A new tab has no active user key; restore this account's cached
+      // schedule so the auth-server-down fallback still works.
+      try {
+        reloadController.restoreCachedScheduleFor(value);
+      } catch {}
     }
   }
 
@@ -233,15 +238,24 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
       (result) => {
         sending = false;
         if (result.ok) {
-          const userId = snapshot["x-auth-user-id"];
-          if (userId && result.reloadSchedule) {
-            reloadController.applySchedule(userId, result.reloadSchedule, true);
-            reloadController.check();
-          }
           // ローテーション時の連続送信を抑えるため、成功後のバックオフは
           // MIN_SEND_INTERVAL_MS にする（再ログイン検知は pendingIdentityJson
           // 確定パスで 500ms に戻るため、即送信は維持される）。
           markSendSuccess(state, serialized, MIN_SEND_INTERVAL_MS);
+          const userId = snapshot["x-auth-user-id"];
+          try {
+            if (userId && result.reloadSchedule) {
+              reloadController.applySchedule(
+                userId,
+                result.reloadSchedule,
+                true,
+              );
+              reloadController.check();
+            }
+          } catch (err) {
+            // Schedule handling must not break the session poll loop.
+            log(`Scheduled reload handling failed: ${String(err)}`);
+          }
           // 成功ログは sendHeaders 内で出力済み（Player 名入り）
         } else {
           // The send failed (stale session, server down, ...). Keep the

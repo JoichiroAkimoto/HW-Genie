@@ -105,8 +105,15 @@ test("nextOccurrence: 過去の境界は次の日に進む", () => {
   );
 });
 
-test("previousOccurrence: 未来の境界は null", () => {
-  assert.strictEqual(previousOccurrence(BASE + 10, BASE * 1000), null);
+test("previousOccurrence: 未来の境界は前日の同時刻", () => {
+  assert.strictEqual(
+    previousOccurrence(BASE + 10, BASE * 1000),
+    BASE + 10 - DAY_SECONDS,
+  );
+  assert.strictEqual(
+    previousOccurrence(BASE + DAY_SECONDS, BASE * 1000),
+    BASE,
+  );
 });
 
 test("previousOccurrence: ちょうどの境界はそのまま", () => {
@@ -238,6 +245,43 @@ test("evaluate: server_now が無くても、ページロード後に跨いだ�
   );
   assert.strictEqual(decision.action, "reload");
   assert.strictEqual(decision.boundary, boundary);
+});
+
+test("evaluate: server base が既に翌日の境界でも、前日の境界を catch-up する", () => {
+  const boundary = BASE + 100;
+  // nextDayTs has already rolled to tomorrow when the page loads before 05:00.
+  const s = schedule({
+    game_day_reset_at: boundary + DAY_SECONDS,
+    event_update_at: BASE + 7200,
+  });
+  const decision = evaluateScheduledReload(
+    s,
+    (boundary + s.margin_seconds + 10) * 1000,
+    0,
+    false,
+    (boundary - 10) * 1000,
+  );
+  assert.strictEqual(decision.action, "reload");
+  assert.strictEqual(decision.boundary, boundary);
+  assert.strictEqual(decision.next.reason, "game_day_reset");
+});
+
+test("evaluate: event update の base が翌日でも前日の境界を catch-up する", () => {
+  const boundary = BASE + 100;
+  const s = schedule({
+    game_day_reset_at: null,
+    event_update_at: boundary + DAY_SECONDS,
+  });
+  const decision = evaluateScheduledReload(
+    s,
+    (boundary + s.margin_seconds + 10) * 1000,
+    0,
+    false,
+    (boundary - 10) * 1000,
+  );
+  assert.strictEqual(decision.action, "reload");
+  assert.strictEqual(decision.boundary, boundary);
+  assert.strictEqual(decision.next.reason, "event_update");
 });
 
 test("evaluate: kill-switch 中は reload しない", () => {

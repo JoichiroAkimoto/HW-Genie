@@ -213,9 +213,14 @@ test("時計補正: server 時刻が境界前なら、クライアント時計�
   const serverNow = BASE;
   const clientNow = (BASE + 3600) * 1000;
   const boundary = BASE + 100; // still in the future on the server clock
-  // pageLoadedAtMs is not shifted with the client clock: without the offset,
-  // the client time would place the boundary after page load and reload.
-  const env = makeController({ now: () => clientNow, pageLoadedAtMs: 0 });
+  // Corrected page load is just after yesterday's boundary, before today's.
+  // Without the offset, the client time would place today's boundary after
+  // page load and reload.
+  const pageLoadedAtMs = (boundary - DAY_SECONDS + 3600 + 1) * 1000;
+  const env = makeController({
+    now: () => clientNow,
+    pageLoadedAtMs,
+  });
   env.controller.applySchedule(
     "u1",
     schedule({ event_update_at: boundary, server_now: serverNow }),
@@ -350,4 +355,122 @@ test("log が例外を投げても reload を実行し、reloading を維持す�
   assert.doesNotThrow(() => env.controller.check());
   assert.strictEqual(env.reloads(), 1);
   assert.strictEqual(env.controller.isReloading(), true);
+});
+
+test("reload が例外を投げても reloading を解除する", () => {
+  let attempts = 0;
+  const env = makeController({
+    now: () => (BASE + 100 + 90 + 10) * 1000,
+    reload: () => {
+      attempts += 1;
+      throw new Error("reload failed");
+    },
+  });
+  env.controller.applySchedule("u1", schedule(), false);
+
+  assert.doesNotThrow(() => env.controller.check());
+  assert.strictEqual(attempts, 1);
+  assert.strictEqual(env.controller.isReloading(), false);
+  assert.ok(
+    env.logs.some((line) => line.includes("Scheduled reload failed")),
+  );
+});
+
+test("lastHandled: 上限を超える値は 0 として reload する", () => {
+  const session = memoryStorage({
+    [LAST_HANDLED_STORAGE_PREFIX + "u1"]: "9999999999",
+  });
+  const env = makeController({
+    session,
+    now: () => (BASE + 100 + 90 + 10) * 1000,
+  });
+  env.controller.applySchedule("u1", schedule(), false);
+
+  env.controller.check();
+  assert.strictEqual(env.reloads(), 1);
+  assert.ok(env.logs.some((line) => line.includes("out-of-range")));
+});
+
+test("lastHandled: 未来の値は 0 として reload する", () => {
+  const session = memoryStorage({
+    [LAST_HANDLED_STORAGE_PREFIX + "u1"]: String(BASE + DAY_SECONDS),
+  });
+  const env = makeController({
+    session,
+    now: () => (BASE + 100 + 90 + 10) * 1000,
+  });
+  env.controller.applySchedule("u1", schedule(), false);
+
+  env.controller.check();
+  assert.strictEqual(env.reloads(), 1);
+});
+
+test("storage 不調ログはコントローラごとに1回だけ出す（読み取り）", () => {
+  const session = {
+    getItem() {
+      throw new Error("sessionStorage unavailable");
+    },
+    setItem() {},
+  };
+  const env = makeController({
+    session,
+    now: () => (BASE + 100 + 90 + 10) * 1000,
+  });
+  env.controller.applySchedule("u1", schedule(), false);
+
+  env.controller.check();
+  env.controller.check();
+  assert.strictEqual(
+    env.logs.filter((line) => line.includes("sessionStorage unavailable"))
+      .length,
+    1,
+  );
+});
+
+test("storage 不調ログはコントローラごとに1回だけ出す（書き込み）", () => {
+  const session = {
+    getItem() {
+      return null;
+    },
+    setItem() {
+      throw new Error("quota exceeded");
+    },
+  };
+  const env = makeController({
+    session,
+    now: () => (BASE + 100 + 90 + 10) * 1000,
+  });
+  env.controller.applySchedule("u1", schedule(), false);
+
+  env.controller.check();
+  env.controller.check();
+  assert.strictEqual(
+    env.logs.filter((line) => line.includes("cannot persist handled boundary"))
+      .length,
+    1,
+  );
+});
+
+test("restoreCachedScheduleFor: 新規タブでユーザーIDから復元し、繰り返さない", () => {
+  const local = memoryStorage({
+    [SCHEDULE_STORAGE_PREFIX + "u1"]: JSON.stringify(schedule()),
+  });
+  const session = memoryStorage();
+  const env = makeController({
+    local,
+    session,
+    now: () => (BASE + 100 + 90 + 10) * 1000,
+  });
+
+  env.controller.restoreCachedScheduleFor("u1");
+  env.controller.restoreCachedScheduleFor("u1");
+  assert.strictEqual(
+    env.logs.filter((line) => line.includes("Restored cached reload schedule"))
+      .length,
+    1,
+  );
+  assert.strictEqual(session.getItem(ACTIVE_SCHEDULE_USER_KEY), "u1");
+
+  env.controller.check();
+  assert.strictEqual(env.reloads(), 1);
 });

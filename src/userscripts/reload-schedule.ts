@@ -107,16 +107,19 @@ export function nextOccurrence(
   return baseSeconds + steps * stepSeconds;
 }
 
-/** The most recent occurrence of ``baseSeconds`` at or before ``nowMs``. */
+/**
+ * The most recent occurrence of ``baseSeconds`` at or before ``nowMs``.
+ *
+ * ``baseSeconds`` may be the next boundary (for example ``nextDayTs`` already
+ * rolled to tomorrow). In that case the previous day's occurrence is returned,
+ * so a boundary crossed while the page was open is still caught up.
+ */
 export function previousOccurrence(
   baseSeconds: number,
   nowMs: number,
   stepSeconds: number = DAY_SECONDS,
-): number | null {
+): number {
   const nowSeconds = Math.floor(nowMs / 1000);
-  if (baseSeconds > nowSeconds) {
-    return null;
-  }
   const steps = Math.floor((nowSeconds - baseSeconds) / stepSeconds);
   return baseSeconds + steps * stepSeconds;
 }
@@ -155,7 +158,6 @@ export function evaluateScheduledReload(
     }
     const previous = previousOccurrence(baseSeconds, nowMs);
     if (
-      previous !== null &&
       previous > lastHandledAtSeconds &&
       previous >= Math.floor(pageLoadedAtMs / 1000)
     ) {
@@ -173,7 +175,13 @@ export function evaluateScheduledReload(
   }
 
   candidates.sort(
-    (a, b) => a.at - b.at || (a.reason === "event_update" ? -1 : 1),
+    (a, b) =>
+      a.at - b.at ||
+      (a.reason === b.reason
+        ? 0
+        : a.reason === "event_update"
+          ? -1
+          : 1),
   );
   const chosen = candidates[0];
   const reloadAtMs = (chosen.at + schedule.margin_seconds) * 1000;

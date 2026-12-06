@@ -42,6 +42,7 @@ export interface ReloadControllerDeps {
 export interface ReloadController {
   applySchedule(userId: string, schedule: ReloadSchedule, persist: boolean): void;
   restoreCachedSchedule(): void;
+  restoreCachedScheduleFor(userId: string): void;
   check(): void;
   /** True once a reload has been triggered (used by tests). */
   isReloading(): boolean;
@@ -70,6 +71,16 @@ export function createReloadController(
   let currentUserId: string | null = null;
   let serverOffsetMs = 0;
   let reloading = false;
+  let lastHandledWarned = false;
+  let storageUnavailableLogged = false;
+  let persistBoundaryLogged = false;
+  const restoredUsers = new Set<string>();
+
+  function safeLog(message: string): void {
+    try {
+      log(message);
+    } catch {}
+  }
 
   function applySchedule(
     userId: string,
@@ -100,7 +111,7 @@ export function createReloadController(
       schedule.game_day_reset_at !== null
         ? formatBoundary(schedule.game_day_reset_at)
         : "none";
-    log(
+    safeLog(
       `Reload schedule: game_day=${reset}, event=${formatBoundary(
         schedule.event_update_at,
       )}, margin=${schedule.margin_seconds}s`,
@@ -117,6 +128,14 @@ export function createReloadController(
     if (!userId) {
       return;
     }
+    restoreCachedScheduleFor(userId);
+  }
+
+  function restoreCachedScheduleFor(userId: string): void {
+    if (restoredUsers.has(userId)) {
+      return;
+    }
+    restoredUsers.add(userId);
     let raw: string | null = null;
     try {
       raw = deps.local.getItem(SCHEDULE_STORAGE_PREFIX + userId);
@@ -128,21 +147,42 @@ export function createReloadController(
     }
     try {
       const schedule = parseReloadSchedule(JSON.parse(raw));
-      if (schedule) {
-        applySchedule(userId, schedule, false);
-        log("Restored cached reload schedule.");
+      if (!schedule) {
+        return;
       }
+      applySchedule(userId, schedule, false);
+      // Remember the user so a later page load (new tab) can reuse the cache.
+      try {
+        deps.session.setItem(ACTIVE_SCHEDULE_USER_KEY, userId);
+      } catch {}
+      safeLog("Restored cached reload schedule.");
     } catch {}
   }
 
-  function readLastHandled(userId: string): number | null {
+  function readLastHandled(
+    userId: string,
+    nowSeconds: number,
+  ): number | null {
     try {
       const raw = deps.session.getItem(LAST_HANDLED_STORAGE_PREFIX + userId);
       if (raw === null) {
         return 0;
       }
       const value = Number(raw);
-      return Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+      if (!Number.isFinite(value) || value < 0) {
+        return 0;
+      }
+      const floored = Math.floor(value);
+      if (floored > MAX_EPOCH_SECONDS || floored > nowSeconds) {
+        if (!lastHandledWarned) {
+          lastHandledWarned = true;
+          safeLog(
+            "Ignoring out-of-range handled boundary; treating it as 0.",
+          );
+        }
+        return 0;
+      }
+      return floored;
     } catch {
       return null;
     }
@@ -178,14 +218,18 @@ export function createReloadController(
       return;
     }
     const userId = currentUserId;
-    const lastHandled = readLastHandled(userId);
+    const nowMs = deps.now() + serverOffsetMs;
+    const lastHandled = readLastHandled(userId, Math.floor(nowMs / 1000));
     if (lastHandled === null) {
-      log("Scheduled reload suppressed: sessionStorage unavailable.");
+      if (!storageUnavailableLogged) {
+        storageUnavailableLogged = true;
+        safeLog("Scheduled reload suppressed: sessionStorage unavailable.");
+      }
       return;
     }
     const decision = evaluateScheduledReload(
       currentSchedule,
-      deps.now() + serverOffsetMs,
+      nowMs,
       lastHandled,
       false,
       deps.pageLoadedAtMs + serverOffsetMs,
@@ -194,25 +238,32 @@ export function createReloadController(
       return;
     }
     if (!writeLastHandled(userId, decision.boundary)) {
-      log("Scheduled reload suppressed: cannot persist handled boundary.");
+      if (!persistBoundaryLogged) {
+        persistBoundaryLogged = true;
+        safeLog("Scheduled reload suppressed: cannot persist handled boundary.");
+      }
       return;
     }
     const reason = decision.next?.reason ?? "unknown";
     reloading = true;
-    // A throwing log sink must not skip the reload.
+    safeLog(
+      `Scheduled reload (${reason}) for boundary ${formatBoundary(
+        decision.boundary,
+      )}. Reloading...`,
+    );
     try {
-      log(
-        `Scheduled reload (${reason}) for boundary ${formatBoundary(
-          decision.boundary,
-        )}. Reloading...`,
-      );
-    } catch {}
-    deps.reload();
+      deps.reload();
+    } catch (err) {
+      // Keep the handled boundary so a failed reload is not retried forever.
+      reloading = false;
+      safeLog(`Scheduled reload failed: ${String(err)}`);
+    }
   }
 
   return {
     applySchedule,
     restoreCachedSchedule,
+    restoreCachedScheduleFor,
     check,
     isReloading: () => reloading,
   };
