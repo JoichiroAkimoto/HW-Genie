@@ -300,7 +300,8 @@ Firefox を再起動し、ピン留めしたゲームタブを即時復元しま
   自動的にバイパスします。タイマーや `systemctl --user start` による systemd 経由の
   実行は、11:00:00〜11:00:30 JST の内側でのみ再起動します。`--dry-run` は
   ウィンドウ外でも現在の JST 時刻と再起動可否、表示先の到達性、ロックの空き、
-  Firefox の有無を表示します（ロックは取得しません）。
+  Firefox の有無を表示します（ロックは保持しません。空き確認のため一瞬だけ
+  取得して解放します）。
 
 `systemctl --user import-environment` は現在の user manager にだけ環境を渡します。
 GUI ログイン後に一度実行し、再ログイン後は再実行するか、`environment.d` や
