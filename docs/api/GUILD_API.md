@@ -273,6 +273,9 @@ POST https://heroes-wb.nextersglobal.com/api/
 | `buffs` | dict | `buffId → {id, value}` のバフ定義 |
 | `stats.currentBoss` | string | 現在のボス ID |
 | `stats.weekStart` | string | 週の開始タイムスタンプ |
+| `stats.bossKilled` | dict | クラン全体の撃破済みボスレベル → 撃破回数（1 以上で撃破報酬の対象） |
+| `userStats.bossReward` | dict \| list | 受取済みのボス撃破報酬（`level` → 報酬）。未受取のときは空配列 `[]`、受取後はマップ。**キーの存在＝受取済み**（値が空でも受取済み）。マップ自体が無い場合は状態不明として扱う |
+| `userStats.damageReward` | dict \| list | 受取済みのダメージ報酬（`damage` → 報酬）。未受取のときは空配列 `[]`、受取後はマップ。**キーの存在＝受取済み**（値が空でも受取済み）。マップ自体が無い場合は状態不明として扱う |
 
 ### shop{} フィールド（slot 単位）
 
@@ -690,6 +693,48 @@ curl -s 'https://heroes-wb.nextersglobal.com/api/' \
 ```
 
 > `hw-genie asgard-raid run` / `multi asgard-raid` はボス戦の最後にこの2種類を順に呼びます。受取済みなどでエラーになった場合は**スキップ**として扱い、ラン整体を失敗にしません（認証エラーのみ再送出）。`--dry-run` では受け取りません。
+
+---
+
+### clanRaid_farmBossReward - ボス撃破報酬の受け取り
+
+`stats.bossKilled` に含まれるボスレベルごとに、未受取の撃破報酬を受け取ります。`stats.bossKilled` はクラン全体の撃破状況なので、自分がそのボスにダメージを与えていなくても受け取れます。未受取のとき `userStats.bossReward` は空配列 `[]`、受取後に `{level: ...}` のマップになります。受取済みかどうかは `userStats.bossReward` にその `level` キーが存在するかで判定します（値が空でもキーがあれば受取済みです）。
+
+### Request Arguments
+
+| 引数 | 型 | 必須 | 説明 |
+|------|-----|------|------|
+| `level` | int | ✓ | 撃破済みボスレベル（例: `65`, `75`, ... `160`） |
+
+### curl 実行例
+```bash
+curl -s 'https://heroes-wb.nextersglobal.com/api/' \
+  -H 'accept: */*' -H 'content-type: application/json; charset=UTF-8' \
+  --data-raw '{"calls":[{"name":"clanRaid_farmBossReward","args":{"level":65},"context":{"actionTs":929422},"ident":"group_0_body"}]}'
+```
+
+> 実際のゲームは1リクエスト内で複数レベル分をまとめて送りますが、`hw-genie asgard-raid` は進捗を1件ずつ記録するため1コールずつ送信します。受取済み・利用不可・通信エラーはスキップ扱いです。
+
+---
+
+### clanRaid_farmBossDamageReward - ダメージ報酬の受け取り
+
+`userStats.damage`（今週の累計ダメージ）がしきい値に達していれば、そのダメージ報酬を受け取ります。受取済みかどうかは `clanRaid_getInfo` の `userStats.damageReward` にその `damage` キーが存在するかで判定します（値が空でもキーがあれば受取済みです）。
+
+### Request Arguments
+
+| 引数 | 型 | 必須 | 説明 |
+|------|-----|------|------|
+| `damage` | int | ✓ | ダメージ報酬のしきい値（例: `15000`, `40000`, ... `10000000`） |
+
+### curl 実行例
+```bash
+curl -s 'https://heroes-wb.nextersglobal.com/api/' \
+  -H 'accept: */*' -H 'content-type: application/json; charset=UTF-8' \
+  --data-raw '{"calls":[{"name":"clanRaid_farmBossDamageReward","args":{"damage":15000},"context":{"actionTs":1021460},"ident":"group_0_body"}]}'
+```
+
+> しきい値の全一覧（15,000 / 40,000 / 75,000 / 120,000 / 180,000 / 255,000 / 330,000 / 450,000 / 675,000 / 900,000 / 1,200,000 / 1,650,000 / 2,250,000 / 5,000,000 / 10,000,000）は `clanRaid_getInfo` から返らないため、`hw-genie` はコード側の固定表（`DAMAGE_REWARD_THRESHOLDS`）を使います。
 
 ---
 

@@ -1470,6 +1470,9 @@ def summarize_asgard_raid(
     """
     from hw_genie.commands.asgard_raid import (
         BOSS_LABELS,
+        REWARD_KIND_BOSS,
+        REWARD_KIND_DAMAGE,
+        REWARD_KIND_STANDING,
         REWARD_STANDING_CLAN,
         AsgardRaidRunResult,
     )
@@ -1498,10 +1501,36 @@ def summarize_asgard_raid(
                 attempts = f"{res.attempts_before}->{res.attempts_after}"
         score = "-" if res.dry_run else format_number_with_suffix(res.damage_after)
         rewards = []
-        for reward in res.rewards:
-            name = "clan" if reward.reward_type == REWARD_STANDING_CLAN else "user"
-            mark = "✓" if reward.status == ResponseStatus.SUCCESS else "⏭"
-            rewards.append(f"{name}{mark}")
+        if res.dry_run:
+            if res.claim_targets.boss_levels:
+                rewards.append(f"boss{len(res.claim_targets.boss_levels)}?")
+            if res.claim_targets.damage_thresholds:
+                rewards.append(f"dmg{len(res.claim_targets.damage_thresholds)}?")
+        else:
+            for reward in res.rewards:
+                if reward.kind != REWARD_KIND_STANDING:
+                    continue
+                name = "clan" if reward.target == REWARD_STANDING_CLAN else "user"
+                mark = "✓" if reward.status == ResponseStatus.SUCCESS else "⏭"
+                rewards.append(f"{name}{mark}")
+            for name, kind in (
+                ("boss", REWARD_KIND_BOSS),
+                ("dmg", REWARD_KIND_DAMAGE),
+            ):
+                items = [reward for reward in res.rewards if reward.kind == kind]
+                if not items:
+                    continue
+                claimed = sum(
+                    1 for reward in items if reward.status == ResponseStatus.SUCCESS
+                )
+                skipped = len(items) - claimed
+                if claimed and skipped:
+                    text = f"{name}{claimed}✓{skipped}⏭"
+                elif claimed:
+                    text = f"{name}{claimed}✓"
+                else:
+                    text = f"{name}{skipped}⏭"
+                rewards.append(text)
         reward_cell = " ".join(rewards) or "-"
         note = "dry-run" if dry_run or res.dry_run else "-"
         if not res.teams:

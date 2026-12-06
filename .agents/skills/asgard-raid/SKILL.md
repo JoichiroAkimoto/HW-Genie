@@ -14,10 +14,11 @@ description: HW-Genie を使用して、Asgard（ギルドレイド）のボス�
   2. `clanRaid_endBossBattle` に **空の `progress`** を送信（`args: {"result":{"win":false,"stars":0},"progress":[]}`）。サーバーはこれをクライアント側シミュレーションの不備とみなし、**サーバー側オートバトル**で結果を確定します（レスポンスの `result.afterInvalid: true`）。実機検証済み（serverVersion 300, 2026-11-17）。
 - **重要**: `start` 後に `end` を送らないと、`clanRaid_getInfo` を何度読んでも `userStats.damage` は増えず、攻撃だけが消費されたままになります。必ず `end`（空 progress）を送ってください。
 - **スコア表示**: `end` レスポンスの `result.damage`（defender ごとの damage）を合計し、チーム別 damage / 合計 damage / `bossAttempts` の前後 / `userStats.damage`・`points` の前後を表示します。実行後スコアはサマリーとログ（`asgard-raid score (...)`）に残ります。
-- **週間ランキング報酬**: ボス戦の最後に `clanRaid_farmRatingReward` を `standingClan`（ギルド）→ `standingUser`（個人）の順で受け取ります。週1回のため、受取済みなどのエラーは**スキップ扱い**にしてラン整体を失敗にしません（認証エラーのみ再送出）。`--dry-run` では受け取りません。
+- **週間ランキング報酬**: ボス戦の最後に `clanRaid_farmRatingReward` を `standingClan`（ギルド）→ `standingUser`（個人）の順で受け取ります。週1回のため、受取済みなどのエラーは**スキップ扱い**にしてラン整体を失敗にしません（認証エラーのみ再送出）。
+- **ボス撃破・ダメージ報酬**: ボス戦の後に `clanRaid_getInfo` を再取得し、`stats.bossKilled`（撃破済みレベル）と `userStats.bossReward` / `damageReward`（受取済み）を比較して、未受取分だけ `clanRaid_farmBossReward`（`{"level": N}`）と `clanRaid_farmBossDamageReward`（`{"damage": N}`）を1件ずつ呼びます。ダメージ報酬の全しきい値（15,000〜10,000,000）は尺度が API から返らないためコード側の固定表です。受取済み・利用不可・通信エラーは**スキップ扱い**（認証エラーのみ再送出）。ボス未挑戦・全チームスキップ・週判定不能でも、未受取報酬があれば受け取ります。
+- **`--dry-run`**: 週判定、実行予定チーム、未受取のボス撃破／ダメージ報酬の表示のみ（攻撃も報酬受取もしません）。`multi asgard-raid --dry-run` のサマリーは未受取件数を `bossN? dmgN?` で表示します。
 - **ログからの復元**: `team import-log --boss osh|maestro [--user-id ID] [--overwrite] [--dry-run] [--latest]`。`clanRaid_logBoss` の自分の戦闘履歴を攻撃順に読み、`attackers` の `type="hero"`（`favorPetId`、無ければ `petId` が favor）と `type="pet"` から heroes / pet / favor を復元して slot 1..N に登録します。既存 slot はデフォルトでスキップし、`--overwrite` で置換します（`enabled` / `memo` は保持）。履歴が6件以上ある場合は slot 対応が曖昧になるためエラーになりますが、`--latest` を付けると**直近5件**を攻撃順に slot 1..5 へ割り当てます。`--user-id` 省略時は `userGetInfo` で自分の player ID を解決します。
-- **停止条件**: 残り `bossAttempts` が 0、`start` 失敗、または `end` 失敗で残りチームを停止します（認証切れは `HWAuthError` として上位へ）。チームが0件・attempts 0 でも週間報酬の受け取りと実行後スコアの取得は行います。
-- **`--dry-run`**: 週判定と実行予定チームの表示のみ（攻撃しません）。
+- **停止条件**: 残り `bossAttempts` が 0、`start` 失敗、または `end` 失敗で残りチームを停止します（認証切れは `HWAuthError` として上位へ）。チームが0件・attempts 0 でも週間報酬・ボス報酬の受け取りと実行後スコアの取得は行います。
 - **`multi asgard-raid`**: 全アカウントで実行します。攻撃回数を消費するため **`--yes` 必須**（`--dry-run` は `--yes` 不要）。
 
 ## ワークフロー
@@ -49,7 +50,7 @@ description: HW-Genie を使用して、Asgard（ギルドレイド）のボス�
    # 別プレイヤーの履歴を指定
    uv run hw-genie asgard-raid team import-log --boss maestro -a <account> --user-id <playerId>
    ```
-4. 実行前に計画だけ確認（攻撃なし）:
+4. 実行前に計画だけ確認（攻撃なし。未受取のボス撃破／ダメージ報酬も表示）:
    ```bash
    uv run hw-genie asgard-raid run -a <account> --dry-run
    ```
