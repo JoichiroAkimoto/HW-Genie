@@ -257,3 +257,43 @@ test("ボディ読み取りがハングしてもタイムアウトで settle す
   assert.strictEqual(result.reason, "timeout"); // ボディ読み取りタイムアウト
   assert.ok(elapsed < 2000, `expected body-read timeout, took ${elapsed}ms`);
 });
+
+test("/auth 成功時に reload_schedule を SendResult に載せる", async () => {
+  const reloadSchedule = {
+    game_day_reset_at: 1786287600,
+    event_update_at: 1786327200,
+    margin_seconds: 90,
+    server_now: 1786320000,
+  };
+  const fetchImpl = makeFetch({
+    nonceBody: makeResponse(200, JSON.stringify({ nonce: "n1" })),
+    authResponse: makeResponse(
+      200,
+      JSON.stringify({
+        status: "success",
+        player: { name: "Alice" },
+        reload_schedule: reloadSchedule,
+      }),
+    ),
+  });
+  const result = await sendHeadersToServer(BASE, { "x-auth-token": "t" }, 5000, fetchImpl);
+  assert.strictEqual(result.ok, true);
+  assert.deepStrictEqual(result.reloadSchedule, reloadSchedule);
+});
+
+test("不正な reload_schedule は null になり、認証成功は維持される", async () => {
+  const fetchImpl = makeFetch({
+    nonceBody: makeResponse(200, JSON.stringify({ nonce: "n1" })),
+    authResponse: makeResponse(
+      200,
+      JSON.stringify({
+        status: "success",
+        player: { name: "Alice" },
+        reload_schedule: { event_update_at: "not-a-number", margin_seconds: 0 },
+      }),
+    ),
+  });
+  const result = await sendHeadersToServer(BASE, { "x-auth-token": "t" }, 5000, fetchImpl);
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(result.reloadSchedule, null);
+});

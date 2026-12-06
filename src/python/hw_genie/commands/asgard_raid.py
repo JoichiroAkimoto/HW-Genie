@@ -53,7 +53,41 @@ REWARD_STANDING_CLAN = "standingClan"
 REWARD_STANDING_USER = "standingUser"
 REWARD_TYPES = (REWARD_STANDING_CLAN, REWARD_STANDING_USER)
 
+REWARD_KIND_STANDING = "standing"
+REWARD_KIND_BOSS = "boss"
+REWARD_KIND_DAMAGE = "damage"
+
+#: ``clanRaid_farmBossDamageReward`` tiers in ascending order. The game exposes
+#: the claimed tiers via ``clanRaid_getInfo.userStats.damageReward`` but not the
+#: full table, so the tiers are listed here (live-verified 2026-12).
+DAMAGE_REWARD_THRESHOLDS = (
+    15_000,
+    40_000,
+    75_000,
+    120_000,
+    180_000,
+    255_000,
+    330_000,
+    450_000,
+    675_000,
+    900_000,
+    1_200_000,
+    1_650_000,
+    2_250_000,
+    5_000_000,
+    10_000_000,
+)
+
 logger = logging.getLogger(__name__)
+
+
+def _reward_label(kind: str, target: int | str | None) -> str:
+    """Human-readable reward label used in logs and the summary."""
+    if kind == REWARD_KIND_BOSS:
+        return f"bossReward:{target}"
+    if kind == REWARD_KIND_DAMAGE:
+        return f"damageReward:{target}"
+    return str(target or kind)
 
 
 class AsgardRaidError(Exception):
@@ -98,11 +132,32 @@ class AsgardRaidTeamResult:
 
 @dataclass
 class AsgardRewardResult:
-    """Weekly ranking reward claim outcome (second claim is skipped)."""
+    """Single Asgard reward claim outcome (already received → skipped)."""
 
-    reward_type: str
+    kind: str
+    target: int | str | None
     status: ResponseStatus
     error: str | None = None
+
+    @property
+    def label(self) -> str:
+        return _reward_label(self.kind, self.target)
+
+
+@dataclass(frozen=True)
+class AsgardPendingRewards:
+    """Boss victory / damage reward tiers detected as claim targets."""
+
+    boss_levels: tuple[int, ...] = ()
+    damage_thresholds: tuple[int, ...] = ()
+
+    @property
+    def total(self) -> int:
+        return len(self.boss_levels) + len(self.damage_thresholds)
+
+    @property
+    def is_empty(self) -> bool:
+        return self.total == 0
 
 
 @dataclass(frozen=True)
@@ -137,6 +192,7 @@ class AsgardRaidRunResult:
     dry_run: bool
     teams: list[AsgardRaidTeamResult] = field(default_factory=list)
     rewards: list[AsgardRewardResult] = field(default_factory=list)
+    claim_targets: AsgardPendingRewards = field(default_factory=AsgardPendingRewards)
     attempts_before: int | None = None
     attempts_after: int | None = None
     damage_before: int = 0
@@ -450,6 +506,8 @@ def _source_buff_ids(source: dict[str, Any]) -> set[int]:
 
 
 def _optional_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -468,6 +526,219 @@ def _user_points(response: dict[str, Any]) -> int:
     if not isinstance(stats, dict):
         return 0
     return _safe_int(stats.get("points"))
+
+
+def _int_key_set(mapping: Any, label: str) -> set[int]:
+    """Return the integer keys of a JSON map (string or int keys)."""
+    if not isinstance(mapping, dict):
+        return set()
+    keys: set[int] = set()
+    for key in mapping:
+        value = _optional_int(key)
+        if value is None:
+            logger.warning(
+                "clanRaid_getInfo %s has non-numeric key %r; ignoring it",
+                label,
+                key,
+            )
+            continue
+        keys.add(value)
+    return keys
+
+
+def _field_present(response: dict[str, Any], section: str, key: str) -> bool:
+    container = response.get(section)
+    return isinstance(container, dict) and key in container
+
+
+def _map_field(response: dict[str, Any], section: str, key: str) -> dict | None:
+    """Return a nested map, warning when it is present but malformed.
+
+    The live API uses an empty list (``[]``) for "nothing claimed yet" and a
+    map once rewards exist, so an empty list is normalized to an empty map.
+    """
+    container = response.get(section)
+    if not isinstance(container, dict):
+        if container is not None:
+            logger.warning(
+                "clanRaid_getInfo %s is not a map (%s); ignoring reward state",
+                section,
+                type(container).__name__,
+            )
+        return None
+    if key not in container:
+        return None
+    value = container[key]
+    if isinstance(value, list) and not value:
+        return {}
+    if not isinstance(value, dict):
+        logger.warning(
+            "clanRaid_getInfo %s.%s is not a map or empty list (%s); "
+            "ignoring reward state",
+            section,
+            key,
+            type(value).__name__,
+        )
+        return None
+    return value
+
+
+def detect_pending_rewards(response: dict[str, Any]) -> AsgardPendingRewards:
+    """Return the boss victory / damage reward tiers available to claim.
+
+    ``clanRaid_getInfo`` is the read side: ``stats.bossKilled`` lists the boss
+    levels already defeated and ``userStats.bossReward`` / ``damageReward``
+    list the reward tiers already received. A tier is pending when it is
+    available but absent from the claimed map (the value itself may be empty).
+    """
+    boss_killed = _map_field(response, "stats", "bossKilled")
+    boss_reward_map = _map_field(response, "userStats", "bossReward")
+    damage_reward_map = _map_field(response, "userStats", "damageReward")
+    boss_killed_present = _field_present(response, "stats", "bossKilled")
+    boss_reward_present = _field_present(response, "userStats", "bossReward")
+    if boss_killed_present and not boss_reward_present:
+        logger.warning(
+            "clanRaid_getInfo stats.bossKilled is present but userStats.bossReward "
+            "is missing; boss victory reward state is unknown"
+        )
+    elif boss_reward_present and not boss_killed_present:
+        logger.warning(
+            "clanRaid_getInfo userStats.bossReward is present but stats.bossKilled "
+            "is missing; boss victory reward state is unknown"
+        )
+    user_stats = (
+        response.get("userStats")
+        if isinstance(response.get("userStats"), dict)
+        else {}
+    )
+    damage_raw = user_stats.get("damage")
+    damage_present = "damage" in user_stats
+    damage_reward_present = _field_present(response, "userStats", "damageReward")
+    if damage_present and not damage_reward_present:
+        logger.warning(
+            "clanRaid_getInfo userStats.damage is present but userStats.damageReward "
+            "is missing; damage reward state is unknown"
+        )
+    elif damage_reward_present and not damage_present:
+        logger.warning(
+            "clanRaid_getInfo userStats.damageReward is present but userStats.damage "
+            "is missing; damage reward state is unknown"
+        )
+    parsed_damage = _optional_int(damage_raw)
+    if parsed_damage is None:
+        if damage_raw is not None:
+            logger.warning(
+                "clanRaid_getInfo userStats.damage is not numeric (%r); "
+                "damage rewards cannot be detected",
+                damage_raw,
+            )
+        total_damage = 0
+    else:
+        total_damage = parsed_damage
+
+    defeated_levels: set[int] = set()
+    for level, count in (boss_killed or {}).items():
+        parsed_level = _optional_int(level)
+        if parsed_level is None:
+            logger.warning(
+                "clanRaid_getInfo stats.bossKilled has non-numeric level %r; "
+                "ignoring it",
+                level,
+            )
+            continue
+        parsed_count = _optional_int(count)
+        if parsed_count is None:
+            logger.warning(
+                "clanRaid_getInfo stats.bossKilled[%r] is not numeric (%r); "
+                "skipping that level",
+                level,
+                count,
+            )
+            continue
+        if parsed_count > 0:
+            defeated_levels.add(parsed_level)
+
+    boss_known = boss_killed is not None and boss_reward_map is not None
+    damage_known = (
+        damage_raw is not None
+        and parsed_damage is not None
+        and damage_reward_map is not None
+    )
+    claimed_boss = _int_key_set(boss_reward_map, "userStats.bossReward")
+    claimed_damage = _int_key_set(damage_reward_map, "userStats.damageReward")
+
+    return AsgardPendingRewards(
+        boss_levels=(
+            tuple(sorted(defeated_levels - claimed_boss)) if boss_known else ()
+        ),
+        damage_thresholds=(
+            tuple(
+                threshold
+                for threshold in DAMAGE_REWARD_THRESHOLDS
+                if threshold <= total_damage and threshold not in claimed_damage
+            )
+            if damage_known
+            else ()
+        ),
+    )
+
+
+def _claim_reward(
+    client: HWClient,
+    action: ApiAction,
+    args: dict[str, Any],
+    *,
+    kind: str,
+    target: int | str | None,
+) -> AsgardRewardResult:
+    """Claim one reward; non-auth failures are recorded as ``SKIPPED``."""
+    label = _reward_label(kind, target)
+    client.sleep()
+    payload = {
+        "calls": [
+            {"name": action, "args": args, "context": {"actionTs": 0}, "ident": "body"}
+        ]
+    }
+    try:
+        res = client.call(payload, max_retries=0)
+    except HWAuthError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("%s failed: %s", label, exc)
+        return AsgardRewardResult(kind, target, ResponseStatus.SKIPPED, str(exc))
+    if res.is_success:
+        return AsgardRewardResult(kind, target, ResponseStatus.SUCCESS)
+    error = res.error_name or res.status.value
+    logger.info("%s skipped: %s", label, error)
+    return AsgardRewardResult(kind, target, ResponseStatus.SKIPPED, error)
+
+
+def claim_pending_rewards(
+    client: HWClient, pending: AsgardPendingRewards
+) -> list[AsgardRewardResult]:
+    """Claim every pending boss victory / damage reward for this week."""
+    results: list[AsgardRewardResult] = []
+    for level in pending.boss_levels:
+        results.append(
+            _claim_reward(
+                client,
+                ApiAction.CLAN_RAID_FARM_BOSS_REWARD,
+                {"level": level},
+                kind=REWARD_KIND_BOSS,
+                target=level,
+            )
+        )
+    for threshold in pending.damage_thresholds:
+        results.append(
+            _claim_reward(
+                client,
+                ApiAction.CLAN_RAID_FARM_BOSS_DAMAGE_REWARD,
+                {"damage": threshold},
+                kind=REWARD_KIND_DAMAGE,
+                target=threshold,
+            )
+        )
+    return results
 
 
 def parse_end_detail(detail: Any) -> tuple[int, bool, int, str | None, bool]:
@@ -694,37 +965,16 @@ def claim_rating_rewards(client: HWClient) -> list[AsgardRewardResult]:
     received, not available, transport error) is recorded as ``SKIPPED`` so the
     raid run itself still succeeds; auth errors propagate.
     """
-    results: list[AsgardRewardResult] = []
-    for reward_type in REWARD_TYPES:
-        # Space the clan / user calls (and the preceding end call) apart.
-        client.sleep()
-        payload = {
-            "calls": [
-                {
-                    "name": ApiAction.CLAN_RAID_FARM_RATING_REWARD,
-                    "args": {"type": reward_type},
-                    "context": {"actionTs": 0},
-                    "ident": "body",
-                }
-            ]
-        }
-        try:
-            res = client.call(payload, max_retries=0)
-        except HWAuthError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("clanRaid_farmRatingReward(%s) failed: %s", reward_type, exc)
-            results.append(
-                AsgardRewardResult(reward_type, ResponseStatus.SKIPPED, str(exc))
-            )
-            continue
-        if res.is_success:
-            results.append(AsgardRewardResult(reward_type, ResponseStatus.SUCCESS))
-            continue
-        error = res.error_name or res.status.value
-        logger.info("clanRaid_farmRatingReward(%s) skipped: %s", reward_type, error)
-        results.append(AsgardRewardResult(reward_type, ResponseStatus.SKIPPED, error))
-    return results
+    return [
+        _claim_reward(
+            client,
+            ApiAction.CLAN_RAID_FARM_RATING_REWARD,
+            {"type": reward_type},
+            kind=REWARD_KIND_STANDING,
+            target=reward_type,
+        )
+        for reward_type in REWARD_TYPES
+    ]
 
 
 def _start_payload(team: AsgardTeam) -> dict[str, Any]:
@@ -784,8 +1034,21 @@ def _team_result(
     )
 
 
+def _print_pending_rewards(pending: AsgardPendingRewards) -> None:
+    """Show unclaimed boss victory / damage rewards in a dry-run plan."""
+    boss = ", ".join(str(level) for level in pending.boss_levels) or "none"
+    damage = ", ".join(str(value) for value in pending.damage_thresholds) or "none"
+    print(f"  unclaimed boss rewards (level): {boss}")
+    print(f"  unclaimed damage rewards (damage): {damage}")
+    print(f"{Emojis.INFO}Dry-run: these rewards are not claimed.")
+
+
 def _print_plan(
-    account: str, boss: str, teams: list[AsgardTeam], attempts: int | None
+    account: str,
+    boss: str,
+    teams: list[AsgardTeam],
+    attempts: int | None,
+    pending: AsgardPendingRewards,
 ) -> None:
     label = BOSS_LABELS[boss]
     attempts_text = "-" if attempts is None else str(attempts)
@@ -795,6 +1058,21 @@ def _print_plan(
         memo = f" memo={team.memo}" if team.memo else ""
         print(f"  slot {team.slot} [{state}] {format_team(team)}{memo}")
     print(f"  weekly rewards: {', '.join(REWARD_TYPES)} (claimed at the end of a real run)")
+    _print_pending_rewards(pending)
+
+
+def _print_claim_group(label: str, items: list[AsgardRewardResult]) -> None:
+    if not items:
+        print(f"  {label}: none pending")
+        return
+    claimed = sum(1 for item in items if item.status == ResponseStatus.SUCCESS)
+    skipped = [item for item in items if item.status != ResponseStatus.SUCCESS]
+    detail = f"{claimed} claimed"
+    if skipped:
+        detail += f", {len(skipped)} skipped"
+    print(f"  {label}: {detail}")
+    for item in skipped:
+        print(f"    {item.label}: skipped ({item.error})")
 
 
 def _print_summary(account: str, result: AsgardRaidRunResult) -> None:
@@ -815,11 +1093,18 @@ def _print_summary(account: str, result: AsgardRaidRunResult) -> None:
             )
         else:
             print(f"  slot {team.slot}: ERROR {team.error}{memo}")
-    for reward in result.rewards:
-        if reward.status == ResponseStatus.SUCCESS:
-            print(f"  reward {reward.reward_type}: claimed")
-        else:
-            print(f"  reward {reward.reward_type}: skipped ({reward.error})")
+    _print_claim_group(
+        "weekly ranking rewards",
+        [reward for reward in result.rewards if reward.kind == REWARD_KIND_STANDING],
+    )
+    _print_claim_group(
+        "boss victory rewards",
+        [reward for reward in result.rewards if reward.kind == REWARD_KIND_BOSS],
+    )
+    _print_claim_group(
+        "boss damage rewards",
+        [reward for reward in result.rewards if reward.kind == REWARD_KIND_DAMAGE],
+    )
     print(f"  Total battle damage: {format_number_with_suffix(result.total_damage)}")
     if result.attempts_before is not None or result.attempts_after is not None:
         before = "-" if result.attempts_before is None else result.attempts_before
@@ -847,7 +1132,7 @@ def _print_summary(account: str, result: AsgardRaidRunResult) -> None:
         result.attempts_before,
         result.attempts_after,
         ", ".join(
-            f"{reward.reward_type}={reward.status.value}" for reward in result.rewards
+            f"{reward.label}={reward.status.value}" for reward in result.rewards
         )
         or "none",
         not_auto,
@@ -856,12 +1141,14 @@ def _print_summary(account: str, result: AsgardRaidRunResult) -> None:
 
 def _refresh_after(
     client: HWClient, result: AsgardRaidRunResult, executed: int
-) -> None:
-    """Refresh the post-run score / attempts (best effort).
+) -> dict[str, Any]:
+    """Refresh the post-run score / attempts and return the fresh info.
 
     Fields missing from the refreshed response fall back to local estimates
     (``before - executed`` / ``before + total_damage``) instead of 0, so a
-    partial ``clanRaid_getInfo`` never wipes the displayed score.
+    partial ``clanRaid_getInfo`` never wipes the displayed score. The caller
+    also uses the returned response to decide which boss victory / damage
+    rewards are still unclaimed after the battles.
     """
     try:
         after = fetch_clan_raid_info(client)
@@ -889,6 +1176,40 @@ def _refresh_after(
     result.points_after = (
         points_after if points_after is not None else result.points_before
     )
+    return after
+
+
+def _claim_boss_rewards_after(
+    client: HWClient, info: dict[str, Any], result: AsgardRaidRunResult
+) -> None:
+    """Claim boss victory / damage rewards detected before and after the run.
+
+    The fresh ``clanRaid_getInfo`` is authoritative for new boss kills, but a
+    failed or partial refresh must not discard targets already found in the
+    pre-run read. The union is safe: rewards already received return a normal
+    "already claimed" error and are recorded as skipped.
+    """
+    refreshed = detect_pending_rewards(info)
+    pending = AsgardPendingRewards(
+        boss_levels=tuple(
+            sorted(set(result.claim_targets.boss_levels) | set(refreshed.boss_levels))
+        ),
+        damage_thresholds=tuple(
+            sorted(
+                set(result.claim_targets.damage_thresholds)
+                | set(refreshed.damage_thresholds)
+            )
+        ),
+    )
+    result.claim_targets = pending
+    if pending.is_empty:
+        return
+    print(
+        f"{Emojis.STEP}Claiming {pending.total} Asgard reward(s): "
+        f"{len(pending.boss_levels)} boss victory, "
+        f"{len(pending.damage_thresholds)} damage."
+    )
+    result.rewards.extend(claim_pending_rewards(client, pending))
 
 
 def run_asgard_raid(
@@ -912,6 +1233,7 @@ def run_asgard_raid(
         attempts_before=_optional_int(info.get("bossAttempts")),
         damage_before=_user_damage(info),
         points_before=_user_points(info),
+        claim_targets=detect_pending_rewards(info),
     )
 
     if selected is None:
@@ -920,12 +1242,13 @@ def run_asgard_raid(
             "Use --boss osh|maestro to force a lineup."
         )
         if dry_run:
-            print(f"{Emojis.INFO}Dry-run: weekly rewards are not claimed.")
+            _print_pending_rewards(result.claim_targets)
             return result
         # The weekly ranking reward is independent of the current lineup
         # detection; try it anyway (already-received / unavailable → skipped).
         result.rewards = claim_rating_rewards(client)
-        _refresh_after(client, result, executed=0)
+        after = _refresh_after(client, result, executed=0)
+        _claim_boss_rewards_after(client, after, result)
         _print_summary(account_alias, result)
         return result
     if explicit_boss and detected and explicit_boss != detected:
@@ -936,8 +1259,9 @@ def run_asgard_raid(
 
     teams = list_asgard_raid_teams(account_alias, selected)
     if dry_run:
-        _print_plan(account_alias, selected, teams, result.attempts_before)
-        print(f"{Emojis.INFO}Dry-run: weekly rewards are not claimed.")
+        _print_plan(
+            account_alias, selected, teams, result.attempts_before, result.claim_targets
+        )
         result.teams = [_team_result(team, ResponseStatus.SKIPPED) for team in teams]
         return result
 
@@ -1036,7 +1360,8 @@ def run_asgard_raid(
 
     client.sleep()
     result.rewards = claim_rating_rewards(client)
-    _refresh_after(client, result, executed)
+    after = _refresh_after(client, result, executed)
+    _claim_boss_rewards_after(client, after, result)
     _print_summary(account_alias, result)
     return result
 
@@ -1046,9 +1371,14 @@ __all__ = [
     "BOSS_LABELS",
     "BOSS_MAESTRO",
     "BOSS_OSH",
+    "DAMAGE_REWARD_THRESHOLDS",
+    "REWARD_KIND_BOSS",
+    "REWARD_KIND_DAMAGE",
+    "REWARD_KIND_STANDING",
     "REWARD_STANDING_CLAN",
     "REWARD_STANDING_USER",
     "REWARD_TYPES",
+    "AsgardPendingRewards",
     "AsgardRaidError",
     "AsgardRaidImportResult",
     "AsgardRaidReadError",
@@ -1059,8 +1389,10 @@ __all__ = [
     "AsgardTeam",
     "TEAM_SIZE",
     "TEAM_SLOTS",
+    "claim_pending_rewards",
     "claim_rating_rewards",
     "detect_boss",
+    "detect_pending_rewards",
     "fetch_boss_log",
     "fetch_clan_raid_info",
     "format_logged_team",

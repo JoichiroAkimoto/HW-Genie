@@ -99,8 +99,23 @@ class AccountAmbiguityError(AccountResolutionError):
         )
 
 
-def load_session_headers(account_alias: str | None = None) -> dict[str, str] | None:
-    """SessionManager を使用して DB からヘッダー情報を読み込む"""
+def load_session_headers(
+    account_alias: str | None = None, *, fresh: bool = False
+) -> dict[str, str] | None:
+    """SessionManager を使用して DB からヘッダー情報を読み込む
+
+    ``fresh=True`` asks the embedded Turso replica to re-sync first (the sync is
+    rate-limited to at most once per ~30s), so a long-running process follows
+    the game's ``x-auth-token`` rotation instead of reading the process-start
+    snapshot.
+    """
+    if fresh:
+        try:
+            from hw_genie.core.database import sync_replica
+
+            sync_replica()
+        except Exception:  # pragma: no cover - best-effort
+            pass
     account = resolve_account(account_alias)
     data = SessionManager.load(account)
     return data.get("headers") if data else None
@@ -212,6 +227,8 @@ class ApiAction(str, Enum):
     CLAN_RAID_START_BOSS_BATTLE = "clanRaid_startBossBattle"
     CLAN_RAID_END_BOSS_BATTLE = "clanRaid_endBossBattle"
     CLAN_RAID_FARM_RATING_REWARD = "clanRaid_farmRatingReward"
+    CLAN_RAID_FARM_BOSS_REWARD = "clanRaid_farmBossReward"
+    CLAN_RAID_FARM_BOSS_DAMAGE_REWARD = "clanRaid_farmBossDamageReward"
     CLAN_RAID_LOG_BOSS = "clanRaid_logBoss"
     CHAT_GET_ALL = "chatGetAll"
     CHAT_GET_TALKS = "chatGetTalks"
@@ -322,6 +339,19 @@ class HWClient:
         # 保存済みヘッダーのキーは ``X-Request-Id`` のように大小が混ざり得るため、
         # 大小文字を無視して読み、数値でない値（空文字・"abc" 等）は既定値で補う。
         self.request_id = _safe_int(get_header(headers, "x-request-id"), 100)
+
+    def update_headers(self, headers: dict[str, str]) -> None:
+        """Replace the stored session headers (e.g. after the userscript re-syncs).
+
+        The game rotates ``x-auth-token`` frequently; long runs must pick up the
+        freshest token from the DB before each API call instead of holding the
+        one loaded at process start.
+        """
+        self.headers = dict(headers)
+        # Never move the request id backwards: a stale DB snapshot can carry an
+        # older ``x-request-id`` than the one this process already sent.
+        parsed = _safe_int(get_header(headers, "x-request-id"), self.request_id)
+        self.request_id = max(self.request_id, parsed)
 
     def get_headers(self) -> dict[str, str]:
         """現在の request-id を反映したヘッダーを取得
@@ -570,9 +600,13 @@ class HWClient:
         """チャット履歴を取得する（chatGetAll）。
 
         Args:
-            chat_type: チャット種別（``clan``/``training``/``xgvg``/``server``/``personal``）。
-            count: 取得件数（1-200 にクランプ、既定 50）。
+            chat_type: チャット種別（``clan``/``training``/``xgvg``/``server``/
+                ``clanDomination``（AoC の参加者チャット）/``personal``）。
+            count: 取得件数（1-200 にクランプ、既定 50）。``clanDomination`` は
+                サーバーが件数を無視して常に最新50件を返す。
             last_id: ページネーション用（指定 ID 以前のメッセージを取得。CLI では ``--last-id`` で指定）。
+                ``clanDomination`` はサーバーが ``lastId`` を無視して常に最新50件を返すため、
+                CLI では指定を受け付けない。
             user_id: 個人チャット（``personal``）の相手 userId。
                 省略時は ``userId`` を送らないだけで、会話一覧は返らない
                 （一覧は ``chat_get_talks()`` / ``chatGetTalks`` を使う）。

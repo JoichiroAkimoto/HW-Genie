@@ -32,7 +32,14 @@ Content-Type: application/json; charset=UTF-8
 | `training` | トレーニングマッチ（PvP訓練）の相手とのチャット |
 | `xgvg` | クロスサーバーギルド戦（XvX）|matching相手とのチャット |
 | `server` | サーバー全体向けグローバルチャット（運営公告等） |
+| `clanDomination` | Area of Conquest（AoC）の参加者チャット |
 | `personal` | 個人チャット（PM）。相手の `userId` を指定するとスレッド、省略すると空（一覧は `chatGetTalks`） |
+
+> **実機観測（`clanDomination`）**: `response` のトップレベルは `chat[]` / `users{}` / `clans[]`（通常は空）で、
+> `clan` と同じ形です。`messageType` は `text` / `sticker` に対応します。サーバーは `count` と `lastId` を無視して
+> **常に最新 50 件**を新しい順で返すため、それより前へは遡れません。CLI は通常表示を `--count` で
+> スライスし（`--raw` は全 50 件を表示）、`--last-id` は受け付けません。AoC チャットを開いたことを記録する
+> `settingsSet`（`clanDominationChatBrowsingTime`）は取得だけなら不要です。
 
 ### curl 実行例
 
@@ -99,7 +106,8 @@ curl -s 'https://heroes-wb.nextersglobal.com/api/' \
             "clanRole": "4",
             "avatarId": "1617"
           }
-        }
+        },
+        "clans": []
       }
     }
   }]
@@ -124,6 +132,8 @@ curl -s 'https://heroes-wb.nextersglobal.com/api/' \
 | `id` | string | プレイヤーID |
 | `name` | string | プレイヤー名 |
 | `level` | string | レベル |
+| `serverId` | string | サーバーID |
+| `clanTitle` | string | 所属ギルド名 |
 | `clanRole` | string | ギルド役職（255=Leader, 4=Member） |
 | `avatarId` | string | アバターID |
 | `lastLoginTime` | string | 最終ログイン（Unixタイムスタンプ） |
