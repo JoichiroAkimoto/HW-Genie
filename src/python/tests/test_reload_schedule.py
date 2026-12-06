@@ -138,6 +138,16 @@ def test_margin_default_and_override(monkeypatch):
     assert build_reload_schedule(PlayerStatus(), now=now)["margin_seconds"] == 5
 
 
+def test_empty_margin_env_uses_default(monkeypatch):
+    now = _now_utc(hour=0)
+    for raw in ("", "   "):
+        monkeypatch.setenv("HW_GENIE_RELOAD_MARGIN_SECONDS", raw)
+        assert (
+            build_reload_schedule(PlayerStatus(), now=now)["margin_seconds"]
+            == DEFAULT_MARGIN_SECONDS
+        )
+
+
 def test_negative_margin_is_clamped_to_zero():
     now = _now_utc(hour=0)
     schedule = build_reload_schedule(
@@ -153,10 +163,20 @@ def test_server_now_is_included():
 
 
 def test_naive_now_is_treated_as_utc():
-    now = datetime(2026, 12, 6, 1, 0, 0)  # naive -> UTC
+    now = datetime(2026, 12, 6, 5, 0, 0)  # naive -> UTC = 14:00 JST
     schedule = build_reload_schedule(
         PlayerStatus(), now=now, event_update_time="11:00"
     )
     assert schedule["event_update_at"] == int(
-        datetime(2026, 12, 6, 11, 0, 0, tzinfo=JST).timestamp()
+        datetime(2026, 12, 7, 11, 0, 0, tzinfo=JST).timestamp()
+    )
+
+
+def test_exact_event_boundary_rolls_to_tomorrow():
+    now = datetime(2026, 12, 6, 2, 0, 0, tzinfo=timezone.utc)  # 11:00:00 JST
+    schedule = build_reload_schedule(
+        PlayerStatus(), now=now, event_update_time="11:00"
+    )
+    assert schedule["event_update_at"] == int(
+        datetime(2026, 12, 7, 11, 0, 0, tzinfo=JST).timestamp()
     )

@@ -42,7 +42,12 @@ def _parse_hhmm(value: str) -> tuple[int, int]:
 
 
 def _next_event_update_at(now: datetime, hhmm: str) -> int:
-    """Return the next occurrence of ``hhmm`` JST as a Unix timestamp."""
+    """Return the next occurrence of ``hhmm`` JST as a Unix timestamp.
+
+    The candidate time is inclusive only in the sense that the current instant
+    is not reused: if it is at or before ``now``, it advances to the next day.
+    An exact ``11:00:00`` JST therefore returns tomorrow's boundary.
+    """
     hour, minute = _parse_hhmm(hhmm)
     local = now.astimezone(JST)
     candidate = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -74,7 +79,7 @@ def _read_margin(margin_seconds: int | None) -> int:
     if margin_seconds is not None:
         return max(0, int(margin_seconds))
     raw = os.environ.get("HW_GENIE_RELOAD_MARGIN_SECONDS")
-    if raw is None:
+    if raw is None or not raw.strip():
         return DEFAULT_MARGIN_SECONDS
     try:
         return max(0, int(raw))
