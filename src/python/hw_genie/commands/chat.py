@@ -7,7 +7,9 @@ conversations via ``chatGetTalks``, or pass it to fetch one thread via
 ``chatGetAll``.
 
 - ``hw-genie chat``: show guild chat table + summary
-- ``--type``: chatType selection (clan / training / xgvg / server / personal)
+- ``--type``: chatType selection (clan / training / xgvg / server /
+  clanDomination / personal); ``clanDomination`` is the Area of Conquest
+  (AoC) participant chat
 - ``--user-id``: peer userId for ``--type personal`` (optional; omit it to list
   recent talks via ``chatGetTalks``)
 - ``--count``: number of messages / talks (clamped to 1-200)
@@ -33,7 +35,10 @@ from hw_genie.core.utils import display_timezone_name, format_timestamp_for_disp
 
 logger = logging.getLogger(__name__)
 
-CHAT_TYPES = ("clan", "training", "xgvg", "server", "personal")
+CHAT_TYPES = ("clan", "training", "xgvg", "server", "clanDomination", "personal")
+
+# 表示だけユーザー向けの名前にする（API へは chatType の値をそのまま送る）
+CHAT_TYPE_LABELS = {"clanDomination": "AoC / clanDomination"}
 
 HEADER_DATETIME = "Time"
 HEADER_SENDER = "Sender"
@@ -225,6 +230,22 @@ def fetch_talk_names(client: HWClient, talks: list[ChatTalk]) -> list[ChatTalk]:
     return [replace(t, name=names.get(t.user_id)) for t in talks]
 
 
+def _ambiguous_names(messages: list[ChatMessage]) -> set[str]:
+    """同じ表示名を複数の userId が使っている名前を返す（表示の混同を防ぐ）。"""
+    ids_by_name: dict[str, set[str]] = {}
+    for m in messages:
+        if m.name:
+            ids_by_name.setdefault(m.name, set()).add(m.user_id)
+    return {name for name, ids in ids_by_name.items() if len(ids) > 1}
+
+
+def _sender_label(name: str, user_id: str, ambiguous: set[str]) -> str:
+    """同名の別プレイヤーがいるときだけ ``Name (userId)`` で区別する。"""
+    if name in ambiguous and user_id:
+        return f"{name} ({user_id})"
+    return name
+
+
 def summarize_chat(messages: list[ChatMessage]) -> dict[str, Any]:
     """Generate statistical summary and natural language summary."""
     if not messages:
@@ -249,9 +270,25 @@ def summarize_chat(messages: list[ChatMessage]) -> dict[str, Any]:
     duration_days = max(1, (newest.ctime - oldest.ctime) // 86400 + 1) if oldest.ctime and newest.ctime else 1
     per_day = round(count / duration_days, 1) if duration_days else count
 
-    # 発言者別
-    speaker_counter = Counter(m.name for m in messages)
-    top_speakers = speaker_counter.most_common(3)
+    # 発言者別: 同名の別プレイヤーを混ぜないよう userId で集計する
+    name_by_key: dict[tuple[str, str], str] = {}
+    speaker_counter: Counter[tuple[str, str]] = Counter()
+    for m in messages:
+        speaker_key = ("id", m.user_id) if m.user_id else ("name", m.name)
+        speaker_counter[speaker_key] += 1
+        name_by_key.setdefault(speaker_key, m.name)
+    ambiguous = _ambiguous_names(messages)
+    top_speakers = [
+        (
+            _sender_label(
+                name_by_key[key],
+                key[1] if key[0] == "id" else "",
+                ambiguous,
+            ),
+            cnt,
+        )
+        for key, cnt in speaker_counter.most_common(3)
+    ]
     participants = len(speaker_counter)
 
     text_count = sum(1 for m in messages if m.message_type == "text")
@@ -322,7 +359,10 @@ def summarize_chat(messages: list[ChatMessage]) -> dict[str, Any]:
 def print_chat_table(messages: list[ChatMessage], account: str, chat_type: str, user_id: str | None = None) -> None:
     """Display chat as table."""
     tz_label = display_timezone_name()
-    chat_label = f"{chat_type}:{user_id}" if chat_type == "personal" and user_id else chat_type
+    if chat_type == "personal" and user_id:
+        chat_label = f"{chat_type}:{user_id}"
+    else:
+        chat_label = CHAT_TYPE_LABELS.get(chat_type, chat_type)
     table = Table(
         title=f"Chat ({chat_label}) - {account}  latest {len(messages)}  [{tz_label}]",
         box=box.ROUNDED,
@@ -333,13 +373,14 @@ def print_chat_table(messages: list[ChatMessage], account: str, chat_type: str, 
     table.add_column(HEADER_SENDER, style="bold", no_wrap=False, overflow="fold")
     table.add_column(HEADER_MESSAGE, no_wrap=False, overflow="fold", ratio=1)
 
+    ambiguous = _ambiguous_names(messages)
     for m in messages:
         # 長文は 200 文字で切り詰め（表幅を考慮し崩れ防止）。rich の fold で折り返すが、
         # 極端に長い 1 メッセージで表全体が縦に伸びるのを防ぐため。
         text = m.display_text
         if len(text) > 200:
             text = text[:197] + "..."
-        table.add_row(m.display_time, m.name, text)
+        table.add_row(m.display_time, _sender_label(m.name, m.user_id, ambiguous), text)
 
     _console.print(table)
 
@@ -456,7 +497,8 @@ def run_chat(
         raw: print raw response JSON
         json_output: print parsed messages as JSON
         last_id: pagination (fetch before this ID; not supported for the
-            personal talk list)
+            personal talk list or ``clanDomination``, which the server always
+            returns as the latest 50)
         user_id: peer userId for ``chat_type="personal"``. Omit it to list recent
             personal talks (``chatGetTalks``, newest first).
 
@@ -471,6 +513,14 @@ def run_chat(
     account = resolve_account(account_alias)
     if chat_type not in CHAT_TYPES:
         print(f"❌ Unknown chatType: {chat_type} (choices: {', '.join(CHAT_TYPES)})", file=sys.stderr)
+        return ChatResult([], success=False)
+
+    if chat_type == "clanDomination" and last_id is not None:
+        print(
+            "❌ --last-id is not supported for --type clanDomination "
+            "(the server always returns the latest 50 messages).",
+            file=sys.stderr,
+        )
         return ChatResult([], success=False)
 
     # 指定有無は strip 前の値で判定する（空白のみの指定も「指定あり」として扱う）。
@@ -535,7 +585,10 @@ def run_chat(
         return ChatResult(messages, success=True)
 
     if not messages:
-        chat_label = f"personal: {user_id}" if chat_type == "personal" else chat_type
+        if chat_type == "personal":
+            chat_label = f"personal: {user_id}"
+        else:
+            chat_label = CHAT_TYPE_LABELS.get(chat_type, chat_type)
         print(f"ℹ️  [{account}] No chat history found ({chat_label}).")
         if chat_type == "personal":
             print(

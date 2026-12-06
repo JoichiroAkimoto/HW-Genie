@@ -1,0 +1,43 @@
+name: Firefox Restart CI
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'scripts/hw-genie-firefox-restart.sh'
+      - 'scripts/tests/**'
+      - 'scripts/systemd/**'
+      - '.github/workflows/firefox-restart-ci.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'scripts/hw-genie-firefox-restart.sh'
+      - 'scripts/tests/**'
+      - 'scripts/systemd/**'
+      - '.github/workflows/firefox-restart-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Bash syntax
+        run: |
+          bash -n scripts/hw-genie-firefox-restart.sh
+          bash -n scripts/tests/firefox_restart_test.sh
+
+      - name: ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck scripts/hw-genie-firefox-restart.sh scripts/tests/firefox_restart_test.sh
+
+      - name: Run restart harness
+        run: bash scripts/tests/firefox_restart_test.sh

@@ -10,6 +10,7 @@ from hw_genie.core.client import (
     HWClient,
     AccountResolutionError,
     Emojis,
+    get_header,
     resolve_account,
 )
 from hw_genie.core.auth import load_session, update_session_with_headers, extract_headers_from_curl, extract_payload_from_curl
@@ -20,6 +21,10 @@ from hw_genie.commands.hero_shopping import run_hero_shopping
 from hw_genie.commands.daily_raid import run_daily_raid
 from hw_genie.commands.auth_server import run_server
 from hw_genie.commands.titan_arena import AUTO_RIVAL_SCORE_THRESHOLD
+from hw_genie.commands.power_tournament import (
+    DEFAULT_TOP as POWER_TOURNAMENT_DEFAULT_TOP,
+    MAX_TOP as POWER_TOURNAMENT_MAX_TOP,
+)
 from hw_genie.runner import (
     _is_toe_interrupt_exc,
     _toe_real_errors,
@@ -577,7 +582,6 @@ def cmd_asgard_raid_team_set(args):
         validate_pet,
         validate_slot,
     )
-    from hw_genie.core.client import Emojis
 
     account = resolve_account(args.account)
     _require_registered_account(account)
@@ -610,7 +614,6 @@ def cmd_asgard_raid_team_list(args):
         format_team,
         list_asgard_raid_teams,
     )
-    from hw_genie.core.client import Emojis
 
     account = resolve_account(args.account)
     _require_registered_account(account)
@@ -635,7 +638,6 @@ def cmd_asgard_raid_team_list(args):
 def cmd_asgard_raid_team_remove(args):
     """Delete one stored Asgard boss-battle team."""
     from hw_genie.commands.asgard_raid import AsgardRaidError, remove_asgard_raid_team
-    from hw_genie.core.client import Emojis
 
     account = resolve_account(args.account)
     _require_registered_account(account)
@@ -747,14 +749,16 @@ def cmd_seers_game(args):
 def cmd_power_tournament(args):
     """Power Tournament の状態・グループ上位・受取可能報酬を表示/受取する。"""
     from hw_genie.commands.power_tournament import (
-        MAX_TOP,
         render_power_tournament,
         run_power_tournament,
     )
 
     top = int(args.top)
-    if not 1 <= top <= MAX_TOP:
-        print(f"Error: --top must be between 1 and {MAX_TOP}", file=sys.stderr)
+    if not 1 <= top <= POWER_TOURNAMENT_MAX_TOP:
+        print(
+            f"Error: --top must be between 1 and {POWER_TOURNAMENT_MAX_TOP}",
+            file=sys.stderr,
+        )
         sys.exit(2)
 
     account = resolve_account(args.account)
@@ -1138,7 +1142,7 @@ def cmd_toe_attack(args):
     if engine_mode == "playwright":
         engine = get_default_engine(mode=engine_mode, headers=headers)
     else:
-        user_id = headers.get("x-auth-user-id", "") if engine_mode != "estimate" else ""
+        user_id = get_header(headers, "x-auth-user-id") if engine_mode != "estimate" else ""
         if not user_id and engine_mode != "estimate":
             try:
                 from hw_genie.core.session_manager import SessionManager
@@ -1179,10 +1183,37 @@ def cmd_toe_run(args):
     from hw_genie.commands.titan_arena import report_bridge_timing, run_titan_arena_tier
 
     mode = getattr(args, "engine", "estimate")
+    if mode == "live":
+        from hw_genie.commands.toe_live import run_live_tier
+        from hw_genie.runner import summarize_toe
+
+        titans = list(args.titans) if getattr(args, "titans", None) else None
+        try:
+            account_label = resolve_account(args.account)
+        except Exception:
+            account_label = None
+        user_id = get_header(headers, "x-auth-user-id")
+        try:
+            summary = run_live_tier(
+                client,
+                auth_server_url=getattr(args, "auth_server_url", "http://127.0.0.1:8765"),
+                user_id=user_id,
+                titans=titans,
+                threshold=args.threshold,
+                max_team_attempts=getattr(args, "max_attempts", None),
+                rounds=getattr(args, "rounds", 1),
+                account_alias=account_label,
+            )
+        except (KeyboardInterrupt, InterruptedError):
+            return
+        failed = summarize_toe([(account_label or "account", (summary, None))])
+        if failed or summary.get("errors"):
+            sys.exit(1)
+        return
     if mode == "playwright":
         engine = get_default_engine(mode=mode, headers=headers)
     elif mode != "estimate":
-        user_id = headers.get("x-auth-user-id", "")
+        user_id = get_header(headers, "x-auth-user-id")
         if not user_id:
             try:
                 from hw_genie.core.session_manager import SessionManager
@@ -2144,12 +2175,10 @@ def cmd_multi(args):
         # dry-run は read-only の計画表示のため逐次実行
         max_parallel = 1 if dry_run else args.parallel
     elif mode == "power-tournament":
-        from hw_genie.commands.power_tournament import MAX_TOP as _PT_MAX_TOP
-
-        _top = int(getattr(args, "top", 5))
-        if not 1 <= _top <= _PT_MAX_TOP:
+        _top = int(getattr(args, "top", POWER_TOURNAMENT_DEFAULT_TOP))
+        if not 1 <= _top <= POWER_TOURNAMENT_MAX_TOP:
             print(
-                f"Error: --top must be between 1 and {_PT_MAX_TOP}",
+                f"Error: --top must be between 1 and {POWER_TOURNAMENT_MAX_TOP}",
                 file=sys.stderr,
             )
             sys.exit(2)
@@ -2196,6 +2225,7 @@ def cmd_multi(args):
             max_total_attempts=int(_max_attempts) if _max_attempts is not None else None,
             end_on_loss=_resolve_toe_end_on_loss(args),
             bank_best_loss=_resolve_toe_bank_best_loss(args),
+            live_rounds=int(getattr(args, "rounds", 1) or 1),
             progress=_resolve_toe_progress(args),
             probe_bridge=False,
         )
@@ -2251,7 +2281,7 @@ def cmd_multi(args):
             _toe_engine = getattr(args, "engine", "hybrid") or "hybrid"
         except Exception:
             _toe_engine = "hybrid"
-        if _toe_engine == "hybrid" and ready_accounts:
+        if _toe_engine in ("hybrid", "live") and ready_accounts:
             try:
                 _toe_url = getattr(args, "auth_server_url", "http://127.0.0.1:8765") or "http://127.0.0.1:8765"
             except Exception:
@@ -2262,6 +2292,14 @@ def cmd_multi(args):
                 _probe_bridge = None
             if _probe_bridge is not None:
                 _probe_bridge(_toe_url)
+        if _toe_engine == "live":
+            from hw_genie.core.client import Emojis
+
+            print(
+                f"{Emojis.WARNING}Live ToE: each account's game tab must stay visible/rendering. "
+                "Use --parallel 1 (or keep all game windows visible) and enable Auto in the game.",
+                flush=True,
+            )
 
     # 実行ログ（run_logs）記録: 実行中の出力をキャプチャし、終了時に 1 レコード
     # 書き込む（best-effort: DB 失敗でも実行自体は落とさない）。
@@ -3025,8 +3063,12 @@ def main():
     p_pt.add_argument(
         "--top",
         type=int,
-        default=5,
-        help="Group ranking rows to show (default: 5, max: 50)",
+        default=POWER_TOURNAMENT_DEFAULT_TOP,
+        help=(
+            f"Group ranking rows to show "
+            f"(default: {POWER_TOURNAMENT_DEFAULT_TOP}, "
+            f"max: {POWER_TOURNAMENT_MAX_TOP})"
+        ),
     )
     p_pt.set_defaults(func=cmd_power_tournament)
 
@@ -3495,7 +3537,7 @@ def main():
         choices=_SIMULATE_CONFIG_GETTERS,
         help=(
             "Override the BattleConfigStorage getter. Default: automatic "
-            "(arena/grand -> get_pvp, titan_arena -> get_titanPvpManual)."
+            "(arena/grand -> get_pvp, titan_arena -> get_titanClanPvp)."
         ),
     )
     p_battle_simulate.add_argument(
@@ -3745,19 +3787,19 @@ def main():
         "--type",
         choices=_CHAT_TYPES,
         default="clan",
-        help="Chat type (default: clan; personal without --user-id lists recent talks)",
+        help="Chat type (default: clan; clanDomination = Area of Conquest (AoC); personal without --user-id lists recent talks)",
     )
     p_chat.add_argument(
         "--count",
         type=_positive_int,
         default=50,
-        help="Number of messages (or talks for --type personal) to fetch (default: 50, clamp 1-200)",
+        help="Number of messages to display (talks for --type personal; default: 50, clamp 1-200; clanDomination always returns the latest 50)",
     )
     p_chat.add_argument(
         "--last-id",
         dest="last_id",
         default=None,
-        help="Pagination: fetch messages before this ID (chatGetAll only; not supported for the personal talk list)",
+        help="Pagination: fetch messages before this ID (chatGetAll only; not supported for the personal talk list or clanDomination)",
     )
     p_chat.add_argument(
         "--user-id",
@@ -3978,14 +4020,14 @@ def main():
     )
     p_toe_run.add_argument(
         "--engine",
-        choices=["estimate", "hybrid", "playwright"],
+        choices=["estimate", "hybrid", "playwright", "live"],
         default="estimate",
-        help="Battle engine: 'estimate' (tier planning only), 'hybrid' (full automation via userscript), or 'playwright' (headless Chromium, no manual screen required)",
+        help="Battle engine: 'estimate' (tier planning only), 'hybrid' (offline instant sim via userscript; RAID tiers), 'live' (EXPERIMENTAL: real battles in the game tab for v302 solo/wall proof; needs a visible tab and re-pinning after game updates), or 'playwright' (headless Chromium)",
     )
     p_toe_run.add_argument(
         "--auth-server-url",
         default="http://127.0.0.1:8765",
-        help="auth server base URL for the JS bridge (used with --engine hybrid)",
+        help="auth server base URL for the JS bridge (used with --engine hybrid or live)",
     )
     p_toe_run.add_argument(
         "--threshold",
@@ -4024,13 +4066,19 @@ def main():
         "--max-attempts",
         type=int,
         default=None,
-        help="Cap total StartBattle attempts per rival (default: full pass = teams x seeds; estimate-engine runs should pass an explicit cap)",
+        help="Cap StartBattle attempts per rival per round (default: full pass = teams x seeds; estimate-engine runs should pass an explicit cap). With --engine live this is the number of teams tried per round; --seeds / --end-on-loss / --no-end-on-loss / --no-bank-best-loss / --stop-on-loss are ignored (each battle is a real client battle and attackScore is max-held)",
+    )
+    p_toe_run.add_argument(
+        "--rounds",
+        type=int,
+        default=1,
+        help="Live engine: repeat the full team rotation up to this many rounds while a rival is still below the threshold (default: 1). attackScore is max-held, so extra rounds are harmless and re-roll the seed.",
     )
     p_toe_run.add_argument(
         "--progress",
         choices=["quiet", "line", "verbose"],
         default="line",
-        help="Output compactness: 'quiet' (rival-decided + summary + errors), 'line' (one updating status line per account), or 'verbose' (full per-attempt output)",
+        help="Output compactness: 'quiet' (rival-decided + summary + errors), 'line' (one updating status line per account), or 'verbose' (full per-attempt output). The live engine prints per-battle progress unconditionally and ignores this flag",
     )
     p_toe_run.set_defaults(func=cmd_toe_run)
     p_toe_status = toe_sub.add_parser("status", parents=[parent_parser], help="Show Titan Arena status (tier, rivals)")
@@ -4138,9 +4186,9 @@ def main():
     )
     p_multi.add_argument(
         "--engine",
-        choices=["estimate", "hybrid", "playwright"],
+        choices=["estimate", "hybrid", "playwright", "live"],
         default="hybrid",
-        help="Battle engine for the 'toe' mode (default: hybrid)",
+        help="Battle engine for the 'toe' mode (default: hybrid; 'live' is EXPERIMENTAL: v302 solo/wall real battles in each visible game tab; re-pin after game updates)",
     )
     p_multi.add_argument(
         "--seeds",
@@ -4163,7 +4211,13 @@ def main():
         "--max-attempts",
         type=int,
         default=None,
-        help="Cap total StartBattle attempts per rival for the 'toe' mode (default: full pass; estimate-engine runs should pass an explicit cap)",
+        help="Cap StartBattle attempts per rival per round for the 'toe' mode (default: full pass; estimate-engine runs should pass an explicit cap). With --engine live this is the number of teams tried per round; --seeds / --end-on-loss / --no-end-on-loss / --no-bank-best-loss are ignored (each battle is real and attackScore is max-held)",
+    )
+    p_multi.add_argument(
+        "--rounds",
+        type=int,
+        default=1,
+        help="Live engine for the 'toe' mode: repeat the full team rotation up to this many rounds while a rival is below the threshold (default: 1)",
     )
     p_multi.add_argument(
         "--no-bank-best-loss",
@@ -4281,8 +4335,12 @@ def main():
     p_multi.add_argument(
         "--top",
         type=int,
-        default=5,
-        help="Group ranking rows for the 'power-tournament' mode (default: 5, max: 50)",
+        default=POWER_TOURNAMENT_DEFAULT_TOP,
+        help=(
+            f"Group ranking rows for the 'power-tournament' mode "
+            f"(default: {POWER_TOURNAMENT_DEFAULT_TOP}, "
+            f"max: {POWER_TOURNAMENT_MAX_TOP})"
+        ),
     )
     p_multi.add_argument(
         "accounts",
@@ -4311,7 +4369,7 @@ def main():
         "--progress",
         choices=["quiet", "line", "verbose"],
         default="line",
-        help="Output compactness for the 'toe' mode: 'quiet' (rival-decided + summary + errors), 'line' (one updating status line per account), or 'verbose' (full per-attempt output)",
+        help="Output compactness for the 'toe' mode: 'quiet' (rival-decided + summary + errors), 'line' (one updating status line per account), or 'verbose' (full per-attempt output). The live engine prints per-battle progress unconditionally and ignores this flag",
     )
     p_multi.set_defaults(func=cmd_multi)
 

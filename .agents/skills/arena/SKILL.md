@@ -113,7 +113,7 @@ uv run hw-genie arena target-watch -a Alice --team atk1 \
 uv run hw-genie arena attack -a Alice --user-id 11111111 \
   --heroes 1 2 3 4 5 --pet 6001 --banner 2 --dry-run
 
-# 統計的勝率（Arena/Grand は get_pvp、ToE は get_titanPvpManual を自動使用）
+# 統計的勝率（Arena/Grand は get_pvp、ToE は get_titanClanPvp を自動使用）
 uv run hw-genie battle simulate -a Alice --type arena --limit 5 --seeds 10 --dry-run
 
 # 一部リプレイの失敗を許容し、Turso 同期を最後に1回だけ実行

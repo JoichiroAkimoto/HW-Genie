@@ -366,15 +366,15 @@ def _resolve_config_getter(battle_type: str, config_getter: str | None) -> str:
         raise BattleLogError(str(exc)) from exc
     if config_getter is None:
         return expected
-    titan = expected == "get_titanPvpManual"
-    if titan and config_getter != "get_titanPvpManual":
+    titan = expected == "get_titanClanPvp"
+    if titan and config_getter != "get_titanClanPvp":
         raise BattleLogError(
-            f"--type {battle_type} requires get_titanPvpManual "
+            f"--type {battle_type} requires get_titanClanPvp "
             f"(got {config_getter!r})."
         )
-    if not titan and config_getter == "get_titanPvpManual":
+    if not titan and config_getter == "get_titanClanPvp":
         raise BattleLogError(
-            f"--type {battle_type} cannot use get_titanPvpManual; omit "
+            f"--type {battle_type} cannot use get_titanClanPvp; omit "
             "--config-getter to use the automatic mapping."
         )
     return config_getter

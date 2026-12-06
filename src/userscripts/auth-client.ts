@@ -1,6 +1,9 @@
 // 認証サーバーへの送信クライアント。index.ts から import され、tests/ からも
 // 直接 import される（fetch を注入可能にして HTTP 層をテストするため）。
 
+import { parseReloadSchedule } from "./reload-schedule";
+import type { ReloadSchedule } from "./reload-schedule";
+
 const DEFAULT_TIMEOUT_MS = 5000;
 
 /** AbortController ベースのタイムアウト付き fetch（AbortSignal.timeout 非依存）。 */
@@ -68,6 +71,11 @@ export async function fetchNonce(
 export interface SendResult {
   ok: boolean;
   playerName: string | null;
+  /**
+   * /auth が返した時刻リロード用スケジュール。欠落・不正時は null。
+   * 認証成功自体はこの値に影響されない。
+   */
+  reloadSchedule?: ReloadSchedule | null;
   reason?: "nonce-failed" | `http-${number}` | "status-error" | "network" | "timeout";
   /** サーバーが返した失敗理由（FastAPI の detail など）。診断ログ用。 */
   detail?: string;
@@ -166,7 +174,11 @@ export async function sendHeadersToServer(
     const body = await readBodyWithTimeout(res, timeoutMs);
     const data = JSON.parse(body);
     if (data.status === "success") {
-      return { ok: true, playerName: data.player?.name ?? null };
+      return {
+        ok: true,
+        playerName: data.player?.name ?? null,
+        reloadSchedule: parseReloadSchedule(data.reload_schedule),
+      };
     }
     return {
       ok: false,

@@ -280,7 +280,7 @@ def test_run_dry_run_sends_only_reads(mock_client, mock_sleep):
     assert result.claims == []
     assert result.state is not None
     assert result.own_place == 1
-    assert len(result.ranking) == 4
+    assert len(result.ranking) == 3
 
 
 def test_run_claims_claimable_ids_only(mock_client, mock_sleep):
@@ -461,13 +461,14 @@ def test_render_shows_top_and_claims(capsys):
     render_power_tournament(result, now=1_700_050_000)
     out = capsys.readouterr().out
     assert "Power Tournament" in out
-    assert "Type: Titan" in out
-    assert "Alice: rank" in out
+    assert "Power Tournament (Titan)" in out
+    assert "[Alice] Power Tournament" in out
     assert "Last login" in out
     assert "UserID" not in out
     assert "Bob" in out
     assert "← you" in out
     assert "Rewards: received 3 / unreceived 1" in out
+    assert "Seen" not in out
 
 
 def test_render_dry_run(capsys):
@@ -493,6 +494,192 @@ def test_render_dry_run(capsys):
     out = capsys.readouterr().out
     assert "Rewards: received 1 / unreceived 3 (claimable 2)" in out
     assert "Dry-run: rewards were not claimed." in out
+
+
+def test_render_dry_run_override(capsys):
+    from hw_genie.commands.power_tournament import (
+        PowerTournamentResult,
+        TournamentClaimResult,
+        parse_state,
+        render_power_tournament,
+    )
+
+    state = parse_state(STATE_PAYLOAD, now=1_700_050_000)
+    executed = PowerTournamentResult(
+        account="Alice",
+        dry_run=False,
+        state=state,
+        claims=[
+            TournamentClaimResult(5, ResponseStatus.SUCCESS),
+            TournamentClaimResult(6, ResponseStatus.SUCCESS),
+        ],
+    )
+
+    render_power_tournament(executed, now=1_700_050_000, dry_run=True)
+    planned_out = capsys.readouterr().out
+    assert "Rewards: received 1 / unreceived 3 (claimable 2)" in planned_out
+    assert "Dry-run: rewards were not claimed." in planned_out
+
+    render_power_tournament(executed, now=1_700_050_000, dry_run=False)
+    executed_out = capsys.readouterr().out
+    assert "Rewards: received 3 / unreceived 1" in executed_out
+    assert "(claimable" not in executed_out
+    assert "Dry-run:" not in executed_out
+
+    planned = PowerTournamentResult(account="Alice", dry_run=True, state=state)
+    render_power_tournament(planned, now=1_700_050_000, dry_run=False)
+    forced_out = capsys.readouterr().out
+    assert "Rewards: received 1 / unreceived 3" in forced_out
+    assert "(claimable" not in forced_out
+    assert "Dry-run:" not in forced_out
+
+
+def test_remaining_formats_days_and_hours():
+    from hw_genie.commands.power_tournament import _remaining
+
+    now = 1_700_000_000
+    assert _remaining(None) == "-"
+    assert _remaining(now, now=now) == "ended"
+    assert _remaining(now - 10, now=now) == "ended"
+    assert _remaining(now + 30, now=now) == "<1m"
+    assert _remaining(now + 90, now=now) == "1m"
+    assert _remaining(now + 5 * 3600 + 30 * 60, now=now) == "5h 30m"
+    assert _remaining(now + 2 * 86400 + 5 * 3600, now=now) == "2d 5h"
+
+
+def test_render_consolidates_header_into_one_line(capsys):
+    from hw_genie.commands.power_tournament import (
+        PowerTournamentResult,
+        TournamentClaimResult,
+        parse_group_info,
+        parse_state,
+        render_power_tournament,
+    )
+
+    state = parse_state(STATE_PAYLOAD, now=1_700_050_000)
+    result = PowerTournamentResult(
+        account="Alice",
+        dry_run=False,
+        state=state,
+        ranking=parse_group_info(
+            GROUP_PAYLOAD, power_field="titansPower", own_user_id="2"
+        ),
+        claims=[
+            TournamentClaimResult(5, ResponseStatus.SUCCESS),
+            TournamentClaimResult(6, ResponseStatus.SKIPPED, "NotAvailable"),
+        ],
+        own_user_id="2",
+        own_place=1,
+    )
+    render_power_tournament(result, now=1_700_050_000)
+    lines = capsys.readouterr().out.splitlines()
+
+    header = next(line for line in lines if "Power Tournament" in line)
+    assert "[Alice] Power Tournament (Titan) #1" in header
+    assert "⌛13h 53m" in header
+    assert "Today's Points: 900" in header
+    assert "Rewards: received 3 / unreceived 1" in header
+    assert "Type:" not in header
+    assert "Ends:" not in header
+
+
+def test_render_last_login_omits_year_and_keeps_age(monkeypatch, capsys):
+    from hw_genie.commands.power_tournament import (
+        PowerTournamentResult,
+        TournamentRankEntry,
+        parse_state,
+        render_power_tournament,
+    )
+
+    monkeypatch.delenv("HWGENIE_TZ", raising=False)
+    state = parse_state(STATE_PAYLOAD, now=1_700_050_000)
+    result = PowerTournamentResult(
+        account="Alice",
+        dry_run=True,
+        state=state,
+        ranking=[TournamentRankEntry(1, "1", "Bob", 100, 1_700_000_000)],
+    )
+    render_power_tournament(result, now=1_700_050_000)
+    out = capsys.readouterr().out
+
+    assert "11-14 22:13 (13h)" in out
+    assert "2023-" not in out
+
+
+def test_render_reports_ranking_unavailable(capsys):
+    from hw_genie.commands.power_tournament import (
+        PowerTournamentResult,
+        parse_state,
+        render_power_tournament,
+    )
+
+    state = parse_state(STATE_PAYLOAD, now=1_700_050_000)
+    result = PowerTournamentResult(
+        account="Alice", dry_run=True, state=state, ranking_error="boom"
+    )
+    render_power_tournament(result, now=1_700_050_000)
+    out = capsys.readouterr().out
+
+    assert "Ranking unavailable: boom" in out
+
+
+def test_render_reports_empty_ranking(capsys):
+    from hw_genie.commands.power_tournament import (
+        PowerTournamentResult,
+        parse_state,
+        render_power_tournament,
+    )
+
+    state = parse_state(STATE_PAYLOAD, now=1_700_050_000)
+    result = PowerTournamentResult(account="Alice", dry_run=True, state=state)
+    render_power_tournament(result, now=1_700_050_000)
+    out = capsys.readouterr().out
+
+    assert "No group ranking entries returned." in out
+
+
+def test_render_error_and_inactive_lines_name_the_command(capsys):
+    from hw_genie.commands.power_tournament import (
+        PowerTournamentResult,
+        render_power_tournament,
+    )
+
+    render_power_tournament(
+        PowerTournamentResult(account="Alice", dry_run=False, error="boom")
+    )
+    render_power_tournament(
+        PowerTournamentResult(account="Alice", dry_run=False)
+    )
+    out = capsys.readouterr().out
+
+    assert "❌ [Alice] Power Tournament: boom" in out
+    assert "ℹ️  [Alice] Power Tournament is not active." in out
+
+
+def test_render_last_login_missing_shows_dash(capsys):
+    from hw_genie.commands.power_tournament import (
+        PowerTournamentResult,
+        TournamentRankEntry,
+        parse_state,
+        render_power_tournament,
+    )
+
+    state = parse_state(STATE_PAYLOAD, now=1_700_050_000)
+    result = PowerTournamentResult(
+        account="Alice",
+        dry_run=True,
+        state=state,
+        ranking=[TournamentRankEntry(1, "1", "Bob", 100)],
+    )
+    render_power_tournament(result, now=1_700_050_000)
+    lines = [_plain(line) for line in capsys.readouterr().out.splitlines()]
+    row = next(
+        line
+        for line in lines
+        if line.startswith("  ") and line.lstrip()[:1].isdigit()
+    )
+
+    assert row.split(" | ")[-1].strip() == "-"
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -661,7 +848,8 @@ def test_render_rank_table_widths_follow_widest_values(capsys):
 
     cells = row.split(" | ")
     assert display_width(cells[3], ambiguous_wide=False) == 7
-    assert display_width(cells[5], ambiguous_wide=False) == 12
+    # The emoji header (2 columns) plus "Activity T/W" (12) drives this width.
+    assert display_width(cells[5], ambiguous_wide=False) == 14
 
     # Shorter values in the second row are padded to the same widths, and the
     # header, rule and every data row share one visual width.
@@ -1341,18 +1529,9 @@ def test_run_appends_self_when_outside_top(mock_client, mock_sleep):
         _user_res("6"),
     ]
 
-    result = run_power_tournament(
-        client, account_alias="Alice", top=5, dry_run=True
-    )
+    result = run_power_tournament(client, account_alias="Alice", dry_run=True)
 
-    assert [entry.user_id for entry in result.ranking] == [
-        "1",
-        "2",
-        "3",
-        "4",
-        "5",
-        "6",
-    ]
+    assert [entry.user_id for entry in result.ranking] == ["1", "2", "3", "6"]
     assert result.ranking[-1].is_self is True
     assert result.own_place == 6
 
@@ -1578,9 +1757,9 @@ def test_render_shows_stats_power_and_server(capsys):
     render_power_tournament(result, now=1_700_050_000)
     out = capsys.readouterr().out
 
-    assert "Act T/W" in out
-    assert "Tit T/W" in out
-    assert "Pre T/W" in out
+    assert "⚡Activity T/W" in out
+    assert "💎Titanite T/W" in out
+    assert "⭐Prestige T/W" in out
     assert "161" in out
     assert "1.2M" in out
     assert "10/100" in out
@@ -1616,7 +1795,8 @@ def test_render_colors_rank_and_self(monkeypatch, capsys):
 
     assert "\x1b[1;33m" in out  # rank 1 (yellow, bold)
     assert "\x1b[32m" in out  # rank 2 (green)
-    assert "\x1b[1;36mAlice" in out  # self name (cyan, bold)
+    assert "\x1b[1;36m90" in out  # self Points (cyan, bold)
+    assert "\x1b[1;36mAlice" not in out  # the name itself stays plain
     assert "\x1b[1;36m ← you" in out  # own row marker (cyan, bold)
 
     plain = [_plain(line) for line in out.splitlines()]
@@ -1659,7 +1839,7 @@ def test_reward_counts_do_not_treat_limit_reached_as_received():
     from hw_genie.commands.power_tournament import (
         PowerTournamentResult,
         TournamentClaimResult,
-        _reward_counts,
+        reward_counts,
         parse_state,
     )
 
@@ -1674,7 +1854,27 @@ def test_reward_counts_do_not_treat_limit_reached_as_received():
         ],
     )
     # farmed (id 7) + success (id 5) = 2 received; id 6 and id 8 remain unreceived.
-    assert _reward_counts(result) == (2, 2, 0)
+    assert reward_counts(result) == (2, 2, 0)
+
+
+def test_reward_counts_dry_run_override():
+    from hw_genie.commands.power_tournament import (
+        PowerTournamentResult,
+        TournamentClaimResult,
+        parse_state,
+        reward_counts,
+    )
+
+    state = parse_state(STATE_PAYLOAD, now=1_700_050_000)
+    result = PowerTournamentResult(
+        account="Alice",
+        dry_run=False,
+        state=state,
+        claims=[TournamentClaimResult(5, ResponseStatus.SUCCESS)],
+    )
+
+    assert reward_counts(result) == (2, 2, 0)
+    assert reward_counts(result, dry_run=True) == (1, 3, 2)
 
 
 def test_render_reports_failed_claim_count(capsys):
@@ -1712,6 +1912,7 @@ def test_cli_registered(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "--dry-run" in out
     assert "--top" in out
+    assert "default: 3" in out
 
 
 def test_multi_help_lists_power_tournament(monkeypatch, capsys):
@@ -1728,6 +1929,7 @@ def test_multi_help_lists_power_tournament(monkeypatch, capsys):
     assert excinfo.value.code == 0
     out = capsys.readouterr().out
     assert "power-tournament" in out
+    assert "default: 3" in out
     # The --dry-run help must list every mode the gate accepts, not a stale
     # subset (power-tournament / asgard-raid were missing before).
     flat = " ".join(out.split())
@@ -1792,14 +1994,106 @@ def test_runner_routine_and_summary(mock_client, mock_sleep, capsys):
         _group_res(),
         _user_res(),
     ]
-    routine = power_tournament_routine(top=5)
+    routine = power_tournament_routine()
     result = routine(client, "Alice")
     failed = summarize_power_tournament([("Alice", (result, None))])
 
     out = capsys.readouterr().out
     assert failed == 0
+    assert len(result.ranking) == 3
     assert "Power Tournament" in out
     assert "Multi power-tournament summary" in out
+
+
+def test_summarize_totals_rewards(capsys):
+    from hw_genie.commands.power_tournament import (
+        PowerTournamentResult,
+        TournamentClaimResult,
+        parse_state,
+    )
+    from hw_genie.runner import summarize_power_tournament
+
+    state = parse_state(STATE_PAYLOAD, now=1_700_050_000)
+    claimed = PowerTournamentResult(
+        account="Alice",
+        dry_run=False,
+        state=state,
+        claims=[
+            TournamentClaimResult(5, ResponseStatus.SUCCESS),
+            TournamentClaimResult(6, ResponseStatus.SUCCESS),
+        ],
+    )
+    untouched = PowerTournamentResult(
+        account="Bob", dry_run=False, state=state
+    )
+    failed = summarize_power_tournament(
+        [("Alice", (claimed, None)), ("Bob", (untouched, None))]
+    )
+
+    out = capsys.readouterr().out
+    assert failed == 0
+    # Alice: farmed 1 + 2 claimed = 3 received / 1 unreceived.
+    # Bob: farmed 1 = 1 received / 3 unreceived.
+    assert "ℹ️  Rewards: received 4 / unreceived 4" in out
+
+
+def test_summarize_dry_run_override(capsys):
+    from hw_genie.commands.power_tournament import (
+        PowerTournamentResult,
+        TournamentClaimResult,
+        parse_state,
+    )
+    from hw_genie.runner import summarize_power_tournament
+
+    state = parse_state(STATE_PAYLOAD, now=1_700_050_000)
+    executed = PowerTournamentResult(
+        account="Alice",
+        dry_run=False,
+        state=state,
+        claims=[
+            TournamentClaimResult(5, ResponseStatus.SUCCESS),
+            TournamentClaimResult(6, ResponseStatus.SUCCESS),
+        ],
+    )
+    summarize_power_tournament([("Alice", (executed, None))], dry_run=True)
+    planned_out = capsys.readouterr().out
+    assert "ℹ️  Rewards: received 1 / unreceived 3 (claimable 2)" in planned_out
+    assert "Dry-run: rewards were not claimed." in planned_out
+
+    planned = PowerTournamentResult(account="Alice", dry_run=True, state=state)
+    summarize_power_tournament([("Alice", (planned, None))], dry_run=False)
+    executed_out = capsys.readouterr().out
+    assert "ℹ️  Rewards: received 1 / unreceived 3" in executed_out
+    assert "(claimable" not in executed_out
+    assert "Dry-run:" not in executed_out
+
+
+def test_summarize_omits_rewards_without_state(capsys):
+    from hw_genie.commands.power_tournament import PowerTournamentResult
+    from hw_genie.runner import summarize_power_tournament
+
+    result = PowerTournamentResult(account="Alice", dry_run=False)
+    summarize_power_tournament([("Alice", (result, None))])
+
+    out = capsys.readouterr().out
+    assert "Multi power-tournament summary" in out
+    assert "Rewards:" not in out
+
+
+def test_summarize_uses_bracketed_account_on_failures(capsys):
+    from hw_genie.runner import summarize_power_tournament
+
+    failed = summarize_power_tournament(
+        [
+            ("Alice", (None, RuntimeError("boom"))),
+            ("Bob", (object(), None)),
+        ]
+    )
+
+    out = capsys.readouterr().out
+    assert failed == 2
+    assert "❌ [Alice] Power Tournament: boom" in out
+    assert "❌ [Bob] Power Tournament: result unavailable" in out
 
 
 def test_summarize_counts_ranking_failure(mock_client, mock_sleep, capsys):

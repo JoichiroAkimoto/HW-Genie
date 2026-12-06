@@ -107,7 +107,7 @@ def test_simulate_requires_config_getter_for_non_toe():
             client,
             "Alice",
             battle_type="arena",
-            config_getter="get_titanPvpManual",
+            config_getter="get_titanClanPvp",
             oracle=None,
         )
 
@@ -118,8 +118,8 @@ def test_config_getter_for_battle_types():
     assert config_getter_for("grand") == "get_pvp"
     assert config_getter_for("pvp") == "get_pvp"
     assert config_getter_for("clan_domination") == "get_pvp"
-    assert config_getter_for("titan_arena") == "get_titanPvpManual"
-    assert config_getter_for("toe") == "get_titanPvpManual"
+    assert config_getter_for("titan_arena") == "get_titanClanPvp"
+    assert config_getter_for("toe") == "get_titanClanPvp"
     assert config_getter_for("pvp_manual") == "get_pvpManual"
     assert config_getter_for("challenge") == "get_pvpManual"
 
@@ -133,7 +133,7 @@ def test_config_getter_rejects_unknown_battle_type(battle_type):
 @pytest.mark.parametrize(
     ("battle_type", "config_getter", "match"),
     [
-        ("titan_arena", "get_pvp", "requires get_titanPvpManual"),
+        ("titan_arena", "get_pvp", "requires get_titanClanPvp"),
         ("arena", "get_bogus", "must be one of"),
     ],
 )
@@ -417,7 +417,7 @@ def test_simulate_json_with_zero_replays(capsys):
     assert report["failed"] == 0
     assert report["results"] == []
     assert report["failures"] == []
-    assert report["config_getter"] == "get_titanPvpManual"
+    assert report["config_getter"] == "get_titanClanPvp"
 
 
 def test_persistent_engine_recycles_after_two_attempts(monkeypatch):

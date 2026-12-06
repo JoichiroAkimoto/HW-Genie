@@ -492,9 +492,9 @@ PLAYWRIGHT_BATTLE_JS = """(arg) => {
                         if (!game || !game.BattlePresets || !game.BattleInstantPlay || !game.DataStorage) return null;
                         const ds = game.DataStorage;
                         const config = ds[getFn(ds, 25)][getF(game.BattleConfigStorage, configGetter)]();
-                        const presets = new game.BattlePresets(battle.progress || [], false, true, config, false);
+                        const presets = new game.BattlePresets(false, false, true, config, false);
                         const instant = new game.BattleInstantPlay(battle, presets);
-                        const isSignal = (v) => !!v && typeof v.add === 'function' && typeof v.dispatch === 'function';
+                        const isSignal = (v) => !!v && typeof v.add === 'function' && (typeof v.dispatch === 'function' || typeof v.subscribe === 'function');
                         return new Promise((resolve, reject) => {
                             let done = null;
                             // Haxe prototype ordinals drift between game builds; the
@@ -550,7 +550,7 @@ BATTLE_TYPE_ALIASES: dict[str, str] = {
 SIMULATE_CONFIG_GETTERS: tuple[str, ...] = (
     "get_pvp",
     "get_pvpManual",
-    "get_titanPvpManual",
+    "get_titanClanPvp",
 )
 
 
@@ -564,17 +564,18 @@ def config_getter_for(battle_type: str | None) -> str:
     """Map a battle type to its ``BattleConfigStorage`` getter.
 
     Arena / Grand Arena / regular PvP use ``get_pvp``; manual PvP and Combat
-    Training use ``get_pvpManual``; Titan Arena uses ``get_titanPvpManual``.
-    The mapping mirrors the public PvP corrector / HWHelper switch.
+    Training use ``get_pvpManual``; Titan Arena uses ``get_titanClanPvp`` (the
+    getter the game client itself uses; the server rejects
+    ``get_titanPvpManual`` progress as ``Invalid battle``).
 
     An unrecognised or missing type raises ``ValueError`` when the caller has
-    no explicit getter: silently falling back to ``get_titanPvpManual`` would
-    let arena replays be simulated with the ToE config and saved as valid
-    parity. ToE callers pin the getter explicitly (``get_default_engine``).
+    no explicit getter: silently falling back to the ToE getter would let
+    arena replays be simulated with the ToE config and saved as valid parity.
+    ToE callers pin the getter explicitly (``get_default_engine``).
     """
     value = normalize_battle_type(battle_type)
     if "titan" in value:
-        return "get_titanPvpManual"
+        return "get_titanClanPvp"
     if value in ("pvp_manual", "challenge"):
         return "get_pvpManual"
     if value in ("arena", "grand", "pvp", "clan_domination"):
@@ -664,6 +665,12 @@ class PlaywrightBattleEngine:
                     # The signal moved from 9 to 10 with the 2026-11-20 game update
                     # (HerowarsHelper 2.476+ uses 10); the snippet also falls back to
                     # scanning for the signal shape when the pinned ordinal drifts.
+                    # The battle config is get_titanClanPvp, matching the game's
+                    # TitanArenaBattleThread: the 2026-11-26 update (serverVersion
+                    # 302) rejects get_titanPvpManual progress as ``Invalid battle``.
+                    # Presets use isReplay=false (the client's instant/skip path):
+                    # isReplay=true enables the effects.ultReseed session, whose
+                    # battleSeed_next proof an offline sim cannot produce.
                     # They were ported from HerowarsHelper's working BattleCalc;
                     # re-validate against that source when resolution throws
                     # (the page.evaluate error below carries the failing key).
@@ -881,6 +888,6 @@ def get_default_engine(
         # This engine is used by ToE, whose StartBattle payload may omit type;
         # pin the ToE getter so an omitted type cannot use the arena config.
         return PlaywrightBattleEngine(
-            headers=headers, config_getter="get_titanPvpManual"
+            headers=headers, config_getter="get_titanClanPvp"
         )
     return JsBridgeBattleEngine(auth_server_url=auth_server_url, user_id=user_id)
