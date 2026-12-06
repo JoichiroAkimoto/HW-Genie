@@ -1926,12 +1926,12 @@ def test_run_raid_bridge_breaker_resets_on_success(mock_client, mock_sleep):
 
 def test_has_any_heroes():
     """Empty-heroes dummy progress is detectable; genuine results pass."""
-    from hw_genie.commands.titan_arena import _has_any_heroes
+    from hw_genie.battle.engine import has_any_heroes
 
-    assert _has_any_heroes([{"attackers": {"heroes": {}}, "defenders": {"heroes": {}}}]) is False
-    assert _has_any_heroes([]) is False
-    assert _has_any_heroes("nope") is False
-    assert _has_any_heroes([{"attackers": {"heroes": {"1": {"hp": 0}}}, "defenders": {"heroes": {}}}]) is True
+    assert has_any_heroes([{"attackers": {"heroes": {}}, "defenders": {"heroes": {}}}]) is False
+    assert has_any_heroes([]) is False
+    assert has_any_heroes("nope") is False
+    assert has_any_heroes([{"attackers": {"heroes": {"1": {"hp": 0}}}, "defenders": {"heroes": {}}}]) is True
 
 
 def test_run_raid_dummy_loss_excluded_from_endraid(mock_client, mock_sleep):

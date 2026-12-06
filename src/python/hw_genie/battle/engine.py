@@ -28,6 +28,30 @@ class BattleEstimate:
     diag: str | None = None
 
 
+def has_any_heroes(progress: Any) -> bool:
+    """True when at least one progress round carries hero entries.
+
+    The userscript submits an all-empty progress
+    (``[{attackers: {heroes: {}}, defenders: {heroes: {}}}]``) when its
+    in-page calc fails. Such dummy losses must be excluded from EndRaid
+    (one dummy could void the whole raid including genuine wins) and from
+    the single-battle path, where :func:`run_titan_arena` abandons them
+    as unverified instead of submitting an EndBattle the server would
+    reject as ``Invalid battle``. The same guard applies to campaign
+    ``missionEnd`` payloads.
+    """
+    if not isinstance(progress, list):
+        return False
+    for round_ in progress:
+        if not isinstance(round_, dict):
+            continue
+        for side in ("attackers", "defenders"):
+            heroes = round_.get(side, {})
+            if isinstance(heroes, dict) and heroes.get("heroes"):
+                return True
+    return False
+
+
 class BattleEngine(Protocol):
     """Simulate a titan arena battle and return the server-valid progress."""
 

@@ -30,6 +30,7 @@ from hw_genie.battle.engine import (
     JsBridgeBattleEngine,
     PlaywrightBattleEngine,
     PythonBattleEngine,
+    has_any_heroes,
 )
 from hw_genie.core.client import ApiAction, Emojis, HWClient, ResponseStatus, get_header
 
@@ -894,7 +895,7 @@ def run_titan_arena(
             "bridge_timeout": isinstance(exc, BridgeTimeoutError),
         }
     _vprint(progress, f"{Emojis.STEP}Engine: win={est.win} stars={est.stars} ({type(engine).__name__})")
-    if not _has_any_heroes(est.progress):
+    if not has_any_heroes(est.progress):
         # Userscript dummy loss (in-page calc failed): unverified, so never
         # submit it to EndBattle (the server would reject it as Invalid
         # battle) and never treat it as a real loss.
@@ -1516,29 +1517,6 @@ def run_titan_arena_tier(
         continue
 
 
-def _has_any_heroes(progress: Any) -> bool:
-    """True when at least one progress round carries hero entries.
-
-    The userscript submits an all-empty progress
-    (``[{attackers: {heroes: {}}, defenders: {heroes: {}}}]``) when its
-    in-page calc fails. Such dummy losses must be excluded from EndRaid
-    (one dummy could void the whole raid including genuine wins) and from
-    the single-battle path, where :func:`run_titan_arena` abandons them
-    as unverified instead of submitting an EndBattle the server would
-    reject as ``Invalid battle``.
-    """
-    if not isinstance(progress, list):
-        return False
-    for round_ in progress:
-        if not isinstance(round_, dict):
-            continue
-        for side in ("attackers", "defenders"):
-            heroes = round_.get(side, {})
-            if isinstance(heroes, dict) and heroes.get("heroes"):
-                return True
-    return False
-
-
 _TITAN_TEAM_CONTAINER_KEYS = ("titans", "heroes", "defenders", "team")
 
 
@@ -1915,7 +1893,7 @@ def _run_raid(
             # transient burst must not discard rivals that did answer.
             continue
         est = outcome
-        if not _has_any_heroes(est.progress):
+        if not has_any_heroes(est.progress):
             # Userscript dummy loss (in-page calc failed): unverified, so
             # keep it out of EndRaid. The per-rival path retries it later.
             # A dummy proves the bridge answered, so it resets the

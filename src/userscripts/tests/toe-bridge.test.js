@@ -616,6 +616,122 @@ test("tick computes a titan_arena battle with get_titanClanPvp and replay preset
   assert.deepStrictEqual(submittedBody.result.result, { win: true, stars: 3 });
 });
 
+test("tick resolves a mission battle to the get_pve config", async () => {
+  __resetBridgeForTests();
+  __setToeEnabledForTests(true);
+  const prevWindow = globalThis.window;
+  const origFetch = globalThis.fetch;
+  const origSetTimeout = globalThis.setTimeout;
+  const timers = [];
+
+  function BattleConfigStorage() {}
+  BattleConfigStorage.prototype.__properties__ = {
+    X: "get_pve",
+    Y: "get_titanPvpManual",
+  };
+  const resolvedGetters = [];
+  const config = { configId: "pve" };
+  const store = {
+    X: () => {
+      resolvedGetters.push("get_pve");
+      return config;
+    },
+    Y: () => {
+      resolvedGetters.push("get_titanPvpManual");
+      return config;
+    },
+  };
+  const dataStorage = {};
+  for (let i = 0; i < 25; i += 1) dataStorage[`k${i}`] = {};
+  dataStorage.store = store;
+
+  const presetsArgs = [];
+  function BattlePresets(...args) {
+    presetsArgs.push(args);
+  }
+
+  function BattleInstantPlay() {
+    this.sigCallbacks = [];
+    this.sig = {
+      add: (cb) => {
+        this.sigCallbacks.push(cb);
+      },
+      dispatch: () => {},
+    };
+  }
+  BattleInstantPlay.prototype.__properties__ = { a: "get_result" };
+  BattleInstantPlay.prototype.start = function () {
+    const progress = [
+      { attackers: { heroes: { "1": { hp: 100 } } }, defenders: { heroes: {} } },
+    ];
+    const result = { win: true, stars: 2 };
+    const battleInstant = {
+      a: () => ({
+        p: () => progress,
+        r: () => result,
+      }),
+    };
+    for (const cb of this.sigCallbacks) cb(battleInstant);
+  };
+
+  function MultiBattleResult() {}
+  MultiBattleResult.prototype.__properties__ = {
+    p: "get_progress",
+    r: "get_result",
+  };
+
+  globalThis.window = {
+    Game: {
+      BattlePresets,
+      BattleInstantPlay,
+      DataStorage: dataStorage,
+      BattleConfigStorage,
+      MultiBattleResult,
+    },
+  };
+
+  let submittedBody = null;
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes("/toe/next")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "jobm",
+          account: "",
+          battle: { type: "mission", battleConfig: "get_pve" },
+        }),
+      };
+    }
+    if (u.includes("/result")) {
+      submittedBody = JSON.parse(String(opts.body ?? "{}"));
+      return { ok: true, status: 200 };
+    }
+    return { ok: false, status: 404 };
+  };
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    const id = origSetTimeout(fn, ms, ...rest);
+    timers.push(id);
+    return id;
+  };
+  try {
+    await tick("", "http://127.0.0.1:1");
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.fetch = origFetch;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    __resetBridgeForTests();
+  }
+
+  assert.deepStrictEqual(resolvedGetters, ["get_pve"]);
+  assert.strictEqual(presetsArgs.length, 1);
+  assert.strictEqual(presetsArgs[0][3], config);
+  assert.deepStrictEqual(submittedBody.result.result, { win: true, stars: 2 });
+});
+
 test("installToeBridge exposes the DEV debug handle only in dev builds", () => {
   const prevWindow = globalThis.window;
   const origSetInterval = globalThis.setInterval;

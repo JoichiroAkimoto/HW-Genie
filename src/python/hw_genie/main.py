@@ -9,6 +9,7 @@ from functools import partial
 from hw_genie.core.client import (
     HWClient,
     AccountResolutionError,
+    ResponseStatus,
     get_header,
     resolve_account,
 )
@@ -19,6 +20,8 @@ from hw_genie.commands.item_raid import run_item_raid
 from hw_genie.commands.hero_shopping import run_hero_shopping
 from hw_genie.commands.daily_raid import run_daily_raid
 from hw_genie.commands.survival import (
+    DEFAULT_BATTLE_CONFIG,
+    DEFAULT_BRIDGE_URL,
     DEFAULT_SURVIVAL_MISSION_ID,
     print_survival_result,
     run_survival,
@@ -1576,6 +1579,13 @@ def cmd_daily(args):
 
 def cmd_survival(args):
     """キャンペーンのサバイバルミッション（一日一回）を実行する。"""
+    if args.bridge_timeout <= 0:
+        print("Error: --bridge-timeout must be a positive number of seconds")
+        sys.exit(2)
+    if not args.battle_config.strip():
+        print("Error: --battle-config must not be empty")
+        sys.exit(2)
+
     resolved_account = resolve_account(args.account or None)
     session_data = load_session(resolved_account)
     if not session_data or not session_data.get("headers"):
@@ -1594,7 +1604,9 @@ def cmd_survival(args):
         confirm=args.yes,
     )
     print_survival_result(result)
-    if result.status.value == "error":
+    if result.status not in (ResponseStatus.SUCCESS, ResponseStatus.SKIPPED) or (
+        result.error and not result.dry_run
+    ):
         sys.exit(1)
 
 
@@ -3113,19 +3125,22 @@ def main():
     )
     p_survival.add_argument(
         "--bridge-url",
-        default="http://127.0.0.1:8765",
-        help="auth-server base URL used for battle simulation (default: http://127.0.0.1:8765)",
+        default=DEFAULT_BRIDGE_URL,
+        help=f"auth-server base URL used for battle simulation (default: {DEFAULT_BRIDGE_URL})",
     )
     p_survival.add_argument(
         "--bridge-timeout",
         type=float,
         default=120.0,
-        help="Seconds to wait for the userscript battle simulation (default: 120)",
+        help="Seconds to wait for the userscript battle simulation (default: 120; must be positive)",
     )
     p_survival.add_argument(
         "--battle-config",
-        default="get_pve",
-        help="BattleConfigStorage getter for the bridge (default: get_pve; try get_missionBoss if the game update changes it)",
+        default=DEFAULT_BATTLE_CONFIG,
+        help=(
+            f"BattleConfigStorage getter for the bridge (default: {DEFAULT_BATTLE_CONFIG}; "
+            "try get_missionBoss if the game update changes it)"
+        ),
     )
     p_survival.set_defaults(func=cmd_survival)
 

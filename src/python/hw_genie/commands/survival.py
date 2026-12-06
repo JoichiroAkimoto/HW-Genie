@@ -17,6 +17,7 @@ auth-server ブリッジ（userscript の ``BattlePresets`` / ``BattleInstantPla
 
 from __future__ import annotations
 
+import http.client
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from hw_genie.battle.engine import (
     BattleEstimate,
     BridgeError,
     JsBridgeBattleEngine,
+    has_any_heroes,
 )
 from hw_genie.core.client import Emojis, HWClient, ResponseStatus
 from hw_genie.core.signing import get_header
@@ -104,31 +106,49 @@ def _load_mission_team(client: HWClient) -> SurvivalTeam:
         raise RuntimeError("teamGetAll has no mission team; set one in the game first")
 
     heroes: list[int] = []
-    pet: int | None = None
+    pets: list[int] = []
     for value in raw:
         try:
             unit_id = int(value)
         except (TypeError, ValueError):
             raise RuntimeError(f"teamGetAll.mission contains a non-numeric id: {value!r}")
+        if unit_id <= 0:
+            raise RuntimeError(f"teamGetAll.mission contains a non-positive id: {unit_id}")
         if unit_id >= 6000:
-            pet = unit_id
+            pets.append(unit_id)
         else:
             heroes.append(unit_id)
+    if len(pets) > 1:
+        raise RuntimeError(f"teamGetAll.mission must contain at most one pet (got {len(pets)})")
     if len(heroes) != 5:
         raise RuntimeError(f"teamGetAll.mission must contain exactly 5 heroes (got {len(heroes)})")
+    pet = pets[0] if pets else None
 
     favor: dict[str, int] = {}
     favor_res = client.team_get_favor()
-    if favor_res.is_success and isinstance(favor_res.detail, dict):
+    if not favor_res.is_success:
+        raise RuntimeError(f"teamGetFavor failed: {favor_res.error_name or favor_res.status.value}")
+    if isinstance(favor_res.detail, dict):
         favor_response = favor_res.detail.get("response")
         if isinstance(favor_response, dict):
             raw_favor = favor_response.get("mission")
             if isinstance(raw_favor, dict):
+                selected = {str(hero) for hero in heroes}
                 for hero, patron in raw_favor.items():
                     try:
-                        favor[str(int(hero))] = int(patron)
+                        hero_id = str(int(hero))
+                        patron_id = int(patron)
                     except (TypeError, ValueError):
                         continue
+                    if hero_id in selected:
+                        favor[hero_id] = patron_id
+    missing = [hero for hero in heroes if str(hero) not in favor]
+    if missing:
+        print(
+            f"  {Emojis.WARNING}teamGetFavor.mission has no entry for heroes {missing}; "
+            "starting without favor for them.",
+            flush=True,
+        )
     return SurvivalTeam(heroes=heroes, pet=pet, favor=favor)
 
 
@@ -138,7 +158,7 @@ def _bridge_health_ok(auth_server_url: str, timeout: float = 2.0) -> bool:
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             return 200 <= int(resp.status) < 300
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
         return False
 
 
@@ -251,6 +271,12 @@ def run_survival(
         print(f"  {Emojis.ERROR}{result.error}", flush=True)
         return result
 
+    user_id = get_header(client.headers, "x-auth-user-id")
+    if not user_id:
+        result.error = "x-auth-user-id is missing from the stored session"
+        print(f"  {Emojis.ERROR}{result.error}", flush=True)
+        return result
+
     client.sleep()
     start_res = client.mission_start(
         mission_id,
@@ -263,10 +289,30 @@ def run_survival(
         print(f"  {Emojis.ERROR}{result.error}", flush=True)
         return result
 
+    start_error = _mission_end_error(start_res.detail)
+    if start_error:
+        result.error = f"missionStart returned an error: {start_error}"
+        print(f"  {Emojis.ERROR}{result.error}", flush=True)
+        return result
+
     response = start_res.detail.get("response") if isinstance(start_res.detail, dict) else None
     battle = dict(response) if isinstance(response, dict) else None
     if battle is None:
         result.error = "missionStart returned an unexpected response (missing battle)"
+        print(f"  {Emojis.ERROR}{result.error}", flush=True)
+        return result
+    defenders = battle.get("defenders")
+    attackers = battle.get("attackers")
+    if (
+        battle.get("seed") is None
+        or not isinstance(defenders, list)
+        or not isinstance(attackers, dict)
+        or not attackers
+    ):
+        result.error = (
+            "missionStart returned an unusable battle "
+            "(missing seed, attackers, or defenders)"
+        )
         print(f"  {Emojis.ERROR}{result.error}", flush=True)
         return result
     # CampaignMissionBattleThread falls back to the PvE config. The bridge
@@ -274,15 +320,9 @@ def run_survival(
     battle["battleConfig"] = battle_config
     print(
         f"  {Emojis.SUCCESS}Started (seed={battle.get('seed')}, "
-        f"waves={len(battle.get('defenders') or [])})",
+        f"waves={len(defenders)})",
         flush=True,
     )
-
-    user_id = get_header(client.headers, "x-auth-user-id")
-    if not user_id:
-        result.error = "x-auth-user-id is missing from the stored session"
-        print(f"  {Emojis.ERROR}{result.error}", flush=True)
-        return result
 
     print(f"  {Emojis.STEP}Calculating battle progress via {auth_server_url}...", flush=True)
     try:
@@ -304,8 +344,8 @@ def run_survival(
         print(f"  {Emojis.INFO}missionEnd was not sent; the daily try is untouched.", flush=True)
         return result
 
-    if not estimate.progress:
-        result.error = "battle bridge returned empty progress"
+    if estimate.diag is not None or not has_any_heroes(estimate.progress):
+        result.error = "battle bridge returned empty or dummy progress"
         if estimate.diag:
             result.error += f" ({estimate.diag})"
         print(f"  {Emojis.ERROR}{result.error}", flush=True)
@@ -347,25 +387,26 @@ def run_survival(
     try:
         after = _mission_entry(client, mission_id)
     except RuntimeError as exc:
-        print(
-            f"  {Emojis.WARNING}missionEnd succeeded but the post-check failed: {exc}",
-            flush=True,
-        )
+        result.status = ResponseStatus.ERROR
+        result.error = f"missionEnd succeeded but the post-check failed: {exc}"
+        print(f"  {Emojis.ERROR}{result.error}", flush=True)
         return result
     after_tries = _tries_spent(after)
     result.tries_spent = after_tries
     if after_tries is None:
-        print(
-            f"  {Emojis.WARNING}missionEnd succeeded but triesSpent could not be read; "
-            "verify the mission in the game.",
-            flush=True,
+        result.status = ResponseStatus.ERROR
+        result.error = (
+            "missionEnd succeeded but triesSpent could not be read; "
+            "verify the mission in the game"
         )
+        print(f"  {Emojis.ERROR}{result.error}", flush=True)
     elif after_tries == 0:
-        print(
-            f"  {Emojis.WARNING}missionEnd returned success but triesSpent is still 0; "
-            "verify the mission in the game.",
-            flush=True,
+        result.status = ResponseStatus.ERROR
+        result.error = (
+            "missionEnd returned success but triesSpent is still 0; "
+            "verify the mission in the game"
         )
+        print(f"  {Emojis.ERROR}{result.error}", flush=True)
     else:
         print(f"  {Emojis.SUCCESS}Completed (triesSpent={after_tries})", flush=True)
     return result
