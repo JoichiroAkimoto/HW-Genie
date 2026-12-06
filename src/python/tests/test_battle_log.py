@@ -910,6 +910,87 @@ def test_light_migration_adds_battle_record_indexes():
     assert unique_observation[4] == 1  # partial (WHERE source <> 'sim')
 
 
+def test_init_db_skips_migrations_when_schema_version_matches(monkeypatch):
+    """``PRAGMA user_version`` が ``SCHEMA_VERSION`` なら DDL を発行しない。"""
+    from hw_genie.core import database as db_module
+    from hw_genie.core.database import SCHEMA_VERSION, get_engine, init_db
+
+    eng = get_engine()
+    with eng.begin() as conn:
+        conn.exec_driver_sql(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    calls: list[object] = []
+    monkeypatch.setattr(
+        db_module, "_apply_light_migrations", lambda engine: calls.append(engine)
+    )
+    monkeypatch.setattr(
+        db_module.Base.metadata,
+        "create_all",
+        lambda *args, **kwargs: calls.append("create_all"),
+    )
+
+    init_db()
+
+    assert calls == []
+    with eng.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA user_version").scalar() == SCHEMA_VERSION
+
+
+def test_init_db_migrates_stale_schema_and_writes_version(monkeypatch):
+    """バージョン不一致なら migration を実行し、成功後にバージョンを書く。"""
+    from hw_genie.core import database as db_module
+    from hw_genie.core.database import SCHEMA_VERSION, get_engine, init_db
+
+    eng = get_engine()
+    with eng.begin() as conn:
+        conn.exec_driver_sql("PRAGMA user_version = 0")
+
+    calls: list[object] = []
+    monkeypatch.setattr(
+        db_module, "_apply_light_migrations", lambda engine: calls.append(engine)
+    )
+
+    init_db()
+
+    assert calls == [eng]
+    with eng.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA user_version").scalar() == SCHEMA_VERSION
+
+
+def test_light_migration_retries_wal_contention(monkeypatch):
+    """1回目だけ ``wal_insert_begin failed`` でも再試行して成功する。"""
+    from sqlalchemy.exc import OperationalError
+
+    from hw_genie.core import database as db_module
+    from hw_genie.core.database import _apply_light_migrations, get_engine
+
+    eng = get_engine()
+    original = db_module._ensure_ddl_transaction
+    attempts: list[int] = []
+
+    def flaky(conn):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise OperationalError(
+                "BEGIN", {}, Exception("wal_insert_begin failed")
+            )
+        return original(conn)
+
+    monkeypatch.setattr(db_module, "_ensure_ddl_transaction", flaky)
+    # バックオフ待機はテストでは不要。
+    monkeypatch.setattr(db_module.time, "sleep", lambda *_: None)
+
+    _apply_light_migrations(eng)
+
+    assert len(attempts) > 1
+    with eng.connect() as conn:
+        indexes = {
+            row[1]
+            for row in conn.exec_driver_sql("PRAGMA index_list(battle_records)")
+        }
+    assert "ix_battle_records_type_defender_lineup" in indexes
+
+
 def test_import_and_prune_handle_multiple_chunks():
     """Replay ids above the 500-row chunk size import and prune completely."""
     _create_account()

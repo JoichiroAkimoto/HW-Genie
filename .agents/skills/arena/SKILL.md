@@ -31,15 +31,15 @@ Arena の順位・攻撃回数・保存チームを確認し、名前付きチ�
    ```
 3. チームプリセット作成:
    ```bash
-   # 現在のゲーム保存チームを取り込む
-   uv run hw-genie arena team set atk1 -a Alice --from-saved
+   # 現在のゲーム保存チームを取り込む（--default で --team 省略時の既定に）
+   uv run hw-genie arena team set atk1 -a Alice --from-saved --default
 
    # 直接指定（favor は必要な分だけ）
    uv run hw-genie arena team set atk1 -a Alice \
      --heroes 29 13 73 71 35 --pet 6008 --banner 2 \
      --favor 13=6003 --favor 29=6011
 
-   uv run hw-genie arena team list -a Alice
+   uv run hw-genie arena team list -a Alice   # 既定チームに * が付く
    uv run hw-genie arena team remove atk1 -a Alice
    ```
 4. 攻撃前の予行確認（攻撃しません。候補外ならこの時点で失敗します）:
@@ -72,12 +72,12 @@ Arena の順位・攻撃回数・保存チームを確認し、名前付きチ�
 7. 全アカウントで out-of-band を待ち受ける（`--capture` で開始時に取得→監視を1コマンドで実行。付けない場合は各アカウントで手順6の `find-enemies` を先に実行）:
    ```bash
    # 開始前に各アカウントで候補を1回取得・保存して監視（既定 dry-run）
-   uv run hw-genie multi arena-watch --team atk1 --capture --once
+   uv run hw-genie multi arena-watch --capture --once
    # 防衛一致の上位3件を監視し、out-of-band で実攻撃（--yes 必須）
-   uv run hw-genie multi arena-watch --team atk1 --capture \
+   uv run hw-genie multi arena-watch --capture \
      --target-heroes 46 62 71 35 70 --interval 60 --max-polls 240 --execute --yes
    ```
-   `multi arena-watch` はアカウントごとの `arena_snapshot` を使い、`arenaFindEnemies` を再取得しません。`--capture` は監視開始前に `find-enemies` を1回実行して保存するだけで攻撃せず、監視中の再取得もしません。攻撃するのは現在の順位の最大攻撃幅を超えた（out-of-band）ときだけです。`--dry-run` は `--execute` より優先し、`no-attack` / `dry-run` / 受理拒否は失敗に数えません。
+   `multi arena-watch` はアカウントごとの `arena_snapshot` を使い、`arenaFindEnemies` を再取得しません。`--team` を省略するとアカウントごとに `arena_defaults.team`（`arena team set <name> --default`）→ プリセットが1件だけならそれ、の順で解決します（0件 or 複数で既定未設定はエラー）。`--capture` は監視開始前に `find-enemies` を1回実行して保存するだけで攻撃せず、監視中の再取得もしません。攻撃するのは現在の順位の最大攻撃幅を超えた（out-of-band）ときだけです。`--dry-run` は `--execute` より優先し、`no-attack` / `dry-run` / 受理拒否は失敗に数えません。
 
 ## 事前計算（読み取り）とメンテナンス（書き込み）
 
@@ -112,10 +112,10 @@ uv run hw-genie arena auto -a Alice --min-samples 3 --min-win-rate 1.0
 uv run hw-genie arena auto -a Alice --execute --max-attacks 5
 
 # 3b) 事前取得した3人を監視し、指定防衛編成・15位以上の差で1回だけ攻撃
-# （既定 dry-run、--dry-run は別名。team はワークフロー手順3で作った atk1）
-uv run hw-genie arena target-watch -a Alice --team atk1 \
+# （既定 dry-run、--dry-run は別名。team は手順3の --default があれば省略可）
+uv run hw-genie arena target-watch -a Alice \
   --target-heroes 46 62 71 35 70 --min-gap 15
-uv run hw-genie arena target-watch -a Alice --team atk1 \
+uv run hw-genie arena target-watch -a Alice \
   --target-heroes 46 62 71 35 70 --min-gap 15 --execute
 
 # 4) REC が出たら、表示されたコマンドで攻撃（まず --dry-run）

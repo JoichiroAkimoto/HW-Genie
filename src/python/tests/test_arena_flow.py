@@ -2475,3 +2475,93 @@ def test_multi_arena_watch_execute_with_dry_run_needs_no_yes(monkeypatch, capsys
     # modes: a sequential dry-run would stagger accounts by hours.
     assert captured == {"execute": False, "max_parallel": 4}
     assert "Error" not in capsys.readouterr().err
+
+
+# --- Arena default team resolution ---
+
+
+def _register_account(name: str = "Alice") -> None:
+    from hw_genie.core.session_manager import SessionManager
+
+    SessionManager.save(
+        name,
+        {"headers": {"x-auth-token": "test"}, "player": {"id": "a1", "name": name}},
+    )
+
+
+def test_arena_team_set_default_writes_and_list_marks(capsys):
+    from hw_genie.commands.arena import (
+        get_default_team_name,
+        load_arena_presets,
+        run_arena_team_list,
+        run_arena_team_set,
+    )
+
+    _register_account()
+    run_arena_team_set(
+        "Alice", "atk1", heroes=[1, 2, 3, 4, 5], default=True
+    )
+    run_arena_team_set("Alice", "atk2", heroes=[6, 7, 8, 9, 10])
+
+    assert get_default_team_name("Alice") == "atk1"
+    assert set(load_arena_presets("Alice")) == {"atk1", "atk2"}
+
+    capsys.readouterr()
+    run_arena_team_list("Alice")
+    out = capsys.readouterr().out
+    assert "* atk1:" in out
+    assert "* atk2:" not in out
+
+
+def test_arena_team_remove_clears_default(capsys):
+    from hw_genie.commands.arena import (
+        get_default_team_name,
+        run_arena_team_remove,
+        run_arena_team_set,
+    )
+
+    _register_account()
+    run_arena_team_set(
+        "Alice", "atk1", heroes=[1, 2, 3, 4, 5], default=True
+    )
+    run_arena_team_set("Alice", "atk2", heroes=[6, 7, 8, 9, 10])
+
+    capsys.readouterr()
+    run_arena_team_remove("Alice", "atk2")
+    assert get_default_team_name("Alice") == "atk1"
+
+    run_arena_team_remove("Alice", "atk1")
+    assert get_default_team_name("Alice") is None
+    assert "Cleared the default Arena team" in capsys.readouterr().out
+
+
+def test_resolve_team_name_prefers_stored_default_then_only_preset():
+    from hw_genie.commands.arena import (
+        resolve_team_name,
+        run_arena_team_remove,
+        run_arena_team_set,
+        set_default_team_name,
+    )
+
+    _register_account()
+    run_arena_team_set("Alice", "atk1", heroes=[1, 2, 3, 4, 5])
+    assert resolve_team_name("Alice", None) == "atk1"
+
+    run_arena_team_set("Alice", "atk2", heroes=[6, 7, 8, 9, 10])
+    with pytest.raises(ArenaError, match="--team"):
+        resolve_team_name("Alice", None)
+
+    set_default_team_name("Alice", "atk2")
+    assert resolve_team_name("Alice", None) == "atk2"
+    assert resolve_team_name("Alice", "atk1") == "atk1"
+
+    run_arena_team_remove("Alice", "atk2")
+    assert resolve_team_name("Alice", None) == "atk1"
+
+
+def test_resolve_team_name_without_presets_guides_team_set():
+    from hw_genie.commands.arena import resolve_team_name
+
+    _register_account()
+    with pytest.raises(ArenaError, match="arena team set"):
+        resolve_team_name("Alice", None)

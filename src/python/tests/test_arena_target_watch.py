@@ -1075,6 +1075,127 @@ def test_target_watch_requires_preset(monkeypatch):
         )
 
 
+def test_target_watch_uses_stored_default_when_team_omitted(monkeypatch, capsys):
+    _patch_watch(
+        monkeypatch,
+        statuses=[_status()],
+        candidates=[_entry(80, 222)],
+        presets={"auto": ATTACK_TEAM, "alt": ATTACK_TEAM},
+    )
+    monkeypatch.setattr(
+        arena_mod, "get_default_team_name", lambda *_a, **_k: "alt"
+    )
+    monkeypatch.setattr(arena_mod, "run_arena_attack", lambda *_a, **_k: None)
+
+    history = run_arena_target_watch(
+        MagicMock(),
+        "Alice",
+        target_heroes=TARGET_HEROES,
+        once=True,
+    )
+
+    assert history
+    assert "Attack team (alt)" in capsys.readouterr().out
+
+
+def test_target_watch_uses_only_preset_when_team_omitted(monkeypatch, capsys):
+    _patch_watch(
+        monkeypatch,
+        statuses=[_status()],
+        candidates=[_entry(80, 222)],
+        presets={"solo": ATTACK_TEAM},
+    )
+    monkeypatch.setattr(arena_mod, "run_arena_attack", lambda *_a, **_k: None)
+
+    history = run_arena_target_watch(
+        MagicMock(),
+        "Alice",
+        target_heroes=TARGET_HEROES,
+        once=True,
+    )
+
+    assert history
+    assert "Attack team (solo)" in capsys.readouterr().out
+
+
+def test_target_watch_without_presets_omitted_team_guides_team_set(monkeypatch):
+    _patch_watch(
+        monkeypatch,
+        statuses=[_status()],
+        candidates=[_entry(80, 222)],
+        presets={},
+    )
+
+    with pytest.raises(ArenaError, match="arena team set"):
+        run_arena_target_watch(
+            MagicMock(),
+            "Alice",
+            target_heroes=TARGET_HEROES,
+            once=True,
+        )
+
+
+def test_target_watch_with_several_presets_lists_names_and_guidance(monkeypatch):
+    _patch_watch(
+        monkeypatch,
+        statuses=[_status()],
+        candidates=[_entry(80, 222)],
+        presets={"alpha": ATTACK_TEAM, "beta": ATTACK_TEAM},
+    )
+
+    with pytest.raises(ArenaError) as excinfo:
+        run_arena_target_watch(
+            MagicMock(),
+            "Alice",
+            target_heroes=TARGET_HEROES,
+            once=True,
+        )
+
+    message = str(excinfo.value)
+    assert "alpha" in message and "beta" in message
+    assert "--team" in message
+    assert "arena team set <name> --default" in message
+
+
+def test_multi_watch_resolves_team_per_account_when_omitted(monkeypatch):
+    team_a = ArenaTeam(heroes=[11, 12, 13, 14, 15], favor={}, banners=[])
+    team_b = ArenaTeam(heroes=[21, 22, 23, 24, 25], favor={}, banners=[])
+    _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(40, 222)),
+        top=_top(_entry(40, 222)),
+    )
+    monkeypatch.setattr(
+        arena_mod,
+        "load_arena_presets",
+        lambda account, *_a, **_k: (
+            {"a": team_a} if account == "Alice" else {"b": team_b}
+        ),
+    )
+    monkeypatch.setattr(
+        arena_mod,
+        "get_default_team_name",
+        lambda account, *_a, **_k: {"Alice": "a", "Bob": "b"}[account],
+    )
+    captured: dict[str, ArenaTeam] = {}
+
+    def fake_snapshot_watch(_client, account, **kwargs):
+        captured[account] = kwargs["team"]
+        return []
+
+    monkeypatch.setattr(
+        arena_mod, "_run_snapshot_target_watch", fake_snapshot_watch
+    )
+
+    run_multi_arena_watch(
+        MagicMock(), "Alice", target_heroes=None, once=True
+    )
+    run_multi_arena_watch(MagicMock(), "Bob", target_heroes=None, once=True)
+
+    assert captured == {"Alice": team_a, "Bob": team_b}
+
+
+
 def test_target_watch_from_snapshot_uses_loaded_snapshot_without_refreshing(
     monkeypatch,
 ):

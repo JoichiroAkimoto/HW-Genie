@@ -906,6 +906,7 @@ def cmd_arena_team_set(args):
             pet=args.pet,
             banner=args.banner,
             favor=favor,
+            default=bool(getattr(args, "default", False)),
         )
     except ArenaError as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -2138,12 +2139,6 @@ def cmd_multi(args):
     # 既定は dry-run。``--dry-run`` は引数順に関係なく ``--execute`` より優先する。
     arena_execute = bool(getattr(args, "execute", False)) and not dry_run
     if mode == "arena-watch":
-        if not getattr(args, "team", None):
-            print(
-                "Error: multi arena-watch requires --team <preset>.",
-                file=sys.stderr,
-            )
-            sys.exit(2)
         if arena_execute and not getattr(args, "yes", False):
             # 各アカウントで arenaAttack を送るため、gift/challenge と同じ
             # 明示ゲートを要求する（--dry-run は送信しない）。
@@ -3278,8 +3273,11 @@ def main():
     )
     p_arena_target_watch.add_argument(
         "--team",
-        required=True,
-        help="Attack team preset name (e.g. auto)",
+        default=None,
+        help=(
+            "Attack team preset name (default: arena_defaults.team, or the "
+            "only preset when one exists)"
+        ),
     )
     p_arena_target_watch.add_argument(
         "--target-heroes",
@@ -3399,6 +3397,11 @@ def main():
     p_arena_team_set.add_argument("--banner", type=int, help="Banner ID")
     p_arena_team_set.add_argument(
         "--favor", action="append", metavar="HERO=PATRON", help="Favor patron (repeatable)"
+    )
+    p_arena_team_set.add_argument(
+        "--default",
+        action="store_true",
+        help="Use this preset when --team is omitted",
     )
     p_arena_team_set.set_defaults(func=cmd_arena_team_set)
 
@@ -4408,7 +4411,11 @@ def main():
     p_multi.add_argument(
         "--team",
         default=None,
-        help="Arena team preset for the 'arena-watch' mode (required there; create it with `arena team set`)",
+        help=(
+            "Arena team preset for the 'arena-watch' mode (default: each "
+            "account's arena_defaults.team, else its only preset; create one "
+            "with `arena team set --default`)"
+        ),
     )
     p_multi.add_argument(
         "--target-heroes",

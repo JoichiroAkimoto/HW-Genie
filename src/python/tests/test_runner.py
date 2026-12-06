@@ -3128,6 +3128,44 @@ def test_cmd_multi_arena_watch_threads_execute_and_parallel(monkeypatch):
     assert captured["max_parallel"] == 3
 
 
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_arena_watch_allows_omitted_team(monkeypatch):
+    """Omitting --team forwards None so each account resolves its own preset."""
+    from hw_genie import main
+
+    captured: dict = {}
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        captured["keywords"] = dict(routine.keywords)
+        return {}
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", lambda **_k: 1)
+
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "arena-watch",
+            "accounts": ["Alice"],
+            "parallel": 1,
+            "debug": False,
+            "dry_run": True,
+            "yes": False,
+            "team": None,
+            "target_heroes": None,
+            "interval": 60,
+            "max_polls": None,
+            "once": True,
+            "execute": False,
+            "capture": False,
+        },
+    )()
+    main.cmd_multi(args)
+
+    assert captured["keywords"]["team_name"] is None
+
+
 def test_wait_for_cancel_reports_a_pending_request():
     from hw_genie import runner
 

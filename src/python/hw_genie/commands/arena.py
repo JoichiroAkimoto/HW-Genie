@@ -78,6 +78,8 @@ _DRY_RUN_VERIFIED = "Dry-run: preflight passed; no arenaAttack was sent."
 
 # Config key in account_configs: {"arena": {name: {heroes, pet?, favor, banners?}}}
 ARENA_TEAM_PRESETS_KEY = "arena_team_presets"
+# Config key in account_configs: {"team": name} (default preset for --team omitted)
+ARENA_DEFAULTS_KEY = "arena_defaults"
 # Config key in account_configs for the manual-verification snapshot.
 ARENA_SNAPSHOT_KEY = "arena_snapshot"
 
@@ -1565,6 +1567,103 @@ def remove_arena_preset(account: str, name: str, mode: ArenaMode = ARENA_MODE) -
         return root
 
     SessionManager.repo.update_config_merged(account, ARENA_TEAM_PRESETS_KEY, _merge)
+
+
+def load_arena_defaults(account: str, mode: ArenaMode = ARENA_MODE) -> dict[str, Any]:
+    """Read ``account_configs.arena_defaults`` (``{"team": name}``)."""
+    from hw_genie.core.session_manager import SessionManager
+
+    _require_arena_mode(mode)
+    data = SessionManager.load(account) or {}
+    raw = data.get(ARENA_DEFAULTS_KEY)
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def get_default_team_name(account: str, mode: ArenaMode = ARENA_MODE) -> str | None:
+    """Return the stored default preset name, or ``None`` when unset/invalid."""
+    raw = load_arena_defaults(account, mode).get("team")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return validate_preset_name(raw)
+    except ArenaError:
+        return None
+
+
+def set_default_team_name(
+    account: str, name: str, mode: ArenaMode = ARENA_MODE
+) -> str:
+    """Store ``name`` as the default preset used when ``--team`` is omitted."""
+    from hw_genie.core.session_manager import SessionManager
+
+    _require_arena_mode(mode)
+    safe_name = validate_preset_name(name)
+
+    def _merge(existing: Any) -> dict[str, Any]:
+        current = dict(existing) if isinstance(existing, dict) else {}
+        current["team"] = safe_name
+        return current
+
+    SessionManager.repo.update_config_merged(account, ARENA_DEFAULTS_KEY, _merge)
+    return safe_name
+
+
+def clear_default_team_name(
+    account: str, name: str | None = None, mode: ArenaMode = ARENA_MODE
+) -> None:
+    """Clear the default preset; with ``name`` only when it is the current default."""
+    from hw_genie.core.session_manager import SessionManager
+
+    _require_arena_mode(mode)
+    safe_name = validate_preset_name(name) if name is not None else None
+
+    def _merge(existing: Any) -> dict[str, Any]:
+        current = dict(existing) if isinstance(existing, dict) else {}
+        if safe_name is not None and current.get("team") != safe_name:
+            return current
+        current.pop("team", None)
+        return current
+
+    SessionManager.repo.update_config_merged(account, ARENA_DEFAULTS_KEY, _merge)
+
+
+def resolve_team_name(
+    account: str, team_name: str | None, mode: ArenaMode = ARENA_MODE
+) -> str:
+    """Resolve the preset used by ``--team``-omitted commands.
+
+    Order: explicit ``team_name`` > ``arena_defaults.team`` > the only preset.
+    Raises ``ArenaError`` when no preset exists or several exist and the default
+    is unset.
+    """
+    _require_arena_mode(mode)
+    if team_name is not None:
+        return team_name
+
+    presets = load_arena_presets(account, mode)
+    default = get_default_team_name(account, mode)
+    if default is not None:
+        if default in presets:
+            return default
+        raise ArenaError(
+            f"The default Arena team preset {default!r} no longer exists for "
+            f"{account!r}. Set another default with "
+            f"`hw-genie arena team set <name> --default` or pass --team."
+        )
+    names = sorted(presets)
+    if len(names) == 1:
+        return names[0]
+    if not names:
+        raise ArenaError(
+            f"No Arena team presets for {account!r}. Create one with "
+            f"`hw-genie arena team set <name> --from-saved`."
+        )
+    listed = ", ".join(names)
+    raise ArenaError(
+        f"Several Arena team presets exist for {account!r} ({listed}) and no "
+        "default is set. Pass --team <name> or set one with "
+        "`hw-genie arena team set <name> --default`."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3324,7 +3423,7 @@ def run_arena_target_watch(
     client: HWClient,
     account: str,
     *,
-    team_name: str,
+    team_name: str | None = None,
     target_heroes: list[int],
     min_gap: int = DEFAULT_WATCH_MIN_GAP,
     interval: int = 60,
@@ -3361,6 +3460,9 @@ def run_arena_target_watch(
 
     The returned list is a library-facing watch history (one dict per watched
     target); the CLI discards it.
+
+    ``team_name`` may be omitted; :func:`resolve_team_name` then uses
+    ``arena_defaults.team`` or the only preset.
     """
     _require_arena_mode(mode)
     _validate_hero_ids(target_heroes)
@@ -3374,6 +3476,7 @@ def run_arena_target_watch(
         raise ArenaError("--capture-retries must be >= 0")
     target_set = frozenset(target_heroes)
 
+    team_name = resolve_team_name(account, team_name, mode)
     preset = load_arena_presets(account, mode).get(team_name)
     if preset is None:
         raise ArenaError(
@@ -3672,7 +3775,7 @@ def run_multi_arena_watch(
     client: HWClient,
     account: str,
     *,
-    team_name: str,
+    team_name: str | None = None,
     target_heroes: list[int] | None,
     interval: int = 60,
     once: bool = False,
@@ -3702,6 +3805,9 @@ def run_multi_arena_watch(
     snapshot (without ``capture``), or no usable candidate (the multi routine
     turns that into the account's error row). Returns the one-row summary built
     by :func:`_multi_watch_summary`.
+
+    ``team_name`` is resolved per account by :func:`resolve_team_name` when
+    omitted, so each account can keep its own ``arena_defaults.team``.
     """
     # Imported lazily so ``hw_genie.commands.arena`` does not import the
     # runner module (which imports the routine registry) at load time.
@@ -3717,6 +3823,7 @@ def run_multi_arena_watch(
         _validate_hero_ids(list(target_heroes))
         target_set = frozenset(target_heroes)
 
+    team_name = resolve_team_name(account, team_name, mode)
     preset = load_arena_presets(account, mode).get(team_name)
     if preset is None:
         raise ArenaError(
@@ -3805,6 +3912,7 @@ def run_arena_team_set(
     pet: int | None = None,
     banner: int | None = None,
     favor: dict[int, int] | None = None,
+    default: bool = False,
     mode: ArenaMode = ARENA_MODE,
 ) -> ArenaTeam:
     safe_name = validate_preset_name(name)
@@ -3829,6 +3937,12 @@ def run_arena_team_set(
     print(f"{Emojis.SUCCESS}Saved Arena team preset '{safe_name}': {_format_team(team)}")
     if missing:
         print(f"{Emojis.WARNING}No favor entry for heroes: {', '.join(map(str, missing))}")
+    if default:
+        set_default_team_name(account, safe_name, mode)
+        print(
+            f"{Emojis.SUCCESS}Set '{safe_name}' as the default Arena team "
+            "(--team may be omitted)."
+        )
     return team
 
 
@@ -3839,9 +3953,11 @@ def run_arena_team_list(
     if not presets:
         print(f"{Emojis.INFO}No Arena team presets for '{account}'.")
         return presets
+    default = get_default_team_name(account, mode)
     print(f"\n{Emojis.STEP}--- Arena team presets ({account}) ---")
     for name in sorted(presets):
-        print(f"  {name}: {_format_team(presets[name])}")
+        mark = "* " if name == default else "  "
+        print(f"  {mark}{name}: {_format_team(presets[name])}")
     return presets
 
 
@@ -3849,11 +3965,18 @@ def run_arena_team_remove(
     account: str, name: str, mode: ArenaMode = ARENA_MODE
 ) -> None:
     safe_name = validate_preset_name(name)
+    is_default = get_default_team_name(account, mode) == safe_name
     remove_arena_preset(account, safe_name, mode)
     print(f"{Emojis.SUCCESS}Removed Arena team preset '{safe_name}'.")
+    if is_default:
+        clear_default_team_name(account, safe_name, mode)
+        print(
+            f"{Emojis.INFO}Cleared the default Arena team (was '{safe_name}')."
+        )
 
 
 __all__ = [
+    "ARENA_DEFAULTS_KEY",
     "ARENA_MODE",
     "ARENA_SNAPSHOT_KEY",
     "ARENA_TEAM_PRESETS_KEY",
@@ -3870,6 +3993,7 @@ __all__ = [
     "build_attack_args",
     "capture_arena_snapshot",
     "check_target_range",
+    "clear_default_team_name",
     "deserialize_snapshot",
     "deserialize_team",
     "fetch_arena_candidates",
@@ -3880,6 +4004,8 @@ __all__ = [
     "fetch_own_place",
     "fetch_registered_account_ids",
     "fetch_saved_team",
+    "get_default_team_name",
+    "load_arena_defaults",
     "load_arena_presets",
     "load_arena_snapshot",
     "parse_attack_result",
@@ -3891,6 +4017,7 @@ __all__ = [
     "resolve_snapshot_target",
     "resolve_target",
     "resolve_team",
+    "resolve_team_name",
     "run_arena_attack",
     "run_arena_attack_from_snapshot",
     "run_arena_auto",
@@ -3909,6 +4036,7 @@ __all__ = [
     "select_auto_targets",
     "serialize_snapshot",
     "serialize_team",
+    "set_default_team_name",
     "validate_partial_team",
     "validate_preset_name",
     "validate_team",

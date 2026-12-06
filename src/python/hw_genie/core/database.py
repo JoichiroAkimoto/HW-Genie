@@ -3,6 +3,7 @@ import os
 import random
 import re
 import signal
+import sqlite3
 import threading
 import time
 from contextlib import contextmanager
@@ -1121,6 +1122,11 @@ engine = None  # replaced lazily; accessible for introspection / patching
 SessionLocal = _LazySessionLocal()
 
 
+# ``PRAGMA user_version`` に保存するスキーマバージョン。索引・列を追加・変更
+# したら必ず +1 する。``init_db`` は起動時にこの値を1クエリで読み、一致すれば
+# ``create_all`` と ``_apply_light_migrations`` を両方スキップする。
+SCHEMA_VERSION = 1
+
 # 既存テーブルに後から追加されたカラム（create_all はテーブル作成のみで、
 # 既存テーブルへのカラム追加は行わないため、init_db で ALTER する）。
 _ADDITIONAL_COLUMNS: dict[str, dict[str, str]] = {
@@ -1314,6 +1320,121 @@ def _ensure_ddl_transaction(conn) -> None:
         conn.exec_driver_sql("BEGIN")
 
 
+def _local_schema_version_path(engine) -> str | None:
+    """Return the local DB file whose schema version ``engine`` should use.
+
+    ``None`` for remote (host-bearing) libSQL connections and for in-memory
+    databases. Local file engines (plain SQLite and Turso embedded replicas)
+    store the version in that file.
+    """
+    url = engine.url
+    if not url.drivername.startswith(("sqlite", "libsql")):
+        return None
+    if url.host:
+        return None
+    database = url.database
+    if not database or database == ":memory:":
+        return None
+    return os.path.abspath(database)
+
+
+def _read_schema_version(engine) -> int | None:
+    """Read the stored schema version with a single query.
+
+    For a local file (including a Turso embedded replica) the version is read
+    straight from that file: the replica driver routes ``PRAGMA`` statements to
+    the synced primary, where the assignment form is rejected, and the version
+    is local schema state anyway. Remote connections use the engine.
+
+    Returns the stored version, or ``None`` when it cannot be read (the
+    caller then runs the migrations, which is always safe because the version
+    is only written after they succeed). Transient DB errors are retried like
+    any other startup statement.
+    """
+
+    def _read() -> int:
+        path = _local_schema_version_path(engine)
+        if path is not None:
+            conn = sqlite3.connect(path)
+            try:
+                row = conn.execute("PRAGMA user_version").fetchone()
+            finally:
+                conn.close()
+            return int(row[0] or 0) if row else 0
+        with engine.connect() as conn:
+            return int(conn.exec_driver_sql("PRAGMA user_version").scalar() or 0)
+
+    try:
+        return retry_on_wal_contention(_read, logger=logger)
+    except Exception:  # pragma: no cover - best-effort
+        logger.warning(
+            "Failed to read schema version; running migrations.", exc_info=True
+        )
+        return None
+
+
+def _write_schema_version(engine, version: int) -> None:
+    """Persist ``version`` to ``PRAGMA user_version`` (best-effort).
+
+    A read-only replica cannot store it; startup continues and the migrations
+    simply run again on the next start.
+    """
+
+    def _write() -> None:
+        path = _local_schema_version_path(engine)
+        if path is not None:
+            conn = sqlite3.connect(path)
+            try:
+                conn.execute(f"PRAGMA user_version = {int(version)}")
+                conn.commit()
+            finally:
+                conn.close()
+            return
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f"PRAGMA user_version = {int(version)}")
+
+    try:
+        retry_on_wal_contention(_write, logger=logger)
+    except Exception:  # pragma: no cover - best-effort
+        logger.warning(
+            "Failed to persist schema version %d; migrations will run again "
+            "on the next start.",
+            version,
+            exc_info=True,
+        )
+
+
+# Migration DDL retries. Shared WAL writers (residual auth-server, parallel
+# processes) can make a single ``CREATE INDEX`` / ``DROP INDEX`` / ``ALTER
+# TABLE`` fail with ``wal_insert_begin failed``; retry the whole step on the
+# same engine with a short backoff before treating it as fatal.
+_MIGRATION_DDL_ATTEMPTS = 3
+_MIGRATION_DDL_BASE_DELAY = 0.2
+
+
+def _run_migration_ddl(operation):
+    """Run one migration DDL step, retrying transient DB errors.
+
+    ``operation`` is a zero-arg callable that opens its own transaction and is
+    idempotent (inspection + ``IF EXISTS`` / ``IF NOT EXISTS``), so retrying
+    the whole step after a partially executed failure is safe. Non-transient
+    errors, and the last attempt, propagate to the caller unchanged.
+    """
+    for attempt in range(1, _MIGRATION_DDL_ATTEMPTS + 1):
+        try:
+            return operation()
+        except Exception as exc:
+            if attempt == _MIGRATION_DDL_ATTEMPTS or not is_transient_db_error(exc):
+                raise
+            logger.warning(
+                "Retrying migration DDL after transient error (attempt %d/%d): %s",
+                attempt,
+                _MIGRATION_DDL_ATTEMPTS,
+                exc,
+            )
+            time.sleep(_MIGRATION_DDL_BASE_DELAY * (2 ** (attempt - 1)))
+
+
 def _apply_light_migrations(engine) -> None:
     """Add columns/indexes introduced after table creation (idempotent, best-effort).
 
@@ -1341,9 +1462,11 @@ def _apply_light_migrations(engine) -> None:
     The inspection, ``DROP INDEX`` and ``CREATE INDEX`` all run inside an
     explicit driver-level transaction (:func:`_ensure_ddl_transaction`) so a
     failed recreate rolls back to the previous index instead of leaving the
-    index missing. A failed ``UNIQUE`` index recreate raises: silently
-    continuing would let duplicate observation rows in. A failed non-UNIQUE
-    index is only a performance regression, so it stays a warning.
+    index missing. Each DDL step is retried up to
+    :data:`_MIGRATION_DDL_ATTEMPTS` times on transient (WAL) errors. A failed
+    ``UNIQUE`` index recreate raises: silently continuing would let duplicate
+    observation rows in. A failed non-UNIQUE index is only a performance
+    regression, so it stays a warning.
     """
     for table_name, columns in _ADDITIONAL_COLUMNS.items():
         try:
@@ -1368,11 +1491,16 @@ def _apply_light_migrations(engine) -> None:
                 continue
             # 存在確認と ALTER の間に競合窓がある（別プロセスが同時に ALTER する
             # 可能性）が、失敗時は warning で握りつぶされるだけなので冪等性は保たれる。
-            try:
+            def _add_column(
+                table_name=table_name, column=column, col_type=col_type
+            ):
                 with engine.begin() as conn:
                     conn.exec_driver_sql(
                         f"ALTER TABLE {table_name} ADD COLUMN {column} {col_type}"
                     )
+
+            try:
+                _run_migration_ddl(_add_column)
                 logger.info("Migrated %s: added column %s", table_name, column)
             except Exception as exc:  # pragma: no cover - best-effort
                 logger.warning(
@@ -1382,13 +1510,19 @@ def _apply_light_migrations(engine) -> None:
     index_statements = _model_index_statements(engine.dialect)
     for table_name, names in _OBSOLETE_INDEXES.items():
         for name in names:
-            try:
+            def _drop_obsolete(table_name=table_name, name=name):
                 with engine.begin() as conn:
                     _ensure_ddl_transaction(conn)
                     if _index_definition(conn, table_name, name) is None:
-                        continue
+                        return False
                     conn.exec_driver_sql(f"DROP INDEX IF EXISTS {name}")
-                logger.info("Dropped obsolete index %s on %s", name, table_name)
+                return True
+
+            try:
+                if _run_migration_ddl(_drop_obsolete):
+                    logger.info(
+                        "Dropped obsolete index %s on %s", name, table_name
+                    )
             except Exception as exc:  # pragma: no cover - best-effort
                 logger.warning(
                     "Failed to drop obsolete index %s on %s: %s",
@@ -1397,7 +1531,7 @@ def _apply_light_migrations(engine) -> None:
                     exc,
                 )
     for statement, index in index_statements:
-        try:
+        def _apply_index(statement=statement, index=index):
             with engine.begin() as conn:
                 # DROP と CREATE を同じ明示トランザクションに入れ、CREATE が
                 # 失敗したら古い定義へロールバックする（索引を失ったまま進めない）。
@@ -1410,7 +1544,7 @@ def _apply_light_migrations(engine) -> None:
                         index.name,
                         index.table.name,
                     )
-                    continue
+                    return
                 # 定義一致の判定は PRAGMA の読み取りだけで済む。`init_db` は
                 # 全 CLI 起動で走るため、既に一致している索引（大多数）では
                 # 全行 GROUP BY の重複検査を回さない。
@@ -1418,7 +1552,7 @@ def _apply_light_migrations(engine) -> None:
                 if matches is True:
                     # 一致 = UNIQUE 索引が既に存在し、行は当然それを満たして
                     # いる。重複検査は不要。
-                    continue
+                    return
                 duplicates: bool | None = None
                 if index.unique:
                     # 定義不一致（drift）または索引不在のときだけ検査する。
@@ -1432,7 +1566,7 @@ def _apply_light_migrations(engine) -> None:
                             index.name,
                             index.table.name,
                         )
-                        continue
+                        return
                 if matches is False:
                     # Same name, but different columns/unique/partial
                     # definition: drop the stale index and recreate it from
@@ -1446,7 +1580,7 @@ def _apply_light_migrations(engine) -> None:
                             index.name,
                             index.table.name,
                         )
-                        continue
+                        return
                     logger.warning(
                         "Recreating index %s on %s: the existing definition "
                         "does not match the model.",
@@ -1461,8 +1595,11 @@ def _apply_light_migrations(engine) -> None:
                         index.name,
                         index.table.name,
                     )
-                    continue
+                    return
                 conn.exec_driver_sql(statement)
+
+        try:
+            _run_migration_ddl(_apply_index)
         except Exception as exc:
             if index.unique:
                 # UNIQUE 索引が無いまま起動すると重複した観測行を受け入れて
@@ -1493,7 +1630,9 @@ def init_db():
     for eng in engines:
         url_str = str(eng.url)
         if ":memory:" in url_str:
+            # インメモリ DB は毎回空なので、従来どおり全スキーマを作成する。
             Base.metadata.create_all(eng)
+            _write_schema_version(eng, SCHEMA_VERSION)
             continue
         if url_str.startswith(("sqlite:///", "sqlite+libsql:///")):
             parsed = urllib.parse.urlparse(url_str)
@@ -1502,16 +1641,29 @@ def init_db():
             db_dir = os.path.dirname(os.path.abspath(db_path))
             if db_dir and not os.path.exists(db_dir):
                 os.makedirs(db_dir, exist_ok=True)
+
+        # 1クエリでスキーマバージョンを確認し、一致していれば create_all と
+        # _apply_light_migrations（Turso への往復を伴う索引分）を両方
+        # スキップする。バージョンは全 migration 成功後にのみ書き込むため、
+        # 不一致・読み取り失敗時は安全に再実行できる。
+        if _read_schema_version(eng) == SCHEMA_VERSION:
+            logger.debug(
+                "Schema version %d is current; skipping migrations.", SCHEMA_VERSION
+            )
+            continue
+
         # create_all も WAL に書き込むため、複数プロセスが同時に起動した場合
         # の競合 (wal_insert_begin failed) に備えてロック + リトライする。
         # ロックは試行ごとに取り直し、バックオフ sleep 中は保持しない。
 
-        def _locked_create_all(eng=eng):
+        def _locked_migrate(eng=eng):
             with _wal_io_lock:
                 Base.metadata.create_all(eng)
                 _apply_light_migrations(eng)
 
-        retry_on_wal_contention(_locked_create_all, logger=logger)
+        retry_on_wal_contention(_locked_migrate, logger=logger)
+        # 成功後にのみバージョンを書く（途中失敗なら次回また実行される）。
+        _write_schema_version(eng, SCHEMA_VERSION)
 
 
 # At most one replica sync per window per process. Without this, parallel

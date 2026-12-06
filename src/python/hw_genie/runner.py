@@ -675,7 +675,7 @@ def arena_watch_routine(
     client: HWClient,
     account: str,
     *,
-    team_name: str,
+    team_name: str | None = None,
     target_heroes: list[int] | None = None,
     interval: int = 60,
     max_polls: int | None = None,
@@ -688,9 +688,10 @@ def arena_watch_routine(
     Thin wrapper over :func:`hw_genie.commands.arena.run_multi_arena_watch`.
     ``execute=False`` is a dry-run (no ``arenaAttack``). ``capture=True``
     captures and saves the candidates once before the watch starts; polling
-    never re-fetches. A setup error (missing preset/snapshot, no usable
-    candidate) becomes the account's ``error`` row instead of raising, so one
-    account never stops the others.
+    never re-fetches. ``team_name=None`` resolves per account (stored default
+    preset, else the only preset). A setup error (missing preset/snapshot, no
+    usable candidate) becomes the account's ``error`` row instead of raising,
+    so one account never stops the others.
     """
     from hw_genie.commands.arena import run_multi_arena_watch
 

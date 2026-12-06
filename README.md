@@ -77,7 +77,7 @@ uv run hw-genie arena status -a Alice
 uv run hw-genie arena top -a Alice --limit 20
 
 # 攻撃チームのプリセット
-uv run hw-genie arena team set auto -a Alice --from-saved
+uv run hw-genie arena team set auto -a Alice --from-saved --default
 uv run hw-genie arena team set auto -a Alice \
   --heroes 29 13 73 71 35 --pet 6008 --banner 2 --favor 13=6003
 
@@ -97,7 +97,7 @@ uv run hw-genie arena attack -a Alice --rank 10 --team auto
 <details><summary>チーム・攻撃・スナップショットの詳細</summary>
 
 - `--heroes` はちょうど5体（重複なし・ID < 6000）。`--pet` / `--banner` / `--favor HERO=PATRON` は任意です。
-- プリセットは `arena team list -a <account>` / `arena team remove <name> -a <account>` で確認・削除できます。
+- プリセットは `arena team list -a <account>` / `arena team remove <name> -a <account>` で確認・削除できます。`arena team set <name> ... --default` は `--team` 省略時に使う既定チームを保存し、`list` は既定に `*` を付けます（既定のプリセットを `remove` すると既定も消えます）。
 - 優先順位は「直接指定 > `--team` プリセット > ゲーム保存チーム」。heroes / pet / banner はフィールド単位で補完します。`--banner 0` は「バナーなし」です。
 - 通常攻撃は候補にいる相手だけ受理されます（`--from-snapshot` は保存候補を使う例外）。`--candidate-retries N`（既定10）で `arenaFindEnemies` を追加取得できます。
 - `arena find-enemies` は候補を1回取得して保存します（`arena target-watch --from-snapshot` の入力）。`arena snapshot` は保存候補と現在順位を表示するだけで（`arenaFindEnemies` は呼ばず、`--force` もありません）、`arena attack --from-snapshot` は保存候補へ攻撃します（`--rank N` は保存スナップショットの順位で解決。現在トップ50在籍と上位のみを再確認し、`arenaCheckTargetRange=false` は `--force` 指定時のみ送信）。
@@ -171,15 +171,18 @@ uv run hw-genie arena auto -a Alice --execute --max-attacks 5
 `arena target-watch` は明示実行の**監視ループ**です（既定60秒間隔、`--once` で1ポーリング。常駐サービスではありません）。`arena auto` は単発コマンドです。
 
 ```bash
+# 既定チーム（arena team set <name> --default で保存）を使う場合は --team 省略可
 # 既定モード: 最新候補を更新しながら、防衛一致＋--min-gap以上で1回攻撃
-uv run hw-genie arena target-watch -a Alice --team auto \
+uv run hw-genie arena target-watch -a Alice \
   --target-heroes 46 62 71 35 70 --min-gap 15 --execute
 
 # snapshotモード: 事前取得した候補を保持し、現在の最大攻撃幅を超えたら1回攻撃
 uv run hw-genie arena find-enemies -a Alice
-uv run hw-genie arena target-watch -a Alice --team auto \
+uv run hw-genie arena target-watch -a Alice \
   --target-heroes 46 62 71 35 70 --from-snapshot --interval 60 --max-polls 240 --execute
 ```
+
+- `--team` を省略すると、アカウントの `arena_defaults.team`（`arena team set <name> --default` で保存）→ プリセットが1件だけならそれ、の順で解決します。プリセットが0件、または複数あって既定未設定ならエラーになります（後者はプリセット名の一覧と `--team` / `arena team set <name> --default` の案内を表示）。
 
 - `player_id` を解決できた登録自アカウントとギルドメンバーは開始時・各ポーリングで除外し、live の攻撃送信直前にも再判定します（`player_id` を解決できない登録行は警告のみで除外されません）。
 - `--execute` を付けるまで攻撃しません（既定 dry-run。`--dry-run` は明示的な別名です）。
@@ -368,7 +371,7 @@ bin/hwsa
 - `multi quests`: 全アカウントのデイリークエスト自動完了のみ（`--dry-run` で予行確認可）。daily / full は実行後に各アカウントの `quest_defaults.enabled` クエストと `guild_glyph_defaults.enabled` のグリフ強化（`heroEnchantRune`）を自動実行します（enabled のみ、初期状態は無効）
 - `multi asgard-shop`: 全アカウントの Asgard ショップ自動購入のみ（Osh / Maestro 週を自動判定、`--gold` / `--no-gold` でゴールドバフ購入を常時 on / off）
 - `multi asgard-raid`: 全アカウントの Asgard ボス戦（登録済みチームを slot 順に実行し、最後に週次ランキング報酬を受け取り）のみ（週を自動判定、攻撃回数を消費するため **`--yes` 必須**、`--dry-run` で計画表示のみ）
-- `multi arena-watch`: 全アカウントで保存済みアリーナ候補を監視し、**現在の順位の最大攻撃幅を超えた（out-of-band）ときだけ** `arenaAttack` を送ります（既定 dry-run。`--execute` は全アカウントで攻撃するため **`--yes` 必須**、`--dry-run` は `--execute` より優先）。事前に各アカウントで `arena find-enemies -a <acct>` を実行して候補を保存してください（`--capture` を付けると監視開始前に各アカウントで1回だけ取得・保存するため個別実行は不要。`--capture` は `find-enemies` 1回＋保存のみで攻撃せず、監視中は再取得しません）。`--target-heroes H1..H5` を省略すると各アカウントの最上位候補1件を、指定すると防衛一致の上位3件までを監視します（基準は保存時の防衛集合）。`--team` は必須、`--interval`（既定60秒）/ `--max-polls` / `--once` 対応。`no-attack` / `dry-run` / 受理拒否（`rejected`）は失敗に数えず、設定不足などのエラー行があると exit 1。
+- `multi arena-watch`: 全アカウントで保存済みアリーナ候補を監視し、**現在の順位の最大攻撃幅を超えた（out-of-band）ときだけ** `arenaAttack` を送ります（既定 dry-run。`--execute` は全アカウントで攻撃するため **`--yes` 必須**、`--dry-run` は `--execute` より優先）。事前に各アカウントで `arena find-enemies -a <acct>` を実行して候補を保存してください（`--capture` を付けると監視開始前に各アカウントで1回だけ取得・保存するため個別実行は不要。`--capture` は `find-enemies` 1回＋保存のみで攻撃せず、監視中は再取得しません）。`--target-heroes H1..H5` を省略すると各アカウントの最上位候補1件を、指定すると防衛一致の上位3件までを監視します（基準は保存時の防衛集合）。`--team` を省略すると各アカウントで `arena_defaults.team`（`arena team set <name> --default`）→ プリセットが1件だけならそれ、の順に解決します。`--interval`（既定60秒）/ `--max-polls` / `--once` 対応。`no-attack` / `dry-run` / 受理拒否（`rejected`）は失敗に数えず、設定不足などのエラー行があると exit 1。
 - `multi seers-game`: 全アカウントの Seer's Game 自動周回のみ（`--pick` / `--max-games` 対応、`--dry-run` で予行確認可）
 - `multi power-tournament`: 全アカウントの Power Tournament 状態確認・グループ上位表示・受取可能報酬の受取のみ（`--top` 対応、`--dry-run` で読み取りのみ）
 - `multi consumable`: 全アカウントの登録済み consumable 一括消費のみ（1000 上限アイテムは分割、マトリョーシカ系は残りが無くなるまで自動繰り返し。`--dry-run` で予行確認可、`--lib` / `--method` で対象・メソッド上書き）
