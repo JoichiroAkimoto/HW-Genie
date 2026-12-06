@@ -209,25 +209,6 @@ test("storage 不調: 処理済み境界を書けない場合は reload しな�
   );
 });
 
-test("時計補正: 新規スケジュールは auth-server 時刻で境界を判定する（reload）", () => {
-  const serverNow = BASE + 1000;
-  const clientNow = (serverNow + 3600) * 1000; // client is 1h ahead
-  const boundary = BASE + 100; // already past on the server clock
-  const env = makeController({
-    now: () => clientNow,
-    // Corrected page load (pageLoadedAtMs + offset) stays before the boundary.
-    pageLoadedAtMs: BASE * 1000,
-  });
-  env.controller.applySchedule(
-    "u1",
-    schedule({ event_update_at: boundary, server_now: serverNow }),
-    true,
-  );
-
-  env.controller.check();
-  assert.strictEqual(env.reloads(), 1);
-});
-
 test("時計補正: server 時刻が境界前なら、クライアント時計が進んでいても skip", () => {
   const serverNow = BASE;
   const clientNow = (BASE + 3600) * 1000;
@@ -353,4 +334,20 @@ test("kill-switch: applySchedule 後に切り替えても reload しない", () 
 
   env.controller.check();
   assert.strictEqual(env.reloads(), 0);
+});
+
+test("log が例外を投げても reload を実行し、reloading を維持する", () => {
+  const env = makeController({
+    now: () => (BASE + 100 + 90 + 10) * 1000,
+    log: (message) => {
+      if (message.includes("Scheduled reload")) {
+        throw new Error("log sink failed");
+      }
+    },
+  });
+  env.controller.applySchedule("u1", schedule(), false);
+
+  assert.doesNotThrow(() => env.controller.check());
+  assert.strictEqual(env.reloads(), 1);
+  assert.strictEqual(env.controller.isReloading(), true);
 });

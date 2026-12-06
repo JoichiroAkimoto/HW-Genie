@@ -199,11 +199,14 @@ export function createReloadController(
     }
     const reason = decision.next?.reason ?? "unknown";
     reloading = true;
-    log(
-      `Scheduled reload (${reason}) for boundary ${formatBoundary(
-        decision.boundary,
-      )}. Reloading...`,
-    );
+    // A throwing log sink must not skip the reload.
+    try {
+      log(
+        `Scheduled reload (${reason}) for boundary ${formatBoundary(
+          decision.boundary,
+        )}. Reloading...`,
+      );
+    } catch {}
     deps.reload();
   }
 
