@@ -486,3 +486,22 @@ test("restoreCachedScheduleFor: キャッシュの無いアカウント切替で
   assert.strictEqual(env.reloads(), 0);
   assert.strictEqual(env.session.getItem(ACTIVE_SCHEDULE_USER_KEY), "u2");
 });
+
+test("restoreCachedScheduleFor: A→B（キャッシュ無し）→A で A を再適用する", () => {
+  const local = memoryStorage({
+    [SCHEDULE_STORAGE_PREFIX + "A"]: JSON.stringify(schedule()),
+  });
+  const session = memoryStorage();
+  const env = makeController({
+    local,
+    session,
+    now: () => (BASE + 100 + 90 + 10) * 1000,
+  });
+
+  env.controller.restoreCachedScheduleFor("A");
+  env.controller.restoreCachedScheduleFor("B");
+  env.controller.restoreCachedScheduleFor("A");
+  env.controller.check();
+  assert.strictEqual(env.reloads(), 1);
+  assert.strictEqual(session.getItem(ACTIVE_SCHEDULE_USER_KEY), "A");
+});

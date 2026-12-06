@@ -69,6 +69,7 @@ export function createReloadController(
   const log = deps.log ?? (() => {});
   let currentSchedule: ReloadSchedule | null = null;
   let currentUserId: string | null = null;
+  let lastCapturedUserId: string | null = null;
   let serverOffsetMs = 0;
   let reloading = false;
   let lastHandledWarned = false;
@@ -89,6 +90,7 @@ export function createReloadController(
   ): void {
     currentUserId = userId;
     currentSchedule = schedule;
+    lastCapturedUserId = userId;
     // A cached schedule's server_now is not its receipt time, so it must not
     // drive skew correction (it would pin the clock in the past). Only a fresh
     // schedule from the auth server carries a usable offset.
@@ -132,13 +134,19 @@ export function createReloadController(
   }
 
   function restoreCachedScheduleFor(userId: string): void {
-    if (currentUserId !== null && currentUserId !== userId) {
+    const switchedAccount =
+      (lastCapturedUserId !== null && lastCapturedUserId !== userId) ||
+      (currentUserId !== null && currentUserId !== userId);
+    if (switchedAccount) {
       // Switching accounts must not keep using the previous account's
-      // in-memory schedule while the auth server is down.
+      // in-memory schedule while the auth server is down. Allow the returning
+      // account to re-read its cache later.
+      restoredUsers.delete(userId);
       currentSchedule = null;
       currentUserId = null;
       serverOffsetMs = 0;
     }
+    lastCapturedUserId = userId;
     if (restoredUsers.has(userId)) {
       return;
     }
