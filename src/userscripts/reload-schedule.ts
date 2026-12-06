@@ -146,6 +146,9 @@ export function evaluateScheduledReload(
     return { action: "skip", next: null, boundary: null };
   }
 
+  // A missing/zero load time must not make yesterday's boundary look like it
+  // passed while this page was open.
+  const pageLoaded = pageLoadedAtMs > 0 ? pageLoadedAtMs : nowMs;
   const candidates: NextReload[] = [];
 
   const addCandidates = (baseSeconds: number, reason: ReloadReason) => {
@@ -159,7 +162,7 @@ export function evaluateScheduledReload(
     const previous = previousOccurrence(baseSeconds, nowMs);
     if (
       previous > lastHandledAtSeconds &&
-      previous >= Math.floor(pageLoadedAtMs / 1000)
+      previous * 1000 >= pageLoaded
     ) {
       candidates.push({ at: previous, reason });
     }

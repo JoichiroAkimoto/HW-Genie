@@ -89,6 +89,44 @@ test("parseReloadSchedule: 上限を超える epoch を拒否する", () => {
   );
 });
 
+test("evaluate: pageLoadedAtMs=0 は now として扱い、未来 base で前日分を reload しない", () => {
+  const decision = evaluateScheduledReload(
+    schedule({ game_day_reset_at: null, event_update_at: BASE + 3600 }),
+    BASE * 1000,
+    0,
+    false,
+    0,
+  );
+  assert.strictEqual(decision.action, "skip");
+});
+
+test("evaluate: 境界 0.5 秒後に開いたページは catch-up しない", () => {
+  const boundary = BASE + 100;
+  const s = schedule({ game_day_reset_at: null, event_update_at: boundary });
+  const decision = evaluateScheduledReload(
+    s,
+    (boundary + s.margin_seconds + 10) * 1000,
+    0,
+    false,
+    boundary * 1000 + 500,
+  );
+  assert.strictEqual(decision.action, "skip");
+});
+
+test("evaluate: 境界 0.5 秒前に開いたページは catch-up する", () => {
+  const boundary = BASE + 100;
+  const s = schedule({ game_day_reset_at: null, event_update_at: boundary });
+  const decision = evaluateScheduledReload(
+    s,
+    (boundary + s.margin_seconds + 10) * 1000,
+    0,
+    false,
+    boundary * 1000 - 500,
+  );
+  assert.strictEqual(decision.action, "reload");
+  assert.strictEqual(decision.boundary, boundary);
+});
+
 test("nextOccurrence: 未来の境界はそのまま", () => {
   assert.strictEqual(nextOccurrence(BASE + 10, BASE * 1000), BASE + 10);
 });

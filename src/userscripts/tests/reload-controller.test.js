@@ -474,3 +474,15 @@ test("restoreCachedScheduleFor: 新規タブでユーザーIDから復元し、�
   env.controller.check();
   assert.strictEqual(env.reloads(), 1);
 });
+
+test("restoreCachedScheduleFor: キャッシュの無いアカウント切替では旧スケジュールを使わない", () => {
+  const env = makeController({
+    now: () => (BASE + 100 + 90 + 10) * 1000,
+  });
+  env.controller.applySchedule("u1", schedule(), false);
+
+  env.controller.restoreCachedScheduleFor("u2");
+  env.controller.check();
+  assert.strictEqual(env.reloads(), 0);
+  assert.strictEqual(env.session.getItem(ACTIVE_SCHEDULE_USER_KEY), "u2");
+});

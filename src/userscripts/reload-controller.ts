@@ -132,16 +132,27 @@ export function createReloadController(
   }
 
   function restoreCachedScheduleFor(userId: string): void {
+    if (currentUserId !== null && currentUserId !== userId) {
+      // Switching accounts must not keep using the previous account's
+      // in-memory schedule while the auth server is down.
+      currentSchedule = null;
+      currentUserId = null;
+      serverOffsetMs = 0;
+    }
     if (restoredUsers.has(userId)) {
       return;
     }
-    restoredUsers.add(userId);
     let raw: string | null = null;
     try {
       raw = deps.local.getItem(SCHEDULE_STORAGE_PREFIX + userId);
     } catch {
+      // A failed read is retryable on the next capture.
       return;
     }
+    restoredUsers.add(userId);
+    try {
+      deps.session.setItem(ACTIVE_SCHEDULE_USER_KEY, userId);
+    } catch {}
     if (!raw) {
       return;
     }
@@ -152,9 +163,6 @@ export function createReloadController(
       }
       applySchedule(userId, schedule, false);
       // Remember the user so a later page load (new tab) can reuse the cache.
-      try {
-        deps.session.setItem(ACTIVE_SCHEDULE_USER_KEY, userId);
-      } catch {}
       safeLog("Restored cached reload schedule.");
     } catch {}
   }

@@ -115,7 +115,9 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
   // このページのロード時刻。前ページのキャッシュで過去の境界を catch-up
   // しないための基準（ページロード自体が最新化を兼ねる）。
   const PAGE_LOADED_AT_MS =
-    typeof performance !== "undefined" && Number.isFinite(performance.timeOrigin)
+    typeof performance !== "undefined" &&
+    Number.isFinite(performance.timeOrigin) &&
+    performance.timeOrigin > 0
       ? performance.timeOrigin
       : Date.now();
 
