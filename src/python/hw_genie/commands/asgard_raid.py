@@ -506,6 +506,8 @@ def _source_buff_ids(source: dict[str, Any]) -> set[int]:
 
 
 def _optional_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -526,16 +528,27 @@ def _user_points(response: dict[str, Any]) -> int:
     return _safe_int(stats.get("points"))
 
 
-def _int_key_set(mapping: Any) -> set[int]:
+def _int_key_set(mapping: Any, label: str) -> set[int]:
     """Return the integer keys of a JSON map (string or int keys)."""
     if not isinstance(mapping, dict):
         return set()
     keys: set[int] = set()
     for key in mapping:
         value = _optional_int(key)
-        if value is not None:
-            keys.add(value)
+        if value is None:
+            logger.warning(
+                "clanRaid_getInfo %s has non-numeric key %r; ignoring it",
+                label,
+                key,
+            )
+            continue
+        keys.add(value)
     return keys
+
+
+def _field_present(response: dict[str, Any], section: str, key: str) -> bool:
+    container = response.get(section)
+    return isinstance(container, dict) and key in container
 
 
 def _map_field(response: dict[str, Any], section: str, key: str) -> dict | None:
@@ -581,14 +594,38 @@ def detect_pending_rewards(response: dict[str, Any]) -> AsgardPendingRewards:
     boss_killed = _map_field(response, "stats", "bossKilled")
     boss_reward_map = _map_field(response, "userStats", "bossReward")
     damage_reward_map = _map_field(response, "userStats", "damageReward")
+    boss_killed_present = _field_present(response, "stats", "bossKilled")
+    boss_reward_present = _field_present(response, "userStats", "bossReward")
+    if boss_killed_present and not boss_reward_present:
+        logger.warning(
+            "clanRaid_getInfo stats.bossKilled is present but userStats.bossReward "
+            "is missing; boss victory reward state is unknown"
+        )
+    elif boss_reward_present and not boss_killed_present:
+        logger.warning(
+            "clanRaid_getInfo userStats.bossReward is present but stats.bossKilled "
+            "is missing; boss victory reward state is unknown"
+        )
     user_stats = (
         response.get("userStats")
         if isinstance(response.get("userStats"), dict)
         else {}
     )
     damage_raw = user_stats.get("damage")
-    total_damage = _optional_int(damage_raw)
-    if total_damage is None:
+    damage_present = "damage" in user_stats
+    damage_reward_present = _field_present(response, "userStats", "damageReward")
+    if damage_present and not damage_reward_present:
+        logger.warning(
+            "clanRaid_getInfo userStats.damage is present but userStats.damageReward "
+            "is missing; damage reward state is unknown"
+        )
+    elif damage_reward_present and not damage_present:
+        logger.warning(
+            "clanRaid_getInfo userStats.damageReward is present but userStats.damage "
+            "is missing; damage reward state is unknown"
+        )
+    parsed_damage = _optional_int(damage_raw)
+    if parsed_damage is None:
         if damage_raw is not None:
             logger.warning(
                 "clanRaid_getInfo userStats.damage is not numeric (%r); "
@@ -596,11 +633,18 @@ def detect_pending_rewards(response: dict[str, Any]) -> AsgardPendingRewards:
                 damage_raw,
             )
         total_damage = 0
+    else:
+        total_damage = parsed_damage
 
     defeated_levels: set[int] = set()
     for level, count in (boss_killed or {}).items():
         parsed_level = _optional_int(level)
         if parsed_level is None:
+            logger.warning(
+                "clanRaid_getInfo stats.bossKilled has non-numeric level %r; "
+                "ignoring it",
+                level,
+            )
             continue
         parsed_count = _optional_int(count)
         if parsed_count is None:
@@ -617,11 +661,11 @@ def detect_pending_rewards(response: dict[str, Any]) -> AsgardPendingRewards:
     boss_known = boss_killed is not None and boss_reward_map is not None
     damage_known = (
         damage_raw is not None
-        and total_damage is not None
+        and parsed_damage is not None
         and damage_reward_map is not None
     )
-    claimed_boss = _int_key_set(boss_reward_map)
-    claimed_damage = _int_key_set(damage_reward_map)
+    claimed_boss = _int_key_set(boss_reward_map, "userStats.bossReward")
+    claimed_damage = _int_key_set(damage_reward_map, "userStats.damageReward")
 
     return AsgardPendingRewards(
         boss_levels=(

@@ -755,6 +755,68 @@ def test_detect_pending_rewards_warns_on_nested_boss_count(caplog):
     assert "stats.bossKilled['65'] is not numeric" in caplog.text
 
 
+def test_detect_pending_rewards_rejects_bool_values(caplog):
+    response = {
+        "stats": {"bossKilled": {"65": True}},
+        "userStats": {"damage": True, "bossReward": {}, "damageReward": {}},
+    }
+
+    with caplog.at_level(logging.WARNING):
+        pending = detect_pending_rewards(response)
+
+    assert pending == AsgardPendingRewards()
+    assert "stats.bossKilled['65'] is not numeric" in caplog.text
+    assert "userStats.damage is not numeric" in caplog.text
+
+
+def test_detect_pending_rewards_warns_on_non_map_sections(caplog):
+    with caplog.at_level(logging.WARNING):
+        pending = detect_pending_rewards({"stats": ["65"], "userStats": []})
+
+    assert pending == AsgardPendingRewards()
+    assert "clanRaid_getInfo stats is not a map" in caplog.text
+    assert "clanRaid_getInfo userStats is not a map" in caplog.text
+
+
+def test_detect_pending_rewards_warns_when_claimed_maps_are_missing(caplog):
+    with caplog.at_level(logging.WARNING):
+        boss_pending = detect_pending_rewards(
+            {"stats": {"bossKilled": {"65": 1}}, "userStats": {"damage": "0"}}
+        )
+        damage_pending = detect_pending_rewards(
+            {"userStats": {"damageReward": {}}}
+        )
+        reward_only = detect_pending_rewards(
+            {"userStats": {"damage": "0", "bossReward": {}, "damageReward": {}}}
+        )
+
+    assert boss_pending == AsgardPendingRewards()
+    assert damage_pending == AsgardPendingRewards()
+    assert reward_only == AsgardPendingRewards()
+    assert "userStats.bossReward is missing" in caplog.text
+    assert "userStats.damageReward is missing" in caplog.text
+    assert "stats.bossKilled is missing" in caplog.text
+
+
+def test_detect_pending_rewards_warns_on_non_numeric_keys(caplog):
+    response = {
+        "stats": {"bossKilled": {"boss": 1}},
+        "userStats": {
+            "damage": "0",
+            "bossReward": {"boss": {}},
+            "damageReward": {"boss": {}},
+        },
+    }
+
+    with caplog.at_level(logging.WARNING):
+        pending = detect_pending_rewards(response)
+
+    assert pending == AsgardPendingRewards()
+    assert "stats.bossKilled has non-numeric level 'boss'" in caplog.text
+    assert "userStats.bossReward has non-numeric key 'boss'" in caplog.text
+    assert "userStats.damageReward has non-numeric key 'boss'" in caplog.text
+
+
 def test_run_claims_pre_run_rewards_when_refresh_fails(mock_client, capsys):
     client, mock_call = mock_client
     _register_alice()
@@ -1426,6 +1488,50 @@ def test_summarize_asgard_raid_shows_score_and_rewards(capsys):
     assert "clan✓" in out
     assert "user⏭" in out
     assert "1.2K" in out
+
+
+def test_summarize_asgard_raid_dry_run_shows_pending_reward_counts(capsys):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=True,
+        teams=[],
+        claim_targets=AsgardPendingRewards(
+            boss_levels=(65, 75), damage_thresholds=(15_000, 40_000)
+        ),
+    )
+
+    assert summarize_asgard_raid([("Alice", (result, None))], dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert "boss2?" in out
+    assert "dmg2?" in out
+    assert "boss2✓" not in out
+    assert "dmg2✓" not in out
+
+
+def test_summarize_asgard_raid_omits_zero_claimed_marker(capsys):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        teams=[],
+        rewards=[
+            AsgardRewardResult(
+                REWARD_KIND_BOSS, 65, ResponseStatus.SKIPPED, "NotAvailable"
+            ),
+            AsgardRewardResult(
+                REWARD_KIND_BOSS, 75, ResponseStatus.SKIPPED, "NotAvailable"
+            ),
+            AsgardRewardResult(
+                REWARD_KIND_DAMAGE, 15000, ResponseStatus.SKIPPED, "NotAvailable"
+            ),
+        ],
+    )
+
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "boss2⏭" in out
+    assert "dmg1⏭" in out
+    assert "boss0✓" not in out
+    assert "dmg0✓" not in out
 
 
 def test_summarize_asgard_raid_aggregates_boss_and_damage_rewards(capsys):
