@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Stub bodies are intentionally single-quoted so they expand when the stub runs.
+# shellcheck disable=SC2016
 # Regression tests for scripts/hw-genie-firefox-restart.sh.
 #
 # The harness stubs date/pgrep/firefox/setsid/notify-send/xset/sleep and uses
