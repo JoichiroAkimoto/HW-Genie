@@ -18,6 +18,20 @@ from typing import Any, Callable, Protocol
 
 logger = logging.getLogger(__name__)
 
+# Default live ``--min-gap`` for ``arena target-watch``. This module is part of
+# the lightweight import graph (only stdlib at import time), so the CLI parser
+# can read the default without eagerly importing ``commands.arena`` (and the
+# rest of the arena stack) for every subcommand. ``commands.arena`` re-exports
+# the name, so ``from hw_genie.commands.arena import DEFAULT_WATCH_MIN_GAP``
+# keeps working.
+DEFAULT_WATCH_MIN_GAP = 15
+
+# Default extra ``arenaFindEnemies`` refreshes for ``arena attack`` while
+# waiting for the target to appear. Kept here (stdlib-only module) for the
+# same reason as ``DEFAULT_WATCH_MIN_GAP``: the CLI parser reads it without
+# importing the arena command stack. ``commands.arena`` re-exports it.
+DEFAULT_CANDIDATE_RETRIES = 10
+
 
 @dataclass
 class BattleEstimate:
@@ -418,6 +432,14 @@ class BridgeTimeoutError(BridgeError):
     """Raised when the userscript does not answer the job in time."""
 
 
+class OracleStartupError(BridgeError):
+    """Raised when the persistent oracle page cannot be started.
+
+    Distinct from a per-battle ``BridgeError`` so callers can abort the run
+    instead of retrying the same startup failure for every replay.
+    """
+
+
 class BridgeDeadError(BridgeError):
     """Raised when the JS bridge is considered dead (consecutive timeouts).
 
@@ -447,8 +469,8 @@ class BridgeCalcError(BridgeDeadError):
 #: key) when resolution fails — otherwise a game update surfaces only as
 #: ``TypeError: Cannot read properties of undefined`` inside ``evaluate``.
 PLAYWRIGHT_BATTLE_JS = """(arg) => {
-                        const battleJson = typeof arg === "string" ? arg : arg.battle;
-                        const configGetter = typeof arg === "string" ? null : arg.configGetter;
+                        const battleJson = arg.battle;
+                        const configGetter = arg.configGetter;
                         if (!configGetter) throw new Error("BattleConfigStorage getter is required");
                         const getF = (cls, name) => {
                             const found = Object.entries(cls.prototype.__properties__ || {}).filter(e => e[1] === name).pop();
@@ -514,38 +536,62 @@ PLAYWRIGHT_BATTLE_JS = """(arg) => {
                     }"""
 
 
+#: Accepted battle-type aliases mapped to the canonical corpus type. Shared
+#: by :func:`normalize_battle_type` (CLI parsing) and
+#: :func:`config_getter_for` so the two cannot drift apart.
+BATTLE_TYPE_ALIASES: dict[str, str] = {
+    "toe": "titan_arena",
+    "ga": "grand",
+}
+
+#: ``BattleConfigStorage`` getters ``battle simulate --config-getter`` accepts.
+#: Lives here (not in ``commands.battle``) so the CLI parser can build its
+#: ``choices`` without importing the heavier command module on ``--help``.
+SIMULATE_CONFIG_GETTERS: tuple[str, ...] = (
+    "get_pvp",
+    "get_pvpManual",
+    "get_titanPvpManual",
+)
+
+
+def normalize_battle_type(value: str | None) -> str:
+    """Lowercase a battle type and apply :data:`BATTLE_TYPE_ALIASES`."""
+    text = str(value or "").strip().lower()
+    return BATTLE_TYPE_ALIASES.get(text, text)
+
+
 def config_getter_for(battle_type: str | None) -> str:
     """Map a battle type to its ``BattleConfigStorage`` getter.
 
     Arena / Grand Arena / regular PvP use ``get_pvp``; manual PvP and Combat
     Training use ``get_pvpManual``; Titan Arena uses ``get_titanPvpManual``.
     The mapping mirrors the public PvP corrector / HWHelper switch.
+
+    An unrecognised or missing type raises ``ValueError`` when the caller has
+    no explicit getter: silently falling back to ``get_titanPvpManual`` would
+    let arena replays be simulated with the ToE config and saved as valid
+    parity. ToE callers pin the getter explicitly (``get_default_engine``).
     """
-    value = str(battle_type or "").strip().lower()
-    if "titan" in value or value == "toe":
+    value = normalize_battle_type(battle_type)
+    if "titan" in value:
         return "get_titanPvpManual"
     if value in ("pvp_manual", "challenge"):
         return "get_pvpManual"
     if value in ("arena", "grand", "pvp", "clan_domination"):
         return "get_pvp"
-    # The ToE bridge is the only caller that can legitimately omit/unknown the
-    # type, and get_default_engine pins get_titanPvpManual for it. CLI choices
-    # restrict user input, so this fallback only affects malformed replays;
-    # --config-getter overrides it explicitly.
-    logger.warning(
-        "unknown battle type %r; defaulting to get_titanPvpManual",
-        battle_type,
+    raise ValueError(
+        f"unknown battle type {battle_type!r}; pass an explicit config getter"
     )
-    return "get_titanPvpManual"
 
 
 def _browser_headers(headers: dict[str, str] | None) -> dict[str, str] | None:
-    """Keep only the auth-related headers for ``browser.new_context``.
+    """Keep only the auth/session headers for ``browser.new_context``.
 
     Playwright's ``extra_http_headers`` applies to **every** request the page
     makes (HTML/JS/images included). Stored session headers may grow beyond
     auth (``Content-Type``, ...), and sending those on plain GETs can confuse
-    the game/CDN, so filter down to the headers the game API actually uses.
+    the game/CDN, so filter down to the headers the game API actually uses
+    (``x-auth-*`` and ``x-request-id``).
     """
     if not headers:
         return None
@@ -698,14 +744,14 @@ class PersistentPlaywrightBattleEngine:
         try:
             from playwright.sync_api import sync_playwright  # type: ignore
         except ImportError as exc:
-            raise BridgeError(
+            raise OracleStartupError(
                 "playwright not installed; run `pip install playwright && playwright install chromium`"
             ) from exc
         try:
             self._playwright = sync_playwright().start()
             self._browser = self._playwright.chromium.launch(headless=self.headless)
             self._context = self._browser.new_context(
-                extra_http_headers=self.headers or None
+                extra_http_headers=_browser_headers(self.headers)
             )
             self._page = self._context.new_page()
             self._page.goto(
@@ -719,7 +765,7 @@ class PersistentPlaywrightBattleEngine:
             )
         except Exception as exc:
             self.close()
-            raise BridgeError(
+            raise OracleStartupError(
                 f"failed to start persistent Playwright page: {exc}"
             ) from exc
         return self._page

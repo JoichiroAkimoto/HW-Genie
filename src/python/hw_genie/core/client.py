@@ -19,6 +19,10 @@ from hw_genie.core.signing import (
 )
 from hw_genie.core.utils import max_energy_for_level
 
+#: ``battleGetByType`` が 1 回に受け付ける ``limit`` の上限。サーバーは 21 以上を
+#: ``ArgumentError`` で拒否するため、送信前にクライアント側でも検証する。
+BATTLE_GET_MAX_LIMIT = 20
+
 
 def _safe_int(value: Any, default: int = 0) -> int:
     """Convert value to int safely, returning default on failure."""
@@ -530,7 +534,7 @@ class HWClient:
         self,
         battle_type: str = "arena",
         *,
-        limit: int = 20,
+        limit: int = BATTLE_GET_MAX_LIMIT,
         offset: int = 0,
     ) -> HWResponse:
         """戦闘リプレイ履歴を取得する（battleGetByType）。
@@ -538,12 +542,32 @@ class HWClient:
         レスポンスの ``response.replays`` には attackers/defenders の完全な
         構成と ``result``（win/stars/serverVersion）、``seed`` が含まれる。
         ``response.users`` は replay に登場する userId のプロフィール。
+
+        Args:
+            battle_type: リプレイ種別（``arena`` / ``grand`` など）。
+            limit: 取得件数。``1`` 以上 :data:`BATTLE_GET_MAX_LIMIT`
+                （20）以下。上限を超える値はサーバーが ``ArgumentError`` で
+                拒否するため、送信前に検証する。
+            offset: 読み飛ばす件数。
+
+        Raises:
+            ValueError: ``limit`` が整数でない、または 1..20 の範囲外の場合。
         """
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError(
+                "battleGetByType limit must be an int between 1 and "
+                f"{BATTLE_GET_MAX_LIMIT} (got {limit!r})."
+            )
+        if not 1 <= limit <= BATTLE_GET_MAX_LIMIT:
+            raise ValueError(
+                "battleGetByType limit must be between 1 and "
+                f"{BATTLE_GET_MAX_LIMIT} (got {limit})."
+            )
         payload = {
             "calls": [
                 {
                     "name": ApiAction.BATTLE_GET_BY_TYPE,
-                    "args": {"type": battle_type, "limit": int(limit), "offset": int(offset)},
+                    "args": {"type": battle_type, "limit": limit, "offset": int(offset)},
                     "ident": "body",
                 }
             ]

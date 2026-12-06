@@ -21,6 +21,12 @@ Safety rules:
   ``--force`` is only valid together with ``--from-snapshot``.
 - ``arenaCheckTargetRange`` accepts at most 3 IDs per request; callers are
   batched accordingly.
+- ``arena auto`` builds its plan only from this account's own attacks in the
+  battle corpus (filtered by the player id), so another account's lineup is
+  never sent. Automated runners hand an exclusion loader to the attack
+  functions, which is called after the range check and immediately before the
+  dry-run result or the send: a target that joined the guild mid-run is
+  skipped at the last possible moment.
 - ``arenaAttack`` is sent exactly once (``max_retries=0``): a timeout after the
   server accepted the request must not trigger a second attack.
 
@@ -48,6 +54,11 @@ from hw_genie.core.client import (
 )
 from hw_genie.core.battle_log import PlanCandidate, lineup_key_from_ids, query_plans
 
+# Re-exported: the parser default for ``arena target-watch --min-gap`` lives in
+# the lightweight ``battle.engine`` module so ``main`` does not need to import
+# this module (and its dependencies) for every subcommand.
+from hw_genie.battle.engine import DEFAULT_CANDIDATE_RETRIES, DEFAULT_WATCH_MIN_GAP
+
 # Arena attack attempts / cooldown live in ``userGetInfo.refillable``.
 ARENA_ATTACK_REFILLABLE_ID = 6
 ARENA_COOLDOWN_REFILLABLE_ID = 5
@@ -56,9 +67,14 @@ ARENA_MAX_ATTEMPTS = 5
 # ``*CheckTargetRange`` rejects 4+ ids with ERROR TooMany.
 MAX_RANGE_IDS = 3
 # ``*Attack`` only accepts players in the latest ``*FindEnemies`` list. The
-# list rotates, so refresh it this many extra times while waiting for the
-# requested target to appear.
-DEFAULT_CANDIDATE_RETRIES = 10
+# list rotates, so refresh it ``DEFAULT_CANDIDATE_RETRIES`` extra times while
+# waiting for the requested target to appear (defined in
+# ``battle.engine`` and re-exported here).
+
+# Shared dry-run completion line, so every runner reports the same
+# "verified but not sent" state to the operator. ``arena attack`` has no
+# ``--execute`` flag (only ``--dry-run``), so the wording stays neutral.
+_DRY_RUN_VERIFIED = "Dry-run: preflight passed; no arenaAttack was sent."
 
 # Config key in account_configs: {"arena": {name: {heroes, pet?, favor, banners?}}}
 ARENA_TEAM_PRESETS_KEY = "arena_team_presets"
@@ -80,6 +96,16 @@ class ArenaAttackUncertain(ArenaError):
 
     Callers must abort instead of retrying or moving to another target: the
     server may have consumed an attempt and started a battle.
+    """
+
+
+class ArenaAttackRejected(ArenaError):
+    """The attack was sent but the server explicitly refused it.
+
+    ``arenaAttack`` can return ``NotAvailable`` (e.g. the target is no longer a
+    valid candidate) after the request reached the server. This is *not* a
+    preflight failure: the attempt may already be consumed, so callers must
+    record a warning and stop instead of retrying or claiming nothing was sent.
     """
 
 
@@ -132,6 +158,46 @@ def _normalize_banner(value: Any) -> int | None:
     if banner is None or banner <= 0:
         return None
     return banner
+
+
+def _normalize_hero_ids(values: Any) -> list[int]:
+    """Hero IDs below the pet floor, dropping absent/non-numeric entries."""
+    if not isinstance(values, list):
+        return []
+    heroes: list[int] = []
+    for value in values:
+        hero_id = _safe_int(value.get("id") if isinstance(value, dict) else value, None)
+        if hero_id is None or hero_id <= 0 or hero_id >= 6000:
+            continue
+        heroes.append(hero_id)
+    return heroes
+
+
+def _normalize_pet_id(value: Any) -> int | None:
+    """Return a pet ID (>= 6000), or None when absent/below the pet floor."""
+    pet = _safe_int(value, None)
+    if pet is None or pet < 6000:
+        return None
+    return pet
+
+
+def _split_team_ids(values: Any) -> tuple[list[int], int | None]:
+    """Split an API ``heroes`` list into hero IDs and the first pet ID."""
+    heroes: list[int] = []
+    pet: int | None = None
+    if isinstance(values, list):
+        for value in values:
+            team_id = _safe_int(
+                value.get("id") if isinstance(value, dict) else value, None
+            )
+            if team_id is None or team_id <= 0:
+                continue
+            if team_id >= 6000:
+                if pet is None:
+                    pet = team_id
+            else:
+                heroes.append(team_id)
+    return heroes, pet
 
 
 @dataclass
@@ -209,7 +275,6 @@ class ArenaAttackResult:
     win: bool | None = None
     old_place: int | None = None
     new_place: int | None = None
-    stopped: str | None = None
     warning: str | None = None
 
 
@@ -229,6 +294,7 @@ def _safe_int(value: Any, default: int | None = 0) -> int | None:
 
 
 def _human_int(value: int | None) -> str:
+    """Render an optional int for the tables; ``None`` (unknown) becomes ``"?"``."""
     return "?" if value is None else str(value)
 
 
@@ -269,19 +335,7 @@ def _parse_top_entry(item: Any, users: dict[str, Any]) -> ArenaTopEntry | None:
         if not isinstance(user, dict):
             user = {}
 
-    heroes: list[int] = []
-    pet: int | None = None
-    raw_heroes = item.get("heroes")
-    if isinstance(raw_heroes, list):
-        for entry in raw_heroes:
-            hero_id = _safe_int(entry.get("id") if isinstance(entry, dict) else entry, None)
-            if hero_id is None or hero_id <= 0:
-                continue
-            if hero_id >= 6000:
-                if pet is None:
-                    pet = hero_id
-            else:
-                heroes.append(hero_id)
+    heroes, pet = _split_team_ids(item.get("heroes"))
 
     banner: int | None = None
     raw_banners = item.get("banners")
@@ -641,9 +695,7 @@ def fetch_saved_team(
 
     pet: int | None = None
     if len(saved) >= 6:
-        pet = _safe_int(saved[5], None)
-        if pet is not None and pet < 6000:
-            pet = None
+        pet = _normalize_pet_id(saved[5])
 
     favor: dict[int, int] = {}
     favor_body = responses.get("favor")
@@ -678,16 +730,7 @@ def _parse_defense_team(arena: dict[str, Any]) -> ArenaTeam | None:
     raw = arena.get("arenaHeroes")
     if not isinstance(raw, list):
         return None
-    heroes: list[int] = []
-    pet: int | None = None
-    for item in raw:
-        hero_id = _safe_int(item.get("id") if isinstance(item, dict) else item, None)
-        if hero_id is None or hero_id <= 0:
-            continue
-        if hero_id >= 6000:
-            pet = hero_id
-        else:
-            heroes.append(hero_id)
+    heroes, pet = _split_team_ids(raw)
     if len(heroes) != 5 or len(set(heroes)) != 5:
         return None
     return ArenaTeam(heroes=heroes, pet=pet, banners=[])
@@ -789,7 +832,9 @@ def _resolve_own_place(
     ``topGet`` has been observed to report ``place: 0`` when the own rank is
     unavailable. ``None`` and non-positive values are therefore treated as
     missing so the upper-only rule never compares against an invalid rank.
-    ``fallback`` is only called when ``top_place`` is unusable.
+    ``fallback`` is only called when ``top_place`` is unusable. Read-only
+    callers that only need to display the rank may pass ``fallback=lambda: None``
+    and handle the raised error, so every resolution path shares this rule.
     """
     if top_place is not None and top_place > 0:
         return top_place
@@ -1067,10 +1112,11 @@ def _format_team(team: ArenaTeam | None) -> str:
 
 
 def arena_max_attack_gap(rank: int) -> int:
-    """Maximum number of ranks above ``rank`` that Arena allows attacking.
+    """Estimated maximum number of ranks above ``rank`` that Arena allows.
 
-    Based on the community range table (1-5: own-1, 6-14: own-1, 15-49: 13,
-    50-99: 33, 100+: 55). The server response remains authoritative.
+    Derived from the community range table (1-14: own-1, 15-49: 13, 50-99: 33,
+    100+: 55). This is a guide only: the server's ``*CheckTargetRange`` result
+    is authoritative and may allow a wider window for the current rank/league.
     """
     if rank <= 1:
         return 0
@@ -1087,6 +1133,22 @@ def _format_user_id(user_id: int, name: str | None) -> str:
     """Human-readable player label: name first, userId as context."""
     label = (name or "").strip() or "unknown"
     return f"{label} (userId {user_id})"
+
+
+def _complete_lineup(heroes_summary: str) -> list[int] | None:
+    """Return the hero ids of a complete plan lineup, or ``None``.
+
+    A sendable Arena lineup is exactly 5 distinct heroes. Both ``arena plan``
+    and ``arena auto`` refuse to recommend anything else, because a partial or
+    duplicated summary cannot be built into an attack team.
+    """
+    try:
+        heroes = [int(part) for part in heroes_summary.split(",") if part.strip()]
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if len(heroes) != 5 or len(set(heroes)) != 5:
+        return None
+    return heroes
 
 
 def _format_target(target: ArenaTarget) -> str:
@@ -1140,6 +1202,50 @@ def _cooldown_suffix(status: ArenaStatus) -> str:
     return f" Cooldown: {status.cooldown}s."
 
 
+def _print_dry_run_verified(
+    status: ArenaStatus, message: str = _DRY_RUN_VERIFIED
+) -> None:
+    """Report a passed dry-run preflight, warning about an active cooldown.
+
+    A positive cooldown means the live send would be rejected, so the operator
+    must not read "preflight passed" as "the attack will go out right now".
+    ``message`` is the completion line; the snapshot path passes one that also
+    states what the forced range check returned, because a dry-run never sends
+    regardless of that result.
+    """
+    if status.cooldown is not None and status.cooldown > 0:
+        print(
+            f"{Emojis.WARNING}Cooldown: {status.cooldown}s; no arenaAttack "
+            "would be sent until it expires."
+        )
+    print(f"{Emojis.INFO}{message}")
+
+
+def _report_attack_outcome(outcome: ArenaAttackResult) -> None:
+    """Print one attack outcome line.
+
+    ``_send_arena_attack`` only returns values; this is the single reporter for
+    every caller (unit ``arena attack``, snapshot attacks, and the automated
+    auto / target-watch runners), so the win flag and the rank change are
+    formatted in one place. An accepted attack whose response carried no win
+    flag is reported as "unknown" rather than as a ``None->None`` rank change.
+    """
+    if not outcome.accepted:
+        if outcome.warning:
+            print(f"{Emojis.WARNING}{outcome.warning}")
+        return
+    rank = ""
+    if outcome.old_place is not None and outcome.new_place is not None:
+        rank = f" rank {outcome.old_place}->{outcome.new_place}"
+    if outcome.win is None:
+        print(f"{Emojis.WARNING}Attack result: win=unknown{rank}")
+        return
+    print(
+        f"{Emojis.SUCCESS if outcome.win else Emojis.WARNING}"
+        f"Attack result: win={outcome.win}{rank}"
+    )
+
+
 def run_arena_attack(
     client: HWClient,
     status: ArenaStatus,
@@ -1149,6 +1255,9 @@ def run_arena_attack(
     dry_run: bool = False,
     candidate_retries: int = DEFAULT_CANDIDATE_RETRIES,
     min_gap: int | None = None,
+    excluded_user_ids: set[int] | None = None,
+    excluded_loader: Callable[[], set[int]] | None = None,
+    report: bool = True,
     mode: ArenaMode = ARENA_MODE,
 ) -> ArenaAttackResult:
     """Verify the target and attack (unless ``dry_run``).
@@ -1161,6 +1270,17 @@ def run_arena_attack(
     ``target.candidate``, it is reused instead of re-running the retry loop.
     ``min_gap`` re-checks the rank gap against the fresh own rank immediately
     before the range check.
+
+    ``excluded_loader`` is the own/guild exclusion gate. It is called *after*
+    ``*CheckTargetRange`` and immediately before the dry-run result or the
+    send, so the set is at most one request old when the decision is made: a
+    guild invite accepted during the preflight still stops the attack.
+    ``excluded_user_ids`` is only the fallback used when no loader is given.
+    This is the same gate ``run_arena_attack_from_snapshot`` applies.
+
+    ``report`` controls the final outcome line (result or warning). It defaults
+    to True for the unit ``arena attack`` command; the automated runners pass
+    False because they print the outcome themselves from the returned result.
     """
     _require_arena_mode(mode)
     candidate_retries = _validate_candidate_retries(candidate_retries)
@@ -1231,11 +1351,26 @@ def run_arena_attack(
     print(f"{Emojis.INFO}Team:   {_format_team(team)}")
     print(f"{Emojis.SUCCESS}Range check: allowed")
 
+    # Last gate before any send. The loader is called here, after the range
+    # check, so the own/guild set is as fresh as one request: a target that
+    # joined the guild during the preflight is stopped instead of attacked.
+    excluded = (
+        excluded_loader() if excluded_loader is not None else excluded_user_ids
+    )
+    if excluded and target.user_id in excluded:
+        raise ArenaError(
+            f"Target {_format_user_id(target.user_id, target.name)} is now an "
+            "own/guild account; skipping. No attack was sent."
+        )
+
     if dry_run:
-        print(f"{Emojis.INFO}Dry-run: arenaAttack was not sent.")
+        _print_dry_run_verified(status)
         return ArenaAttackResult(dry_run=True, accepted=False)
 
-    return _send_arena_attack(client, status, target, team, mode)
+    outcome = _send_arena_attack(client, status, target, team, mode)
+    if report:
+        _report_attack_outcome(outcome)
+    return outcome
 
 
 def _send_arena_attack(
@@ -1245,7 +1380,24 @@ def _send_arena_attack(
     team: ArenaTeam,
     mode: ArenaMode = ARENA_MODE,
 ) -> ArenaAttackResult:
-    """Send exactly one attack and classify the response."""
+    """Send exactly one attack and classify the response.
+
+    Prints nothing: the returned :class:`ArenaAttackResult` carries the warning
+    or battle result and the caller displays it once (``report`` in the attack
+    runners).
+    """
+    # The status read that preceded this call already reports the cooldown;
+    # sending while it is positive would only burn an attempt on a Refillable
+    # rejection, so stop and let the operator decide when to rerun.
+    if status.cooldown is not None and status.cooldown > 0:
+        warning = (
+            "Arena attack not sent: Arena is on cooldown "
+            f"({status.cooldown}s). Rerun after it expires."
+        )
+        return ArenaAttackResult(
+            dry_run=False, accepted=False, warning=warning
+        )
+
     args = build_attack_args(target.user_id, team)
     # Never retry an attack: a timeout after the server accepted the request
     # would double-attack and consume another attempt.
@@ -1272,23 +1424,19 @@ def _send_arena_attack(
                 f"({error}). Check the game client before retrying; the attack may "
                 "have consumed an attempt."
             )
-        stopped = _classify_attack_error(res)
-        if stopped == ErrorName.NOT_ENOUGH.value:
+        error_kind = _classify_attack_error(res)
+        if error_kind == ErrorName.NOT_ENOUGH.value:
             warning = "Arena attack not sent: not enough attack attempts (NotEnough)."
-            print(f"{Emojis.WARNING}{warning}")
-            return ArenaAttackResult(
-                dry_run=False, accepted=False, stopped=stopped, warning=warning
-            )
-        if stopped == ErrorName.REFILLABLE.value:
+            return ArenaAttackResult(dry_run=False, accepted=False, warning=warning)
+        if error_kind == ErrorName.REFILLABLE.value:
             warning = (
                 "Arena attack not sent: Arena is on cooldown (Refillable)."
                 + _cooldown_suffix(status)
             )
-            print(f"{Emojis.WARNING}{warning}")
-            return ArenaAttackResult(
-                dry_run=False, accepted=False, stopped=stopped, warning=warning
-            )
-        raise ArenaError(f"{mode.attack.value} failed ({error}).")
+            return ArenaAttackResult(dry_run=False, accepted=False, warning=warning)
+        raise ArenaAttackRejected(
+            f"{mode.attack.value} was sent but the server rejected it ({error})."
+        )
 
     parsed = parse_attack_result(res.detail)
     if parsed is None:
@@ -1296,14 +1444,8 @@ def _send_arena_attack(
             "Attack was accepted but the battle result could not be parsed; "
             "check the game client before retrying (a retry may consume another attempt)."
         )
-        print(f"{Emojis.WARNING}{warning}")
         return ArenaAttackResult(dry_run=False, accepted=True, warning=warning)
 
-    outcome = "WIN" if parsed.win else "LOSS"
-    print(
-        f"{Emojis.VICTORY if parsed.win else Emojis.INFO}Result: {outcome} "
-        f"({_human_int(parsed.old_place)} -> {_human_int(parsed.new_place)})"
-    )
     return parsed
 
 
@@ -1466,18 +1608,8 @@ def deserialize_snapshot(data: Any) -> ArenaSnapshot | None:
             if user_id is None or user_id <= 0 or place is None or place <= 0:
                 continue
             name = item.get("name")
-            raw_heroes = item.get("heroes")
-            heroes = [
-                hero
-                for hero in (
-                    _safe_int(value, None)
-                    for value in (raw_heroes if isinstance(raw_heroes, list) else [])
-                )
-                if hero is not None and 0 < hero < 6000
-            ]
-            pet = _safe_int(item.get("pet"), None)
-            if pet is not None and pet < 6000:
-                pet = None
+            heroes = _normalize_hero_ids(item.get("heroes"))
+            pet = _normalize_pet_id(item.get("pet"))
             candidates.append(
                 ArenaTopEntry(
                     place=place,
@@ -1551,7 +1683,7 @@ def resolve_snapshot_target(
         label = f"rank {rank}" if rank is not None else f"userId {user_id}"
         raise ArenaError(
             f"{label} is not in the saved Arena snapshot. "
-            "Run `arena find-enemies` to take a new snapshot."
+            "Run `hw-genie arena find-enemies` to take a new snapshot."
         )
     return ArenaTarget(
         user_id=entry.user_id,
@@ -1613,7 +1745,9 @@ def run_arena_snapshot(
 ) -> ArenaSnapshot:
     snapshot = load_arena_snapshot(account, mode)
     if snapshot is None:
-        raise ArenaError("No saved Arena snapshot. Run `arena find-enemies` first.")
+        raise ArenaError(
+            "No saved Arena snapshot. Run `hw-genie arena find-enemies` first."
+        )
 
     top = fetch_arena_top(client, mode)
     current_own = _resolve_own_place(
@@ -1669,7 +1803,9 @@ def run_arena_attack_from_snapshot(
     min_gap: int | None = None,
     required_heroes: frozenset[int] | None = None,
     excluded_user_ids: set[int] | None = None,
+    excluded_loader: Callable[[], set[int]] | None = None,
     require_out_of_band: bool = False,
+    report: bool = True,
     mode: ArenaMode = ARENA_MODE,
 ) -> ArenaAttackResult:
     """Attack a saved-snapshot target without calling ``*FindEnemies``.
@@ -1682,6 +1818,14 @@ def run_arena_attack_from_snapshot(
     re-checked against the fresh topGet entry before sending.
     ``require_out_of_band`` rejects targets that are still within the current
     max attack width; the snapshot watcher pairs it with ``force=True``.
+
+    ``excluded_loader`` is the own/guild exclusion gate, called after
+    ``*CheckTargetRange`` and immediately before the dry-run result or the
+    send; ``excluded_user_ids`` is only the fallback for callers without a
+    loader.
+
+    ``report`` controls the final outcome line, like :func:`run_arena_attack`;
+    the snapshot watcher passes False because it prints the outcome itself.
     """
     _require_arena_mode(mode)
     validate_team(team)
@@ -1690,11 +1834,6 @@ def run_arena_attack_from_snapshot(
 
     if status.user_id is not None and target.user_id == status.user_id:
         raise ArenaError("Refusing to attack yourself.")
-    if excluded_user_ids and target.user_id in excluded_user_ids:
-        raise ArenaError(
-            f"Target {_format_user_id(target.user_id, target.name)} is an own/guild account; no attack "
-            "was sent."
-        )
 
     # The snapshot place is stale, so it is never used for the upper-only
     # check: ``topGet`` (current rank) is authoritative. Fall back to
@@ -1745,12 +1884,26 @@ def run_arena_attack_from_snapshot(
 
     allowed = check_target_range(client, [target.user_id], mode)
     range_ok = allowed.get(target.user_id) is True
+    if range_ok:
+        # A true check is not "forced": it is the same result a live attack
+        # would get, so the label stays plain even with ``force`` set.
+        range_line = f"{Emojis.INFO}Range check: allowed"
+    elif force:
+        # ``force`` only matters here: the check said no, and the snapshot
+        # watcher ignores it. Say so explicitly instead of implying success,
+        # but never claim a send on a dry-run: nothing is sent there.
+        consequence = (
+            "would be sent on a live run" if dry_run else "sending anyway"
+        )
+        range_line = (
+            f"{Emojis.WARNING}Range check: not allowed "
+            f"(forced: snapshot mode; {consequence})"
+        )
+    else:
+        range_line = f"{Emojis.INFO}Range check: not allowed"
     print(f"{Emojis.INFO}Target: {_format_target(target)}")
     print(f"{Emojis.INFO}Team:   {_format_team(team)}")
-    print(
-        f"{Emojis.INFO}Range check: "
-        f"{'allowed' if range_ok else 'not allowed'}"
-    )
+    print(range_line)
 
     if not range_ok and not force:
         raise ArenaError(
@@ -1758,11 +1911,46 @@ def run_arena_attack_from_snapshot(
             "stopped without consuming an attempt; use --force to send it anyway "
             "(upper-only is still enforced)."
         )
+
+    # Last gate before any send (same rule as ``run_arena_attack``): the
+    # loader is read after the range check, so a target that joined the
+    # own/guild set during the preflight is stopped here.
+    excluded = (
+        excluded_loader() if excluded_loader is not None else excluded_user_ids
+    )
+    if excluded and target.user_id in excluded:
+        raise ArenaError(
+            f"Target {_format_user_id(target.user_id, target.name)} is now an "
+            "own/guild account; skipping. No attack was sent."
+        )
+
     if dry_run:
-        print(f"{Emojis.INFO}Dry-run: arenaAttack was not sent.")
+        if force:
+            # ``force`` is why a false range check is ignored, but the missing
+            # send here is the dry-run: reflect what the check returned instead
+            # of implying that force itself suppressed the attack.
+            if range_ok:
+                message = (
+                    "Dry-run: snapshot preflight passed; the range check "
+                    "returned true and is not enforced in snapshot mode "
+                    "(force). No arenaAttack was sent (dry-run)."
+                )
+            else:
+                message = (
+                    "Dry-run: snapshot preflight passed; the range check "
+                    "returned false (or no result) but is ignored in snapshot "
+                    "mode (force), so a live run would send it. No arenaAttack "
+                    "was sent (dry-run)."
+                )
+            _print_dry_run_verified(status, message)
+        else:
+            _print_dry_run_verified(status)
         return ArenaAttackResult(dry_run=True, accepted=False)
 
-    return _send_arena_attack(client, status, target, team, mode)
+    outcome = _send_arena_attack(client, status, target, team, mode)
+    if report:
+        _report_attack_outcome(outcome)
+    return outcome
 
 
 # ---------------------------------------------------------------------------
@@ -1789,7 +1977,7 @@ def run_arena_status(
     print(f"  {Emojis.INFO}Saved attack team: {_format_team(status.saved_team)}")
     print(
         f"  {Emojis.INFO}Attack window: rank/league-dependent; "
-        "use `arena attack --dry-run` to check a target"
+        "use `hw-genie arena attack --dry-run` to check a target"
     )
     return status
 
@@ -1828,10 +2016,16 @@ def run_arena_top(
     shown = len(entries)
     total = len(top.entries)
     suffix = f" (showing {shown}/{total})" if shown != total else ""
-    own_place = (
-        top.own_place if top.own_place is not None and top.own_place > 0 else None
+    try:
+        own_place = _resolve_own_place(top.own_place, lambda: None)
+    except ArenaError:
+        # Display-only path: an unknown rank is reported as "-" rather than
+        # aborting the ranking view (no attack decision is derived here).
+        own_place = None
+    print(
+        f"{Emojis.INFO}Your rank: {_human_int(own_place)}; "
+        f"topGet returns at most 50 entries{suffix}"
     )
-    print(f"{Emojis.INFO}Your rank: {_human_int(own_place)}; topGet returns at most 50 entries{suffix}")
     return top
 
 
@@ -1851,9 +2045,11 @@ def run_arena_plan(
     """Recommend attacker lineups against the target's current defense.
 
     Read-only: this never calls ``*Attack``. Recommendations come from the
-    battle corpus (``hw-genie battle import``), aggregated across all accounts.
-    Same-defender history is preferred when it has enough samples; otherwise
-    same-lineup history from other defenders/accounts is used.
+    battle corpus (``hw-genie battle import``), aggregated across all accounts;
+    the output labels the attacker side as corpus-wide so it is clear that the
+    lineup may not be owned by the current account. Same-defender history is
+    preferred when it has enough samples; otherwise same-lineup history from
+    other defenders/accounts is used.
     ``game_version`` (None = all versions) restricts the corpus to one version.
     """
     _require_arena_mode(mode)
@@ -1876,19 +2072,17 @@ def run_arena_plan(
         quiet=True,
     )
     # ``resolve_target`` keeps the topGet hit in ``top_entry`` and a rotating
-    # *FindEnemies hit in ``candidate``. Planning needs only the current lineup
-    # and must not re-fetch topGet (that would duplicate the call and could
-    # disagree with the rank we just resolved).
+    # *FindEnemies hit in ``candidate``. Planning needs a complete 5-hero
+    # lineup, and a topGet entry can lack one, so fall back to the candidate
+    # list (quietly, to keep `--json` output machine-parseable).
     entry = target.top_entry or target.candidate
-    if entry is None:
-        # Outside both sources: fall back to the rotating candidate list. Keep
-        # it quiet so `--json` output is not polluted by refresh status lines.
+    if entry is None or len(entry.heroes) != 5:
         entry = fetch_candidate(
             client, user_id=target.user_id, retries=retries, mode=mode, quiet=True
         )
     if entry is None or len(entry.heroes) != 5:
         raise ArenaError(
-            "Could not read the target's current lineup from "
+            "Could not read the target's current 5-hero lineup from "
             f"{mode.find_enemies.value} or topGet; cannot plan."
         )
 
@@ -1917,11 +2111,15 @@ def run_arena_plan(
                     },
                     "min_samples": min_samples,
                     "min_win_rate": min_win_rate,
+                    "attacker_scope": "all_accounts",
                     "plans": [
                         {
                             "heroes": plan.heroes_summary,
                             "pet": plan.pet_id,
                             "banner": plan.banner_id,
+                            # Attacker id observed on the grouped corpus rows
+                            # (None when the corpus has none for this lineup).
+                            "attacker_player_id": plan.attacker_player_id,
                             "favor": {
                                 str(hero_id): int(patron_id)
                                 for hero_id, patron_id in plan.favor.items()
@@ -1931,7 +2129,11 @@ def run_arena_plan(
                             "win_rate": round(plan.win_rate, 4),
                             "wilson_low": round(plan.wilson_low, 4),
                             "tier": plan.tier,
+                            # Gate flag only (unchanged meaning); ``sendable``
+                            # is the separate 5-distinct-hero check.
                             "recommended": plan.recommended,
+                            "sendable": _complete_lineup(plan.heroes_summary)
+                            is not None,
                             "last_seen": plan.last_seen.isoformat()
                             if plan.last_seen
                             else None,
@@ -1955,12 +2157,22 @@ def run_arena_plan(
         f"{Emojis.INFO}Defender lineup: {','.join(str(h) for h in entry.heroes)} "
         f"pet {pet_text} banner {banner_text}"
     )
-    if entry.banner is None:
+    if entry.pet is None or entry.banner is None:
+        missing_parts = [
+            name
+            for name, value in (("pet", entry.pet), ("banner", entry.banner))
+            if value is None
+        ]
         print(
-            f"{Emojis.WARNING}The live candidate did not return a banner; the corpus "
-            "stores defender banners, so exact lineup matching may miss."
+            f"{Emojis.WARNING}The live candidate did not return a defense "
+            f"{' / '.join(missing_parts)}; the corpus stores defender pets and "
+            "banners, so exact lineup matching may miss."
         )
     print(f"{Emojis.INFO}Gate: n >= {min_samples} and win rate >= {min_win_rate:.0%}")
+    print(
+        f"{Emojis.INFO}Attacker history: every account in the battle corpus "
+        "(`arena auto` uses only this account's attacks)."
+    )
 
     if not plans:
         print(
@@ -1968,7 +2180,7 @@ def run_arena_plan(
         )
         print(
             "  Import more logs with `hw-genie battle import -a <account>`, "
-            "or wait for the oracle (Phase 2)."
+            "or simulate a matchup with `hw-genie battle simulate`."
         )
         return plans
 
@@ -1978,7 +2190,8 @@ def run_arena_plan(
     )
     print(header)
     for index, plan in enumerate(plans, 1):
-        mark = "REC" if plan.recommended else "   "
+        sendable = _complete_lineup(plan.heroes_summary) is not None
+        mark = "REC" if plan.recommended and sendable else "   "
         last_seen = plan.last_seen.strftime("%Y-%m-%d") if plan.last_seen else "-"
         pet = str(plan.pet_id) if plan.pet_id is not None else "-"
         banner = str(plan.banner_id) if plan.banner_id is not None else "-"
@@ -1988,15 +2201,31 @@ def run_arena_plan(
             f"{plan.wilson_low * 100:>5.0f}%  {plan.tier:<14} {last_seen}"
         )
 
-    best = next((plan for plan in plans if plan.recommended), None)
+    # Only a complete 5-distinct-hero lineup is recommendable: `arena auto`
+    # applies the same rule, so a partial plan here would print a command that
+    # automation refuses to build.
+    candidate_plans = [
+        plan
+        for plan in plans
+        if plan.recommended and _complete_lineup(plan.heroes_summary) is not None
+    ]
+    best = candidate_plans[0] if candidate_plans else None
     if best is None:
-        print(
-            f"{Emojis.WARNING}No plan meets the gate. Lower --min-win-rate / "
-            "--min-samples, or collect more logs."
-        )
+        if any(plan.recommended for plan in plans):
+            print(
+                f"{Emojis.WARNING}No recommended plan has a complete 5-hero "
+                "lineup; no attack is suggested. Collect more logs or pass the "
+                "lineup explicitly."
+            )
+        else:
+            print(
+                f"{Emojis.WARNING}No plan meets the gate. Lower --min-win-rate / "
+                "--min-samples, or collect more logs."
+            )
         return plans
 
-    heroes = " ".join(best.heroes_summary.split(","))
+    best_heroes = _complete_lineup(best.heroes_summary) or []
+    heroes = " ".join(str(hero_id) for hero_id in best_heroes)
     parts = [
         f"uv run hw-genie arena attack -a <account> --user-id {target.user_id}",
         f"--heroes {heroes}",
@@ -2012,48 +2241,63 @@ def run_arena_plan(
 
 
 def fetch_clan_member_ids(client: HWClient) -> set[int]:
-    """Return our clan's player IDs (empty when not in a clan).
+    """Return our clan's player IDs; empty only for explicit no-clan errors.
+
+    An empty set is returned only when ``clanGetInfo`` reports ``NotFound`` or
+    ``NotAvailable`` (the API's explicit "no clan" errors). A successful
+    response whose ``clan`` is null/empty is treated as an unverified payload
+    and raises ``ArenaError``.
 
     ``clanGetInfo`` is the authoritative source (``clan.members`` is keyed by
-    player id). A genuine failure aborts the caller so auto-attack never
-    guesses and hits a guild member.
+    player id). Only the API's explicit "no clan" errors are treated as an
+    empty set. The exact payload returned for a clanless account has not been
+    verified, so any other shape (``clan`` null/empty, missing ``members``, a
+    malformed entry) stops the caller with ``ArenaError`` instead of silently
+    fail-open: an unmatched shape could be a real guild and let automated
+    attacks hit a guild member.
     """
     res = client.clan_get_info()
     client.sleep()
     if not res.is_success:
-        if res.error_name in ("NotFound", "NotAvailable"):
+        if res.error_name in ("NotFound", ErrorName.NOT_AVAILABLE.value):
             return set()
         raise ArenaError(
             "Could not read clan members from clanGetInfo "
-            f"({res.error_name or res.status.value}); refusing auto-attack."
+            f"({res.error_name or res.status.value}); aborting automated attacks."
         )
     detail = res.detail
     response = detail.get("response", detail) if isinstance(detail, dict) else None
     if not isinstance(response, dict) or "clan" not in response:
         raise ArenaError(
-            "clanGetInfo response missing 'clan'; refusing auto-attack."
+            "clanGetInfo response missing 'clan'; aborting automated attacks."
         )
     clan = response.get("clan")
     if clan is None or clan == {}:
-        return set()
+        # A clanless payload was never confirmed; treat it as unknown rather
+        # than as "no guild members", which would silently allow guild attacks.
+        raise ArenaError(
+            "clanGetInfo returned an empty 'clan' rather than a known no-clan "
+            "error; the guild exclusion set cannot be verified. Aborting "
+            "automated attacks."
+        )
     if not isinstance(clan, dict):
         raise ArenaError(
-            "clanGetInfo response has a malformed 'clan' field; refusing auto-attack."
+            "clanGetInfo response has a malformed 'clan' field; aborting automated attacks."
         )
     if clan.get("members") is None or "members" not in clan:
         raise ArenaError(
-            "clanGetInfo response has no 'clan.members'; refusing auto-attack."
+            "clanGetInfo response has no 'clan.members'; aborting automated attacks."
         )
     members = clan["members"]
     if not isinstance(members, dict):
         raise ArenaError(
-            "clanGetInfo response has malformed 'clan.members'; refusing auto-attack."
+            "clanGetInfo response has malformed 'clan.members'; aborting automated attacks."
         )
     if not members:
         # A clan-shaped dict (id/title/etc.) must list its members; an empty
         # list is malformed, not a solo player.
         raise ArenaError(
-            "clanGetInfo returned a clan without members; refusing auto-attack."
+            "clanGetInfo returned a clan without members; aborting automated attacks."
         )
     ids: set[int] = set()
     for key, value in members.items():
@@ -2066,13 +2310,13 @@ def fetch_clan_member_ids(client: HWClient) -> set[int]:
             # Never drop an entry: an unparsed entry could be a guild member.
             raise ArenaError(
                 "clanGetInfo returned a member entry without a valid player id; "
-                "refusing auto-attack."
+                "aborting automated attacks."
             )
         ids.add(user_id)
     if not ids:
         raise ArenaError(
             "clanGetInfo returned members but no valid player id could be parsed; "
-            "refusing auto-attack."
+            "aborting automated attacks."
         )
     return ids
 
@@ -2097,33 +2341,72 @@ def fetch_registered_account_ids() -> set[int]:
         player_id = _safe_int(getattr(row, "player_id", None), None)
         if player_id is not None and player_id > 0:
             ids.add(player_id)
+        else:
+            # Never drop a row silently: an unparsed player id could be one of
+            # the user's own accounts and would then be attackable. Duck-typed
+            # rows (tests, lightweight repository rows) need not implement the
+            # full ``Account`` attribute set, hence ``getattr``.
+            print(
+                f"{Emojis.WARNING}Registered account "
+                f"{getattr(row, 'alias', None) or getattr(row, 'player_name', None) or getattr(row, 'player_id', '?')!r} "
+                f"has no usable player id ({getattr(row, 'player_id', None)!r}); "
+                "its account is not in the exclusion set."
+            )
     return ids
+
+
+def _read_excluded_user_ids(
+    client: HWClient, own_user_id: int | None = None
+) -> set[int]:
+    """Return the own/guild exclusion set for one decision point.
+
+    ``clanGetInfo`` and the registered-account table are the only two sources,
+    so a caller that needs a fresh set spends exactly two reads. Callers take
+    one set when choosing candidates; :func:`_excluded_loader_for` wraps the
+    second read and hands it to the attack runners, which call it after
+    ``*CheckTargetRange`` so the gate is as close to the send as possible.
+    """
+    excluded = fetch_registered_account_ids()
+    excluded |= fetch_clan_member_ids(client)
+    if own_user_id is not None:
+        excluded.add(own_user_id)
+    return excluded
+
+
+def _excluded_loader_for(
+    client: HWClient, own_user_id: int | None
+) -> Callable[[], set[int]]:
+    """Build the last-gate exclusion loader passed to the attack runners.
+
+    The returned callable re-reads registered accounts and clan members, so the
+    gate sees the state a few hundred milliseconds before the send rather than
+    the state read when the candidate was chosen.
+    """
+    return lambda: _read_excluded_user_ids(client, own_user_id)
 
 
 def select_auto_targets(
     candidates: list[ArenaTopEntry],
     own_place: int,
-    clan_member_ids: set[int],
+    blocked_user_ids: set[int],
     *,
-    own_user_id: int | None = None,
     exclude_user_ids: set[int] | None = None,
 ) -> list[ArenaTopEntry]:
     """Eligible targets, highest rank first.
 
-    Only players ranked above us, with a complete 5-hero lineup, excluding our
-    clan members, ourselves, and any ``exclude_user_ids`` (already attempted in
-    this run). The first entry is the highest-ranked target currently offered
-    by ``arenaFindEnemies``.
+    Only players ranked above us, with a complete 5-hero lineup, and not in
+    ``blocked_user_ids`` (own account, other registered accounts, guild
+    members) or ``exclude_user_ids`` (already attempted in this run). The
+    first entry is the highest-ranked target currently offered by
+    ``arenaFindEnemies``.
     """
-    excluded = set(exclude_user_ids or ())
+    excluded = set(blocked_user_ids) | set(exclude_user_ids or ())
     eligible = [
         entry
         for entry in candidates
         if entry.user_id > 0
         and entry.place > 0
         and entry.place < own_place
-        and entry.user_id not in clan_member_ids
-        and entry.user_id != own_user_id
         and entry.user_id not in excluded
         and len(entry.heroes) == 5
     ]
@@ -2152,9 +2435,37 @@ def run_arena_auto(
     ``arenaAttack``. If the highest target has no gate-passing plan, the next
     eligible target is tried. Stop on a loss by default.
 
+    Without ``execute`` the full preflight (fresh rank, candidate membership,
+    ``*CheckTargetRange``, own/guild exclusion) runs and no attack is sent. A
+    failed preflight moves on to the next candidate exactly like a live run;
+    when every eligible candidate fails, ``ArenaError`` is raised so the
+    command exits non-zero. One verified candidate is enough for exit 0. A
+    dry-run failure never proves the target is unattackable, because the
+    ranking and candidate list change between polls.
+
+    With ``execute`` the same preflight-failure rule applies: an attack is only
+    counted when the server accepted it, so a run whose every candidate failed
+    the preflight raises ``ArenaError`` instead of exiting 0 with zero attacks.
+    A *sent* request the server refused for a resource reason (``NotEnough`` /
+    ``Refillable`` / cooldown) is still an exit 0 result: the target was valid,
+    the attempt just could not go out. A send the server rejected for another
+    reason (``ArenaAttackRejected``, e.g. ``NotAvailable``) is also recorded as
+    a warning and stops the run; it never counts as a preflight failure.
+
+    Plans come only from this account's own attacks in the corpus
+    (``query_plans`` is filtered by the player id), so a lineup observed by
+    another account is never sent from here. Own/guild exclusions are re-read
+    on every iteration and once more by the attack runner's
+    ``excluded_loader`` right before each send, so a long ``--max-attacks`` run
+    does not attack an account that joined the guild while it was running.
+
     By default only ``same_defender`` plans are used: a plan from the same
     lineup against other defenders can win at the lineup level while losing to
     this defender's actual stats. Pass ``allow_same_lineup`` to include them.
+
+    The returned list is a library-facing history (one dict per attempted
+    target, with ``dry_run``/``attacked``/``win``/``error``/``warning`` keys);
+    the CLI discards it.
     """
     _require_arena_mode(mode)
     if max_attacks < 1:
@@ -2167,17 +2478,28 @@ def run_arena_auto(
         else _validate_candidate_retries(candidate_retries)
     )
 
-    clan_member_ids = fetch_clan_member_ids(client)
-    clan_member_ids |= fetch_registered_account_ids()
     history: list[dict[str, Any]] = []
     attacks = 0
     attempted_user_ids: set[int] = set()
+    dry_run_verified = False
+    dry_run_failures = 0
+    live_failures = 0
 
     while attacks < max_attacks:
         status = fetch_arena_status(client, mode)
         if status.attempts is not None and status.attempts <= 0:
             print(f"{Emojis.INFO}No arena attack attempts left; stopping.")
             break
+        if status.user_id is None:
+            raise ArenaError(
+                "Could not read your player id; aborting automated attacks "
+                "because own/guild exclusions and the attacker history filter "
+                "cannot be applied."
+            )
+        own_user_id = status.user_id
+        # Re-read the exclusion sets on every iteration: a guild invite accepted
+        # mid-run must not turn into an attack on a new guild member.
+        blocked_user_ids = _read_excluded_user_ids(client, own_user_id)
 
         candidate_pool: dict[int, ArenaTopEntry] = {}
         saw_eligible = False
@@ -2189,8 +2511,7 @@ def run_arena_auto(
             eligible = select_auto_targets(
                 list(candidate_pool.values()),
                 status.place,
-                clan_member_ids,
-                own_user_id=status.user_id,
+                blocked_user_ids,
                 exclude_user_ids=attempted_user_ids,
             )
             if eligible:
@@ -2201,6 +2522,7 @@ def run_arena_auto(
                         entry.heroes, entry.pet, entry.banner
                     ),
                     defender_id=str(entry.user_id),
+                    attacker_player_id=own_user_id,
                     battle_type=mode.key,
                     game_version=game_version,
                     min_samples=min_samples,
@@ -2208,12 +2530,9 @@ def run_arena_auto(
                     limit=10,
                     tiers=None if allow_same_lineup else ("same_defender",),
                 )
-                recommended = [
-                    plan
-                    for plan in plans
-                    if plan.recommended
-                    and (allow_same_lineup or plan.tier == "same_defender")
-                ]
+                # ``tiers`` already restricts non ``--allow-same-lineup`` runs
+                # to same-defender history, so only the gate flag is checked.
+                recommended = [plan for plan in plans if plan.recommended]
                 if not recommended:
                     suffix = (
                         ""
@@ -2229,12 +2548,8 @@ def run_arena_auto(
                     continue
 
                 for best in recommended:
-                    heroes = [
-                        int(value)
-                        for value in best.heroes_summary.split(",")
-                        if value.strip()
-                    ]
-                    if len(heroes) != 5 or len(set(heroes)) != 5:
+                    heroes = _complete_lineup(best.heroes_summary)
+                    if heroes is None:
                         print(
                             f"{Emojis.WARNING}Plan for "
                             f"{_format_user_id(entry.user_id, entry.name)} has "
@@ -2275,11 +2590,16 @@ def run_arena_auto(
                         lineup_key_from_ids(team.heroes, team.pet, resolved_banner)
                         != best.attacker_lineup_key
                     ):
+                        plan_pet = best.pet_id if best.pet_id is not None else "-"
+                        plan_banner = (
+                            best.banner_id if best.banner_id is not None else "-"
+                        )
                         print(
                             f"{Emojis.WARNING}skip plan for rank {entry.place} - "
                             f"{_format_user_id(entry.user_id, entry.name)}: "
                             f"resolved team ({_format_team(team)}) does not match "
-                            f"the plan lineup ({best.attacker_lineup_key}); "
+                            f"the plan lineup (heroes {best.heroes_summary}, "
+                            f"pet {plan_pet}, banner {plan_banner}); "
                             "trying the next recommended plan."
                         )
                         continue
@@ -2339,14 +2659,11 @@ def run_arena_auto(
             "tier": plan.tier,
             "favor": dict(team.favor),
             "mode": "live",
+            "dry_run": not execute,
             "attacked": False,
             "win": None,
         }
 
-        print(
-            f"{Emojis.STEP}Target: rank {target.place} - "
-            f"{_format_user_id(target.user_id, target.name)}"
-        )
         print(
             f"{Emojis.INFO}Plan: {plan.heroes_summary} pet {team.pet or '-'} "
             f"banner {team.banner or '-'} — {plan.wins}/{plan.battles} "
@@ -2360,14 +2677,54 @@ def run_arena_auto(
         print(
             f"{Emojis.INFO}Favor: "
             + (
-                ", ".join(f"{hero_id}={patron_id}" for hero_id, patron_id in sorted(favor.items()))
+                ", ".join(
+                    f"{hero_id}={patron_id}"
+                    for hero_id, patron_id in sorted(team.favor.items())
+                )
                 or "-"
             )
         )
 
+        # The own/guild exclusion set is re-read inside ``run_arena_attack``
+        # through ``excluded_loader``: that loader runs after
+        # ``*CheckTargetRange`` and immediately before the dry-run result or the
+        # send, so a guild invite or a new registration that landed during the
+        # plan queries still stops the attack. ``blocked_user_ids`` (read at the
+        # top of this iteration) is only a fallback for callers without a
+        # loader.
         if not execute:
-            print(f"{Emojis.INFO}Dry-run: no arenaAttack sent (use --execute).")
+            try:
+                # Run the same preflight a live attack would run (fresh rank,
+                # candidate membership, *CheckTargetRange, own/guild exclusion)
+                # without sending it.
+                run_arena_attack(
+                    client,
+                    status,
+                    target,
+                    team,
+                    dry_run=True,
+                    candidate_retries=retries,
+                    excluded_user_ids=blocked_user_ids,
+                    excluded_loader=_excluded_loader_for(client, own_user_id),
+                    report=False,
+                    mode=mode,
+                )
+            except ArenaError as exc:
+                print(
+                    f"{Emojis.WARNING}Dry-run check for rank {entry.place} - "
+                    f"{_format_user_id(entry.user_id, entry.name)} failed: {exc} "
+                    "A dry-run failure does not prove the target is unattackable; "
+                    "trying the next candidate."
+                )
+                record["error"] = str(exc)
+                history.append(record)
+                attempted_user_ids.add(entry.user_id)
+                dry_run_failures += 1
+                continue
+            # ``run_arena_attack`` already printed the shared dry-run
+            # completion line, so nothing is repeated here.
             history.append(record)
+            dry_run_verified = True
             break
 
         try:
@@ -2378,12 +2735,25 @@ def run_arena_auto(
                 team,
                 dry_run=False,
                 candidate_retries=retries,
+                excluded_user_ids=blocked_user_ids,
+                excluded_loader=_excluded_loader_for(client, own_user_id),
+                report=False,
                 mode=mode,
             )
         except ArenaAttackUncertain:
             # The attack may have been sent: abort instead of hitting another
             # target or retrying.
             raise
+        except ArenaAttackRejected as exc:
+            # The request was sent and the server refused it (e.g.
+            # NotAvailable). Not a preflight failure: the attempt may already
+            # be consumed, so stop instead of retrying or moving on.
+            warning = f"{exc} Not resending."
+            print(f"{Emojis.WARNING}{warning}")
+            record["warning"] = warning
+            history.append(record)
+            attempted_user_ids.add(entry.user_id)
+            break
         except ArenaError as exc:
             print(
                 f"{Emojis.WARNING}skip rank {entry.place} - "
@@ -2392,6 +2762,7 @@ def run_arena_auto(
             record["error"] = str(exc)
             history.append(record)
             attempted_user_ids.add(entry.user_id)
+            live_failures += 1
             continue
 
         if not outcome.accepted:
@@ -2410,13 +2781,11 @@ def run_arena_auto(
         record["old_place"] = outcome.old_place
         record["new_place"] = outcome.new_place
         history.append(record)
-        print(
-            f"{Emojis.SUCCESS if outcome.win else Emojis.WARNING}"
-            f"Attack result: win={outcome.win} "
-            f"rank {outcome.old_place}->{outcome.new_place}"
-        )
+        _report_attack_outcome(outcome)
         if outcome.win is None:
             record["warning"] = outcome.warning
+            if outcome.warning:
+                print(f"{Emojis.WARNING}{outcome.warning}")
             print(
                 f"{Emojis.WARNING}Attack result is unknown; stopping to check the "
                 "game client before retrying."
@@ -2425,6 +2794,23 @@ def run_arena_auto(
         if outcome.win is False and stop_on_loss:
             print(f"{Emojis.WARNING}Stopping after a loss (gate mismatch).")
             break
+
+    if attacks == 0 and live_failures:
+        raise ArenaError(
+            f"{live_failures} candidate(s) reached a gate-passing plan but the "
+            "live preflight (fresh rank, candidate membership, "
+            "*CheckTargetRange, or the own/guild gate) failed. Candidates did "
+            "exist; this is not the 'no eligible target' case. A request that "
+            "was sent can still be refused by the server (see the warnings "
+            "above). Re-run later or inspect the messages above."
+        )
+    if dry_run_failures and not dry_run_verified:
+        raise ArenaError(
+            f"{dry_run_failures} candidate(s) failed the dry-run preflight; "
+            "nothing was verified. A dry-run failure does not prove the targets "
+            "are unattackable (ranks and the candidate list move), so re-run "
+            "later or inspect the messages above."
+        )
 
     return history
 
@@ -2457,6 +2843,294 @@ def _capture_matching_targets(
     return sorted(pool.values(), key=lambda entry: entry.place)[:3]
 
 
+@dataclass
+class _WatchPoll:
+    """One watch iteration's freshly read state."""
+
+    status: ArenaStatus
+    entries: dict[int, ArenaTopEntry]
+    own_place: int
+    excluded: set[int]
+
+
+@dataclass
+class _WatchMatch:
+    """A watched target whose live state passes the defense/gap gate."""
+
+    place: int
+    entry: ArenaTopEntry
+    gap: int
+    record_extra: dict[str, Any] = field(default_factory=dict)
+
+
+def _watch_record(
+    history: list[dict[str, Any]],
+    records: dict[int, dict[str, Any]],
+    *,
+    target: ArenaTarget,
+    poll: _WatchPoll,
+    match: _WatchMatch,
+    team: ArenaTeam,
+    record_mode: str,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Return the single history record for ``target``, creating it once.
+
+    A target that fails preflight several times keeps one record that is
+    updated in place instead of appending one row per poll.
+    """
+    values: dict[str, Any] = {
+        # ``record_extra`` is expanded first so the fixed keys below always win.
+        **match.record_extra,
+        "target_user_id": target.user_id,
+        "target_place": target.place,
+        "own_place": poll.own_place,
+        "gap": match.gap,
+        "target_name": target.name,
+        "attacker_heroes": list(team.heroes),
+        "pet": team.pet,
+        "banner": team.banner,
+        "favor": dict(team.favor),
+        "mode": record_mode,
+        "dry_run": dry_run,
+        "attacked": False,
+        "win": None,
+    }
+    record = records.get(target.user_id)
+    if record is None:
+        record = values
+        records[target.user_id] = record
+        history.append(record)
+    else:
+        record.update(values)
+    return record
+
+
+def _watch_loop(
+    *,
+    targets: list[ArenaTopEntry],
+    team: ArenaTeam,
+    interval: int,
+    once: bool,
+    max_polls: int | None,
+    execute: bool,
+    record_mode: str,
+    attempts_check_first: bool,
+    load_poll: Callable[[int], _WatchPoll],
+    read_status: Callable[[], ArenaStatus],
+    announce: Callable[[int, ArenaStatus], None] | None,
+    evaluate: Callable[[_WatchPoll, list[ArenaTopEntry]], list[_WatchMatch]],
+    rank_check: Callable[[_WatchPoll, ArenaTarget, int], str],
+    send: Callable[[ArenaStatus, ArenaTarget, bool, set[int]], ArenaAttackResult],
+    attack_kind: str,
+) -> list[dict[str, Any]]:
+    """Poll, gate, and attack from one shared loop.
+
+    ``load_poll`` reads one iteration's state (raising ``ArenaError`` on a
+    failed read), ``read_status`` re-reads only the status after an attack,
+    ``announce`` prints the live-only poll header, ``evaluate`` returns the
+    targets that pass the defense/gap gate, and ``send`` performs the dry-run
+    or live attack. Every stop condition and exit path is shared by both
+    watchers, and the dry-run path goes through the same preflight retry
+    counters as a live attack.
+
+    Exit contract: a preflight that fails 3 times for the same target, or a
+    dry-run whose preflight failures left no verified target, raises
+    ``ArenaError`` so the command exits non-zero (same contract as
+    ``run_arena_auto``). A send the server rejects (``ArenaAttackRejected``)
+    is not a preflight failure: it is recorded as a warning and stops the
+    watch without retrying. Reporting split: the runners are called with
+    ``report=False``, which only suppresses the *live* result/warning lines
+    (this loop prints them itself). The dry-run completion line is printed by
+    the runner regardless of ``report``, exactly once per successful preflight
+    and never repeated here.
+    """
+    history: list[dict[str, Any]] = []
+    records: dict[int, dict[str, Any]] = {}
+    # Preflight failures (nothing was sent) are counted and retried up to 3
+    # times per target. A server rejection ("not accepted") is a different
+    # event: the request was sent, so it is never retried nor counted here.
+    preflight_counts: dict[int, int] = {}
+    preflight_exhausted = False
+    dry_run_verified = False
+    dry_run_failures = 0
+    poll_errors = 0
+    polls = 0
+    while True:
+        polls += 1
+        try:
+            poll = load_poll(polls)
+        except ArenaError as exc:
+            poll_errors += 1
+            print(
+                f"{Emojis.WARNING}Poll {polls} failed ({exc}); "
+                f"{poll_errors}/3 consecutive error(s)."
+            )
+            if once or poll_errors >= 3:
+                break
+            if max_polls is not None and polls >= max_polls:
+                print(f"{Emojis.INFO}Reached --max-polls {max_polls}; stopping.")
+                break
+            try:
+                time.sleep(interval)
+            except KeyboardInterrupt:
+                print(f"\n{Emojis.INFO}Stopped.")
+                break
+            continue
+        poll_errors = 0
+        if attempts_check_first:
+            if poll.status.attempts is not None and poll.status.attempts <= 0:
+                print(f"{Emojis.WARNING}No arena attack attempts left; stopping.")
+                break
+        if poll.status.user_id is not None:
+            poll.excluded.add(poll.status.user_id)
+        active_targets = [
+            entry for entry in targets if entry.user_id not in poll.excluded
+        ]
+        if len(active_targets) != len(targets):
+            removed = sorted(
+                entry.user_id for entry in targets if entry.user_id in poll.excluded
+            )
+            print(
+                f"{Emojis.INFO}Excluding target(s) that are now own/guild: "
+                f"{removed}"
+            )
+            targets = active_targets
+        if not targets:
+            print(f"{Emojis.WARNING}No remaining targets to watch; stopping.")
+            break
+        if not attempts_check_first:
+            if announce is not None:
+                announce(polls, poll.status)
+            if poll.status.attempts is not None and poll.status.attempts <= 0:
+                print(f"{Emojis.WARNING}No arena attack attempts left; stopping.")
+                break
+
+        matches = evaluate(poll, targets)
+        if matches:
+            match = min(matches, key=lambda item: item.place)
+            target = ArenaTarget(
+                user_id=match.entry.user_id,
+                place=match.place,
+                name=match.entry.name,
+                power=match.entry.power,
+                candidate=match.entry,
+            )
+            record = _watch_record(
+                history,
+                records,
+                target=target,
+                poll=poll,
+                match=match,
+                team=team,
+                record_mode=record_mode,
+                dry_run=not execute,
+            )
+            print(rank_check(poll, target, match.gap))
+            pre_defense = (
+                _defense_signature(poll.status.defense_team) if execute else None
+            )
+            try:
+                outcome = send(poll.status, target, not execute, poll.excluded)
+            except ArenaAttackUncertain:
+                # Only the live path can return this, but the guard stays shared
+                # so a future change cannot swallow an uncertain outcome.
+                raise
+            except ArenaAttackRejected as exc:
+                # The send reached the server and was refused (e.g.
+                # NotAvailable). Not a preflight failure: the attempt may
+                # already be consumed, so never retry and never claim that
+                # nothing was sent.
+                record.pop("error", None)
+                warning = f"{exc} Not resending."
+                record["warning"] = warning
+                print(f"{Emojis.WARNING}{warning}")
+                break
+            except ArenaError as exc:
+                count = preflight_counts.get(target.user_id, 0) + 1
+                preflight_counts[target.user_id] = count
+                if not execute:
+                    dry_run_failures += 1
+                record["error"] = str(exc)
+                print(
+                    f"{Emojis.WARNING}{attack_kind} preflight failed for "
+                    f"{_format_user_id(target.user_id, target.name)}: {exc} "
+                    "(nothing was sent)."
+                )
+                if count >= 3:
+                    preflight_exhausted = True
+                    break
+                if once:
+                    break
+                print(f"{Emojis.INFO}Resuming the watch ({count}/3).")
+            else:
+                record.pop("error", None)
+                if not execute:
+                    # A dry-run that passed the preflight ends the watch; the
+                    # runner already printed the completion line.
+                    dry_run_verified = True
+                    break
+                record["attacked"] = outcome.accepted
+                record["win"] = outcome.win
+                record["old_place"] = outcome.old_place
+                record["new_place"] = outcome.new_place
+                if not outcome.accepted:
+                    warning = outcome.warning or "Arena attack was not sent."
+                    record["warning"] = warning
+                    print(f"{Emojis.WARNING}{warning}")
+                else:
+                    _report_attack_outcome(outcome)
+                    if outcome.warning:
+                        print(f"{Emojis.WARNING}{outcome.warning}")
+                try:
+                    post = read_status()
+                except ArenaError as exc:
+                    print(
+                        f"{Emojis.WARNING}Could not re-read the defense after "
+                        f"the attack: {exc}"
+                    )
+                else:
+                    post_defense = _defense_signature(post.defense_team)
+                    if (
+                        pre_defense is not None
+                        and post_defense is not None
+                        and post_defense != pre_defense
+                    ):
+                        print(
+                            f"{Emojis.WARNING}Defense team changed during the "
+                            f"attack ({_format_team(poll.status.defense_team)} -> "
+                            f"{_format_team(post.defense_team)}). No "
+                            "arenaSetHeroes call was made by this tool."
+                        )
+                break
+
+        if once:
+            break
+        if max_polls is not None and polls >= max_polls:
+            print(f"{Emojis.INFO}Reached --max-polls {max_polls}; stopping.")
+            break
+        print(f"{Emojis.INFO}Waiting {interval}s for the next poll...")
+        try:
+            time.sleep(interval)
+        except KeyboardInterrupt:
+            print(f"\n{Emojis.INFO}Stopped.")
+            break
+
+    if preflight_exhausted:
+        raise ArenaError(
+            f"{attack_kind} preflight failed 3 times for the same target; "
+            "stopping. Nothing was sent."
+        )
+    if not execute and dry_run_failures and not dry_run_verified:
+        raise ArenaError(
+            f"{dry_run_failures} dry-run preflight check(s) failed and no target "
+            "was verified; nothing was sent. A dry-run failure does not prove "
+            "the target is unattackable (ranks and the candidate list move), so "
+            "re-run later or inspect the messages above."
+        )
+    return history
+
+
 def _run_snapshot_target_watch(
     client: HWClient,
     account: str,
@@ -2479,9 +3153,6 @@ def _run_snapshot_target_watch(
     from ``topGet`` (top 50) and status from ``arenaGetAll``.
     """
     print(f"\n{Emojis.STEP}--- Arena snapshot target watch ({account}) ---")
-    targets = [
-        entry for entry in targets if entry.user_id not in excluded_ids
-    ]
     print(f"  {Emojis.INFO}Attack team: {_format_team(team)}")
     if missing:
         print(
@@ -2503,253 +3174,115 @@ def _run_snapshot_target_watch(
             f"{_format_user_id(entry.user_id, entry.name)}, defense {heroes}"
         )
 
-    history: list[dict[str, Any]] = []
-    error_counts: dict[int, int] = {}
-    poll_errors = 0
-    polls = 0
-    while True:
-        polls += 1
-        try:
-            status = fetch_arena_status(client, mode)
-            top = fetch_arena_top(client, mode)
-            current_excluded = fetch_registered_account_ids()
-            current_excluded |= fetch_clan_member_ids(client)
-        except ArenaError as exc:
-            poll_errors += 1
-            print(
-                f"{Emojis.WARNING}Poll {polls} failed ({exc}); "
-                f"{poll_errors}/3 consecutive error(s)."
-            )
-            if once or poll_errors >= 3:
-                break
-            if max_polls is not None and polls >= max_polls:
-                print(f"{Emojis.INFO}Reached --max-polls {max_polls}; stopping.")
-                break
-            try:
-                time.sleep(interval)
-            except KeyboardInterrupt:
-                print(f"\n{Emojis.INFO}Stopped.")
-                break
-            continue
-        poll_errors = 0
-        if status.attempts is not None and status.attempts <= 0:
-            print(f"{Emojis.WARNING}No arena attack attempts left; stopping.")
-            break
-        if status.user_id is not None:
-            current_excluded.add(status.user_id)
-        active_targets = [
-            entry for entry in targets if entry.user_id not in current_excluded
-        ]
-        if len(active_targets) != len(targets):
-            removed = sorted(
-                entry.user_id for entry in targets
-                if entry.user_id in current_excluded
-            )
-            print(
-                f"{Emojis.INFO}Excluding target(s) that are now own/guild: "
-                f"{removed}"
-            )
-            targets = active_targets
-        if not targets:
-            print(f"{Emojis.WARNING}No remaining targets to watch; stopping.")
-            break
+    def load_poll(_poll_index: int) -> _WatchPoll:
+        status = fetch_arena_status(client, mode)
+        top = fetch_arena_top(client, mode)
+        return _WatchPoll(
+            status=status,
+            entries={entry.user_id: entry for entry in top.entries},
+            own_place=_resolve_own_place(top.own_place, lambda: status.place),
+            excluded=_read_excluded_user_ids(client),
+        )
 
-        own_place = top.own_place if top.own_place and top.own_place > 0 else status.place
-        max_gap = arena_max_attack_gap(own_place)
-        current = {entry.user_id: entry for entry in top.entries}
-        matches: list[tuple[int, ArenaTopEntry, int]] = []
-        for entry in targets:
-            live = current.get(entry.user_id)
+    def evaluate(poll: _WatchPoll, active: list[ArenaTopEntry]) -> list[_WatchMatch]:
+        max_gap = arena_max_attack_gap(poll.own_place)
+        matches: list[_WatchMatch] = []
+        for entry in active:
+            label = _format_user_id(entry.user_id, entry.name)
+            live = poll.entries.get(entry.user_id)
             if live is None:
                 print(
-                    f"  {Emojis.INFO}{_format_user_id(entry.user_id, entry.name)}: not in the current "
+                    f"  {Emojis.INFO}{label}: not in the current "
                     "top 50 (rank cannot be verified)"
                 )
                 continue
             heroes = ",".join(str(hero) for hero in live.heroes) or "?"
-            if live.place >= own_place:
+            if live.place >= poll.own_place:
                 print(
-                    f"  {Emojis.INFO}{_format_user_id(entry.user_id, entry.name)}: rank {live.place} "
-                    f"is not above your rank {own_place}"
+                    f"  {Emojis.INFO}{label}: rank {live.place} "
+                    f"is not above your rank {poll.own_place}"
                 )
                 continue
             if len(live.heroes) != 5:
                 print(
-                    f"  {Emojis.INFO}{_format_user_id(entry.user_id, entry.name)}: topGet did not "
+                    f"  {Emojis.INFO}{label}: topGet did not "
                     "return a 5-hero defense"
                 )
                 continue
             if frozenset(live.heroes) != target_set:
                 print(
-                    f"  {Emojis.INFO}{_format_user_id(entry.user_id, entry.name)}: rank {live.place}, "
+                    f"  {Emojis.INFO}{label}: rank {live.place}, "
                     f"defense {heroes} (does not match)"
                 )
                 continue
-            gap = own_place - live.place
+            gap = poll.own_place - live.place
             if gap <= max_gap:
                 print(
-                    f"  {Emojis.INFO}{_format_user_id(entry.user_id, entry.name)}: rank {live.place}, "
+                    f"  {Emojis.INFO}{label}: rank {live.place}, "
                     f"{gap} rank(s) above you <= current max {max_gap}; waiting "
                     "for out-of-band"
                 )
                 continue
             print(
-                f"  {Emojis.SUCCESS}{_format_user_id(entry.user_id, entry.name)}: rank {live.place}, "
+                f"  {Emojis.SUCCESS}{label}: rank {live.place}, "
                 f"{gap} rank(s) above you > current max {max_gap} (out-of-band), "
                 "defense matches"
             )
-            matches.append((live.place, live, gap))
-
-        if matches:
-            place, live, gap = min(matches, key=lambda item: item[0])
-            target = ArenaTarget(
-                user_id=live.user_id,
-                place=place,
-                name=live.name,
-                power=live.power,
-                candidate=live,
-            )
-            record: dict[str, Any] = {
-                "target_user_id": target.user_id,
-                "target_place": target.place,
-                "own_place": own_place,
-                "gap": gap,
-                "max_gap": max_gap,
-                "out_of_band": True,
-                "target_name": target.name,
-                "attacker_heroes": list(team.heroes),
-                "pet": team.pet,
-                "banner": team.banner,
-                "favor": dict(team.favor),
-                "mode": "snapshot",
-                "attacked": False,
-                "win": None,
-            }
-            print(
-                f"{Emojis.INFO}Rank check: you are rank {own_place}; target is "
-                f"rank {target.place}, i.e. {gap} rank(s) above you "
-                f"(current max {max_gap}; out-of-band)."
-            )
-            if not execute:
-                try:
-                    run_arena_attack_from_snapshot(
-                        client,
-                        status,
-                        target,
-                        team,
-                        dry_run=True,
-                        required_heroes=target_set,
-                        excluded_user_ids=current_excluded,
-                        require_out_of_band=True,
-                        force=True,
-                        mode=mode,
-                    )
-                except ArenaAttackUncertain:
-                    raise
-                except ArenaError as exc:
-                    print(
-                        f"{Emojis.WARNING}Dry-run check for "
-                        f"{_format_user_id(target.user_id, target.name)} failed: "
-                        f"{exc}"
-                    )
-                    record["error"] = str(exc)
-                else:
-                    print(
-                        f"{Emojis.INFO}Dry-run verified; rerun with --execute "
-                        "to send the attack."
-                    )
-                history.append(record)
-                break
-
-            pre_defense = _defense_signature(status.defense_team)
-            try:
-                outcome = run_arena_attack_from_snapshot(
-                    client,
-                    status,
-                    target,
-                    team,
-                    dry_run=False,
-                    required_heroes=target_set,
-                    excluded_user_ids=current_excluded,
-                    require_out_of_band=True,
-                    force=True,
-                    mode=mode,
+            matches.append(
+                _WatchMatch(
+                    place=live.place,
+                    entry=live,
+                    gap=gap,
+                    record_extra={"max_gap": max_gap, "out_of_band": True},
                 )
-            except ArenaAttackUncertain:
-                raise
-            except ArenaError as exc:
-                count = error_counts.get(target.user_id, 0) + 1
-                error_counts[target.user_id] = count
-                record["error"] = str(exc)
-                history.append(record)
-                print(
-                    f"{Emojis.WARNING}Snapshot attack for "
-                    f"{_format_user_id(target.user_id, target.name)} was not "
-                    f"accepted ({exc})."
-                )
-                if count >= 3:
-                    print(
-                        f"{Emojis.WARNING}Stopping after {count} failed "
-                        "snapshot attack attempt(s) for the same target."
-                    )
-                    break
-                if once:
-                    break
-                print(f"{Emojis.INFO}Resuming the watch ({count}/3).")
-            else:
-                record["attacked"] = outcome.accepted
-                record["win"] = outcome.win
-                record["old_place"] = outcome.old_place
-                record["new_place"] = outcome.new_place
-                history.append(record)
-                if not outcome.accepted:
-                    print(
-                        f"{Emojis.WARNING}"
-                        f"{outcome.warning or 'Arena attack was not sent.'}"
-                    )
-                else:
-                    print(
-                        f"{Emojis.SUCCESS if outcome.win else Emojis.WARNING}"
-                        f"Attack result: win={outcome.win} "
-                        f"rank {outcome.old_place}->{outcome.new_place}"
-                    )
-                    if outcome.warning:
-                        print(f"{Emojis.WARNING}{outcome.warning}")
-                try:
-                    post = fetch_arena_status(client, mode)
-                except ArenaError as exc:
-                    print(
-                        f"{Emojis.WARNING}Could not re-read the defense after "
-                        f"the attack: {exc}"
-                    )
-                else:
-                    post_defense = _defense_signature(post.defense_team)
-                    if (
-                        pre_defense is not None
-                        and post_defense is not None
-                        and post_defense != pre_defense
-                    ):
-                        print(
-                            f"{Emojis.WARNING}Defense team changed during the "
-                            f"attack ({_format_team(status.defense_team)} -> "
-                            f"{_format_team(post.defense_team)}). No "
-                            "arenaSetHeroes call was made by this tool."
-                        )
-                break
+            )
+        return matches
 
-        if once:
-            break
-        if max_polls is not None and polls >= max_polls:
-            print(f"{Emojis.INFO}Reached --max-polls {max_polls}; stopping.")
-            break
-        print(f"{Emojis.INFO}Waiting {interval}s for the next poll...")
-        try:
-            time.sleep(interval)
-        except KeyboardInterrupt:
-            print(f"\n{Emojis.INFO}Stopped.")
-            break
+    def rank_check(poll: _WatchPoll, target: ArenaTarget, gap: int) -> str:
+        return (
+            f"{Emojis.INFO}Rank check: you are rank {poll.own_place}; target is "
+            f"rank {target.place}, i.e. {gap} rank(s) above you "
+            f"(current max {arena_max_attack_gap(poll.own_place)}; out-of-band)."
+        )
 
-    return history
+    def send(
+        status: ArenaStatus,
+        target: ArenaTarget,
+        dry_run: bool,
+        excluded: set[int],
+    ) -> ArenaAttackResult:
+        return run_arena_attack_from_snapshot(
+            client,
+            status,
+            target,
+            team,
+            dry_run=dry_run,
+            required_heroes=target_set,
+            excluded_user_ids=excluded,
+            excluded_loader=_excluded_loader_for(client, status.user_id),
+            require_out_of_band=True,
+            force=True,
+            report=False,
+            mode=mode,
+        )
+
+    return _watch_loop(
+        targets=targets,
+        team=team,
+        interval=interval,
+        once=once,
+        max_polls=max_polls,
+        execute=execute,
+        record_mode="snapshot",
+        attempts_check_first=True,
+        load_poll=load_poll,
+        read_status=lambda: fetch_arena_status(client, mode),
+        announce=None,
+        evaluate=evaluate,
+        rank_check=rank_check,
+        send=send,
+        attack_kind="Snapshot attack",
+    )
 
 
 def run_arena_target_watch(
@@ -2758,7 +3291,7 @@ def run_arena_target_watch(
     *,
     team_name: str,
     target_heroes: list[int],
-    min_gap: int = 15,
+    min_gap: int = DEFAULT_WATCH_MIN_GAP,
     interval: int = 60,
     once: bool = False,
     max_polls: int | None = None,
@@ -2782,9 +3315,17 @@ def run_arena_target_watch(
       exploited. The target must remain in the current top 50; ``--min-gap``
       is not used in this mode.
 
-    Exactly one attack is sent, then the command stops. The defense is only
-    read (``arenaGetAll.arenaHeroes``); this function never calls
-    ``arenaSetHeroes``.
+    One accepted attack at most, then the command stops: a preflight failure
+    (rank drift, target missing from the latest candidates, range check false)
+    is retried for the same target up to 3 times, and an unknown attack outcome
+    aborts immediately. ``--dry-run`` uses the same retry path; if every
+    attempted preflight fails, the command raises ``ArenaError`` and exits
+    non-zero, while a successful dry-run ends the watch with exit 0. The
+    defense is only read (``arenaGetAll.arenaHeroes``); this function never
+    calls ``arenaSetHeroes``.
+
+    The returned list is a library-facing watch history (one dict per watched
+    target); the CLI discards it.
     """
     _require_arena_mode(mode)
     _validate_hero_ids(target_heroes)
@@ -2802,35 +3343,43 @@ def run_arena_target_watch(
     if preset is None:
         raise ArenaError(
             f"Arena team preset {team_name!r} was not found for {account!r}. "
-            "Create it with `arena team set`."
+            "Create it with `hw-genie arena team set`."
         )
     initial_status = fetch_arena_status(client, mode)
     if initial_status.user_id is None:
         raise ArenaError(
-            "Could not read your player id; refusing target-watch."
+            "Could not read your player id; aborting automated attacks "
+            "because own/guild exclusions cannot be applied."
         )
     max_gap = arena_max_attack_gap(initial_status.place)
     if not from_snapshot and min_gap > max_gap:
         print(
-            f"{Emojis.WARNING}Rank {initial_status.place} allows at most "
-            f"{max_gap} rank(s) above; --min-gap {min_gap} cannot be met until "
-            "your rank changes."
+            f"{Emojis.WARNING}At rank {initial_status.place} the community "
+            f"table's max attack width is about {max_gap} ranks; --min-gap "
+            f"{min_gap} may be unreachable at this rank. The table is a guide "
+            "only and CheckTargetRange stays authoritative, so the watch keeps "
+            "polling."
+        )
+    if from_snapshot and min_gap != DEFAULT_WATCH_MIN_GAP:
+        print(
+            f"{Emojis.WARNING}--min-gap {min_gap} is ignored in snapshot mode; "
+            "the attack fires only when the target is out-of-band for your "
+            "current rank."
         )
     if from_snapshot and initial_status.place <= 14:
         print(
-            f"{Emojis.WARNING}Rank {initial_status.place} can never be "
-            "out-of-band (max gap = rank-1); wait for the rank to change."
+            f"{Emojis.WARNING}At rank {initial_status.place} the community table "
+            "gives a max gap of rank-1, so an out-of-band target is unlikely "
+            "until your rank changes."
         )
     team, missing = resolve_team(preset=preset, saved=initial_status.saved_team)
-    excluded_ids = fetch_registered_account_ids()
-    excluded_ids |= fetch_clan_member_ids(client)
-    excluded_ids.add(initial_status.user_id)
+    excluded_ids = _read_excluded_user_ids(client, initial_status.user_id)
 
     if from_snapshot:
         snapshot = load_arena_snapshot(account, mode)
         if snapshot is None:
             raise ArenaError(
-                "No saved Arena snapshot. Run `arena find-enemies` first."
+                "No saved Arena snapshot. Run `hw-genie arena find-enemies` first."
             )
         targets = [
             entry
@@ -2844,7 +3393,7 @@ def run_arena_target_watch(
             raise ArenaError(
                 "The saved snapshot has no candidate whose defense matches "
                 "--target-heroes (after excluding own/guild accounts). Re-run "
-                "`arena find-enemies` to capture defense lineups (old snapshots "
+                "`hw-genie arena find-enemies` to capture defense lineups (old snapshots "
                 "did not store heroes), or adjust the target."
             )
         if len(targets) < 3:
@@ -2909,241 +3458,111 @@ def run_arena_target_watch(
             f"{_format_user_id(entry.user_id, entry.name)}, defense {heroes}"
         )
 
-    history: list[dict[str, Any]] = []
-    error_counts: dict[int, int] = {}
-    poll_errors = 0
-    polls = 0
-    while True:
-        polls += 1
-        try:
-            status = fetch_arena_status(client, mode)
-            candidates = fetch_arena_candidates(client, mode)
-            current_excluded = fetch_registered_account_ids()
-            current_excluded |= fetch_clan_member_ids(client)
-        except ArenaError as exc:
-            poll_errors += 1
-            print(
-                f"{Emojis.WARNING}Poll {polls} failed ({exc}); "
-                f"{poll_errors}/3 consecutive error(s)."
-            )
-            if once or poll_errors >= 3:
-                break
-            if max_polls is not None and polls >= max_polls:
-                print(f"{Emojis.INFO}Reached --max-polls {max_polls}; stopping.")
-                break
-            try:
-                time.sleep(interval)
-            except KeyboardInterrupt:
-                print(f"\n{Emojis.INFO}Stopped.")
-                break
-            continue
-        poll_errors = 0
-        if status.user_id is not None:
-            current_excluded.add(int(status.user_id))
-        active_targets = [
-            entry for entry in targets if entry.user_id not in current_excluded
-        ]
-        if len(active_targets) != len(targets):
-            removed = sorted(
-                entry.user_id for entry in targets
-                if entry.user_id in current_excluded
-            )
-            print(
-                f"{Emojis.INFO}Excluding target(s) that are now own/guild: "
-                f"{removed}"
-            )
-            targets = active_targets
-        if not targets:
-            print(f"{Emojis.WARNING}No remaining targets to watch; stopping.")
-            break
+    def load_poll(_poll_index: int) -> _WatchPoll:
+        status = fetch_arena_status(client, mode)
+        candidates = fetch_arena_candidates(client, mode)
+        return _WatchPoll(
+            status=status,
+            entries={entry.user_id: entry for entry in candidates},
+            own_place=status.place,
+            excluded=_read_excluded_user_ids(client),
+        )
+
+    def announce(poll_index: int, status: ArenaStatus) -> None:
         print(
-            f"\n[{Emojis.INFO}poll {polls}] own rank {status.place}, "
+            f"\n[{Emojis.INFO}poll {poll_index}] own rank {status.place}, "
             f"defense {_format_team(status.defense_team)}"
         )
-        if status.attempts is not None and status.attempts <= 0:
-            print(f"{Emojis.WARNING}No arena attack attempts left; stopping.")
-            break
 
-        current = {entry.user_id: entry for entry in candidates}
-        matches: list[tuple[int, ArenaTopEntry, int]] = []
-        for entry in targets:
-            live = current.get(entry.user_id)
+    def evaluate(poll: _WatchPoll, active: list[ArenaTopEntry]) -> list[_WatchMatch]:
+        matches: list[_WatchMatch] = []
+        for entry in active:
+            label = _format_user_id(entry.user_id, entry.name)
+            live = poll.entries.get(entry.user_id)
             if live is None:
                 print(
-                    f"  {Emojis.INFO}{_format_user_id(entry.user_id, entry.name)}: not in the current "
+                    f"  {Emojis.INFO}{label}: not in the current "
                     "candidate list"
                 )
                 continue
             heroes = ",".join(str(hero) for hero in live.heroes) or "?"
-            if live.place >= status.place:
+            if live.place >= poll.status.place:
                 print(
-                    f"  {Emojis.INFO}{_format_user_id(entry.user_id, entry.name)}: rank {live.place} "
-                    f"is not above your rank {status.place}; only higher ranks "
-                    "are eligible"
+                    f"  {Emojis.INFO}{label}: rank {live.place} "
+                    f"is not above your rank {poll.status.place}; only higher "
+                    "ranks are eligible"
                 )
                 continue
-            gap = status.place - live.place
+            if len(live.heroes) != 5:
+                print(
+                    f"  {Emojis.INFO}{label}: the candidate list did not "
+                    "return a 5-hero defense"
+                )
+                continue
+            gap = poll.status.place - live.place
             if frozenset(live.heroes) != target_set:
                 print(
-                    f"  {Emojis.INFO}{_format_user_id(entry.user_id, entry.name)}: rank {live.place}, "
+                    f"  {Emojis.INFO}{label}: rank {live.place}, "
                     f"defense {heroes} (does not match)"
                 )
                 continue
             if gap < min_gap:
                 print(
-                    f"  {Emojis.INFO}{_format_user_id(entry.user_id, entry.name)}: rank {live.place}, "
+                    f"  {Emojis.INFO}{label}: rank {live.place}, "
                     f"{gap} rank(s) above you < {min_gap}; waiting"
                 )
                 continue
             print(
-                f"  {Emojis.SUCCESS}{_format_user_id(entry.user_id, entry.name)}: rank {live.place}, "
+                f"  {Emojis.SUCCESS}{label}: rank {live.place}, "
                 f"{gap} rank(s) above you >= {min_gap}, defense matches"
             )
-            matches.append((live.place, live, gap))
+            matches.append(_WatchMatch(place=live.place, entry=live, gap=gap))
+        return matches
 
-        if matches:
-            place, entry, gap = min(matches, key=lambda item: item[0])
-            target = ArenaTarget(
-                user_id=entry.user_id,
-                place=place,
-                name=entry.name,
-                power=entry.power,
-                candidate=entry,
-            )
-            record: dict[str, Any] = {
-                "target_user_id": target.user_id,
-                "target_place": target.place,
-                "own_place": status.place,
-                "gap": gap,
-                "target_name": target.name,
-                "attacker_heroes": list(team.heroes),
-                "pet": team.pet,
-                "banner": team.banner,
-                "favor": dict(team.favor),
-                "mode": "live",
-                "attacked": False,
-                "win": None,
-            }
-            print(
-                f"{Emojis.INFO}Rank check: you are rank {status.place}; target is "
-                f"rank {target.place}, i.e. {gap} rank(s) above you "
-                f"(required >= {min_gap})."
-            )
-            if not execute:
-                try:
-                    run_arena_attack(
-                        client,
-                        status,
-                        target,
-                        team,
-                        dry_run=True,
-                        candidate_retries=0,
-                        min_gap=min_gap,
-                        mode=mode,
-                    )
-                except ArenaAttackUncertain:
-                    raise
-                except ArenaError as exc:
-                    print(
-                        f"{Emojis.WARNING}Dry-run check for "
-                        f"{_format_user_id(target.user_id, target.name)} failed: "
-                        f"{exc}"
-                    )
-                    record["error"] = str(exc)
-                else:
-                    print(
-                        f"{Emojis.INFO}Dry-run verified; rerun with --execute "
-                        "to send the attack."
-                    )
-                history.append(record)
-                break
+    def rank_check(poll: _WatchPoll, target: ArenaTarget, gap: int) -> str:
+        return (
+            f"{Emojis.INFO}Rank check: you are rank {poll.status.place}; target "
+            f"is rank {target.place}, i.e. {gap} rank(s) above you "
+            f"(required >= {min_gap})."
+        )
 
-            pre_defense = _defense_signature(status.defense_team)
-            try:
-                outcome = run_arena_attack(
-                    client,
-                    status,
-                    target,
-                    team,
-                    dry_run=False,
-                    candidate_retries=0,
-                    min_gap=min_gap,
-                    mode=mode,
-                )
-            except ArenaAttackUncertain:
-                raise
-            except ArenaError as exc:
-                count = error_counts.get(target.user_id, 0) + 1
-                error_counts[target.user_id] = count
-                record["error"] = str(exc)
-                history.append(record)
-                print(
-                    f"{Emojis.WARNING}Attack for {_format_user_id(target.user_id, target.name)} "
-                    f"was not accepted ({exc})."
-                )
-                if count >= 3:
-                    print(
-                        f"{Emojis.WARNING}Stopping after {count} failed "
-                        "attack attempt(s) for the same target."
-                    )
-                    break
-                if once:
-                    break
-                print(f"{Emojis.INFO}Resuming the watch ({count}/3).")
-            else:
-                record["attacked"] = outcome.accepted
-                record["win"] = outcome.win
-                record["old_place"] = outcome.old_place
-                record["new_place"] = outcome.new_place
-                history.append(record)
-                if not outcome.accepted:
-                    print(
-                        f"{Emojis.WARNING}"
-                        f"{outcome.warning or 'Arena attack was not sent.'}"
-                    )
-                else:
-                    print(
-                        f"{Emojis.SUCCESS if outcome.win else Emojis.WARNING}"
-                        f"Attack result: win={outcome.win} "
-                        f"rank {outcome.old_place}->{outcome.new_place}"
-                    )
-                    if outcome.warning:
-                        print(f"{Emojis.WARNING}{outcome.warning}")
-                try:
-                    post = fetch_arena_status(client, mode)
-                except ArenaError as exc:
-                    print(
-                        f"{Emojis.WARNING}Could not re-read the defense after "
-                        f"the attack: {exc}"
-                    )
-                else:
-                    post_defense = _defense_signature(post.defense_team)
-                    if (
-                        pre_defense is not None
-                        and post_defense is not None
-                        and post_defense != pre_defense
-                    ):
-                        print(
-                            f"{Emojis.WARNING}Defense team changed during the "
-                            f"attack ({_format_team(status.defense_team)} -> "
-                            f"{_format_team(post.defense_team)}). No "
-                            "arenaSetHeroes call was made by this tool."
-                        )
-                break
+    def send(
+        status: ArenaStatus,
+        target: ArenaTarget,
+        dry_run: bool,
+        excluded: set[int],
+    ) -> ArenaAttackResult:
+        return run_arena_attack(
+            client,
+            status,
+            target,
+            team,
+            dry_run=dry_run,
+            candidate_retries=0,
+            min_gap=min_gap,
+            excluded_user_ids=excluded,
+            excluded_loader=_excluded_loader_for(client, status.user_id),
+            report=False,
+            mode=mode,
+        )
 
-        if once:
-            break
-        if max_polls is not None and polls >= max_polls:
-            print(f"{Emojis.INFO}Reached --max-polls {max_polls}; stopping.")
-            break
-        print(f"{Emojis.INFO}Waiting {interval}s for the next poll...")
-        try:
-            time.sleep(interval)
-        except KeyboardInterrupt:
-            print(f"\n{Emojis.INFO}Stopped.")
-            break
-
-    return history
+    return _watch_loop(
+        targets=targets,
+        team=team,
+        interval=interval,
+        once=once,
+        max_polls=max_polls,
+        execute=execute,
+        record_mode="live",
+        attempts_check_first=False,
+        load_poll=load_poll,
+        read_status=lambda: fetch_arena_status(client, mode),
+        announce=announce,
+        evaluate=evaluate,
+        rank_check=rank_check,
+        send=send,
+        attack_kind="Attack",
+    )
 
 
 def run_arena_team_set(
@@ -3206,15 +3625,17 @@ def run_arena_team_remove(
 
 __all__ = [
     "ARENA_MODE",
+    "ARENA_SNAPSHOT_KEY",
+    "ARENA_TEAM_PRESETS_KEY",
+    "ArenaAttackRejected",
     "ArenaAttackUncertain",
     "ArenaError",
     "ArenaSnapshot",
     "ArenaStatus",
     "ArenaTarget",
     "ArenaTeam",
-    "ARENA_SNAPSHOT_KEY",
-    "ARENA_TEAM_PRESETS_KEY",
     "DEFAULT_CANDIDATE_RETRIES",
+    "DEFAULT_WATCH_MIN_GAP",
     "arena_max_attack_gap",
     "build_attack_args",
     "capture_arena_snapshot",
@@ -3226,11 +3647,11 @@ __all__ = [
     "fetch_arena_top",
     "fetch_candidate",
     "fetch_clan_member_ids",
-    "fetch_registered_account_ids",
     "fetch_own_place",
+    "fetch_registered_account_ids",
     "fetch_saved_team",
-    "load_arena_snapshot",
     "load_arena_presets",
+    "load_arena_snapshot",
     "parse_attack_result",
     "parse_candidates_response",
     "parse_favor_args",
@@ -3243,10 +3664,11 @@ __all__ = [
     "run_arena_attack",
     "run_arena_attack_from_snapshot",
     "run_arena_auto",
-    "run_arena_target_watch",
     "run_arena_find_enemies",
+    "run_arena_plan",
     "run_arena_snapshot",
     "run_arena_status",
+    "run_arena_target_watch",
     "run_arena_team_list",
     "run_arena_team_remove",
     "run_arena_team_set",

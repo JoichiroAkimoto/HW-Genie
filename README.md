@@ -42,8 +42,8 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 - **Guild Chat**: チャット（`chatGetAll`）の履歴取得・表示（`hw-genie chat`。最新50件を表形式（`Time | Sender | Message`）と統計・要約で出力。`HWGENIE_TZ` 準拠、`--type` / `--count` / `--last-id` / `--raw` / `--json`。個人チャット（PM）は `--type personal` で会話一覧（`chatGetTalks`、最新順・相手名自動解決）、`--type personal --user-id <相手ID>` で個別スレッドを取得。`docs/api/CHAT_API.md` 参照）。
 - **Challenge**: 個人チャットのフレンドリーチャレンジを自動化（`hw-genie challenge send` / `accept` / `list` / `battle` / `config`。送信は対象（防御側）1 体、バトルは保存チーム全員で実行。対象 UserID はアカウント設定 `challenge_defaults` に保存でき、`--user-id` 省略時に使われる。`chatAcceptChallenge` に必要な `messageId` は personal スレッドの `challenge` メッセージ `id` から自動特定し、`replay.data.challengeId` でバトル済みを判定。`battle --user-id` はドキュメントと同じ「送信 → 同一アカウントでバトル」、`battle --accept-account` は受信側アカウントにバトルさせる。`multi challenge` で各アカウントの既定値を使って一括実行。`--dry-run` 対応。`docs/api/CHAT_API.md` 参照）。
 - **Titan Arena (ToE)**: Titan Arena の壁/プレイヤー rival を自動選択して攻略（`hw-genie toe status` / `attack` / `run`。`--rival` / `--titans` 省略時は `titanArenaGetStatus`（`attackScore < 250` で最低スコアの壁優先）/ `teamGetAll.titan_arena` から自動解決、`--dry-run` / `--threshold` / `--engine hybrid` 対応。`run` は新 Tier で Raid を最初に実行し、レイドが検証可能な結果を返せない場合は個別バトルへフォールバック。負けは既定で毎回バンクし（attackScore はバトルスコアの max 保持なので劣る負けは無害）、勝ちのないパスでもバンクでスコアが伸びている間はパスを継続する。`--no-end-on-loss` で「ベスト更新時のみ」バンクの高速掃引、`--no-bank-best-loss` は改善バンクを無効化（+1 の best-loss fallback は廃止）。`--progress line` の進捗は Tier 内の rival 位置（例: `T7 3/9`）を表示。詳細は `docs/api/GUILD_API.md#titan-arena-toe`）。
-- **Arena (targeted attack)**: 自分より上位の指定プレイヤーをチーム指定で攻撃（`hw-genie arena status` / `top` / `find-enemies` / `snapshot` / `team` / `attack`。`--rank` または `--user-id`、`--team` プリセット / `--heroes`・`--pet`・`--banner`・`--favor` の直接指定、`--dry-run` で攻撃なしの候補確認、`--candidate-retries` で候補リスト更新回数を指定。`topGet` はトップ50のみ。通常攻撃は「最新の `arenaFindEnemies` 候補」かつ「`arenaCheckTargetRange` が true」の両方を満たす相手のみ。範囲チェックのウィンドウは順位/リーグ依存（22位/34位では ±21、GA 51位では5〜50位）。手動検証用の `find-enemies` は候補を1回取得して保存し、`snapshot` / `attack --from-snapshot`（実験用）は `arenaFindEnemies` を呼ばず保存候補を比較・攻撃する（上位のみは現在の `topGet` で強制、range false は `--force` 時のみ送信）。詳細は `.agents/skills/arena/SKILL.md` / `docs/api/ARENA_API.md`）。
-- **Battle Log Corpus**: `battleGetByType` から Arena / Grand Arena / ToE の完全な戦闘リプレイ（攻撃・防衛の全編成/ステータス、seed、結果）を取り込み、編成単位の勝率を集計（`hw-genie battle import` / `battle stats`。`--type` / `--limit` / `--offset` / `--dry-run`、`--by defender|matchup` / `--min-samples` / `--json`）。
+- **Arena (targeted attack)**: 自分より上位の指定プレイヤーをチーム指定で攻撃（`hw-genie arena status` / `top` / `plan` / `auto` / `target-watch` / `find-enemies` / `snapshot` / `team` / `attack`。`--rank` または `--user-id`、`--team` プリセット / `--heroes`・`--pet`・`--banner`・`--favor` の直接指定、`--dry-run` で攻撃なしの候補確認、`--candidate-retries` で候補リスト更新回数を指定。`topGet` はトップ50のみ。戦闘ログから攻撃編成を提案する `plan`、自アカウント/ギルドを除外して自動選択する `auto`、指定防衛を監視して1回攻撃する `target-watch` も利用可能。通常攻撃は「最新の `arenaFindEnemies` 候補」かつ「`arenaCheckTargetRange` が true」の両方を満たす相手のみ。範囲チェックのウィンドウは順位/リーグ依存（22位/34位では ±21、GA 51位では5〜50位）。`find-enemies` は候補を1回取得して保存し（`target-watch --from-snapshot` の入力）、`snapshot` は保存候補と現在順位を表示するだけ（`arenaFindEnemies` は呼ばず `--force` もない）、`attack --from-snapshot`（実験用）は保存候補へ攻撃する（上位のみは現在の `topGet` で強制、range false は `--force` 指定時のみ送信）。詳細は `.agents/skills/arena/SKILL.md` / `docs/api/ARENA_API.md`）。
+- **Battle Log Corpus**: `battleGetByType` から Arena / Grand Arena / ToE の戦闘リプレイ（攻撃・防衛の編成/ステータス、seed、結果）を取り込み、編成単位の勝率を集計（`hw-genie battle import` / `battle stats`。`battle import` は `--type` / `--limit` / `--offset` / `--dry-run` / `--no-sync` / `--json`、`battle stats` は `--type` / `--defender-id` / `--by defender|matchup` / `--min-samples` / `--game-version` / `--limit` / `--json`）。複数の防衛編成を含むリプレイは先頭チームのみ保存し、`completeness=partial` になります。
 - **Multi Account**: 複数アカウントのレイド・ショッピング・デイリークエスト・consumable 消費を単一プロセス内で並列実行（`hw-genie multi`）。
 - **DB Sync**: `hw-genie sync` でローカル Turso レプリカをクラウドと明示的に同期。
 - **DB Check**: `hw-genie db-check` で全アカウントの `account_configs` を走査し、壊れた config JSON（手動編集ミス等）を検出・一覧表示（壊れがあれば exit 1）。壊れた行は読み取り時に警告付きでスキップされるため日常操作は続行可能。
@@ -81,12 +81,16 @@ uv run hw-genie arena team set auto -a Alice --from-saved
 uv run hw-genie arena team set auto -a Alice \
   --heroes 29 13 73 71 35 --pet 6008 --banner 2 --favor 13=6003
 
+# 戦闘ログから対象の防衛編成に対する攻撃編成を提案（読み取りのみ）
+uv run hw-genie arena plan -a Alice --rank 10 --min-samples 3
+
 # 攻撃（まず --dry-run）
 uv run hw-genie arena attack -a Alice --rank 10 --team auto --dry-run
 uv run hw-genie arena attack -a Alice --rank 10 --team auto
 ```
 
-- 攻撃できるのは**自分より上位**の相手だけです。実攻撃は**最新の `arenaFindEnemies` 候補にいること**と `arenaCheckTargetRange=true` の両方が必要です。`--dry-run` は候補確認・範囲チェックまでで、`arenaAttack` は送りません。
+- 攻撃できるのは**自分より上位**の相手だけです。通常攻撃は**最新の `arenaFindEnemies` 候補にいること**と `arenaCheckTargetRange=true` の両方が必要です（例外: `arena attack --from-snapshot` と `arena target-watch --from-snapshot` は保存候補を使い、`arenaFindEnemies` を再取得しません）。`--dry-run` は候補確認・範囲チェックまでで、`arenaAttack` は送りません。
+- `arena plan` はゲートを満たす `recommended` のうち5体・重複なしの編成だけを推奨（`Recommended:`）として提示し、該当が無ければ推奨なしの警告を出します（`arenaAttack` は送りません）。`--json` は `recommended`（ゲート充足）と `sendable`（5体・重複なしで送信可能）を別フラグで返し、`attacker_player_id` も含みます。
 - 攻撃可能な上位幅は順位帯で変わります（下の折りたたみ参照）。`topGet` はトップ50のみです。
 - 詳細: [.agents/skills/arena/SKILL.md](.agents/skills/arena/SKILL.md) / [docs/api/ARENA_API.md](docs/api/ARENA_API.md)
 
@@ -95,27 +99,19 @@ uv run hw-genie arena attack -a Alice --rank 10 --team auto
 - `--heroes` はちょうど5体（重複なし・ID < 6000）。`--pet` / `--banner` / `--favor HERO=PATRON` は任意です。
 - プリセットは `arena team list -a <account>` / `arena team remove <name> -a <account>` で確認・削除できます。
 - 優先順位は「直接指定 > `--team` プリセット > ゲーム保存チーム」。heroes / pet / banner はフィールド単位で補完します。`--banner 0` は「バナーなし」です。
-- 実攻撃は候補にいる相手だけ受理されます。`--candidate-retries N`（既定10）で `arenaFindEnemies` を追加取得できます。
-- `arena find-enemies` は候補を1回取得して保存します。`arena snapshot` は保存候補と現在順位を表示し、`arenaFindEnemies` は呼びません。`arena attack --from-snapshot` は保存候補へ攻撃します（`--rank N` は保存スナップショットの順位で解決。現在トップ50在籍と上位のみを再確認し、`arenaCheckTargetRange=false` は `--force` 指定時のみ送信）。
+- 通常攻撃は候補にいる相手だけ受理されます（`--from-snapshot` は保存候補を使う例外）。`--candidate-retries N`（既定10）で `arenaFindEnemies` を追加取得できます。
+- `arena find-enemies` は候補を1回取得して保存します（`arena target-watch --from-snapshot` の入力）。`arena snapshot` は保存候補と現在順位を表示するだけで（`arenaFindEnemies` は呼ばず、`--force` もありません）、`arena attack --from-snapshot` は保存候補へ攻撃します（`--rank N` は保存スナップショットの順位で解決。現在トップ50在籍と上位のみを再確認し、`arenaCheckTargetRange=false` は `--force` 指定時のみ送信）。
 - 範囲ウィンドウは順位/リーグ依存です。±21 を固定ルールにせず、`arenaCheckTargetRange` の結果を優先してください。
 - `NotEnough` / `Refillable` は攻撃せず警告して終了します。`arenaAttack` は1回だけ送信し、結果不明時は再攻撃せずゲーム側での確認を促します。
 - 防衛編成は `arena status` の「Defense team」で確認できます。攻撃で防衛を変更するAPI（`arenaSetHeroes`）はこのツールから送信しません。
 
 </details>
 
-<details><summary>順位帯ごとの攻撃可能範囲（外部攻略情報）</summary>
+<details><summary>順位帯ごとの攻撃可能範囲（外部情報）の要点</summary>
 
-| 自分の順位 | 攻撃可能な上位範囲 | 最大の上位差 |
-|---|---|---|
-| 1〜5 | 1〜4位 | 順位-1 |
-| 6〜14 | 1〜(自分-5)位 | 順位-1 |
-| 15〜49 | (自分-13)〜(自分-1)位 | 13 |
-| 50〜99 | (自分-33)〜(自分-27)位、および (自分-13)〜(自分-2)位 | 33 |
-| 100以上 | (自分-55)〜(自分-45)位、(自分-35)〜(自分-25)位、(自分-15)〜(自分-5)位 | 55 |
-
-- 例: 50位は17〜23位 / 37〜48位、100位は45〜55位 / 65〜75位 / 85〜95位。
-- バンド間には攻撃できない穴もあります。実際の可否は `arenaCheckTargetRange` と候補レスポンスを優先してください。
-- 出典: [h-w.fun アリーナとグランドアリーナの攻撃可能範囲](https://h-w.fun/arena-challenge-range/)。詳細は [docs/api/ARENA_API.md](docs/api/ARENA_API.md#攻撃可能範囲外部攻略情報)。
+- 攻撃可能な上位幅は順位帯で広がります（15〜49位は最大13、50〜99位は最大33、100位以上は最大55、1〜14位は順位-1）。外部情報ではバンド間は攻撃不可とされますが、実測では29位から10位（差19）へ `CheckTargetRange=true` で勝った反例があります。
+- 順位帯の表は外部情報の候補出現バンドです。実測の候補出現はこれと一致しましたが、受理はこれに限りません（29位→10位の反例）。`arenaCheckTargetRange` の窓はこれより広いことがあり、実測では22位の窓が ±21（1〜43位）でした。最終判定は候補レスポンスと `CheckTargetRange` です。
+- 順位帯ごとの表と出典は [docs/api/ARENA_API.md の「攻撃可能範囲（外部情報）」](docs/api/ARENA_API.md#攻撃可能範囲外部情報) を参照してください。
 
 </details>
 
@@ -126,21 +122,25 @@ uv run hw-genie battle import -a Alice --type arena --limit 20
 uv run hw-genie battle stats -a Alice --min-samples 2
 uv run hw-genie battle simulate -a Alice --type arena --limit 5 --dry-run
 uv run hw-genie battle watch -a Alice --once
-uv run hw-genie multi battle --parallel 2 --keep-days 90
+# 90日超を削除（--prune 指定時のみ。既定は削除なし）
+uv run hw-genie multi battle --parallel 2 --prune --keep-days 90
 ```
 
-- `battleGetByType` のリプレイ（攻撃/防衛の全編成・ステータス、seed、勝敗）を保存し、防衛編成ごとの勝率や攻撃編成ランキング（`arena plan`）に使います。
+- `battleGetByType` のリプレイ（攻撃/防衛の編成・ステータス、seed、勝敗）を保存し、防衛編成ごとの勝率や攻撃編成ランキング（`arena plan`）に使います。複数の防衛編成を含むリプレイは先頭チームのみ保存し、`completeness=partial` になります。
 - `battleGetByType` の `limit` は最大20です。重複は replay id で自動スキップします。
+- `battle import` / `battle import-hwa` / `battle simulate` の `--no-sync` は書き込み中の Turso 同期を内部で抑止し、最後に1回だけ同期します。
 - HWAの `*.json.gz` も `battle import-hwa` で取り込めます。通常運用は `battle watch` または `multi battle` でAPIから自動保存できます。
+- `battle simulate` は常駐ヘッドレス Chromium を使うため、事前に `uv sync --all-packages --extra playwright` と `uv run playwright install chromium` が必要です。
 
 <details><summary>battle の詳細</summary>
 
 - `battle stats -a Alice` の `-a` は「関与」ベースです（攻撃側/防衛側のどちらかにそのアカウントがいる行）。勝率は常に攻撃側視点です。
-- `battle import-hwa --source <path> [--days 90|--since YYYY-MM-DD] [--offset N] [--limit N] [--no-sync]` はストリーミング取り込みです。HWAのpartial行は、後からの完全なAPI取り込みで同一行をupgradeします。
-- `battle watch` は各パス後に `--keep-days`（既定90日）より古い行を自動削除します。`--keep-days 0` / `--no-prune` は保持です。
-- `multi battle` は全アカウント分を取り込んだ後に1回pruneします。`--battle-types` / `--battle-limit`（最大20）/ `--keep-days` / `--no-prune` に対応します。
-- `battle prune --days N` は指定日より古いbattle行とcomparisonを削除します（`team_configs` は残します）。`--days 0` は全削除なので注意してください。
-- `multi power-tournament` など他のモードは [README の multi 節](README.md#コンテナ内での全アカウント一括実行並列) を参照してください。
+- `battle import-hwa --source <path> [--types arena,grand] [--days 90|--since YYYY-MM-DD] [--offset N] [--limit N] [--batch-size 500] [--no-sync]` はストリーミング取り込みです。HWAのpartial行は、後からの完全なAPI取り込みで同一行をupgradeします。
+- `battle watch` は既定で削除しません。`--prune` 指定時だけ各パス後に `--keep-days`（既定90日）より古い行を削除し、cutoff より古いリプレイは取り込み前にスキップします（`--keep-days 0` は全保持）。削除は**全アカウント共通（corpus-wide）**で、`-a/--account` は取り込み元の指定にだけ効きます。`--json` はパスごとに1行で、`results.<type>.fetched`（パースに成功した取得件数。パース不能は同階層の `skipped`）/ `results.<type>.filtered`（cutoff で除外した件数）/ トップレベルの `prune_skipped`（全 type 失敗時に prune しなかった理由）などを出力します。`--once` は1パスで終了し、取得例外があった type が1つ以上なら exit 1、認証切れ（`HWAuthError`）も exit 1 です（回り続けません）。パース不能なリプレイは `skipped` 扱いで exit 0 です。
+- `multi battle` は `--prune` を付けたときだけ、全アカウント分を取り込んだ後に1回pruneします（追加条件は「処理できたバトルが1件以上（`inserted + upgraded + duplicates > 0`）」かつ「`--keep-days > 0`」。prune は全アカウント共通（corpus-wide）です）。部分失敗（一部 type の取得失敗やパース不能・取り込みエラー）のアカウントは `Errors` 列に警告件数を出して処理件数を表示し、`failed` には数えません（`failed` は全 type 失敗など API/worker の失敗のみ）。`--battle-types` / `--battle-limit`（最大20）/ `--prune` / `--keep-days`（`--prune` 時のみ有効）に対応し、`--keep-days 0` は全保持です。`--no-prune` はありません（既定が削除なし）。
+- battle type の別名は `toe` → `titan_arena`、`ga` → `grand` です。受理するフラグが異なり、`--type` は `arena` / `grand` / `titan_arena` / `toe` を、`--types` / `--battle-types` は `arena` / `grand`（`ga` 可）だけを受け付けます（`titan_arena` / `toe` は拒否）。
+- `battle prune` はコーパス全体が対象で、`-a/--account` を受け付けません（指定すると exit 2、`battle prune is corpus-wide; --account is not supported`）。既定 dry-run です。`--execute` を付けたときだけ `--days N`（既定90）より古いbattle行とcomparisonを削除します（`team_configs` は残します）。`--days 0` は全削除なので注意してください。
+- `multi power-tournament` など他のモードは [multi 節](#コンテナ内での全アカウント一括実行並列) を参照してください。
 
 </details>
 
@@ -152,20 +152,23 @@ uv run hw-genie arena auto -a Alice --min-samples 3 --min-win-rate 1.0
 uv run hw-genie arena auto -a Alice --execute --max-attacks 5
 ```
 
-- 最新候補から**自分より上位・5体編成・登録済み自アカウント/ギルドメンバー以外**を選び、上位順にゲートを満たす攻撃編成を探します。
+- 各取得結果を累積した候補プールから**自分より上位・5体編成・player_id を解決できた登録自アカウント/ギルドメンバー以外**を選び、上位順にゲートを満たす攻撃編成を探します（player_id を解決できない登録行は警告のみで除外されません）。自アカウントの攻撃履歴のみを参照し、除外集合はイテレーションごとに再取得します。
 - 既定では `same_defender`（同一防衛者の実戦）プランのみ。`--allow-same-lineup` で同一防衛編成の他プレイヤー戦まで許可しますが、実ステータスやfavorが異なるため勝率は再現されないことがあります。
-- プランが見つからない場合は `--candidate-retries`（既定10）まで候補を再取得します。負けは既定で停止します。
+- プランが見つからない場合は `--candidate-retries`（既定10）まで候補を再取得します。負けは既定で停止します（`--no-stop-on-loss` で継続）。`--max-attacks` の既定は1です。
 
 <details><summary>arena auto の詳細</summary>
 
 - 攻撃編成はプランのheroes / pet / banner / favorをそのまま使い、解決後の編成が `attacker_lineup_key` と一致しない場合は攻撃しません。favorは最新の勝利編成から取得し、保存チームのfavorは流用しません。
-- ゲートは `--min-samples` / `--min-win-rate` / `--game-version` です。`same_defender` プランがなくても、`--allow-same-lineup` がなければ攻撃しません。
-- 攻撃した／プランがない／編成不一致のターゲットは同じ実行内で再選択しません。`NotEnough` / `Refillable` は攻撃回数に数えず停止し、結果不明の通信エラーは中断します。
-- `--execute` を付けるまで攻撃しません。
+- ゲートは `--min-samples` / `--min-win-rate` です。`--game-version` は絞り込みで、ゲートには含みません。`same_defender` プランがなくても、`--allow-same-lineup` がなければ攻撃しません。
+- 攻撃した／プランがない／編成不一致のターゲットは同じ実行内で再選択しません。`NotEnough` / `Refillable` / クールダウン中（`cooldown > 0`）は送信せず攻撃回数に数えず停止し、結果不明の通信エラーは中断します。送信後にサーバーが拒否した場合（`NotAvailable` 等）は再送せず警告で停止し、preflight 失敗とは区別します（拒否時のメッセージは「送信しなかった」と断定しません）。
+- 既定の dry-run も実攻撃と同じ preflight（現在順位・候補在籍・`arenaCheckTargetRange`・自アカウント/ギルド除外）を通します。preflight に失敗した候補は次の候補へ進み、全候補が失敗したときだけ exit 1 です（1件でも通れば exit 0）。
+- `--execute` を付けるまで攻撃しません（`--dry-run` は既定の別名です）。
 
 </details>
 
 ### ターゲット監視（arena target-watch）
+
+`arena target-watch` は明示実行の**監視ループ**です（既定60秒間隔、`--once` で1ポーリング。常駐サービスではありません）。`arena auto` は単発コマンドです。
 
 ```bash
 # 既定モード: 最新候補を更新しながら、防衛一致＋--min-gap以上で1回攻撃
@@ -178,17 +181,19 @@ uv run hw-genie arena target-watch -a Alice --team auto \
   --target-heroes 46 62 71 35 70 --from-snapshot --interval 60 --max-polls 240 --execute
 ```
 
-- 登録済み自アカウントとギルドメンバーは開始時・各ポーリングで除外します。
-- `--execute` を付けるまで攻撃しません（既定 dry-run）。
-- 既定モードは最新の `arenaFindEnemies` 候補にいること、防衛ヒーロー集合の一致、`--min-gap` 以上を満たすと1回だけ攻撃します。
-- `--from-snapshot` は **`arenaFindEnemies` を再取得しません**。現在の順位の最大攻撃幅を超えた（out-of-band）ときだけ、保存候補へ1回攻撃します。`--min-gap` などの数値指定は不要です。対象は現在のトップ50にいる必要があります。
+- `player_id` を解決できた登録自アカウントとギルドメンバーは開始時・各ポーリングで除外し、live の攻撃送信直前にも再判定します（`player_id` を解決できない登録行は警告のみで除外されません）。
+- `--execute` を付けるまで攻撃しません（既定 dry-run。`--dry-run` は明示的な別名です）。
+- dry-run も実攻撃と同じ preflight を通します。既定モードの完了文言は `Dry-run: preflight passed; no arenaAttack was sent.`、`--from-snapshot` は range の結果を明示する別文言（`Dry-run: snapshot preflight passed; ...`）です。range は forced（false でも送信を止めない。target-watch に `--force` フラグはありません）で、表示は live `Range check: not allowed (forced: snapshot mode; sending anyway)` / dry-run `Range check: not allowed (forced: snapshot mode; would be sent on a live run)` です。クールダウン中は残り時間を併記します。**exit 1 は、同一ターゲットで preflight が3回失敗した場合（live も同じ）と、dry-run で preflight を1件以上試行して全て失敗し検証済みが0件の場合に加え、準備段階の `ArenaError`（保存スナップショットなし・防衛一致0件・プリセット不明・初期 status 取得失敗など）と `ArenaAttackUncertain`（送信後の結果不明）です**。それ以外（preflight を試行しなかった `--once` の条件一致なし、`--max-polls` 到達など）は警告のみで exit 0 です。送信後にサーバーが拒否した場合（`NotAvailable` 等）は `ArenaAttackRejected` として preflight 失敗と区別し、再送せず `attacked=false` + `warning` で停止します（`error` は付きません）。文言と履歴キーは [.agents/skills/arena/SKILL.md](.agents/skills/arena/SKILL.md) を参照してください。
+- 既定モードは最新の `arenaFindEnemies` 候補にいること、防衛ヒーロー集合の一致、`--min-gap`（既定15）以上を満たすと1回だけ攻撃します。
+- `--once` は1ポーリングで終了します（監視を続けません）。
+- `--from-snapshot` は **`arenaFindEnemies` を再取得しません**。現在の順位の最大攻撃幅を超えた（out-of-band）ときだけ、保存候補へ1回攻撃します。`--min-gap` / `--capture-retries` は不要で、既定以外の `--min-gap` を渡すと無視される旨の警告が出ます。対象は現在のトップ50にいる必要があります。
 - 4時間監視は `--interval 60 --max-polls 240`。`Ctrl+C` は次のポーリング前に停止し、送信中の `arenaAttack` は取り消せません。
 
 <details><summary>target-watch の詳細</summary>
 
 - 既定モードは `--capture-retries`（既定10）まで `arenaFindEnemies` を再取得して、防衛一致候補を最大3人集めます。3人未満は警告、0人は停止します。
 - snapshotモードは `arena find-enemies` の保存候補を使い、`topGet` / `arenaGetAll` などで順位・防衛を監視します。共有スナップショットは上書きしません。out-of-bandなら現在の `arenaCheckTargetRange` が false でも送信します（上位のみ・防衛一致・除外は維持）。`topGet` の防衛が変わっていれば攻撃しません。
-- **out-of-band受理は実証済み**: 2026-11-26、検証アカウントが rank29 から保存候補 rank10（19位上 > 現在のバンド最大13）へ findEnemies 非更新で攻撃し、`CheckTargetRange=true` で **WIN 29→10**。`CheckTargetRange=false` のまま受理されるかは別途未検証です。
+- **out-of-band 受理の確認例**: 2026-11-26、検証アカウントが rank29 から保存候補 rank10（19位上 > 現在のバンド最大13）へ findEnemies 非更新で攻撃し、`CheckTargetRange=true` で **WIN 29→10**。`CheckTargetRange=false` のまま受理されるかは別途未検証です。
 - 参考: `arena attack --from-snapshot` の50位→19位は rank50 のバンド内（17〜23位）でした。
 - 対象がトップ50外になると順位を検証できないため攻撃しません。100位以上のワイドバンドでも、トップ50外の相手は現状扱えません。
 - `--max-polls N` はポーリング回数の上限で、実時間はおよそ `(N-1) × --interval` に初回取得/API時間を加えたものです。
@@ -196,7 +201,7 @@ uv run hw-genie arena target-watch -a Alice --team auto \
 
 </details>
 
-### Oracle パリティ（Phase 2-A）
+### リプレイ再シミュレーション（Oracle パリティ）
 
 ```bash
 uv run hw-genie battle simulate -a Alice --type arena --limit 10 --dry-run
@@ -204,13 +209,16 @@ uv run hw-genie battle simulate -a Alice --type arena --limit 5 --seeds 10 --dry
 ```
 
 - 常駐ヘッドレスPlaywrightでリプレイを再シミュレーションし、実結果との一致/不一致を `battle_comparisons` に記録します。
-- getterは自動解決します（arena/grand → `get_pvp`、titan_arena → `get_titanPvpManual`、pvp_manual/challenge → `get_pvpManual`）。`--config-getter` で上書きできます。
+- getterは自動解決します（arena/grand → `get_pvp`、titan_arena → `get_titanPvpManual`）。`pvp_manual` / `challenge` → `get_pvpManual` は内部マッピングで、CLI の `--config-getter` で選べるのは `get_pvp` / `get_pvpManual` / `get_titanPvpManual` です。未知 type・type と getter の不一致・seed 欠落は失敗として扱います。
+- `--allow-partial` を付けると一部リプレイの失敗を許容して exit 0 にし、既定では1件でも失敗すると exit 1 になります。`--no-sync` は書き込み中の Turso 同期を抑止し、最後に1回だけ同期します。`--battle-id` 指定時は、無関係なリプレイのパース失敗では exit 1 になりません。
+- `--dry-run` はシミュレーションだけを行い、**`sim` 行も `battle_comparisons` 行も書き込みません**（取り込みも行いません）。例はまず `--dry-run` で確認してください。
 - この環境ではAWS WAFによりライブのbrowser parityが未検証です。`--headed` / `--timeout` が必要な場合があります。
 
 <details><summary>Oracle の詳細</summary>
 
 - `--seeds N` は観測seed＋N-1個の決定的seedで再シミュレーションし、`sweep_*` を返します。追加seedは `source='sim'` の別行として保存され、stats/planから除外されます。
-- sim行は `battle stats` / `arena plan` に混ざりません。未取り込みリプレイは比較用に `api_import` として自動取り込みされます。
+- `--json` は `processed`（成功＋失敗の総数）/ `succeeded` / `failed` / `seeds` / `sweep_seeds` / `sweep_wins` などを返します。パース不能なリプレイは警告し、`battle_id: "-"` の失敗として `failed` と `processed` に含めます（`--battle-id` 指定時は無関係なパース失敗を除外）。
+- sim行は `battle stats` / `arena plan` に混ざりません。未取り込みリプレイは比較用に `api_import` として自動取り込みされます（`--dry-run` では書き込みません）。
 - `battle config-getters` はゲームページからgetter一覧を取得します。WAFでブロックされる場合は `--headed` と `--timeout` を付けてください。
 - アリーナのseedはサーバーが選ぶため、予測は「全seedで勝つ」ではなく統計的保証になります。
 
@@ -363,7 +371,7 @@ bin/hwsa
 - `multi seers-game`: 全アカウントの Seer's Game 自動周回のみ（`--pick` / `--max-games` 対応、`--dry-run` で予行確認可）
 - `multi power-tournament`: 全アカウントの Power Tournament 状態確認・グループ上位表示・受取可能報酬の受取のみ（`--top` 対応、`--dry-run` で読み取りのみ）
 - `multi consumable`: 全アカウントの登録済み consumable 一括消費のみ（1000 上限アイテムは分割、マトリョーシカ系は残りが無くなるまで自動繰り返し。`--dry-run` で予行確認可、`--lib` / `--method` で対象・メソッド上書き）
-- `multi battle`: 全アカウントの arena/grand 戦闘ログを一括取り込みし、実行後に1回 prune（`--battle-types` / `--battle-limit` / `--keep-days` / `--no-prune` 対応）
+- `multi battle`: 全アカウントの arena/grand 戦闘ログを一括取り込みし、`--prune` 指定時だけ実行後に1回 prune（追加条件は処理できたバトルが1件以上（`inserted + upgraded + duplicates > 0`）かつ `--keep-days > 0`。`--battle-types` / `--battle-limit` / `--prune` / `--keep-days` 対応、`--keep-days 0` は全保持。prune は corpus-wide で、部分失敗アカウントは警告扱い）
 - `multi toe`: 全アカウントの Titan Arena Tier 自動攻略のみ（`--engine` / `--seeds`（既定 10） / `--threshold` / `--max-attempts` / `--end-on-loss` / `--no-end-on-loss` / `--no-bank-best-loss` 対応、他モード同様 `--parallel`・`HW_MAX_PARALLEL` で同時実行数制御、Ctrl+C で中断した場合は実行中アカウントの部分サマリー（Won/Tier/Left）を保持して表示、2回目で強制終了）
 - `multi gift-up` / `multi gift-reset`: 全アカウントのエレメントギフト一括 MAX 化／低 power ヒーローのギフト drop（コイン全額回収）のみ（未 MAX は power 降順に 1 体ずつレベル 30 まで。`--limit` は両モード対応で既定は gift-up=コインが続く限り／gift-reset=閾値以下の全対象、`--max-power`（既定 100,000）は `gift-reset` のみ対応で `gift-up` に指定すると worker 起動前に exit 2、他モード同様 `--parallel`・`HW_MAX_PARALLEL` で同時実行数制御、`--dry-run` で予行確認可（アカウント別サマリ表 `Account | ✅ Done | 💰 Coins | 🪙 Left | ⏭️ Blocked | ❌ Failed | ℹ️ Note` に計画体数・計画コインが載り、`Failed` は計数専用・理由は `Note` 列）。書き込みは非対話で全アカウントに及ぶため **`--yes` 必須**（無いと worker を起動せず exit 2）、dry-run は読み取りのみなので `--yes` 不要で逐次実行に強制、実行中の失敗は失敗計上なので exit 1（3 分類の打ち切り契約は **`gift-up` のみ**: コイン枯れ `NotEnough` ＝打ち切り／既知のヒーロー個別業務エラー `NotAvailable` ＝その体だけ失敗で継続／未知エラー名・transport 失敗＝打ち切り＝安全側。`gift-reset` は drop が資源を消費しないため、非認証の失敗（`NotEnough` を含む）はその体を失敗計上して次へ継続し、失敗が残れば exit 1、認証切れだけは即中断））
 - `multi --dry-run`: 対応は `quests` / `consumable` / `seers-game` / `power-tournament` / `gift-up` / `gift-reset` / `challenge` / `asgard-raid` のみ。`daily` / `full` / `asgard-shop` / `toe` / `battle` では exit 2。
@@ -414,7 +422,7 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 保持日数は `HW_LOG_KEEP_DAYS`（デフォルト 7 日、`0` で無効化）。フルログのファイル
 （`data/logs/`）は従来どおり `bin/hwda` / `bin/hwsa` が保存します。
 
-各レコードには実行環境識別子（`ユーザー名@ホスト名`、例: `ak@ak-mac`）が自動記録され、
+各レコードには実行環境識別子（`ユーザー名@ホスト名`、例: `alice@alice-mac`）が自動記録され、
 Turso 同期で混在する複数環境の実行を切り分けられます（`log ls` の最終列・`log show` の
 `Host:` 行で確認）。識別子は次の優先順位で決まります:
 

@@ -1203,7 +1203,7 @@ def test_cli_team_set_rejects_wrong_hero_count(monkeypatch, capsys):
     assert "--heroes" in capsys.readouterr().err
 
 
-def _patch_run_cli(monkeypatch, fake_run):
+def _patch_run_cli(monkeypatch, fake_run, session_calls=None):
     class FakeClient:
         def __init__(self, headers):
             self.headers = headers
@@ -1211,16 +1211,20 @@ def _patch_run_cli(monkeypatch, fake_run):
         def sleep(self):
             pass
 
+    def _session(args, account=None):
+        if session_calls is not None:
+            session_calls.append(account)
+        return {"x-auth-token": "test"}
+
     monkeypatch.setattr("hw_genie.main.HWClient", FakeClient)
-    monkeypatch.setattr(
-        "hw_genie.main._ensure_session", lambda args: {"x-auth-token": "test"}
-    )
+    monkeypatch.setattr("hw_genie.main._ensure_session", _session)
     monkeypatch.setattr("hw_genie.commands.asgard_raid.run_asgard_raid", fake_run)
 
 
 def test_cli_run_passes_boss_and_dry_run(monkeypatch):
     _register_alice()
     captured = {}
+    session_calls = []
 
     def fake_run(client, **kwargs):
         captured.update(kwargs)
@@ -1228,7 +1232,7 @@ def test_cli_run_passes_boss_and_dry_run(monkeypatch):
             boss=kwargs.get("boss"), dry_run=kwargs.get("dry_run", False)
         )
 
-    _patch_run_cli(monkeypatch, fake_run)
+    _patch_run_cli(monkeypatch, fake_run, session_calls=session_calls)
     _invoke_main(
         [
             "hw-genie",
@@ -1243,6 +1247,7 @@ def test_cli_run_passes_boss_and_dry_run(monkeypatch):
         monkeypatch,
     )
 
+    assert session_calls == ["Alice"]
     assert captured["account_alias"] == "Alice"
     assert captured["boss"] == "maestro"
     assert captured["dry_run"] is True

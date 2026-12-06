@@ -607,7 +607,10 @@ export function resolveSignalKey(
 
 /** Battle ``type`` -> ``BattleConfigStorage`` getter. This bridge only runs ToE. */
 export function battleConfigFor(battleType: unknown): string {
-  const value = typeof battleType === "string" ? battleType.toLowerCase() : "";
+  // Mirror Python's config_getter_for: trim before matching so an API value
+  // like " Arena " maps the same in both paths.
+  const value =
+    typeof battleType === "string" ? battleType.trim().toLowerCase() : "";
   if (value.includes("titan")) return "get_titanPvpManual";
   if (value === "pvp_manual" || value === "challenge") return "get_pvpManual";
   if (

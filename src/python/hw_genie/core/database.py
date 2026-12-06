@@ -24,7 +24,11 @@ from sqlalchemy import (
     ForeignKey,
     Text,
     UniqueConstraint,
+    inspect,
+    text,
 )
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.schema import CreateIndex
 from sqlalchemy.sql import func
 from sqlalchemy.dialects import registry
 from sqlalchemy_libsql.libsql import SQLiteDialect_libsql
@@ -587,18 +591,24 @@ class TeamConfigHero(Base):
 
 
 class BattleRecord(Base):
-    """One observed battle (imported replay, simulation, or real attack).
+    """One observed battle (imported replay or simulation).
 
-    Imported replays are server-produced, so ``authoritative`` is true; oracle
-    results must only become authoritative after parity verification (Phase 2).
+    Imported replays are server-produced, so ``authoritative`` is true for them;
+    simulated (``source='sim'``) rows carry the predicted outcome and
+    ``authoritative`` false.
 
-    ``UNIQUE(source, source_record_id)`` is global (not per account): the first
-    import of a replay wins, and importing the same replay under another account
-    is reported as a duplicate. ``query_matchups`` therefore filters by player
-    involvement rather than by the importing ``account_id``.
+    Observation sources (``api_import`` / ``hwa_import``) share one
+    replay-id space: deduplication is global (not per account), so the first
+    import of a replay wins and importing the same replay under another account
+    is reported as a duplicate. The partial ``UNIQUE`` index on
+    ``source_record_id`` (``WHERE source <> 'sim'``) enforces the same rule in
+    the database. Simulations are a separate id space and are excluded from
+    that index, so ``UNIQUE(source, source_record_id)`` only keeps the
+    simulation stream keyed per source. ``query_matchups`` therefore filters by
+    player involvement rather than by the importing ``account_id``.
 
-    ``win`` is the replay's ``result.win`` as reported by the server. The API is
-    assumed to report it from the attacker's perspective (``userId`` side), so a
+    ``win`` is the replay's ``result.win`` as reported by the server. The API
+    reports it from the attacker's perspective (``userId`` side), so a
     defender-imported replay keeps that same attacker-perspective value.
     ``viewer_role`` records which side the importing account was on
     (``attacker`` / ``defender`` / ``unknown``).
@@ -637,33 +647,50 @@ class BattleRecord(Base):
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
     __table_args__ = (
         UniqueConstraint("source", "source_record_id", name="_battle_source_uc"),
+        # Global replay-id uniqueness for observation sources. Simulations use a
+        # separate id space, hence the partial predicate.
+        Index(
+            "uq_battle_records_observation_source_record_id",
+            "source_record_id",
+            unique=True,
+            sqlite_where=text("source <> 'sim'"),
+        ),
         Index(
             "ix_battle_records_matchup",
             "battle_type",
-            "matchup_key",
             "game_version",
+            "matchup_key",
         ),
         Index(
             "ix_battle_records_defender",
             "defender_player_id",
             "occurred_at",
         ),
+        # ``battle stats -a`` filters on ``attacker_player_id OR
+        # defender_player_id``; the defender index alone cannot serve the
+        # attacker leg, so it would scan the whole table.
         Index(
-            "ix_battle_records_lineup",
-            "attacker_lineup_key",
-            "defender_lineup_key",
+            "ix_battle_records_attacker",
+            "attacker_player_id",
+            "occurred_at",
         ),
         Index(
             "ix_battle_records_type_defender_lineup",
             "battle_type",
             "defender_lineup_key",
         ),
+        # Dedupe lookups by replay id for both id spaces (the composite
+        # ``_battle_source_uc`` index cannot serve a lookup by id alone).
         Index("ix_battle_records_source_record_id", "source_record_id"),
+        # ``prune_battles`` deletes by ``occurred_at < before`` with no other
+        # predicate; ``ix_battle_records_defender`` leads with
+        # ``defender_player_id`` and cannot serve it.
+        Index("ix_battle_records_occurred_at", "occurred_at"),
     )
 
 
 class BattleComparison(Base):
-    """Prediction-vs-actual record (populated once an oracle exists)."""
+    """One prediction-vs-actual comparison of two :class:`BattleRecord` rows."""
 
     __tablename__ = "battle_comparisons"
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -691,6 +718,17 @@ class BattleComparison(Base):
             "predicted_battle_id",
             "actual_battle_id",
             name="_battle_comparison_uc",
+        ),
+        # ``prune_battles`` removes comparisons with
+        # ``WHERE predicted_battle_id IN (...) OR actual_battle_id IN (...)``;
+        # both columns need their own index or each chunk scans the whole table.
+        Index(
+            "ix_battle_comparisons_predicted_battle_id",
+            "predicted_battle_id",
+        ),
+        Index(
+            "ix_battle_comparisons_actual_battle_id",
+            "actual_battle_id",
         ),
     )
 
@@ -1090,16 +1128,190 @@ _ADDITIONAL_COLUMNS: dict[str, dict[str, str]] = {
     "battle_records": {"viewer_role": "VARCHAR(16)"},
 }
 
-# 既存 DB にも後から張る索引（create_all は既存テーブルの索引を追加しない）。
-_ADDITIONAL_INDEXES: tuple[str, ...] = (
-    "CREATE INDEX IF NOT EXISTS ix_battle_records_type_defender_lineup "
-    "ON battle_records (battle_type, defender_lineup_key)",
-    # Restores fast (source != 'sim') dedupe lookups by replay id; the unique
-    # constraint on (source, source_record_id) is not usable when only the
-    # second column is filtered.
-    "CREATE INDEX IF NOT EXISTS ix_battle_records_source_record_id "
-    "ON battle_records (source_record_id)",
-)
+# 既存 DB にも後から張る索引はモデルの ``Index``（``__table_args__`` /
+# ``index=True``）から導出する。索引定義をここや生 SQL で二重管理しない。
+#
+# モデルから削除した索引は既存 DB に残り続けるため、``init_db`` で明示的に
+# 落とす（無駄な書き込みコストを残さない）。
+_OBSOLETE_INDEXES: dict[str, tuple[str, ...]] = {
+    "battle_records": ("ix_battle_records_lineup",),
+}
+
+
+def _model_index_statements(dialect) -> list[tuple[str, Index]]:
+    """``CREATE INDEX IF NOT EXISTS`` 文をモデルの ``Index`` から導出する。
+
+    索引定義をモデルとマイグレーションで二重管理しないための仕組み。
+    ``IF NOT EXISTS`` は同名・別定義の索引を検出しないため、定義が食い違うと
+    新規 DB と既存 DB でスキーマがずれる。文は常にモデルから生成する。
+    """
+    statements: list[tuple[str, Index]] = []
+    for table in Base.metadata.sorted_tables:
+        for index in sorted(table.indexes, key=lambda idx: idx.name or ""):
+            statement = str(
+                CreateIndex(index, if_not_exists=True).compile(dialect=dialect)
+            )
+            statements.append((statement, index))
+    return statements
+
+
+def _normalize_sql_fragment(fragment: str) -> str:
+    """Compare SQL fragments by ignoring case, whitespace and outer parens."""
+    text_value = " ".join(fragment.split()).lower()
+    while text_value.startswith("(") and text_value.endswith(")"):
+        text_value = text_value[1:-1].strip()
+    return text_value.replace(" ", "")
+
+
+def _index_predicate(conn, index_name: str) -> str | None:
+    """Return the normalized ``WHERE`` predicate of an index, if it is partial."""
+    sql = conn.exec_driver_sql(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+        (index_name,),
+    ).scalar()
+    if not sql:
+        return None
+    lowered = sql.lower()
+    position = lowered.rfind(" where ")
+    if position == -1:
+        return None
+    return _normalize_sql_fragment(sql[position + len(" where ") :])
+
+
+def _model_index_predicate(conn, index: Index) -> str | None:
+    """Return the normalized ``WHERE`` predicate the model declares, if any."""
+    where = index.dialect_options["sqlite"]["where"]
+    if where is None:
+        return None
+    compiled = where.compile(
+        dialect=conn.dialect, compile_kwargs={"literal_binds": True}
+    )
+    return _normalize_sql_fragment(str(compiled))
+
+
+def _index_definition(
+    conn, table_name: str, index_name: str
+) -> tuple[bool, tuple[str, ...], bool, str | None] | None:
+    """Return ``(unique, columns, partial, predicate)`` or ``None`` if absent."""
+    rows = conn.exec_driver_sql(f"PRAGMA index_list({table_name})").all()
+    for row in rows:
+        # PRAGMA index_list: (seq, name, unique, origin, partial)
+        if row[1] != index_name:
+            continue
+        columns = tuple(
+            info[2]
+            for info in conn.exec_driver_sql(
+                f"PRAGMA index_info({index_name})"
+            ).all()
+        )
+        partial = bool(row[4]) if len(row) > 4 else False
+        predicate = _index_predicate(conn, index_name) if partial else None
+        return bool(row[2]), columns, partial, predicate
+    return None
+
+
+def _index_matches_definition(conn, index: Index) -> bool | None:
+    """True/False when the index exists (matching or not), ``None`` if absent.
+
+    ``CREATE INDEX IF NOT EXISTS`` only compares names, so an index that was
+    created by an older model with different columns (or without UNIQUE) would
+    silently survive. Comparing ``PRAGMA index_info`` column order, the
+    ``index_list`` unique/partial flags and the partial-index ``WHERE``
+    predicate detects that drift. The predicate matters most: a non-partial
+    UNIQUE index left over the same name would reject ``sim`` rows whose
+    ``source_record_id`` collides with an observation.
+    """
+    existing = _index_definition(conn, index.table.name, index.name)
+    if existing is None:
+        return None
+    unique, columns, partial, predicate = existing
+    expected = tuple(column.name for column in index.columns)
+    expected_predicate = _model_index_predicate(conn, index)
+    return (
+        unique == bool(index.unique)
+        and columns == expected
+        and partial == (expected_predicate is not None)
+        and predicate == expected_predicate
+    )
+
+
+def _index_targets_exist(conn, index: Index) -> bool:
+    """True when the index's table and every indexed column are present.
+
+    ``_apply_light_migrations`` also runs against reduced or legacy schemas
+    (tests build a minimal schema, old DBs may predate a table), so a model
+    index can reference a table or column that is simply not there. Creating
+    the index must then be skipped instead of failing startup; a driver error
+    during inspection is treated the same way (not verifiable == not ours to
+    enforce).
+    """
+    table_name = index.table.name
+    try:
+        if not inspect(conn).has_table(table_name):
+            return False
+        existing = {
+            row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table_name})")
+        }
+    except OperationalError:
+        return False
+    return all(column.name in existing for column in index.columns)
+
+
+def _index_has_duplicate_keys(conn, index: Index) -> bool | None:
+    """True when the existing rows already violate ``index``'s UNIQUE key.
+
+    SQLite treats NULLs as distinct in UNIQUE indexes: two rows that share a
+    key but hold NULL in one of the indexed columns do not conflict, so such
+    rows must not block the index either. Nullable indexed columns are
+    therefore excluded from the duplicate check (``<col> IS NOT NULL``), in
+    addition to the partial-index predicate when one is defined.
+
+    Returns ``None`` when the check cannot be run at all (missing table or
+    column, or a driver ``OperationalError``): callers skip the index rather
+    than aborting startup over a schema they cannot validate.
+    """
+    columns = ", ".join(column.name for column in index.columns)
+    conditions: list[str] = []
+    where = index.dialect_options["sqlite"]["where"]
+    if where is not None:
+        conditions.append(
+            "("
+            + str(
+                where.compile(
+                    dialect=conn.dialect, compile_kwargs={"literal_binds": True}
+                )
+            )
+            + ")"
+        )
+    for column in index.columns:
+        # ``nullable is not False`` also covers unknown metadata; adding
+        # ``IS NOT NULL`` to a NOT NULL column is a no-op, so it never hides
+        # a real duplicate.
+        if column.nullable is not False:
+            conditions.append(f"{column.name} IS NOT NULL")
+    statement = f"SELECT 1 FROM {index.table.name}"
+    if conditions:
+        statement += " WHERE " + " AND ".join(conditions)
+    statement += f" GROUP BY {columns} HAVING COUNT(*) > 1 LIMIT 1"
+    try:
+        return conn.exec_driver_sql(statement).first() is not None
+    except OperationalError:
+        return None
+
+
+def _ensure_ddl_transaction(conn) -> None:
+    """Force a driver-level ``BEGIN`` before running index DDL.
+
+    pysqlite's legacy isolation mode defers the real ``BEGIN`` until the first
+    DML, so DDL statements (``DROP INDEX`` / ``CREATE INDEX``) are not covered
+    by the logical transaction ``engine.begin()`` opens and are committed
+    immediately. Without an explicit ``BEGIN`` a failed ``CREATE`` would leave
+    a dropped index missing (e.g. the UNIQUE index) with no rollback. Mirrors
+    :func:`hw_genie.core.battle_log._ensure_driver_transaction`.
+    """
+    dbapi_connection = conn.connection.dbapi_connection
+    if getattr(dbapi_connection, "in_transaction", True) is False:
+        conn.exec_driver_sql("BEGIN")
 
 
 def _apply_light_migrations(engine) -> None:
@@ -1108,7 +1320,30 @@ def _apply_light_migrations(engine) -> None:
     ``Base.metadata.create_all`` only creates missing tables, so columns added
     later (e.g. ``run_logs.hostname``, ``battle_records.viewer_role``) must be
     applied with ``ALTER TABLE``, and new indexes with ``CREATE INDEX IF NOT
-    EXISTS``. A missing column would otherwise make every related INSERT fail.
+    EXISTS``. A missing column would otherwise make every related INSERT fail,
+    and a missing index would turn ``battle watch``'s periodic prune (and the
+    per-chunk comparison delete) into full table scans.
+
+    Index statements are derived from the model ``Index`` objects, and an
+    existing index whose columns/unique/partial definition (including the
+    partial-index predicate) differs from the model is dropped and recreated
+    (a name-only check would silently keep the stale definition, e.g. a
+    non-partial UNIQUE index that rejects ``sim`` rows). Indexes removed from
+    the model (``_OBSOLETE_INDEXES``) are dropped as well. A ``UNIQUE`` index is
+    only applied when the existing rows already satisfy it; otherwise
+    duplicates are reported and the index is skipped so startup still succeeds.
+    The definition match is checked first and an already-matching index is
+    skipped before the (full-table) duplicate scan, which only runs when the
+    index is absent or drifted.
+    An index whose table or indexed columns are absent (reduced test schema,
+    older DB) is skipped silently, as is one whose duplicate check cannot run.
+
+    The inspection, ``DROP INDEX`` and ``CREATE INDEX`` all run inside an
+    explicit driver-level transaction (:func:`_ensure_ddl_transaction`) so a
+    failed recreate rolls back to the previous index instead of leaving the
+    index missing. A failed ``UNIQUE`` index recreate raises: silently
+    continuing would let duplicate observation rows in. A failed non-UNIQUE
+    index is only a performance regression, so it stays a warning.
     """
     for table_name, columns in _ADDITIONAL_COLUMNS.items():
         try:
@@ -1125,7 +1360,8 @@ def _apply_light_migrations(engine) -> None:
             )
             continue
         if not existing:
-            # テーブル自体がまだ無い（この後の create_all で作られる）。
+            # PRAGMA table_info returned nothing (table missing or inspection
+            # failed); nothing to ALTER, so skip this table.
             continue
         for column, col_type in columns.items():
             if column in existing:
@@ -1143,11 +1379,98 @@ def _apply_light_migrations(engine) -> None:
                     "Failed to add column %s to %s: %s", column, table_name, exc
                 )
 
-    for statement in _ADDITIONAL_INDEXES:
+    index_statements = _model_index_statements(engine.dialect)
+    for table_name, names in _OBSOLETE_INDEXES.items():
+        for name in names:
+            try:
+                with engine.begin() as conn:
+                    _ensure_ddl_transaction(conn)
+                    if _index_definition(conn, table_name, name) is None:
+                        continue
+                    conn.exec_driver_sql(f"DROP INDEX IF EXISTS {name}")
+                logger.info("Dropped obsolete index %s on %s", name, table_name)
+            except Exception as exc:  # pragma: no cover - best-effort
+                logger.warning(
+                    "Failed to drop obsolete index %s on %s: %s",
+                    name,
+                    table_name,
+                    exc,
+                )
+    for statement, index in index_statements:
         try:
             with engine.begin() as conn:
+                # DROP と CREATE を同じ明示トランザクションに入れ、CREATE が
+                # 失敗したら古い定義へロールバックする（索引を失ったまま進めない）。
+                _ensure_ddl_transaction(conn)
+                if not _index_targets_exist(conn, index):
+                    # 縮小スキーマ（テスト）や旧 DB では対象テーブル・列が
+                    # 無いことがある。検証も作成もできないので黙って飛ばす。
+                    logger.debug(
+                        "Skipping index %s on %s: table or columns missing",
+                        index.name,
+                        index.table.name,
+                    )
+                    continue
+                # 定義一致の判定は PRAGMA の読み取りだけで済む。`init_db` は
+                # 全 CLI 起動で走るため、既に一致している索引（大多数）では
+                # 全行 GROUP BY の重複検査を回さない。
+                matches = _index_matches_definition(conn, index)
+                if matches is True:
+                    # 一致 = UNIQUE 索引が既に存在し、行は当然それを満たして
+                    # いる。重複検査は不要。
+                    continue
+                duplicates: bool | None = None
+                if index.unique:
+                    # 定義不一致（drift）または索引不在のときだけ検査する。
+                    duplicates = _index_has_duplicate_keys(conn, index)
+                    if duplicates is None:
+                        # 重複検査そのものが実行できない: 索引の正当性を
+                        # 判断できないため、起動は止めずに適用だけ見送る。
+                        logger.debug(
+                            "Skipping UNIQUE index %s on %s: duplicate check "
+                            "could not run",
+                            index.name,
+                            index.table.name,
+                        )
+                        continue
+                if matches is False:
+                    # Same name, but different columns/unique/partial
+                    # definition: drop the stale index and recreate it from
+                    # the model.
+                    if duplicates:
+                        logger.warning(
+                            "Keeping drifted index %s on %s: existing rows "
+                            "contain duplicate keys, so the model's UNIQUE "
+                            "definition cannot be enforced. Resolve the "
+                            "duplicates and restart.",
+                            index.name,
+                            index.table.name,
+                        )
+                        continue
+                    logger.warning(
+                        "Recreating index %s on %s: the existing definition "
+                        "does not match the model.",
+                        index.name,
+                        index.table.name,
+                    )
+                    conn.exec_driver_sql(f"DROP INDEX IF EXISTS {index.name}")
+                if duplicates:
+                    logger.warning(
+                        "Skipping UNIQUE index %s on %s: existing rows contain "
+                        "duplicate keys; resolve them and restart to enforce it.",
+                        index.name,
+                        index.table.name,
+                    )
+                    continue
                 conn.exec_driver_sql(statement)
-        except Exception as exc:  # pragma: no cover - best-effort
+        except Exception as exc:
+            if index.unique:
+                # UNIQUE 索引が無いまま起動すると重複した観測行を受け入れて
+                # しまうため、ここは握りつぶさず起動を失敗させる。
+                raise RuntimeError(
+                    f"Failed to enforce UNIQUE index {index.name} on "
+                    f"{index.table.name}: {exc}"
+                ) from exc
             logger.warning("Failed to apply index migration (%s): %s", statement, exc)
 
 

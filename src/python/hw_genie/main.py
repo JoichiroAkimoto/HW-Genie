@@ -148,9 +148,12 @@ def _load_session_headers(account: str) -> dict[str, str] | None:
     return headers or None
 
 
-def _ensure_session(args) -> dict[str, str]:
-    """セッションヘッダーを検証し、なければエラーを出して終了する"""
-    resolved = resolve_account(args.account)
+def _ensure_session(args, account: str | None = None) -> dict[str, str]:
+    """セッションヘッダーを検証し、なければエラーを出して終了する
+
+    ``account`` に解決済みの登録名を渡すと ``resolve_account`` を再度呼ばない。
+    """
+    resolved = account if account is not None else resolve_account(args.account)
     headers = _load_session_headers(resolved)
     if not headers:
         print(f"Error: Session not found for account '{resolved}'. Please provide a valid curl with --curl.")
@@ -545,7 +548,8 @@ def cmd_consumable_run(args):
 
 def cmd_asgard_shop(args):
     """Asgard（ギルドレイド）ショップの自動購入（Osh / Maestro 週）"""
-    headers = _ensure_session(args)
+    account = resolve_account(args.account)
+    headers = _ensure_session(args, account)
 
     client = HWClient(headers)
     from hw_genie.commands.asgard_shop import run_asgard_shop
@@ -553,7 +557,7 @@ def cmd_asgard_shop(args):
     result = run_asgard_shop(
         client,
         dry_run=bool(args.dry_run),
-        account_alias=args.account or None,
+        account_alias=account,
         gold_buffs=args.gold_buffs,
     )
     if result.error:
@@ -653,7 +657,7 @@ def cmd_asgard_raid_team_import_log(args):
 
     account = resolve_account(args.account)
     _require_registered_account(account)
-    headers = _ensure_session(args)
+    headers = _ensure_session(args, account)
     client = HWClient(headers)
     try:
         import_teams_from_log(
@@ -680,7 +684,7 @@ def cmd_asgard_raid_run(args):
 
     account = resolve_account(args.account)
     _require_registered_account(account)
-    headers = _ensure_session(args)
+    headers = _ensure_session(args, account)
     client = HWClient(headers)
     try:
         result = run_asgard_raid(
@@ -753,8 +757,8 @@ def cmd_power_tournament(args):
         print(f"Error: --top must be between 1 and {MAX_TOP}", file=sys.stderr)
         sys.exit(2)
 
-    headers = _ensure_session(args)
     account = resolve_account(args.account)
+    headers = _ensure_session(args, account)
     client = HWClient(headers)
     result = run_power_tournament(
         client,
@@ -786,11 +790,11 @@ def cmd_gift(args):
         print("Error: --max-power must be 0 or more", file=sys.stderr)
         sys.exit(2)
 
-    headers = _ensure_session(args)
-    client = HWClient(headers)
-    # `_ensure_session` 内で既に resolve_account を通っているので曖昧性は消えており、
-    # ここも解決後の実別名を返す（None のままだと `-a` 省略時に出力が "<account>" になる）。
+    # `_ensure_session` に解決済みの別名を渡し、`resolve_account` を二度呼ばない。
+    # 解決後の実別名を返す（None のままだと `-a` 省略時に出力が "<account>" になる）。
     account = resolve_account(args.account)
+    headers = _ensure_session(args, account)
+    client = HWClient(headers)
 
     if args.action == "status":
         try:
@@ -826,9 +830,8 @@ def cmd_arena_status(args):
     """Show Arena rank, attempts/cooldown, saved team, and attack window."""
     from hw_genie.commands.arena import ArenaError, run_arena_status
 
-    headers = _ensure_session(args)
-    client = HWClient(headers)
     alias = resolve_account(args.account) if args.account else None
+    client = HWClient(_ensure_session(args, alias))
     try:
         run_arena_status(client, account_alias=alias)
     except ArenaError as e:
@@ -855,7 +858,7 @@ def cmd_arena_find_enemies(args):
 
     account = resolve_account(args.account)
     _require_registered_account(account)
-    client = HWClient(_ensure_session(args))
+    client = HWClient(_ensure_session(args, account))
     try:
         run_arena_find_enemies(client, account, raw=bool(args.raw))
     except ArenaError as e:
@@ -869,7 +872,7 @@ def cmd_arena_snapshot(args):
 
     account = resolve_account(args.account)
     _require_registered_account(account)
-    client = HWClient(_ensure_session(args))
+    client = HWClient(_ensure_session(args, account))
     try:
         run_arena_snapshot(client, account)
     except ArenaError as e:
@@ -887,7 +890,7 @@ def cmd_arena_team_set(args):
 
     account = resolve_account(args.account)
     _require_registered_account(account)
-    client = HWClient(_ensure_session(args)) if args.from_saved else None
+    client = HWClient(_ensure_session(args, account)) if args.from_saved else None
     try:
         favor = parse_favor_args(args.favor)
         run_arena_team_set(
@@ -948,8 +951,7 @@ def cmd_arena_attack(args):
     )
 
     account = resolve_account(args.account)
-    headers = _ensure_session(args)
-    client = HWClient(headers)
+    client = HWClient(_ensure_session(args, account))
     try:
         from_snapshot = bool(getattr(args, "from_snapshot", False))
         force = bool(getattr(args, "force", False))
@@ -1250,9 +1252,12 @@ def cmd_arena_auto(args):
     headers = _ensure_session(args)
     client = HWClient(headers)
     try:
+        # An explicit --dry-run wins even if --execute is also given,
+        # regardless of argument order (same contract as `battle prune`).
+        execute = bool(args.execute) and not bool(args.dry_run)
         run_arena_auto(
             client,
-            execute=bool(args.execute),
+            execute=execute,
             max_attacks=args.max_attacks,
             min_samples=args.min_samples,
             min_win_rate=args.min_win_rate,
@@ -1272,8 +1277,11 @@ def cmd_arena_target_watch(args):
 
     account = resolve_account(args.account)
     _require_registered_account(account)
-    client = HWClient(_ensure_session(args))
+    client = HWClient(_ensure_session(args, account))
     try:
+        # An explicit --dry-run wins even if --execute is also given,
+        # regardless of argument order (same contract as `battle prune`).
+        execute = bool(args.execute) and not bool(args.dry_run)
         run_arena_target_watch(
             client,
             account,
@@ -1285,7 +1293,7 @@ def cmd_arena_target_watch(args):
             max_polls=args.max_polls,
             capture_retries=args.capture_retries,
             from_snapshot=bool(args.from_snapshot),
-            execute=bool(args.execute),
+            execute=execute,
         )
     except ArenaError as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -1294,12 +1302,12 @@ def cmd_arena_target_watch(args):
 
 def cmd_battle_import(args):
     """Import battle replays into the local corpus."""
+    from hw_genie.battle.engine import normalize_battle_type
     from hw_genie.commands.battle import BattleLogError, run_battle_import
 
-    headers = _ensure_session(args)
-    client = HWClient(headers)
     alias = resolve_account(args.account)
-    battle_type = "titan_arena" if args.battle_type == "toe" else args.battle_type
+    client = HWClient(_ensure_session(args, alias))
+    battle_type = normalize_battle_type(args.battle_type)
     try:
         run_battle_import(
             client,
@@ -1309,6 +1317,7 @@ def cmd_battle_import(args):
             offset=args.offset,
             dry_run=bool(args.dry_run),
             as_json=bool(args.json),
+            no_sync=bool(getattr(args, "no_sync", False)),
         )
     except BattleLogError as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -1317,12 +1326,13 @@ def cmd_battle_import(args):
 
 def cmd_battle_stats(args):
     """Show win rates from the imported battle corpus."""
+    from hw_genie.battle.engine import normalize_battle_type
     from hw_genie.commands.battle import BattleLogError, run_battle_stats
 
     alias = resolve_account(args.account) if args.account else None
     battle_type = None
     if args.battle_type:
-        battle_type = "titan_arena" if args.battle_type == "toe" else args.battle_type
+        battle_type = normalize_battle_type(args.battle_type)
     try:
         run_battle_stats(
             account_alias=alias,
@@ -1341,13 +1351,12 @@ def cmd_battle_stats(args):
 
 def cmd_battle_simulate(args):
     """Re-simulate fetched replays with the headless oracle."""
-    from hw_genie.battle.engine import BridgeError
+    from hw_genie.battle.engine import BridgeError, normalize_battle_type
     from hw_genie.commands.battle import BattleLogError, run_battle_simulate
 
-    headers = _ensure_session(args)
-    client = HWClient(headers)
     alias = resolve_account(args.account)
-    battle_type = "titan_arena" if args.battle_type == "toe" else args.battle_type
+    client = HWClient(_ensure_session(args, alias))
+    battle_type = normalize_battle_type(args.battle_type)
     timeout = getattr(args, "timeout", None)
     if timeout is None:
         timeout = 120.0 if getattr(args, "headed", False) else 30.0
@@ -1366,6 +1375,8 @@ def cmd_battle_simulate(args):
             seeds=getattr(args, "seeds", 1),
             headless=not getattr(args, "headed", False),
             timeout=timeout,
+            allow_partial=bool(getattr(args, "allow_partial", False)),
+            no_sync=bool(getattr(args, "no_sync", False)),
         )
     except (BattleLogError, BridgeError) as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -1421,35 +1432,23 @@ def cmd_battle_import_hwa(args):
         if days > 0:
             since = datetime.now(timezone.utc) - timedelta(days=days)
 
-    if getattr(args, "no_sync", False):
-        # Bulk imports write many local frames; the per-connection sync makes
-        # each batch wait on the remote. Skip it and sync once at the end.
-        os.environ["TURSO_SYNC_ON_CONNECT"] = "false"
     try:
-        try:
-            types = parse_battle_types(args.types)
-            run_battle_import_hwa(
-                alias,
-                args.source,
-                types=types,
-                since=since,
-                offset=getattr(args, "offset", 0),
-                limit=getattr(args, "limit", None),
-                batch_size=args.batch_size,
-                dry_run=bool(args.dry_run),
-                as_json=bool(args.json),
-            )
-        finally:
-            # Sync whatever batches were committed even if the import failed
-            # part-way through; dry runs never write. The quiet sync never
-            # exits, so a sync failure neither masks the original exception nor
-            # pollutes stdout (which must stay pure JSON for --json).
-            if getattr(args, "no_sync", False) and not args.dry_run:
-                if not _sync_replica(quiet=True):
-                    print(
-                        "replica sync failed; run `hw-genie sync`",
-                        file=sys.stderr,
-                    )
+        types = parse_battle_types(args.types)
+        # run_battle_import_hwa owns the sync: it skips the per-connection
+        # sync for the batch and syncs once when the import ends (including
+        # after a failure), so the handler must not sync a second time.
+        run_battle_import_hwa(
+            alias,
+            args.source,
+            types=types,
+            since=since,
+            offset=getattr(args, "offset", 0),
+            limit=getattr(args, "limit", None),
+            batch_size=args.batch_size,
+            dry_run=bool(args.dry_run),
+            as_json=bool(args.json),
+            no_sync=bool(getattr(args, "no_sync", False)),
+        )
     except (BattleLogError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -1463,16 +1462,12 @@ def cmd_battle_watch(args):
         run_battle_watch,
     )
 
-    headers = _ensure_session(args)
-    client = HWClient(headers)
     alias = resolve_account(args.account)
+    client = HWClient(_ensure_session(args, alias))
     try:
         types = parse_battle_types(args.types)
-        keep_days = (
-            None
-            if getattr(args, "no_prune", False)
-            else getattr(args, "keep_days", 90)
-        )
+        prune = bool(getattr(args, "prune", False))
+        keep_days = int(getattr(args, "keep_days", 90) or 0)
         passes = run_battle_watch(
             client,
             alias,
@@ -1481,12 +1476,13 @@ def cmd_battle_watch(args):
             limit=args.limit,
             offset=getattr(args, "offset", 0),
             once=bool(args.once),
+            prune=prune,
             keep_days=keep_days,
             as_json=bool(args.json),
         )
         if args.once and passes:
             results = passes[-1].get("results", {})
-            if results and all("error" in result for result in results.values()):
+            if any("error" in result for result in results.values()):
                 sys.exit(1)
     except BattleLogError as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -1499,6 +1495,25 @@ def cmd_battle_prune(args):
 
     from hw_genie.commands.battle import BattleLogError, run_battle_prune
 
+    # The battle corpus is shared by every account, so ``-a/--account`` is
+    # accepted by the parent parser but cannot scope the deletion. Reject it
+    # loudly: silently pruning all accounts after the user asked for one would
+    # delete data they never targeted.
+    if getattr(args, "account", None):
+        print(
+            "Error: battle prune is corpus-wide; --account is not supported "
+            "(omit -a/--account to prune the shared battle corpus).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    # Deletion is opt-in: without --execute the command only reports what
+    # would be deleted (project rule: destructive operations default to a
+    # dry run). An explicit --dry-run wins even if --execute is also given.
+    execute = bool(getattr(args, "execute", False)) and not bool(
+        getattr(args, "dry_run", False)
+    )
+    dry_run = not execute
     before = None
     if getattr(args, "before", None):
         try:
@@ -1511,7 +1526,7 @@ def cmd_battle_prune(args):
     else:
         days = getattr(args, "days", None)
         days = 90 if days is None else days
-        if days == 0 and not args.dry_run:
+        if days == 0 and not dry_run:
             print(
                 "WARNING: --days 0 deletes ALL battle rows in the corpus",
                 file=sys.stderr,
@@ -1521,7 +1536,7 @@ def cmd_battle_prune(args):
     try:
         run_battle_prune(
             before,
-            dry_run=bool(args.dry_run),
+            dry_run=dry_run,
             as_json=bool(args.json),
         )
     except BattleLogError as e:
@@ -1743,7 +1758,7 @@ def cmd_quests(args):
         edit_quest_defaults_interactive(account)
         return
 
-    headers = _ensure_session(args)
+    headers = _ensure_session(args, account)
     client = HWClient(headers)
 
     # quest_defaults / quest_guild_defaults を初期化する（QUEST_OPERATIONS 登録済み
@@ -1850,9 +1865,11 @@ def _sync_replica(quiet: bool = False) -> bool:
 
     Never raises or calls ``sys.exit``: returns ``True`` on success (including
     "nothing to sync") and ``False`` on failure. ``quiet`` suppresses both the
-    success line and the failure message, so callers that own the output (e.g.
-    ``battle import-hwa --json``) can keep stdout JSON-clean and report the
-    failure themselves on stderr.
+    success line and the failure message, so the caller that owns the output
+    (``commands/battle.py``'s ``_sync_replica_once``, which wraps the deferred
+    terminal sync of ``battle import`` / ``battle import-hwa`` with
+    ``--no-sync``) can keep stdout JSON-clean and report the failure itself on
+    stderr.
     """
     sync_url = os.environ.get("TURSO_SYNC_URL")
     if not sync_url:
@@ -2196,7 +2213,8 @@ def cmd_multi(args):
 
         try:
             battle_types = parse_battle_types(
-                getattr(args, "battle_types", "arena,grand")
+                getattr(args, "battle_types", "arena,grand"),
+                flag="--battle-types",
             )
             battle_limit = validate_battle_limit(
                 int(getattr(args, "battle_limit", 20))
@@ -2323,33 +2341,58 @@ def cmd_multi(args):
                 if (
                     mode == "battle"
                     and accounts
-                    and not getattr(args, "no_prune", False)
+                    and getattr(args, "prune", False)
                 ):
+                    from hw_genie.core.battle_log import ImportStats
+
                     keep_days = int(getattr(args, "keep_days", 90) or 0)
+                    # Prune only when at least one account actually processed
+                    # replays (inserted + upgraded + duplicates > 0). Partial
+                    # successes count too: battle_import_routine returns their
+                    # ImportStats and records the failed types in ``errors``.
+                    # An account that failed every type raises instead, so it
+                    # carries no ImportStats and cannot trigger the prune on
+                    # its own (an all-failed or zero-replay run deletes
+                    # nothing).
+                    imported = [
+                        res
+                        for res, _err in results.values()
+                        if isinstance(res, ImportStats)
+                        and res.inserted + res.upgraded + res.duplicates > 0
+                    ]
                     if keep_days > 0:
                         from datetime import timedelta
 
                         from hw_genie.core.battle_log import prune_battles
 
-                        cutoff = datetime.now(timezone.utc) - timedelta(
-                            days=keep_days
-                        )
-                        try:
-                            pruned = prune_battles(cutoff)
-                        except Exception as exc:
+                        if not imported:
                             print(
-                                f"warning: battle prune failed ({exc}); "
-                                "continuing with the summary.",
+                                "warning: no account imported any battle "
+                                "(0 processed); skipping the prune of battles "
+                                f"older than {keep_days} day(s).",
                                 file=sys.stderr,
                                 flush=True,
                             )
                         else:
-                            print(
-                                f"{Emojis.INFO}Pruned {pruned.deleted} battle(s), "
-                                f"{pruned.comparisons} comparison(s) older than "
-                                f"{pruned.before.date().isoformat()}",
-                                flush=True,
+                            cutoff = datetime.now(timezone.utc) - timedelta(
+                                days=keep_days
                             )
+                            try:
+                                pruned = prune_battles(cutoff)
+                            except Exception as exc:
+                                print(
+                                    f"warning: battle prune failed ({exc}); "
+                                    "continuing with the summary.",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                            else:
+                                print(
+                                    f"{Emojis.INFO}Pruned {pruned.deleted} battle(s), "
+                                    f"{pruned.comparisons} comparison(s) older than "
+                                    f"{pruned.before.date().isoformat()}",
+                                    flush=True,
+                                )
                 if mode == "quests":
                     failed = summarize_quests(results.items(), dry_run=dry_run)
                 elif mode == "asgard-shop":
@@ -2534,11 +2577,9 @@ def _run_log_account_failure(
         from hw_genie.core.battle_log import ImportStats
 
         if isinstance(result, ImportStats):
-            return (
-                f"{len(result.errors)} battle import error(s)"
-                if result.errors
-                else None
-            )
+            # Parse/import skips are warnings (other battle commands stay exit
+            # 0 too); a fetch failure arrives as ``err`` from the routine.
+            return None
         return "battle result unavailable"
     if mode == "asgard-shop":
         from hw_genie.commands.asgard_shop import AsgardRunResult
@@ -2632,6 +2673,24 @@ def _run_log_account_failure(
     return None
 
 
+def _run_log_account_warnings(mode: str, result: object | None) -> int:
+    """Count non-fatal warnings for one account's run-log entry.
+
+    Only ``battle`` has them today: partial per-type fetch failures and
+    unparseable/import-skipped replays land in ``ImportStats.errors`` while the
+    account still counts as a success (``ok: true``). Storing the count keeps
+    the cause visible in ``hw-genie log show`` without flipping the account to
+    failed (matching the printed summary).
+    """
+    if mode != "battle":
+        return 0
+    from hw_genie.core.battle_log import ImportStats
+
+    if isinstance(result, ImportStats):
+        return len(result.errors)
+    return 0
+
+
 def _build_run_log_summary(
     mode: str,
     results: dict[str, tuple[object | None, BaseException | None]],
@@ -2653,15 +2712,19 @@ def _build_run_log_summary(
     for account, (res, err) in results.items():
         reason = _run_log_account_failure(mode, res, err)
         interrupted = _is_interrupted_account(mode, res, err)
-        if reason is None:
-            entries.append(
-                {"account": account, "ok": True, "error": None, "interrupted": interrupted}
-            )
-            continue
-        entries.append(
-            {"account": account, "ok": False, "error": reason, "interrupted": interrupted}
-        )
-        failed_accounts.append(f"{account} ({reason})")
+        entry: dict = {
+            "account": account,
+            "ok": reason is None,
+            "error": reason,
+            "interrupted": interrupted,
+        }
+        warnings = _run_log_account_warnings(mode, res)
+        if warnings:
+            # Non-fatal: ``ok`` stays true; the count exposes partial failure.
+            entry["warnings"] = warnings
+        entries.append(entry)
+        if reason is not None:
+            failed_accounts.append(f"{account} ({reason})")
     error_summary = None
     if failed_accounts:
         error_summary = (
@@ -2713,7 +2776,9 @@ def cmd_log_show(args):
         print(f"Errors:   {row.error_summary}")
     for entry in row.accounts:
         if entry.get("ok"):
-            print(f"  - {entry['account']}: ok")
+            warnings = entry.get("warnings")
+            suffix = f" ({warnings} warning(s))" if warnings else ""
+            print(f"  - {entry['account']}: ok{suffix}")
         else:
             print(f"  - {entry['account']}: failed ({entry.get('error')})")
     if row.log_text:
@@ -2970,7 +3035,11 @@ def main():
     # `arena team` parsers. argparse would parse `-a` there and the leaf
     # subparser's default (None) would overwrite it. Leaves inherit it instead.
     p_arena = subparsers.add_parser(
-        "arena", help="Arena operations (status/top/team/attack)"
+        "arena",
+        help=(
+            "Arena operations "
+            "(status/top/plan/auto/target-watch/find-enemies/snapshot/team/attack)"
+        ),
     )
     arena_sub = p_arena.add_subparsers(dest="arena_type", required=True)
 
@@ -3043,6 +3112,14 @@ def main():
         help="Send arenaAttack (default: dry-run; no attack is sent)",
     )
     p_arena_auto.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Only resolve the plan without sending arenaAttack (the default; "
+            "overrides --execute when both are given)"
+        ),
+    )
+    p_arena_auto.add_argument(
         "--max-attacks",
         type=_positive_int,
         default=1,
@@ -3089,7 +3166,11 @@ def main():
     p_arena_target_watch = arena_sub.add_parser(
         "target-watch",
         parents=[parent_parser],
-        help="Watch 3 saved targets and attack one matching defense (once)",
+        help=(
+            "Watch candidates whose defense matches --target-heroes and attack "
+            "one matching target (refreshes arenaFindEnemies each poll unless "
+            "--from-snapshot; --once runs a single poll)"
+        ),
     )
     p_arena_target_watch.add_argument(
         "--team",
@@ -3104,13 +3185,16 @@ def main():
         metavar=("H1", "H2", "H3", "H4", "H5"),
         help="Defense hero IDs to match (pet/banner ignored; order ignored)",
     )
+    from hw_genie.battle.engine import DEFAULT_WATCH_MIN_GAP
+
     p_arena_target_watch.add_argument(
         "--min-gap",
         type=_non_negative_int,
-        default=15,
+        default=DEFAULT_WATCH_MIN_GAP,
         help=(
             "Minimum ranks above us in the default (findEnemies-refresh) mode "
-            "(default: 15; 0 = any higher rank; not used with --from-snapshot)"
+            f"(default: {DEFAULT_WATCH_MIN_GAP}; 0 = any higher rank; "
+            "not used with --from-snapshot)"
         ),
     )
     p_arena_target_watch.add_argument(
@@ -3161,12 +3245,23 @@ def main():
         action="store_true",
         help="Send arenaAttack when a target matches (default: dry-run)",
     )
+    p_arena_target_watch.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Watch and report without sending arenaAttack (the default; "
+            "overrides --execute when both are given)"
+        ),
+    )
     p_arena_target_watch.set_defaults(func=cmd_arena_target_watch)
 
     p_arena_find = arena_sub.add_parser(
         "find-enemies",
         parents=[parent_parser],
-        help="(experimental) Call arenaFindEnemies once and save the candidate snapshot",
+        help=(
+            "Create saved candidates for `arena target-watch --from-snapshot` "
+            "(calls arenaFindEnemies once)"
+        ),
     )
     p_arena_find.add_argument(
         "--raw", action="store_true", help="Print the saved snapshot as JSON"
@@ -3176,7 +3271,7 @@ def main():
     p_arena_snapshot = arena_sub.add_parser(
         "snapshot",
         parents=[parent_parser],
-        help="(experimental) Show the saved snapshot against current own/target ranks",
+        help="Show the saved snapshot against current own/target ranks",
     )
     p_arena_snapshot.set_defaults(func=cmd_arena_snapshot)
 
@@ -3214,7 +3309,7 @@ def main():
     p_arena_team_remove.add_argument("name", help="Preset name")
     p_arena_team_remove.set_defaults(func=cmd_arena_team_remove)
 
-    from hw_genie.commands.arena import DEFAULT_CANDIDATE_RETRIES
+    from hw_genie.battle.engine import DEFAULT_CANDIDATE_RETRIES
 
     p_arena_attack = arena_sub.add_parser(
         "attack", parents=[parent_parser], help="Attack a player ranked above you"
@@ -3267,7 +3362,11 @@ def main():
 
     # Battle log corpus (import replays / aggregate win rates)
     p_battle = subparsers.add_parser(
-        "battle", help="Battle log corpus (import replays / matchup stats)"
+        "battle",
+        help=(
+            "Battle log corpus "
+            "(import/import-hwa/stats/simulate/config-getters/watch/prune)"
+        ),
     )
     battle_sub = p_battle.add_subparsers(dest="battle_command", required=True)
 
@@ -3295,6 +3394,14 @@ def main():
     )
     p_battle_import.add_argument(
         "--dry-run", action="store_true", help="Parse and validate without writing"
+    )
+    p_battle_import.add_argument(
+        "--no-sync",
+        action="store_true",
+        help=(
+            "Skip the per-connection Turso replica sync while writing and "
+            "sync once at the end (ignored with --dry-run)"
+        ),
     )
     p_battle_import.add_argument(
         "--json", action="store_true", help="Print the result as JSON"
@@ -3342,6 +3449,10 @@ def main():
     )
     p_battle_stats.set_defaults(func=cmd_battle_stats)
 
+    from hw_genie.battle.engine import (
+        SIMULATE_CONFIG_GETTERS as _SIMULATE_CONFIG_GETTERS,
+    )
+
     p_battle_simulate = battle_sub.add_parser(
         "simulate",
         parents=[parent_parser],
@@ -3358,7 +3469,10 @@ def main():
         ),
     )
     p_battle_simulate.add_argument(
-        "--limit", type=_positive_int, default=20, help="Replays to simulate (default: 20)"
+        "--limit",
+        type=_positive_int,
+        default=20,
+        help="Replays to simulate (default: 20; 1-20, the API maximum)",
     )
     p_battle_simulate.add_argument(
         "--offset", type=_non_negative_int, default=0, help="Pagination offset (default: 0)"
@@ -3378,10 +3492,10 @@ def main():
     p_battle_simulate.add_argument(
         "--config-getter",
         default=None,
+        choices=_SIMULATE_CONFIG_GETTERS,
         help=(
             "Override the BattleConfigStorage getter. Default: automatic "
-            "(arena/grand -> get_pvp, titan_arena -> get_titanPvpManual, "
-            "pvp_manual/challenge -> get_pvpManual)."
+            "(arena/grand -> get_pvp, titan_arena -> get_titanPvpManual)."
         ),
     )
     p_battle_simulate.add_argument(
@@ -3411,6 +3525,22 @@ def main():
         "--dry-run",
         action="store_true",
         help="Simulate but do not write sim/comparison rows",
+    )
+    p_battle_simulate.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help=(
+            "Exit 0 when only some replays fail to simulate (default: any "
+            "failure exits 1)"
+        ),
+    )
+    p_battle_simulate.add_argument(
+        "--no-sync",
+        action="store_true",
+        help=(
+            "Skip the per-connection Turso replica sync while writing and "
+            "sync once at the end (ignored with --dry-run)"
+        ),
     )
     p_battle_simulate.add_argument(
         "--json", action="store_true", help="Print the parity results as JSON"
@@ -3492,7 +3622,8 @@ def main():
         action="store_true",
         help=(
             "Skip the per-connection Turso replica sync during the import and "
-            "sync once at the end (recommended for large snapshots)"
+            "sync once at the end (recommended for large snapshots; ignored "
+            "with --dry-run)"
         ),
     )
     p_battle_import_hwa.add_argument(
@@ -3504,6 +3635,12 @@ def main():
         "watch",
         parents=[parent_parser],
         help="Poll arena/grand replays and import new battles",
+        description=(
+            "Poll arena/grand replays and import new battles. The battle "
+            "corpus is shared by every account: -a/--account only scopes "
+            "which account is fetched, while --prune deletes old rows for "
+            "all accounts."
+        ),
     )
     p_battle_watch.add_argument(
         "--types",
@@ -3520,7 +3657,7 @@ def main():
         "--limit",
         type=_positive_int,
         default=20,
-        help="Replays per type per pass (default: 20, the API maximum)",
+        help="Replays per type per pass (default: 20; 1-20, the API maximum)",
     )
     p_battle_watch.add_argument(
         "--offset",
@@ -3532,15 +3669,23 @@ def main():
         "--once", action="store_true", help="Run one pass and exit"
     )
     p_battle_watch.add_argument(
+        "--prune",
+        action="store_true",
+        help=(
+            "Delete battles older than --keep-days after each pass, for ALL "
+            "accounts in the shared corpus (-a/--account only scopes the "
+            "fetch; it does not limit the deletion). Default: keep"
+        ),
+    )
+    p_battle_watch.add_argument(
         "--keep-days",
         type=_non_negative_int,
         default=90,
-        help="Auto-prune battles older than N days after each pass (default: 90; 0 = keep all)",
-    )
-    p_battle_watch.add_argument(
-        "--no-prune",
-        action="store_true",
-        help="Disable the per-pass battle prune",
+        help=(
+            "Retention in days for --prune (default: 90; 0 = keep all). "
+            "Only used when --prune is given; the prune is corpus-wide "
+            "(all accounts) regardless of -a/--account."
+        ),
     )
     p_battle_watch.add_argument(
         "--json", action="store_true", help="One JSON object per pass"
@@ -3550,29 +3695,46 @@ def main():
     p_battle_prune = battle_sub.add_parser(
         "prune",
         parents=[parent_parser],
-        help="Delete battle rows older than a cutoff",
+        help=(
+            "Report (default) or delete battle rows older than a cutoff "
+            "(all accounts; -a/--account is rejected)"
+        ),
+        description=(
+            "Report (default) or delete battle rows older than a cutoff. The "
+            "battle corpus is shared by every account, so this command always "
+            "operates corpus-wide; -a/--account is rejected with exit code 2."
+        ),
     )
     prune_cutoff = p_battle_prune.add_mutually_exclusive_group()
     prune_cutoff.add_argument(
         "--days",
         type=_non_negative_int,
         default=None,
-        help="Delete battles older than N days (default: 90; 0 = all)",
+        help="Cutoff in days (default: 90; 0 = all rows)",
     )
     prune_cutoff.add_argument(
         "--before",
         default=None,
-        help="Delete battles before YYYY-MM-DD (UTC)",
+        help="Cutoff date YYYY-MM-DD (UTC)",
     )
     p_battle_prune.add_argument(
-        "--dry-run", action="store_true", help="Only report what would be deleted"
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Only report what would be deleted (the default; overrides "
+            "--execute when both are given)"
+        ),
+    )
+    p_battle_prune.add_argument(
+        "--execute",
+        action="store_true",
+        help="Actually delete the matching rows (without it, nothing is deleted)",
     )
     p_battle_prune.add_argument(
         "--json", action="store_true", help="Print the result as JSON"
     )
     p_battle_prune.set_defaults(func=cmd_battle_prune)
 
-    # Chat (guild chat)
     # Chat (guild / personal)
     from hw_genie.commands.chat import CHAT_TYPES as _CHAT_TYPES
 
@@ -3972,7 +4134,7 @@ def main():
         ],
         nargs="?",
         default="daily",
-        help="Routine to run: 'daily' (default), 'full' (raid+shop+daily), 'quests' (daily quest auto-completion), 'asgard-shop' (Osh/Maestro Guild Raid merchant auto-buy), 'asgard-raid' (run the registered Asgard boss teams, requires --yes), 'consumable' (consume all registered consumables), 'toe' (Titan Arena tier clear), 'seers-game' (play Seer's Game until coins run out), 'power-tournament' (show the group top and claim available rewards), 'gift-up' (max every hero's element gift, requires --yes), 'gift-reset' (drop low-power heroes' gifts to refund the coins, requires --yes), 'challenge' (send + self-battle one challenge per account, requires --yes) or 'battle' (import arena/grand replays and prune old battles)",
+        help="Routine to run: 'daily' (default), 'full' (raid+shop+daily), 'quests' (daily quest auto-completion), 'asgard-shop' (Osh/Maestro Guild Raid merchant auto-buy), 'asgard-raid' (run the registered Asgard boss teams, requires --yes), 'consumable' (consume all registered consumables), 'toe' (Titan Arena tier clear), 'seers-game' (play Seer's Game until coins run out), 'power-tournament' (show the group top and claim available rewards), 'gift-up' (max every hero's element gift, requires --yes), 'gift-reset' (drop low-power heroes' gifts to refund the coins, requires --yes), 'challenge' (send + self-battle one challenge per account, requires --yes) or 'battle' (import arena/grand replays; add --prune to also delete battles older than --keep-days, corpus-wide)",
     )
     p_multi.add_argument(
         "--engine",
@@ -4045,15 +4207,15 @@ def main():
         help="Replays fetched per type per account in the 'battle' mode (default: 20, the API maximum)",
     )
     p_multi.add_argument(
+        "--prune",
+        action="store_true",
+        help="Delete battles older than --keep-days after the 'battle' mode run (opt-in; the prune is corpus-wide, not per account)",
+    )
+    p_multi.add_argument(
         "--keep-days",
         type=_non_negative_int,
         default=90,
-        help="Battle retention for the 'battle' mode auto-prune (default: 90; 0 = keep all)",
-    )
-    p_multi.add_argument(
-        "--no-prune",
-        action="store_true",
-        help="Disable the post-run battle prune in the 'battle' mode",
+        help="Battle retention in days for the 'battle' mode --prune (default: 90; 0 = keep all). Only used when --prune is given; the prune is corpus-wide (all accounts share one corpus), so it deletes battles of every account, not just the ones imported in this run.",
     )
     p_multi.add_argument(
         "--lib",
@@ -4175,9 +4337,13 @@ def main():
         parser.print_help()
         sys.exit(0)
 
-    # The replica-connection sync must be disabled before init_db() opens the
-    # engine, otherwise the first connection still performs a remote sync.
-    if getattr(args, "no_sync", False):
+    # The on-connect replica sync reads this flag when a connection is created,
+    # so set it before init_db() opens the engine. Connections already pooled
+    # keep their earlier behaviour; handlers that need a terminal sync also
+    # wrap their writes in ``_suppress_remote_sync``. A dry run writes nothing,
+    # so it keeps the on-connect sync to read a fresh replica (there is no
+    # terminal sync to replace it).
+    if getattr(args, "no_sync", False) and not getattr(args, "dry_run", False):
         os.environ["TURSO_SYNC_ON_CONNECT"] = "false"
 
     from hw_genie.core.client import HWAuthError

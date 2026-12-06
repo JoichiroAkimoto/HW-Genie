@@ -26,15 +26,21 @@ from typing import Any, Callable, Iterator
 import ijson
 
 from .battle_log import (
+    PET_ID_FLOOR,
     BattleLogError,
+    ImportStats,
     ParsedBattle,
-    _as_int,
-    _as_optional_str,
-    _banner_id,
+    _parsed_win,
+    as_int,
+    as_optional_str,
+    banner_id,
     build_team,
     bulk_import_battles,
     import_battles,
     matchup_key,
+    parse_epoch,
+    parse_epoch_ms,
+    report_parse_error,
 )
 from .database import Account, get_session_local
 
@@ -75,19 +81,12 @@ HWA_HERO_FIELDS: dict[int, str] = {
     33: "physicalCritChance",
 }
 
-PET_ID_FLOOR = 6000
-
 
 @dataclass
-class HwaImportStats:
-    total: int = 0
-    inserted: int = 0
-    duplicates: int = 0
-    upgraded: int = 0
-    team_configs_inserted: int = 0
+class HwaImportStats(ImportStats):
+    """Import counters plus the HWA snapshot's own filtering/account tallies."""
+
     filtered: int = 0
-    skipped: int = 0
-    errors: list[str] = field(default_factory=list)
     by_account: dict[str, int] = field(default_factory=dict)
 
 
@@ -100,7 +99,7 @@ def _normalize_hero_type(hero: dict[str, Any]) -> str:
     raw = hero.get("type")
     value = str(raw).strip().lower() if raw is not None else ""
     if value not in ("hero", "pet"):
-        hero_id = _as_int(hero.get("id"), 0) or 0
+        hero_id = as_int(hero.get("id"), 0)
         value = "pet" if hero_id >= PET_ID_FLOOR else "hero"
     return value
 
@@ -108,7 +107,8 @@ def _normalize_hero_type(hero: dict[str, Any]) -> str:
 def expand_hwa_hero(entry: dict[str, Any]) -> dict[str, Any]:
     """Expand HWA's compact ``c`` array into a normal hero dict.
 
-    Entries without ``c`` (already-expanded API shape) are returned as-is.
+    Entries without ``c`` (already-expanded API shape) are returned with
+    ``type`` normalized (a copy; no ``c`` expansion).
     """
     if not isinstance(entry, dict):
         return {}
@@ -134,7 +134,7 @@ def expand_hwa_team(team: Any) -> dict[str, dict[str, Any]]:
         if not isinstance(entry, dict):
             continue
         hero = expand_hwa_hero(entry)
-        hero_id = _as_int(hero.get("id"), _as_int(key))
+        hero_id = as_int(hero.get("id"), as_int(key))
         if hero_id is None:
             continue
         hero["id"] = hero_id
@@ -142,28 +142,6 @@ def expand_hwa_team(team: Any) -> dict[str, dict[str, Any]]:
         hero["type"] = _normalize_hero_type(hero)
         expanded[str(hero_id)] = hero
     return expanded
-
-
-def _parse_epoch(value: Any) -> datetime | None:
-    ts = _as_int(value)
-    if ts is None:
-        return None
-    try:
-        return datetime.fromtimestamp(ts, tz=timezone.utc).replace(tzinfo=None)
-    except (ValueError, OverflowError, OSError):
-        return None
-
-
-def _parse_epoch_ms(value: Any) -> datetime | None:
-    ts = _as_int(value)
-    if ts is None:
-        return None
-    try:
-        return datetime.fromtimestamp(ts / 1000.0, tz=timezone.utc).replace(
-            tzinfo=None
-        )
-    except (ValueError, OverflowError, OSError):
-        return None
 
 
 def parse_hwa_battle(
@@ -183,12 +161,12 @@ def parse_hwa_battle(
 
     attackers = expand_hwa_team(record.get("attackers"))
     raw_defenders = record.get("defenders")
+    defender_teams: list[dict[str, Any]] = []
     if isinstance(raw_defenders, list):
-        defender_team = (
-            raw_defenders[0]
-            if raw_defenders and isinstance(raw_defenders[0], dict)
-            else {}
-        )
+        defender_teams = [
+            entry for entry in raw_defenders if isinstance(entry, dict) and entry
+        ]
+        defender_team = defender_teams[0] if defender_teams else {}
     elif isinstance(raw_defenders, dict):
         defender_team = raw_defenders
     else:
@@ -199,28 +177,38 @@ def parse_hwa_battle(
 
     effects = record.get("effects") if isinstance(record.get("effects"), dict) else {}
     attacker = replace(
-        build_team(attackers, _banner_id(effects.get("attackersBanner"))),
+        build_team(attackers, banner_id(effects.get("attackersBanner"))),
         completeness="partial",
     )
     defender = replace(
-        build_team(defenders, _banner_id(effects.get("defendersBanner"))),
+        build_team(defenders, banner_id(effects.get("defendersBanner"))),
         completeness="partial",
     )
+    # A team whose entries were all pets (or otherwise unusable) has no heroes
+    # and would store a meaningless row.
+    if not attacker.heroes or not defender.heroes:
+        return None
 
     result = record.get("result") if isinstance(record.get("result"), dict) else {}
     battle_type = str(section_type or "arena")
     occurred_at = (
-        _parse_epoch(record.get("startTime"))
-        or _parse_epoch_ms(record.get("dnow"))
+        parse_epoch(record.get("startTime"))
+        or parse_epoch_ms(record.get("dnow"))
         or datetime.now(timezone.utc).replace(tzinfo=None)
     )
-    ended_at = _parse_epoch(record.get("endTime"))
-    record_id = _as_optional_str(record.get("id")) or _as_optional_str(fallback_id)
+    ended_at = parse_epoch(record.get("endTime"))
+    record_id = as_optional_str(record.get("id")) or as_optional_str(fallback_id)
     if record_id is None:
-        order = _as_int(result.get("battleOrder"), 0) or 0
+        order = as_int(result.get("battleOrder"), 0)
         record_id = (
             f"hwa-{battle_type}-{record.get('startTime') or ''}-"
-            f"{_as_int(record.get('seed'), 0) or 0}-{order}"
+            f"{as_int(record.get('seed'), 0)}-{order}"
+        )
+    if len(defender_teams) > 1:
+        logger.warning(
+            "Replay %s has %d defender teams; only the first is stored.",
+            record_id,
+            len(defender_teams),
         )
 
     return ParsedBattle(
@@ -228,12 +216,12 @@ def parse_hwa_battle(
         battle_type=battle_type,
         occurred_at=occurred_at,
         ended_at=ended_at,
-        game_version=_as_optional_str(result.get("serverVersion")),
-        seed=_as_int(record.get("seed")),
-        win=bool(result["win"]) if "win" in result else None,
-        stars=_as_int(result.get("stars")),
-        attacker_player_id=_as_optional_str(record.get("userId")),
-        defender_player_id=_as_optional_str(record.get("typeId")),
+        game_version=as_optional_str(result.get("serverVersion")),
+        seed=as_int(record.get("seed")),
+        win=_parsed_win(result),
+        stars=as_int(result.get("stars")),
+        attacker_player_id=as_optional_str(record.get("userId")),
+        defender_player_id=as_optional_str(record.get("typeId")),
         attacker=attacker,
         defender=defender,
         matchup_key=matchup_key(battle_type, attacker, defender),
@@ -269,10 +257,18 @@ def _section_shape(path: str | Path, section: str) -> str | None:
     """Return ``"map"`` / ``"array"`` / ``"missing"`` for a section.
 
     The scan stops at the section's own ``start_map`` / ``start_array`` event,
-    so it is cheap even for a multi-hundred-MB snapshot. ``"missing"`` means
-    the scan reached EOF without finding the section. Returns ``None`` when
-    the file cannot be inspected; callers then keep the legacy item-stream
-    fallback.
+    so classifying a section that exists is cheap even for a multi-hundred-MB
+    snapshot. A section that does not exist has no such event to stop at: the
+    scan then decompresses the whole file to reach EOF and reports
+    ``"missing"``, so an absent section costs one extra full pass. Returns
+    ``None`` when the file cannot be inspected.
+
+    Callers (``_iter_section``) use the result as follows: ``"map"`` together
+    with a failed ``kvitems`` pass raises :class:`BattleLogError` (the object
+    was cut short, not empty); ``"missing"`` means there is nothing to yield;
+    anything else (``"array"``, or an undecidable file) falls back to the
+    positional ``ijson.items`` stream, which is the only way to read a
+    list-shaped section.
     """
     try:
         with gzip.open(path, "rb") as handle:
@@ -296,13 +292,22 @@ def _iter_section(
 
     Prefer ``ijson.kvitems`` (object-shaped sections). An object-shaped section
     that exists but is empty already consumed its single pass, so the shape
-    scan (which stops at the section's first event) is only used to decide
-    whether a positional ``ijson.items`` fallback is needed. A list-shaped
-    section is read up to three times: the failed ``kvitems`` attempt, the
-    shape scan, and the item stream. List positions get a ``list-`` prefix so
-    their synthetic keys are stable and cannot collide with an object key.
+    scan (which stops at the section's first event when it exists) is only used
+    to decide whether a positional ``ijson.items`` fallback is needed. A
+    list-shaped section is read up to three times: the failed ``kvitems``
+    attempt, the shape scan, and the item stream. List positions get a
+    ``list-`` prefix so their synthetic keys are stable and cannot collide with
+    an object key.
+
+    A map-shaped section whose ``kvitems`` pass raised (a truncated or
+    corrupted file) is an error: falling back to the item stream would report
+    success with fewer rows instead of surfacing the damage. List-shaped
+    sections keep the positional fallback because ``kvitems`` always fails on
+    them by design.
     """
     yielded = False
+    failed = False
+    error: Exception | None = None
     try:
         with gzip.open(path, "rb") as handle:
             for key, value in ijson.kvitems(handle, section, use_float=True):
@@ -310,16 +315,26 @@ def _iter_section(
                 yield key, value
     except (KeyboardInterrupt, SystemExit):
         raise
-    except Exception:
+    except Exception as exc:
         if yielded:
             # The stream failed mid-way; re-reading would duplicate rows.
             raise
+        failed = True
+        logger.debug("kvitems failed for section %s", section, exc_info=True)
+        error = exc
     if yielded:
         return
     shape = _section_shape(path, section)
-    if shape in ("map", "missing"):
-        # The section exists and is an empty object (or is absent); the kvitems
-        # pass above already covered it, so a second decompression adds nothing.
+    if shape == "map":
+        # The section is an empty object; the kvitems pass already covered it,
+        # so a second decompression adds nothing. A failure here means the map
+        # was cut short, not that it was empty.
+        if failed:
+            raise BattleLogError(
+                f"failed to parse section {section!r} in {path}: {error}"
+            ) from error
+        return
+    if shape == "missing":
         return
     logger.debug("Falling back to the item stream for section %s", section)
     with gzip.open(path, "rb") as handle:
@@ -340,11 +355,11 @@ def _ga_fallback_id(section_key: Any, index: int, record: dict[str, Any]) -> str
     ``list-<position>`` keys, keeping their prefix stable.
     """
     result = record.get("result") if isinstance(record.get("result"), dict) else {}
-    order = _as_int(result.get("battleOrder"))
+    order = as_int(result.get("battleOrder"))
     return (
         f"{section_key}-{index}-"
-        f"{_as_optional_str(record.get('startTime')) or ''}-"
-        f"{_as_optional_str(record.get('seed')) or ''}-"
+        f"{as_optional_str(record.get('startTime')) or ''}-"
+        f"{as_optional_str(record.get('seed')) or ''}-"
         f"{order if order is not None else ''}"
     )
 
@@ -357,16 +372,15 @@ def iter_hwa_battles(
 ) -> Iterator[ParsedBattle]:
     """Stream HWA battles from a ``*.json.gz`` snapshot.
 
-    The file is read once per requested section (plus a short shape scan and,
-    for list-shaped sections, one item-stream pass) to keep memory bounded. A
-    record that cannot be parsed is reported via ``on_error`` and skipped so one
-    bad entry does not abort the whole snapshot.
+    The file is read once per requested section (plus a shape scan and, for
+    list-shaped sections, one item-stream pass) to keep memory bounded. The
+    shape scan stops as soon as the section's start event is found, but a
+    section that is absent from the snapshot has no such event: that scan then
+    runs to EOF and decompresses the whole file once more. A record that cannot
+    be parsed is reported via ``on_error`` and skipped so one bad entry does not
+    abort the whole snapshot.
     """
     wanted = {"grand" if item == "ga" else item for item in types}
-
-    def _report(message: str) -> None:
-        if on_error is not None:
-            on_error(message)
 
     try:
         if "arena" in wanted:
@@ -374,10 +388,13 @@ def iter_hwa_battles(
                 try:
                     parsed = parse_hwa_battle(record, "arena")
                 except Exception as exc:
-                    _report(f"arena_replays: {exc}")
+                    report_parse_error(on_error, f"arena_replays: {exc}")
                     continue
                 if parsed is None:
-                    _report("arena_replays: record has no attacker/defender team")
+                    report_parse_error(
+                        on_error,
+                        "arena_replays: record has no attacker/defender team",
+                    )
                     continue
                 yield parsed
 
@@ -392,12 +409,16 @@ def iter_hwa_battles(
                             fallback_id=_ga_fallback_id(section_key, index, record),
                         )
                     except Exception as exc:
-                        _report(f"ga_replays[{section_key}][{index}]: {exc}")
+                        report_parse_error(
+                            on_error,
+                            f"ga_replays[{section_key}][{index}]: {exc}",
+                        )
                         continue
                     if parsed is None:
-                        _report(
+                        report_parse_error(
+                            on_error,
                             f"ga_replays[{section_key}][{index}]: record has no "
-                            "attacker/defender team"
+                            "attacker/defender team",
                         )
                         continue
                     yield parsed
@@ -451,13 +472,12 @@ def import_hwa_file(
     if since is not None and since.tzinfo is not None:
         since = since.astimezone(timezone.utc).replace(tzinfo=None)
 
-    def _merge(result) -> None:
-        stats.inserted += result.inserted
-        stats.duplicates += result.duplicates
-        stats.upgraded += result.upgraded
-        stats.team_configs_inserted += result.team_configs_inserted
-        stats.skipped += result.skipped
-        stats.errors.extend(result.errors)
+    def _merge(result: ImportStats) -> None:
+        # ``total`` counts battles streamed from the file, not battles handed to
+        # a batch import, so it must not be summed from the batch result.
+        total = stats.total
+        stats.merge(result)
+        stats.total = total
 
     def flush(alias: str) -> None:
         batch = buffers.pop(alias, [])
@@ -501,6 +521,10 @@ def import_hwa_file(
 
     accepted = 0
     for battle in iter_hwa_battles(source, types=types, on_error=_on_error):
+        # Check the limit before counting so ``total`` does not include the
+        # battle that triggers the break.
+        if limit is not None and accepted >= offset + limit:
+            break
         stats.total += 1
         if since is not None and battle.occurred_at < since:
             stats.filtered += 1
@@ -508,8 +532,6 @@ def import_hwa_file(
         accepted += 1
         if accepted <= offset:
             continue
-        if limit is not None and accepted > offset + limit:
-            break
         alias = (
             aliases.get(battle.attacker_player_id or "")
             or aliases.get(battle.defender_player_id or "")

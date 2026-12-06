@@ -635,7 +635,12 @@ def battle_import_routine(
     """Import the account's latest battle replays into the corpus.
 
     One ``battleGetByType`` pass per requested type. Safe to run repeatedly:
-    duplicate replay ids are skipped. Used by ``multi battle``.
+    duplicate replay ids are skipped. A fetch (API) failure for one type is
+    recorded in the returned stats (``errors``) while the remaining types
+    still run, so a partial outage does not throw away the replays already
+    imported. ``RuntimeError`` is raised only when every requested type
+    failed (nothing was imported). Used by ``multi battle``, whose prune gate
+    counts partial successes too.
     """
     from hw_genie.commands.battle import validate_battle_limit
     from hw_genie.core.battle_log import (
@@ -643,31 +648,51 @@ def battle_import_routine(
         import_battles,
         parse_battle_get_response,
     )
+    from hw_genie.core.client import ResponseStatus
 
     limit = validate_battle_limit(limit)
     total = ImportStats()
+    failures: list[str] = []
+    succeeded = 0
     for battle_type in types:
         res = client.battle_get_by_type(battle_type, limit=limit)
         client.sleep()
         if not res.is_success:
-            raise RuntimeError(
-                f"battleGetByType({battle_type}) failed: "
-                f"{res.error_name or res.status.value}"
+            # Same status guard as commands.battle._payload: the status is a
+            # ResponseStatus on real responses and a plain string in fakes.
+            status = (
+                res.status.value
+                if isinstance(res.status, ResponseStatus)
+                else str(res.status)
             )
-        parsed = parse_battle_get_response(res.detail, battle_type)
+            failures.append(f"{battle_type}: {res.error_name or status}")
+            continue
+        succeeded += 1
+        errs: list[str] = []
+        parsed = parse_battle_get_response(
+            res.detail, battle_type, on_error=errs.append
+        )
         result = import_battles(
             account,
             parsed,
             source="api_import",
             engine="game-server",
         )
-        total.total += result.total
-        total.inserted += result.inserted
-        total.duplicates += result.duplicates
-        total.upgraded += result.upgraded
-        total.team_configs_inserted += result.team_configs_inserted
-        total.skipped += result.skipped
-        total.errors.extend(result.errors)
+        if errs:
+            result.merge(ImportStats(skipped=len(errs), errors=errs))
+        total.merge(result)
+    if failures:
+        total.errors.extend(f"fetch {failure}" for failure in failures)
+        if succeeded == 0:
+            # No type succeeded, so nothing was fetched at all: report that
+            # plainly instead of a misleading "imported N battle(s)" (N is
+            # always 0 and there is no "remaining type" that imported them).
+            raise RuntimeError(
+                f"no replay could be imported: fetching replays failed for "
+                f"{len(failures)} of {len(types)} requested type(s) "
+                f"({'; '.join(failures)}). If the session expired, re-sync it "
+                "via auth-server/curl, then retry."
+            )
     return total
 
 
@@ -1291,14 +1316,43 @@ def _battle_cell_styler(i: int, cell: str, padded: str, dim: bool) -> str:
     return style(padded, dim=dim)
 
 
+# Reasons printed per account under the battle summary (the rest are only
+# counted; ``--json``/the run log still carry every entry).
+_BATTLE_WARNING_PREVIEW = 3
+
+
+def _print_battle_warnings(errors: list[str], limit: int = _BATTLE_WARNING_PREVIEW) -> None:
+    """Print the first ``limit`` warning reasons, then how many were hidden.
+
+    Mirrors ``commands.battle._print_skips`` so the multi-account summary shows
+    *why* an import was partial (unparseable replay, per-type fetch failure)
+    instead of only a count.
+    """
+    for error in errors[:limit]:
+        print(f"    ⚠️  {error}")
+    hidden = len(errors) - limit
+    if hidden > 0:
+        print(f"    ℹ️  ... and {hidden} more warning(s)")
+
+
 def summarize_battle(
     results: Iterable[tuple[str, tuple[object | None, BaseException | None]]],
 ) -> int:
-    """Print a per-account battle import table and return the failed count."""
+    """Print a per-account battle import table and return the failed count.
+
+    Only API/worker failures (``err`` set, or no ``ImportStats`` result) count
+    as failed, matching the single-account commands: unparseable replays,
+    per-battle import errors and *partial* per-type fetch failures (recorded
+    in ``ImportStats.errors`` by ``battle_import_routine``) are warnings, not
+    failures. Such accounts still count as imported, and their rows show the
+    processed counts; the ``Errors`` column lists the warning count and the
+    first few reasons are printed under the table so the cause is visible.
+    """
     from hw_genie.core.battle_log import ImportStats
 
     ok = 0
     failed: list[str] = []
+    warned: list[tuple[str, list[str]]] = []
     rows: list[list[str]] = []
     for account, (res, err) in results:
         if err is None and isinstance(res, ImportStats):
@@ -1313,9 +1367,8 @@ def summarize_battle(
                 ]
             )
             if res.errors:
-                failed.append(f"{account} ({len(res.errors)} error(s))")
-            else:
-                ok += 1
+                warned.append((account, [str(e) for e in res.errors]))
+            ok += 1
         elif err is None:
             failed.append(f"{account} (battle result unavailable)")
         else:
@@ -1326,6 +1379,15 @@ def summarize_battle(
     print("📊 --- Multi battle import summary ---")
     if rows:
         print(_render_table(_BATTLE_HEADERS, rows, _battle_cell_styler))
+    if warned:
+        print("-" * width)
+        print(
+            f"⚠️  Warnings ({len(warned)}): "
+            + ", ".join(f"{account} ({len(errors)} warning(s))" for account, errors in warned)
+        )
+        for account, errors in warned:
+            print(f"  {account}:")
+            _print_battle_warnings(errors)
     if failed:
         print("-" * width)
         print(f"❌ Failed ({len(failed)}): {', '.join(failed)}")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Callable
 from unittest.mock import MagicMock
 
 import pytest
@@ -12,6 +13,7 @@ from hw_genie.commands.arena import (
     ArenaError,
     ArenaSnapshot,
     ArenaStatus,
+    ArenaTarget,
     ArenaTeam,
     ArenaTop,
     ArenaTopEntry,
@@ -78,7 +80,6 @@ def _patch_watch(
     *,
     statuses: list[ArenaStatus],
     candidates: list[ArenaTopEntry],
-    snapshot: ArenaSnapshot | None = None,
     presets: dict[str, ArenaTeam] | None = None,
 ):
     monkeypatch.setattr(
@@ -91,18 +92,21 @@ def _patch_watch(
         "_capture_matching_targets",
         lambda *_a, **_k: list(candidates[:3]),
     )
-    monkeypatch.setattr(arena_mod, "fetch_own_place", lambda *_a, **_k: 100)
     monkeypatch.setattr(arena_mod, "fetch_registered_account_ids", lambda: set())
     monkeypatch.setattr(
         arena_mod, "fetch_clan_member_ids", lambda *_a, **_k: set()
     )
-    monkeypatch.setattr(arena_mod, "save_arena_snapshot", lambda *_a, **_k: None)
-    status_iter = iter(statuses)
-    monkeypatch.setattr(
-        arena_mod,
-        "fetch_arena_status",
-        lambda *_a, **_k: next(status_iter),
-    )
+    # Clamp like ``_patch_snapshot_watch``: past the end of the list the last
+    # status repeats instead of raising StopIteration, so a max-polls or
+    # waiting test can supply fewer statuses than polls.
+    status_index = {"n": 0}
+
+    def next_status(*_args, **_kwargs):
+        value = statuses[min(status_index["n"], len(statuses) - 1)]
+        status_index["n"] += 1
+        return value
+
+    monkeypatch.setattr(arena_mod, "fetch_arena_status", next_status)
     monkeypatch.setattr(
         arena_mod,
         "fetch_arena_candidates",
@@ -111,32 +115,149 @@ def _patch_watch(
     monkeypatch.setattr(arena_mod.time, "sleep", lambda *_a, **_k: None)
 
 
+def _patch_snapshot_watch(
+    monkeypatch,
+    *,
+    snapshot: ArenaSnapshot | None,
+    top: ArenaTop | None = None,
+    statuses: list[ArenaStatus] | None = None,
+    status_factory: Callable | None = None,
+    registered_ids: set[int] | None = None,
+    clan_ids: set[int] | None = None,
+    presets: dict[str, ArenaTeam] | None = None,
+    attack: Callable | None = None,
+) -> list[dict]:
+    """Wire the shared snapshot-watch read paths and return recorded attacks.
+
+    Every snapshot watcher must read ranks from ``topGet`` (never
+    ``arenaFindEnemies``) and must not capture new targets, so those
+    replacements are applied here. Tests only pass what differs.
+    """
+    monkeypatch.setattr(
+        arena_mod, "load_arena_snapshot", lambda *_a, **_k: snapshot
+    )
+    monkeypatch.setattr(
+        arena_mod,
+        "load_arena_presets",
+        lambda *_a, **_k: {"auto": ATTACK_TEAM} if presets is None else presets,
+    )
+    monkeypatch.setattr(
+        arena_mod,
+        "_capture_matching_targets",
+        lambda *_a, **_k: pytest.fail("snapshot watch must not capture new targets"),
+    )
+    statuses = statuses or [_status()]
+    status_index = {"n": 0}
+
+    def next_status(*_args, **_kwargs):
+        value = statuses[min(status_index["n"], len(statuses) - 1)]
+        status_index["n"] += 1
+        return value
+
+    monkeypatch.setattr(
+        arena_mod,
+        "fetch_arena_status",
+        status_factory if status_factory is not None else next_status,
+    )
+    monkeypatch.setattr(
+        arena_mod,
+        "fetch_arena_top",
+        lambda *_a, **_k: top if top is not None else _top(own_place=100),
+    )
+    monkeypatch.setattr(
+        arena_mod, "fetch_registered_account_ids", lambda: set(registered_ids or ())
+    )
+    monkeypatch.setattr(
+        arena_mod, "fetch_clan_member_ids", lambda *_a, **_k: set(clan_ids or ())
+    )
+    monkeypatch.setattr(
+        arena_mod,
+        "fetch_arena_candidates",
+        lambda *_a, **_k: pytest.fail("snapshot watch must not call findEnemies"),
+    )
+    monkeypatch.setattr(arena_mod.time, "sleep", lambda *_a, **_k: None)
+    calls: list[dict] = []
+
+    def record_attack(client, status, target, team, **kwargs):
+        calls.append({"target": target, "team": team, **kwargs})
+        if attack is not None:
+            return attack(client, status, target, team, **kwargs)
+        return ArenaAttackResult(dry_run=bool(kwargs.get("dry_run")), accepted=False)
+
+    monkeypatch.setattr(
+        arena_mod, "run_arena_attack_from_snapshot", record_attack
+    )
+    return calls
+
+
 def test_arena_set_heroes_is_not_an_available_action():
     """The tool must never be able to change the Arena defense team."""
-    import ast
-    import inspect
+    action_names = {action.value for action in ApiAction}
+    assert not any("setheroes" in name.lower() for name in action_names)
 
-    assert "arenaSetHeroes" not in {action.value for action in ApiAction}
+    client = _RecordingArenaClient()
+    result = arena_mod.run_arena_attack(
+        client,
+        _status(),
+        ArenaTarget(user_id=222, place=80, name="Bob"),
+        ATTACK_TEAM,
+    )
 
-    tree = ast.parse(inspect.getsource(arena_mod))
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Dict):
-            continue
-        for key, value in zip(node.keys, node.values):
-            if (
-                isinstance(key, ast.Constant)
-                and key.value == "name"
-                and isinstance(value, ast.Constant)
-                and value.value == "arenaSetHeroes"
-            ):
-                pytest.fail("arenaSetHeroes RPC call found in arena module")
+    assert result.accepted is True
+    # Exact sequence: no defense-changing call can hide in this list.
+    assert client.calls == [
+        ApiAction.ARENA_GET_ALL.value,
+        ApiAction.ARENA_FIND_ENEMIES.value,
+        ApiAction.ARENA_GET_ALL.value,
+        ApiAction.ARENA_CHECK_TARGET_RANGE.value,
+        ApiAction.ARENA_ATTACK.value,
+    ]
+
+
+class _RecordingArenaClient:
+    """Minimal client double that records every RPC name sent by the tool."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def call(self, payload, **_kwargs):
+        names = [
+            call["name"].value if hasattr(call["name"], "value") else str(call["name"])
+            for call in payload["calls"]
+        ]
+        self.calls.extend(names)
+        res = MagicMock()
+        res.is_success = True
+        if ApiAction.ARENA_GET_ALL.value in names:
+            res.detail = {"response": {"arenaPlace": "100"}}
+        elif ApiAction.ARENA_FIND_ENEMIES.value in names:
+            res.detail = {
+                "response": {"enemies": [{"userId": "222", "place": "80"}]}
+            }
+        elif ApiAction.ARENA_CHECK_TARGET_RANGE.value in names:
+            res.detail = {"response": {"222": True}}
+        elif ApiAction.ARENA_ATTACK.value in names:
+            res.detail = {
+                "response": {
+                    "battles": [
+                        {"result": {"win": True, "oldPlace": 100, "newPlace": 80}}
+                    ]
+                }
+            }
+        else:
+            res.detail = {}
+        return res
+
+    def sleep(self) -> None:
+        return None
 
 
 def test_target_watch_picks_highest_ranked_match(monkeypatch):
+    # The best (highest) rank sits in the middle of the three candidates.
     _patch_watch(
         monkeypatch,
         statuses=[_status(place=100), _status(place=100)],
-        candidates=[_entry(80, 333), _entry(70, 222)],
+        candidates=[_entry(90, 444), _entry(70, 222), _entry(80, 333)],
     )
     dry_calls = []
 
@@ -201,6 +322,8 @@ def test_target_watch_resumes_after_presend_error(monkeypatch, capsys):
             dry_run=False, accepted=True, win=True, old_place=100, new_place=80
         )
 
+    # The target keeps a single history record across preflight failures; the
+    # error is cleared when a later attempt is accepted.
     monkeypatch.setattr(arena_mod, "run_arena_attack", fake_attack)
 
     history = run_arena_target_watch(
@@ -213,8 +336,11 @@ def test_target_watch_resumes_after_presend_error(monkeypatch, capsys):
     )
 
     assert calls == [222, 222]
-    assert history[0]["error"] == "target is outside the range window"
-    assert history[1]["attacked"] is True
+    assert len(history) == 1
+    assert "error" not in history[0]
+    assert history[0]["attacked"] is True
+    assert history[0]["win"] is True
+    assert history[0]["target_user_id"] == 222
     assert "Resuming the watch (1/3)" in capsys.readouterr().out
 
 
@@ -336,23 +462,9 @@ def test_target_watch_warns_when_fewer_than_three_targets(monkeypatch, capsys):
 
 
 def test_target_watch_from_snapshot_rejects_mismatched_defense(monkeypatch):
-    snapshot = _snapshot(_entry(80, 222, heroes=[1, 2, 3, 4, 5]))
-    monkeypatch.setattr(
-        arena_mod,
-        "load_arena_snapshot",
-        lambda *_a, **_k: snapshot,
-    )
-    monkeypatch.setattr(
-        arena_mod,
-        "load_arena_presets",
-        lambda *_a, **_k: {"auto": ATTACK_TEAM},
-    )
-    monkeypatch.setattr(
-        arena_mod, "fetch_arena_status", lambda *_a, **_k: _status()
-    )
-    monkeypatch.setattr(arena_mod, "fetch_registered_account_ids", lambda: set())
-    monkeypatch.setattr(
-        arena_mod, "fetch_clan_member_ids", lambda *_a, **_k: set()
+    _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(80, 222, heroes=[1, 2, 3, 4, 5])),
     )
 
     with pytest.raises(ArenaError, match="no candidate whose defense matches"):
@@ -366,7 +478,9 @@ def test_target_watch_from_snapshot_rejects_mismatched_defense(monkeypatch):
         )
 
 
-def test_fetch_registered_account_ids_parses_and_skips_invalid(monkeypatch):
+def test_fetch_registered_account_ids_parses_and_warns_on_invalid_rows(
+    monkeypatch, capsys
+):
     class FakeSession:
         def __enter__(self):
             return self
@@ -389,6 +503,11 @@ def test_fetch_registered_account_ids_parses_and_skips_invalid(monkeypatch):
     )
 
     assert arena_mod.fetch_registered_account_ids() == {222}
+    # Invalid rows are reported instead of being dropped silently: an unparsed
+    # player id could be one of the user's own accounts.
+    out = capsys.readouterr().out
+    assert out.count("has no usable player id") == 2
+    assert "not in the exclusion set" in out
 
 
 def test_fetch_registered_account_ids_fails_closed_on_db_error(monkeypatch):
@@ -433,38 +552,16 @@ def test_capture_matching_targets_excludes_own_and_guild(monkeypatch):
 
 
 def test_target_watch_from_snapshot_excludes_own_and_guild(monkeypatch):
+    # 222 (registered) and 333 (guild) also lead topGet, so a missing initial
+    # filter would select 222 instead of the kept 444.
     snapshot = _snapshot(_entry(10, 222), _entry(11, 333), _entry(12, 444))
-    monkeypatch.setattr(
-        arena_mod, "load_arena_snapshot", lambda *_a, **_k: snapshot
-    )
-    monkeypatch.setattr(
-        arena_mod, "load_arena_presets", lambda *_a, **_k: {"auto": ATTACK_TEAM}
-    )
-    monkeypatch.setattr(
-        arena_mod, "fetch_arena_status", lambda *_a, **_k: _status(user_id=999)
-    )
-    monkeypatch.setattr(
-        arena_mod, "fetch_arena_top", lambda *_a, **_k: _top(_entry(12, 444))
-    )
-    monkeypatch.setattr(
-        arena_mod, "fetch_registered_account_ids", lambda: {222, 999}
-    )
-    monkeypatch.setattr(
-        arena_mod, "fetch_clan_member_ids", lambda *_a, **_k: {333}
-    )
-    monkeypatch.setattr(
-        arena_mod,
-        "fetch_arena_candidates",
-        lambda *_a, **_k: pytest.fail("snapshot watch must not call findEnemies"),
-    )
-    calls = []
-
-    def fake_snapshot_attack(client, status, target, team, **kwargs):
-        calls.append((target, kwargs))
-        return ArenaAttackResult(dry_run=True, accepted=False)
-
-    monkeypatch.setattr(
-        arena_mod, "run_arena_attack_from_snapshot", fake_snapshot_attack
+    calls = _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=snapshot,
+        top=_top(_entry(10, 222), _entry(11, 333), _entry(12, 444)),
+        statuses=[_status(user_id=999)],
+        registered_ids={222, 999},
+        clan_ids={333},
     )
 
     history = run_arena_target_watch(
@@ -477,42 +574,40 @@ def test_target_watch_from_snapshot_excludes_own_and_guild(monkeypatch):
     )
 
     assert [record["target_user_id"] for record in history] == [444]
-    assert len(calls) == 1
-    assert calls[0][1]["dry_run"] is True
-    assert calls[0][1]["required_heroes"] == frozenset(TARGET_HEROES)
-    assert calls[0][1]["excluded_user_ids"] >= {222, 333, 999}
+    assert [call["target"].user_id for call in calls] == [444]
+    assert calls[0]["dry_run"] is True
+    assert calls[0]["required_heroes"] == frozenset(TARGET_HEROES)
+    assert calls[0]["excluded_user_ids"] >= {222, 333, 999}
+
+
+def test_snapshot_watch_skips_target_without_five_hero_defense(
+    monkeypatch, capsys
+):
+    calls = _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(80, 222)),
+        top=_top(_entry(80, 222, heroes=[1, 2, 3, 4])),
+    )
+
+    history = run_arena_target_watch(
+        MagicMock(),
+        "Alice",
+        team_name="auto",
+        target_heroes=TARGET_HEROES,
+        from_snapshot=True,
+        once=True,
+    )
+
+    assert history == []
+    assert calls == []
+    assert "topGet did not return a 5-hero defense" in capsys.readouterr().out
 
 
 def test_snapshot_watch_waits_when_defense_changed(monkeypatch, capsys):
-    snapshot = _snapshot(_entry(80, 222))
-    monkeypatch.setattr(
-        arena_mod, "load_arena_snapshot", lambda *_a, **_k: snapshot
-    )
-    monkeypatch.setattr(
-        arena_mod, "load_arena_presets", lambda *_a, **_k: {"auto": ATTACK_TEAM}
-    )
-    monkeypatch.setattr(
-        arena_mod, "fetch_arena_status", lambda *_a, **_k: _status()
-    )
-    monkeypatch.setattr(
-        arena_mod,
-        "fetch_arena_top",
-        lambda *_a, **_k: _top(_entry(80, 222, heroes=[1, 2, 3, 4, 5])),
-    )
-    monkeypatch.setattr(arena_mod, "fetch_registered_account_ids", lambda: set())
-    monkeypatch.setattr(
-        arena_mod, "fetch_clan_member_ids", lambda *_a, **_k: set()
-    )
-    monkeypatch.setattr(
-        arena_mod,
-        "fetch_arena_candidates",
-        lambda *_a, **_k: pytest.fail("snapshot watch must not call findEnemies"),
-    )
-    calls = []
-    monkeypatch.setattr(
-        arena_mod,
-        "run_arena_attack_from_snapshot",
-        lambda *a, **k: calls.append((a, k)),
+    calls = _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(80, 222)),
+        top=_top(_entry(80, 222, heroes=[1, 2, 3, 4, 5])),
     )
 
     history = run_arena_target_watch(
@@ -530,39 +625,17 @@ def test_snapshot_watch_waits_when_defense_changed(monkeypatch, capsys):
 
 
 def test_snapshot_watch_executes_once(monkeypatch, capsys):
-    snapshot = _snapshot(_entry(40, 222))
-    monkeypatch.setattr(
-        arena_mod, "load_arena_snapshot", lambda *_a, **_k: snapshot
-    )
-    monkeypatch.setattr(
-        arena_mod, "load_arena_presets", lambda *_a, **_k: {"auto": ATTACK_TEAM}
-    )
-    statuses = iter([_status(), _status(), _status()])
-    monkeypatch.setattr(
-        arena_mod, "fetch_arena_status", lambda *_a, **_k: next(statuses)
-    )
-    monkeypatch.setattr(
-        arena_mod, "fetch_arena_top", lambda *_a, **_k: _top(_entry(40, 222))
-    )
-    monkeypatch.setattr(arena_mod, "fetch_registered_account_ids", lambda: set())
-    monkeypatch.setattr(
-        arena_mod, "fetch_clan_member_ids", lambda *_a, **_k: set()
-    )
-    monkeypatch.setattr(
-        arena_mod,
-        "fetch_arena_candidates",
-        lambda *_a, **_k: pytest.fail("snapshot watch must not call findEnemies"),
-    )
-    calls = []
-
-    def fake_snapshot_attack(client, status, target, team, **kwargs):
-        calls.append((target, kwargs))
+    def winning_attack(client, status, target, team, **kwargs):
         return ArenaAttackResult(
             dry_run=False, accepted=True, win=True, old_place=100, new_place=80
         )
 
-    monkeypatch.setattr(
-        arena_mod, "run_arena_attack_from_snapshot", fake_snapshot_attack
+    calls = _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(40, 222)),
+        top=_top(_entry(40, 222)),
+        statuses=[_status(), _status(), _status()],
+        attack=winning_attack,
     )
 
     history = run_arena_target_watch(
@@ -577,43 +650,20 @@ def test_snapshot_watch_executes_once(monkeypatch, capsys):
     )
 
     assert len(calls) == 1
-    assert calls[0][1]["dry_run"] is False
-    assert calls[0][1]["force"] is True
+    assert calls[0]["dry_run"] is False
+    assert calls[0]["force"] is True
     assert history[0]["attacked"] is True
     assert history[0]["win"] is True
-    assert "Attack result: win=True" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Attack result: win=True" in out
+    assert "--min-gap 99 is ignored in snapshot mode" in out
 
 
 def test_snapshot_watch_waits_for_gap(monkeypatch, capsys):
-    snapshot = _snapshot(_entry(80, 222))
-    monkeypatch.setattr(
-        arena_mod, "load_arena_snapshot", lambda *_a, **_k: snapshot
-    )
-    monkeypatch.setattr(
-        arena_mod, "load_arena_presets", lambda *_a, **_k: {"auto": ATTACK_TEAM}
-    )
-    monkeypatch.setattr(
-        arena_mod, "fetch_arena_status", lambda *_a, **_k: _status()
-    )
-    monkeypatch.setattr(
-        arena_mod,
-        "fetch_arena_top",
-        lambda *_a, **_k: _top(_entry(90, 222), own_place=100),
-    )
-    monkeypatch.setattr(arena_mod, "fetch_registered_account_ids", lambda: set())
-    monkeypatch.setattr(
-        arena_mod, "fetch_clan_member_ids", lambda *_a, **_k: set()
-    )
-    monkeypatch.setattr(
-        arena_mod,
-        "fetch_arena_candidates",
-        lambda *_a, **_k: pytest.fail("snapshot watch must not call findEnemies"),
-    )
-    calls = []
-    monkeypatch.setattr(
-        arena_mod,
-        "run_arena_attack_from_snapshot",
-        lambda *a, **k: calls.append((a, k)),
+    calls = _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(80, 222)),
+        top=_top(_entry(90, 222), own_place=100),
     )
 
     history = run_arena_target_watch(
@@ -630,37 +680,35 @@ def test_snapshot_watch_waits_for_gap(monkeypatch, capsys):
     assert "10 rank(s) above you <= current max 55; waiting for out-of-band" in capsys.readouterr().out
 
 
+def test_snapshot_watch_warns_when_rank_can_never_be_out_of_band(
+    monkeypatch, capsys
+):
+    _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(40, 222)),
+        statuses=[_status(place=14)],
+    )
+
+    history = run_arena_target_watch(
+        MagicMock(),
+        "Alice",
+        team_name="auto",
+        target_heroes=TARGET_HEROES,
+        from_snapshot=True,
+        once=True,
+    )
+
+    assert history == []
+    out = capsys.readouterr().out
+    assert "At rank 14 the community table gives a max gap of rank-1" in out
+    assert "an out-of-band target is unlikely until your rank changes" in out
+
+
 def test_snapshot_watch_honors_max_polls(monkeypatch, capsys):
-    snapshot = _snapshot(_entry(80, 222))
-    monkeypatch.setattr(
-        arena_mod, "load_arena_snapshot", lambda *_a, **_k: snapshot
-    )
-    monkeypatch.setattr(
-        arena_mod, "load_arena_presets", lambda *_a, **_k: {"auto": ATTACK_TEAM}
-    )
-    monkeypatch.setattr(
-        arena_mod, "fetch_arena_status", lambda *_a, **_k: _status()
-    )
-    monkeypatch.setattr(
-        arena_mod,
-        "fetch_arena_top",
-        lambda *_a, **_k: _top(_entry(90, 222), own_place=100),
-    )
-    monkeypatch.setattr(arena_mod, "fetch_registered_account_ids", lambda: set())
-    monkeypatch.setattr(
-        arena_mod, "fetch_clan_member_ids", lambda *_a, **_k: set()
-    )
-    monkeypatch.setattr(
-        arena_mod,
-        "fetch_arena_candidates",
-        lambda *_a, **_k: pytest.fail("snapshot watch must not call findEnemies"),
-    )
-    monkeypatch.setattr(arena_mod.time, "sleep", lambda *_a, **_k: None)
-    calls = []
-    monkeypatch.setattr(
-        arena_mod,
-        "run_arena_attack_from_snapshot",
-        lambda *a, **k: calls.append((a, k)),
+    calls = _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(80, 222)),
+        top=_top(_entry(90, 222), own_place=100),
     )
 
     history = run_arena_target_watch(
@@ -678,27 +726,10 @@ def test_snapshot_watch_honors_max_polls(monkeypatch, capsys):
 
 
 def test_snapshot_watch_skips_target_outside_top50(monkeypatch, capsys):
-    snapshot = _snapshot(_entry(80, 222))
-    monkeypatch.setattr(
-        arena_mod, "load_arena_snapshot", lambda *_a, **_k: snapshot
-    )
-    monkeypatch.setattr(
-        arena_mod, "load_arena_presets", lambda *_a, **_k: {"auto": ATTACK_TEAM}
-    )
-    monkeypatch.setattr(
-        arena_mod, "fetch_arena_status", lambda *_a, **_k: _status()
-    )
-    monkeypatch.setattr(
-        arena_mod, "fetch_arena_top", lambda *_a, **_k: _top()
-    )
-    monkeypatch.setattr(arena_mod, "fetch_registered_account_ids", lambda: set())
-    monkeypatch.setattr(
-        arena_mod, "fetch_clan_member_ids", lambda *_a, **_k: set()
-    )
-    monkeypatch.setattr(
-        arena_mod,
-        "fetch_arena_candidates",
-        lambda *_a, **_k: pytest.fail("snapshot watch must not call findEnemies"),
+    _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(80, 222)),
+        top=_top(),
     )
 
     history = run_arena_target_watch(
@@ -745,6 +776,69 @@ def test_target_watch_removes_target_that_becomes_guild(monkeypatch, capsys):
     assert "now own/guild: [222]" in capsys.readouterr().out
 
 
+def test_target_watch_stops_when_all_targets_become_own_or_guild(
+    monkeypatch, capsys
+):
+    _patch_watch(
+        monkeypatch,
+        statuses=[_status(), _status()],
+        candidates=[_entry(20, 222), _entry(21, 333)],
+    )
+    clan_calls = iter([set(), {222, 333}])
+    monkeypatch.setattr(
+        arena_mod,
+        "fetch_clan_member_ids",
+        lambda *_a, **_k: next(clan_calls, {222, 333}),
+    )
+    attacks = []
+    monkeypatch.setattr(
+        arena_mod, "run_arena_attack", lambda *a, **k: attacks.append((a, k))
+    )
+
+    history = run_arena_target_watch(
+        MagicMock(),
+        "Alice",
+        team_name="auto",
+        target_heroes=TARGET_HEROES,
+    )
+
+    assert history == []
+    assert attacks == []
+    out = capsys.readouterr().out
+    assert "Excluding target(s) that are now own/guild: [222, 333]" in out
+    assert "No remaining targets to watch; stopping." in out
+
+
+def test_target_watch_exits_cleanly_on_keyboard_interrupt(monkeypatch, capsys):
+    _patch_watch(
+        monkeypatch,
+        statuses=[_status(), _status()],
+        candidates=[_entry(90, 222)],
+    )
+    attacks = []
+    monkeypatch.setattr(
+        arena_mod, "run_arena_attack", lambda *a, **k: attacks.append((a, k))
+    )
+
+    def interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(arena_mod.time, "sleep", interrupt)
+
+    history = run_arena_target_watch(
+        MagicMock(),
+        "Alice",
+        team_name="auto",
+        target_heroes=TARGET_HEROES,
+    )
+
+    assert history == []
+    assert attacks == []
+    out = capsys.readouterr().out
+    assert "10 rank(s) above you < 15" in out
+    assert "Stopped." in out
+
+
 def test_target_watch_warns_when_min_gap_exceeds_rank_band(monkeypatch, capsys):
     _patch_watch(
         monkeypatch,
@@ -765,11 +859,36 @@ def test_target_watch_warns_when_min_gap_exceeds_rank_band(monkeypatch, capsys):
     )
 
     out = capsys.readouterr().out
-    assert "allows at most 13 rank(s) above" in out
-    assert "--min-gap 15 cannot be met" in out
+    assert (
+        "At rank 19 the community table's max attack width is about 13 ranks" in out
+    )
+    assert "--min-gap 15 may be unreachable at this rank" in out
+    assert "The table is a guide only and CheckTargetRange stays authoritative" in out
 
 
-def test_target_watch_dry_run_matches_and_does_not_attack(monkeypatch, capsys):
+def test_target_watch_skips_candidate_without_five_hero_defense(monkeypatch, capsys):
+    _patch_watch(
+        monkeypatch,
+        statuses=[_status(), _status()],
+        candidates=[_entry(80, 222, heroes=[1, 2, 3, 4])],
+    )
+
+    history = run_arena_target_watch(
+        MagicMock(),
+        "Alice",
+        team_name="auto",
+        target_heroes=TARGET_HEROES,
+        once=True,
+    )
+
+    assert history == []
+    assert (
+        "the candidate list did not return a 5-hero defense"
+        in capsys.readouterr().out
+    )
+
+
+def test_target_watch_dry_run_matches_and_sends_no_attack(monkeypatch, capsys):
     _patch_watch(
         monkeypatch,
         statuses=[_status(), _status()],
@@ -778,14 +897,17 @@ def test_target_watch_dry_run_matches_and_does_not_attack(monkeypatch, capsys):
         ],
     )
     dry_calls = []
+    client = _RecordingArenaClient()
+    real_attack = arena_mod.run_arena_attack
 
-    def fake_attack(client, status, target, team, **kwargs):
+    def spy_attack(client, status, target, team, **kwargs):
         dry_calls.append((target, kwargs))
+        return real_attack(client, status, target, team, **kwargs)
 
-    monkeypatch.setattr(arena_mod, "run_arena_attack", fake_attack)
+    monkeypatch.setattr(arena_mod, "run_arena_attack", spy_attack)
 
     history = run_arena_target_watch(
-        MagicMock(),
+        client,
         "Alice",
         team_name="auto",
         target_heroes=TARGET_HEROES,
@@ -796,12 +918,51 @@ def test_target_watch_dry_run_matches_and_does_not_attack(monkeypatch, capsys):
     assert dry_calls[0][0].user_id == 222
     assert dry_calls[0][1]["dry_run"] is True
     assert dry_calls[0][1]["min_gap"] == 15
+    # The runner owns the single dry-run completion line: the watcher must not
+    # ask it to print (report=False) nor repeat anything itself.
+    assert dry_calls[0][1]["report"] is False
     assert history[0]["target_user_id"] == 222
     assert history[0]["gap"] == 20
     assert history[0]["attacked"] is False
+    # The shared preflight really ran, but the send did not.
+    assert ApiAction.ARENA_CHECK_TARGET_RANGE.value in client.calls
+    assert ApiAction.ARENA_ATTACK.value not in client.calls
     out = capsys.readouterr().out
-    assert "Dry-run verified; rerun with --execute" in out
+    # Exactly the runner's dry-run line, and no live result line.
+    message = "Dry-run: preflight passed; no arenaAttack was sent."
+    assert out.count(message) == 1
+    assert "Result:" not in out
     assert "target is rank 80, i.e. 20 rank(s) above you (required >= 15)" in out
+
+
+def test_target_watch_dry_run_without_verified_target_raises(monkeypatch, capsys):
+    """A dry-run where every preflight fails must fail the command (exit 1)."""
+    _patch_watch(
+        monkeypatch,
+        statuses=[_status(), _status()],
+        candidates=[_entry(80, 222)],
+    )
+
+    def failing_attack(*_args, **_kwargs):
+        raise ArenaError("target is outside the range window")
+
+    monkeypatch.setattr(arena_mod, "run_arena_attack", failing_attack)
+
+    with pytest.raises(ArenaError, match="no target was verified"):
+        run_arena_target_watch(
+            MagicMock(),
+            "Alice",
+            team_name="auto",
+            target_heroes=TARGET_HEROES,
+            once=True,
+        )
+
+    out = capsys.readouterr().out
+    assert "Attack preflight failed for" in out
+    assert "(nothing was sent)" in out
+    # No completion line pretends that the preflight passed.
+    assert "Dry-run: preflight passed" not in out
+    assert "Attack result" not in out
 
 
 def test_target_watch_executes_once_and_verifies_defense(monkeypatch, capsys):
@@ -912,48 +1073,13 @@ def test_target_watch_requires_preset(monkeypatch):
         )
 
 
-def test_target_watch_reuses_saved_snapshot(monkeypatch):
-    snapshot = _snapshot(_entry(40, 222))
-    monkeypatch.setattr(
-        arena_mod,
-        "load_arena_snapshot",
-        lambda *_a, **_k: snapshot,
-    )
-    monkeypatch.setattr(
-        arena_mod,
-        "load_arena_presets",
-        lambda *_a, **_k: {"auto": ATTACK_TEAM},
-    )
-    monkeypatch.setattr(
-        arena_mod, "fetch_arena_status", lambda *_a, **_k: _status()
-    )
-    monkeypatch.setattr(
-        arena_mod,
-        "fetch_arena_top",
-        lambda *_a, **_k: _top(_entry(40, 222)),
-    )
-    monkeypatch.setattr(arena_mod, "fetch_registered_account_ids", lambda: set())
-    monkeypatch.setattr(
-        arena_mod, "fetch_clan_member_ids", lambda *_a, **_k: set()
-    )
-    monkeypatch.setattr(
-        arena_mod,
-        "fetch_arena_candidates",
-        lambda *_a, **_k: pytest.fail("snapshot watch must not call findEnemies"),
-    )
-    monkeypatch.setattr(
-        arena_mod,
-        "_capture_matching_targets",
-        lambda *_a, **_k: pytest.fail("should not capture new targets"),
-    )
-    calls = []
-
-    def fake_snapshot_attack(client, status, target, team, **kwargs):
-        calls.append((target, kwargs))
-        return ArenaAttackResult(dry_run=True, accepted=False)
-
-    monkeypatch.setattr(
-        arena_mod, "run_arena_attack_from_snapshot", fake_snapshot_attack
+def test_target_watch_from_snapshot_uses_loaded_snapshot_without_refreshing(
+    monkeypatch,
+):
+    calls = _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(40, 222)),
+        top=_top(_entry(40, 222)),
     )
 
     history = run_arena_target_watch(
@@ -967,10 +1093,10 @@ def test_target_watch_reuses_saved_snapshot(monkeypatch):
 
     assert history[0]["target_user_id"] == 222
     assert len(calls) == 1
-    assert calls[0][1]["dry_run"] is True
-    assert calls[0][1]["require_out_of_band"] is True
-    assert calls[0][1]["force"] is True
-    assert calls[0][1]["required_heroes"] == frozenset(TARGET_HEROES)
+    assert calls[0]["dry_run"] is True
+    assert calls[0]["require_out_of_band"] is True
+    assert calls[0]["force"] is True
+    assert calls[0]["required_heroes"] == frozenset(TARGET_HEROES)
 
 
 def test_target_watch_warns_when_defense_changed(monkeypatch, capsys):
@@ -1022,4 +1148,265 @@ def test_target_watch_stops_without_attempts(monkeypatch, capsys):
     )
 
     assert history == []
+    assert "No arena attack attempts left" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Snapshot watch abnormal exits and input guards
+# ---------------------------------------------------------------------------
+
+
+def test_snapshot_watch_stops_after_three_poll_failures(monkeypatch, capsys):
+    reads = {"n": 0}
+
+    def flaky_status(*_args, **_kwargs):
+        reads["n"] += 1
+        if reads["n"] == 1:
+            return _status()
+        raise ArenaError("status read failed")
+
+    _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(40, 222)),
+        top=_top(_entry(40, 222)),
+        status_factory=flaky_status,
+    )
+
+    history = run_arena_target_watch(
+        MagicMock(),
+        "Alice",
+        team_name="auto",
+        target_heroes=TARGET_HEROES,
+        from_snapshot=True,
+    )
+
+    assert history == []
+    out = capsys.readouterr().out
+    assert "Poll 1 failed (status read failed)" in out
+    assert "3/3 consecutive error(s)" in out
+
+
+def test_snapshot_watch_stops_after_three_failed_attacks(monkeypatch, capsys):
+    def failing_attack(client, status, target, team, **kwargs):
+        raise ArenaError("target is outside the range window")
+
+    calls = _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(40, 222)),
+        top=_top(_entry(40, 222)),
+        attack=failing_attack,
+    )
+
+    # Three failed preflights for the same target stop the watch non-zero.
+    with pytest.raises(
+        ArenaError,
+        match=(
+            "Snapshot attack preflight failed 3 times for the same target; "
+            "stopping. Nothing was sent."
+        ),
+    ):
+        run_arena_target_watch(
+            MagicMock(),
+            "Alice",
+            team_name="auto",
+            target_heroes=TARGET_HEROES,
+            from_snapshot=True,
+            execute=True,
+        )
+
+    assert len(calls) == 3
+    out = capsys.readouterr().out
+    assert "Resuming the watch (1/3)" in out
+    assert "Resuming the watch (2/3)" in out
+    # Preflight failures never reach arenaAttack, so they are reported as such
+    # rather than as a rejected attack.
+    assert "Snapshot attack preflight failed for" in out
+    assert "(nothing was sent)" in out
+    assert "was not sent" not in out
+    assert "Attack result" not in out
+
+
+def test_snapshot_watch_exits_cleanly_on_keyboard_interrupt(monkeypatch, capsys):
+    def interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(40, 222)),
+        top=_top(_entry(40, 222, heroes=[1, 2, 3, 4, 5])),
+    )
+    monkeypatch.setattr(arena_mod.time, "sleep", interrupt)
+
+    history = run_arena_target_watch(
+        MagicMock(),
+        "Alice",
+        team_name="auto",
+        target_heroes=TARGET_HEROES,
+        from_snapshot=True,
+    )
+
+    assert history == []
+    out = capsys.readouterr().out
+    assert "does not match" in out
+    assert "Stopped." in out
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"min_gap": -1}, "--min-gap"),
+        ({"interval": 0}, "--interval"),
+        ({"max_polls": 0}, "--max-polls"),
+        ({"capture_retries": -1}, "--capture-retries"),
+    ],
+    ids=["min_gap", "interval", "max_polls", "capture_retries"],
+)
+def test_target_watch_rejects_invalid_parameters(overrides, match):
+    with pytest.raises(ArenaError, match=match):
+        run_arena_target_watch(
+            MagicMock(),
+            "Alice",
+            team_name="auto",
+            target_heroes=TARGET_HEROES,
+            **overrides,
+        )
+
+
+def test_target_watch_rejects_missing_user_id(monkeypatch):
+    _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(40, 222)),
+        statuses=[_status(user_id=None)],
+    )
+
+    with pytest.raises(ArenaError, match="Could not read your player id"):
+        run_arena_target_watch(
+            MagicMock(),
+            "Alice",
+            team_name="auto",
+            target_heroes=TARGET_HEROES,
+        )
+
+
+def test_target_watch_from_snapshot_requires_saved_snapshot(monkeypatch):
+    _patch_snapshot_watch(monkeypatch, snapshot=None)
+
+    with pytest.raises(ArenaError, match="No saved Arena snapshot"):
+        run_arena_target_watch(
+            MagicMock(),
+            "Alice",
+            team_name="auto",
+            target_heroes=TARGET_HEROES,
+            from_snapshot=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("heroes", "match"),
+    [
+        ([1, 2, 3, 4], "exactly 5 heroes"),
+        ([1, 2, 3, 4, 4], "must be unique"),
+        ([1, 2, 3, 4, 6000], "below 6000"),
+    ],
+    ids=["short", "duplicate", "pet_range"],
+)
+def test_target_watch_rejects_invalid_target_heroes(heroes, match):
+    """``--target-heroes`` must be 5 distinct real hero ids (not pet ids)."""
+    with pytest.raises(ArenaError, match=match):
+        run_arena_target_watch(
+            MagicMock(),
+            "Alice",
+            team_name="auto",
+            target_heroes=heroes,
+        )
+
+
+def test_target_watch_max_polls_bounds_polls_and_sleeps_interval(
+    monkeypatch, capsys
+):
+    _patch_watch(
+        monkeypatch,
+        statuses=[_status()],
+        candidates=[_entry(90, 222)],  # gap 10 < 15: never matches
+    )
+    status_reads: list[ArenaStatus] = []
+
+    def counting_status(*_args, **_kwargs):
+        status_reads.append(_status())
+        return status_reads[-1]
+
+    monkeypatch.setattr(arena_mod, "fetch_arena_status", counting_status)
+    sleeps: list[int] = []
+    monkeypatch.setattr(arena_mod.time, "sleep", sleeps.append)
+
+    history = run_arena_target_watch(
+        MagicMock(),
+        "Alice",
+        team_name="auto",
+        target_heroes=TARGET_HEROES,
+        max_polls=3,
+        interval=7,
+    )
+
+    assert history == []
+    # One initial status read plus exactly --max-polls loop polls.
+    assert len(status_reads) == 4
+    # Sleep happens between polls only; the last poll exits on the max check.
+    assert sleeps == [7, 7]
+    assert "Reached --max-polls 3" in capsys.readouterr().out
+
+
+def test_snapshot_watch_poll_errors_reset_after_a_success(monkeypatch, capsys):
+    """"Consecutive" is literal: a success clears the 3-error counter."""
+    calls = {"n": 0}
+
+    def flaky_status(*_args, **_kwargs):
+        calls["n"] += 1
+        # Call 1 is the initial status. Polls 1-2 and 4-5 fail; polls 3 and 6
+        # succeed, so the fourth failure is the first of a new streak.
+        if calls["n"] in (2, 3, 5, 6):
+            raise ArenaError("status read failed")
+        return _status()
+
+    _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(40, 222)),
+        top=_top(),
+        status_factory=flaky_status,
+    )
+
+    history = run_arena_target_watch(
+        MagicMock(),
+        "Alice",
+        team_name="auto",
+        target_heroes=TARGET_HEROES,
+        from_snapshot=True,
+        max_polls=6,
+    )
+
+    assert history == []
+    out = capsys.readouterr().out
+    assert "Poll 4 failed (status read failed); 1/3 consecutive error(s)." in out
+    assert "3/3 consecutive error(s)" not in out
+    assert "Reached --max-polls 6" in out
+
+
+def test_snapshot_watch_stops_without_attempts(monkeypatch, capsys):
+    calls = _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(40, 222)),
+        top=_top(_entry(40, 222)),
+        statuses=[_status(attempts=0)],
+    )
+
+    history = run_arena_target_watch(
+        MagicMock(),
+        "Alice",
+        team_name="auto",
+        target_heroes=TARGET_HEROES,
+        from_snapshot=True,
+    )
+
+    assert history == []
+    assert calls == []
     assert "No arena attack attempts left" in capsys.readouterr().out

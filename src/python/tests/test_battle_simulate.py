@@ -1,22 +1,28 @@
-"""Tests for `battle simulate` (Phase 2-A oracle parity)."""
+"""Tests for `battle simulate` and the other battle CLI handlers."""
 from __future__ import annotations
 
 import json
 import logging
-import random
-from types import SimpleNamespace
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from hw_genie.battle.engine import (
     BattleEstimate,
     BridgeError,
+    OracleStartupError,
     PersistentPlaywrightBattleEngine,
     config_getter_for,
 )
 from hw_genie.commands.battle import (
     run_battle_config_getters,
+    run_battle_import,
+    run_battle_prune,
     run_battle_simulate,
+    run_battle_stats,
     validate_battle_limit,
 )
 from hw_genie.core.battle_log import (
@@ -27,59 +33,34 @@ from hw_genie.core.battle_log import (
     query_matchups,
     query_plans,
 )
+from hw_genie.core.client import ResponseStatus
 from hw_genie.core.database import (
-    Account,
     BattleComparison,
     BattleRecord,
     get_session_local,
 )
 
-
-def _hero(hero_id: int, *, hp: int = 1000) -> dict:
-    return {
-        "id": hero_id,
-        "type": "hero",
-        "level": 130,
-        "star": 6,
-        "power": 100,
-        "hp": hp,
-        "slots": [0, 0, 0, 0, 0, 0],
-        "artifacts": [{"level": 130, "star": 6}],
-        "petId": 6001,
-    }
-
-
-def _replay(*, battle_id: str = "9001", win: bool = True) -> dict:
-    attackers = {str(i): _hero(i) for i in range(1, 6)}
-    attackers["6001"] = {"id": 6001, "type": "pet", "level": 130, "star": 6}
-    defenders = {str(i): _hero(i) for i in range(11, 16)}
-    defenders["6002"] = {"id": 6002, "type": "pet", "level": 130, "star": 6}
-    return {
-        "id": battle_id,
-        "type": "arena",
-        "userId": "111",
-        "typeId": "222",
-        "seed": "1234567890",
-        "startTime": "1793075321",
-        "endTime": "1793075322",
-        "attackers": attackers,
-        "defenders": [defenders],
-        "effects": {
-            "attackersBanner": {"id": 2, "slots": [1, 2, 3]},
-            "defendersBanner": {"id": 1, "slots": [4, 5, 6]},
-        },
-        "result": {"win": win, "stars": 3 if win else 0, "serverVersion": 298},
-    }
+from .factories import (
+    create_account as _create_account,
+    detail as _detail,
+    replay as _replay,
+)
 
 
 class FakeClient:
-    def __init__(self, detail: dict):
+    def __init__(self, detail: dict, *, is_success: bool = True):
         self.detail = detail
+        self.is_success = is_success
         self.calls: list[tuple] = []
 
     def battle_get_by_type(self, battle_type, *, limit=50, offset=0):
         self.calls.append((battle_type, limit, offset))
-        return SimpleNamespace(is_success=True, detail=self.detail)
+        return SimpleNamespace(
+            is_success=self.is_success,
+            detail=self.detail,
+            status=ResponseStatus.ERROR if not self.is_success else ResponseStatus.SUCCESS,
+            error_name=None if self.is_success else "InvalidSession",
+        )
 
     def get_headers(self) -> dict[str, str]:
         return {"x-auth-token": "test"}
@@ -105,18 +86,8 @@ class FakeOracle:
         self.closed = True
 
 
-def _create_account(alias: str = "Alice", player_id: str = "111") -> None:
-    with get_session_local()() as db:
-        db.add(Account(player_id=player_id, alias=alias, player_name=alias))
-        db.commit()
-
-
-def _detail(*replays: dict) -> dict:
-    return {"response": {"replays": list(replays), "users": {}}}
-
-
 def test_build_battle_payload_keeps_seed_and_effects():
-    replay = _replay()
+    replay = _replay(start_time="1793075321")
     pairs = parse_battle_replays(_detail(replay))
     assert len(pairs) == 1
 
@@ -143,13 +114,40 @@ def test_simulate_requires_config_getter_for_non_toe():
 
 def test_config_getter_for_battle_types():
     assert config_getter_for("arena") == "get_pvp"
+    assert config_getter_for(" Arena ") == "get_pvp"
     assert config_getter_for("grand") == "get_pvp"
     assert config_getter_for("pvp") == "get_pvp"
+    assert config_getter_for("clan_domination") == "get_pvp"
     assert config_getter_for("titan_arena") == "get_titanPvpManual"
+    assert config_getter_for("toe") == "get_titanPvpManual"
     assert config_getter_for("pvp_manual") == "get_pvpManual"
     assert config_getter_for("challenge") == "get_pvpManual"
-    assert config_getter_for(None) == "get_titanPvpManual"
-    assert config_getter_for("unknown") == "get_titanPvpManual"
+
+
+@pytest.mark.parametrize("battle_type", [None, "", "unknown"])
+def test_config_getter_rejects_unknown_battle_type(battle_type):
+    with pytest.raises(ValueError, match="config getter"):
+        config_getter_for(battle_type)
+
+
+@pytest.mark.parametrize(
+    ("battle_type", "config_getter", "match"),
+    [
+        ("titan_arena", "get_pvp", "requires get_titanPvpManual"),
+        ("arena", "get_bogus", "must be one of"),
+    ],
+)
+def test_simulate_rejects_mismatched_or_unknown_config_getter(
+    battle_type, config_getter, match
+):
+    with pytest.raises(BattleLogError, match=match):
+        run_battle_simulate(
+            FakeClient(_detail(_replay(battle_type=battle_type))),
+            "Alice",
+            battle_type=battle_type,
+            config_getter=config_getter,
+            oracle=FakeOracle(),
+        )
 
 
 def test_simulate_dry_run_writes_nothing():
@@ -261,21 +259,22 @@ def test_simulate_rerun_updates_single_sim_and_comparison_row():
         assert db.query(BattleComparison).count() == 1
 
 
+class FlakyOracle:
+    engine_name = "flaky-oracle"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def calc(self, battle: dict) -> BattleEstimate:
+        self.calls += 1
+        if self.calls == 1:
+            raise BridgeError("boom")
+        return BattleEstimate(win=True, stars=3, progress=[])
+
+
 def test_simulate_continues_after_one_oracle_failure(capsys):
     _create_account()
     client = FakeClient(_detail(_replay(battle_id="9001"), _replay(battle_id="9002")))
-
-    class FlakyOracle:
-        engine_name = "flaky-oracle"
-
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def calc(self, battle: dict) -> BattleEstimate:
-            self.calls += 1
-            if self.calls == 1:
-                raise RuntimeError("boom")
-            return BattleEstimate(win=True, stars=3, progress=[])
 
     comparisons = run_battle_simulate(
         client,
@@ -284,18 +283,30 @@ def test_simulate_continues_after_one_oracle_failure(capsys):
         dry_run=False,
         as_json=True,
         oracle=FlakyOracle(),
+        allow_partial=True,
     )
 
     assert [c.battle_id for c in comparisons] == ["9002"]
     report = json.loads(capsys.readouterr().out)
     assert report["processed"] == 2
     assert report["succeeded"] == 1
+    assert report["failed"] == 1
     assert report["failures"] == [{"battle_id": "9001", "error": "boom"}]
 
     with get_session_local()() as db:
         sim = db.query(BattleRecord).filter(BattleRecord.source == "sim").one()
         assert sim.source_record_id == "9002"
         assert db.query(BattleComparison).count() == 1
+
+
+def test_simulate_raises_on_partial_failure_by_default():
+    _create_account()
+    client = FakeClient(_detail(_replay(battle_id="9001"), _replay(battle_id="9002")))
+
+    with pytest.raises(BattleLogError, match="--allow-partial"):
+        run_battle_simulate(
+            client, "Alice", battle_type="arena", oracle=FlakyOracle()
+        )
 
 
 def test_simulate_raises_when_all_battles_fail():
@@ -306,9 +317,9 @@ def test_simulate_raises_when_all_battles_fail():
         engine_name = "broken-oracle"
 
         def calc(self, battle: dict) -> BattleEstimate:
-            raise RuntimeError("engine down")
+            raise BridgeError("engine down")
 
-    with pytest.raises(BattleLogError, match="all simulations failed"):
+    with pytest.raises(BattleLogError, match="simulation\\(s\\) failed"):
         run_battle_simulate(
             client, "Alice", battle_type="arena", oracle=BrokenOracle()
         )
@@ -326,6 +337,12 @@ def test_simulate_owned_oracle_is_closed(monkeypatch):
             self.closed = False
             created.append(self)
 
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+
         def calc(self, battle: dict) -> BattleEstimate:
             return BattleEstimate(win=True, stars=3, progress=[])
 
@@ -333,12 +350,12 @@ def test_simulate_owned_oracle_is_closed(monkeypatch):
             self.closed = True
 
     monkeypatch.setattr(
-        "hw_genie.battle.engine.PersistentPlaywrightBattleEngine",
+        "hw_genie.commands.battle.PersistentPlaywrightBattleEngine",
         FakePersistentEngine,
     )
 
     run_battle_simulate(
-        FakeClient(_detail(_replay())),
+        FakeClient(_detail(_replay(battle_type="titan_arena"))),
         "Alice",
         battle_type="titan_arena",
         as_json=True,
@@ -346,6 +363,43 @@ def test_simulate_owned_oracle_is_closed(monkeypatch):
 
     assert len(created) == 1
     assert created[0].closed is True
+
+
+def test_simulate_reuses_one_engine_for_multiple_replays(monkeypatch):
+    _create_account()
+    created: list = []
+
+    class FakePersistentEngine:
+        engine_name = "reuse-engine"
+
+        def __init__(self, **kwargs) -> None:
+            created.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def calc(self, battle: dict) -> BattleEstimate:
+            return BattleEstimate(win=True, stars=3, progress=[])
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        "hw_genie.commands.battle.PersistentPlaywrightBattleEngine",
+        FakePersistentEngine,
+    )
+
+    run_battle_simulate(
+        FakeClient(_detail(_replay(battle_id="9001"), _replay(battle_id="9002"))),
+        "Alice",
+        battle_type="arena",
+        as_json=True,
+    )
+
+    assert len(created) == 1
 
 
 def test_simulate_json_with_zero_replays(capsys):
@@ -357,9 +411,13 @@ def test_simulate_json_with_zero_replays(capsys):
 
     assert result == []
     report = json.loads(capsys.readouterr().out)
-    assert report["total"] == 0
+    assert "total" not in report
+    assert report["processed"] == 0
+    assert report["succeeded"] == 0
+    assert report["failed"] == 0
     assert report["results"] == []
     assert report["failures"] == []
+    assert report["config_getter"] == "get_titanPvpManual"
 
 
 def test_persistent_engine_recycles_after_two_attempts(monkeypatch):
@@ -367,7 +425,7 @@ def test_persistent_engine_recycles_after_two_attempts(monkeypatch):
         def evaluate(self, script, arg=None):
             return json.dumps({"result": {"win": True, "stars": 3}, "progress": []})
 
-    engine = PersistentPlaywrightBattleEngine(recycle_every=2)
+    engine = PersistentPlaywrightBattleEngine(recycle_every=2, config_getter="get_pvp")
     monkeypatch.setattr(engine, "_ensure_page", lambda: FakePage())
     closed: list[int] = []
     monkeypatch.setattr(engine, "close", lambda: closed.append(1))
@@ -383,12 +441,29 @@ def test_persistent_engine_closes_and_raises_on_null(monkeypatch):
         def evaluate(self, script, arg=None):
             return None
 
-    engine = PersistentPlaywrightBattleEngine()
+    engine = PersistentPlaywrightBattleEngine(config_getter="get_pvp")
     monkeypatch.setattr(engine, "_ensure_page", lambda: NullPage())
     closed: list[int] = []
     monkeypatch.setattr(engine, "close", lambda: closed.append(1))
 
     with pytest.raises(BridgeError, match="returned null"):
+        engine.calc({"id": 1})
+    assert closed == [1]
+
+
+def test_persistent_engine_requires_a_getter_for_unknown_types(monkeypatch):
+    class FakePage:
+        def evaluate(self, script, arg=None):  # pragma: no cover - not reached
+            raise AssertionError("evaluate must not run without a config getter")
+
+    engine = PersistentPlaywrightBattleEngine()
+    monkeypatch.setattr(engine, "_ensure_page", lambda: FakePage())
+    closed: list[int] = []
+    monkeypatch.setattr(engine, "close", lambda: closed.append(1))
+
+    # ``config_getter_for`` rejects the unknown type; calc reports it as a
+    # bridge failure and drops the page because its state is unknown.
+    with pytest.raises(BridgeError, match="explicit config getter"):
         engine.calc({"id": 1})
     assert closed == [1]
 
@@ -462,7 +537,6 @@ def test_build_battle_payload_keeps_unknown_fields():
     replay = dict(_replay())
     replay["futureField"] = {"nested": 1}
     replay["progress"] = [{"step": 1}]
-    parsed = parse_battle_replays(_detail(replay))[0][1]
 
     payload = build_battle_payload(replay, "arena")
 
@@ -470,7 +544,6 @@ def test_build_battle_payload_keeps_unknown_fields():
     assert payload["progress"] == [{"step": 1}]
     assert isinstance(payload["seed"], int)
     assert isinstance(payload["startTime"], int)
-    assert parsed.source_record_id == "9001"
 
 
 def test_simulate_seed_sweep_records_extra_rows():
@@ -487,10 +560,10 @@ def test_simulate_seed_sweep_records_extra_rows():
         seeds=3,
     )
 
-    rng = random.Random(1234567890)
-    expected_seeds = [1234567890] + [rng.getrandbits(32) for _ in range(2)]
-    assert [call["seed"] for call in oracle.calls] == expected_seeds
-    assert len(set(expected_seeds)) == 3
+    seeds_used = [call["seed"] for call in oracle.calls]
+    assert seeds_used[0] == 1234567890
+    assert len(seeds_used) == 3
+    assert len(set(seeds_used)) == 3
     assert comparisons[0].sweep_seeds == 3
     assert comparisons[0].sweep_wins == 3
     assert comparisons[0].sweep_win_rate == 1.0
@@ -506,7 +579,9 @@ def test_simulate_seed_sweep_records_extra_rows():
         assert observed.seed == 1234567890
         extra = [row for row in sim_rows if "#seed=" in row.source_record_id]
         assert len(extra) == 2
-        assert sorted(row.seed for row in extra) == sorted(expected_seeds[1:])
+        extra_seeds = sorted(row.seed for row in extra)
+        assert extra_seeds == sorted(seeds_used[1:])
+        assert len(set(extra_seeds)) == 2
         for row in extra:
             assert row.battle_type == "arena"
             assert row.matchup_key == observed.matchup_key
@@ -527,49 +602,60 @@ def test_simulate_seed_sweep_is_deterministic():
         client, "Alice", battle_type="arena", dry_run=True, oracle=second, seeds=4
     )
 
-    assert [call["seed"] for call in first.calls] == [
-        call["seed"] for call in second.calls
-    ]
+    first_seeds = [call["seed"] for call in first.calls]
+    second_seeds = [call["seed"] for call in second.calls]
+    assert len(first_seeds) == 4
+    assert len(set(first_seeds)) == 4
+    assert first_seeds == second_seeds
 
 
 def test_simulate_seed_sweep_mixed_wins():
     _create_account()
-    rng = random.Random(1234567890)
-    seeds = [1234567890] + [rng.getrandbits(32) for _ in range(3)]
-    expected_wins = sum(1 for seed in seeds if seed % 2 == 0)
 
     class SeedParityOracle:
         engine_name = "seed-parity"
 
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
         def calc(self, battle):
+            self.calls.append(battle)
             return BattleEstimate(
                 win=battle["seed"] % 2 == 0, stars=3, progress=[]
             )
 
+    oracle = SeedParityOracle()
     comparisons = run_battle_simulate(
         FakeClient(_detail(_replay())),
         "Alice",
         battle_type="arena",
         dry_run=False,
-        oracle=SeedParityOracle(),
+        oracle=oracle,
         seeds=4,
     )
 
+    seeds_used = [call["seed"] for call in oracle.calls]
+    expected_wins = sum(1 for seed in seeds_used if seed % 2 == 0)
+    assert 0 < expected_wins < len(seeds_used)
     assert comparisons[0].sweep_seeds == 4
     assert comparisons[0].sweep_wins == expected_wins
     assert comparisons[0].sweep_win_rate == expected_wins / 4
     with get_session_local()() as db:
-        rows = db.query(BattleRecord).all()
+        sim_rows = [
+            row
+            for row in db.query(BattleRecord).all()
+            if row.source == "sim"
+        ]
         observed = next(
-            row for row in rows if row.source_record_id == "9001"
+            row for row in sim_rows if row.source_record_id == "9001"
         )
         assert observed.seed == 1234567890
-        assert observed.win == (1234567890 % 2 == 0)
-        extra = [row for row in rows if "#seed=" in row.source_record_id]
+        assert observed.win is True
+        extra = [row for row in sim_rows if "#seed=" in row.source_record_id]
         assert len(extra) == 3
+        assert sorted(row.seed for row in extra) == sorted(seeds_used[1:])
         for row in extra:
-            assert row.seed in seeds[1:]
-            assert row.win == (row.seed % 2 == 0)
+            assert row.win is (row.seed % 2 == 0)
 
 
 def test_simulate_seed_sweep_removes_stale_extra_rows():
@@ -635,7 +721,7 @@ def test_simulate_seed_sweep_dry_run_writes_nothing():
 
 
 def test_simulate_rejects_zero_seeds():
-    with pytest.raises(BattleLogError):
+    with pytest.raises(BattleLogError, match="--seeds must be >= 1"):
         run_battle_simulate(
             FakeClient(_detail(_replay())),
             "Alice",
@@ -647,7 +733,6 @@ def test_simulate_rejects_zero_seeds():
 
 def test_simulate_passes_headless_and_timeout_to_engine(monkeypatch):
     _create_account()
-    import hw_genie.battle.engine as engine_mod
 
     captured = {}
 
@@ -657,6 +742,12 @@ def test_simulate_passes_headless_and_timeout_to_engine(monkeypatch):
         def __init__(self, **kwargs):
             captured.update(kwargs)
 
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
         def calc(self, battle):
             return BattleEstimate(win=True, stars=3, progress=[])
 
@@ -664,7 +755,7 @@ def test_simulate_passes_headless_and_timeout_to_engine(monkeypatch):
             pass
 
     monkeypatch.setattr(
-        engine_mod, "PersistentPlaywrightBattleEngine", FakeEngine
+        "hw_genie.commands.battle.PersistentPlaywrightBattleEngine", FakeEngine
     )
     run_battle_simulate(
         FakeClient(_detail(_replay())),
@@ -677,17 +768,22 @@ def test_simulate_passes_headless_and_timeout_to_engine(monkeypatch):
 
     assert captured["headless"] is False
     assert captured["timeout"] == 45
-    assert captured["config_getter"] is None
+    assert captured["config_getter"] == "get_pvp"
+    assert captured["recycle_every"] == 100
 
 
 def test_config_getters_passes_headless_and_timeout(monkeypatch):
-    import hw_genie.battle.engine as engine_mod
-
     captured = {}
 
     class FakeEngine:
         def __init__(self, **kwargs):
             captured.update(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
 
         def list_config_getters(self):
             return {"staticKeys": [], "properties": []}
@@ -696,7 +792,7 @@ def test_config_getters_passes_headless_and_timeout(monkeypatch):
             pass
 
     monkeypatch.setattr(
-        engine_mod, "PersistentPlaywrightBattleEngine", FakeEngine
+        "hw_genie.commands.battle.PersistentPlaywrightBattleEngine", FakeEngine
     )
     run_battle_config_getters(
         FakeClient(_detail(_replay())), headless=False, timeout=45
@@ -706,14 +802,15 @@ def test_config_getters_passes_headless_and_timeout(monkeypatch):
     assert captured["timeout"] == 45
 
 
-def test_simulate_rejects_bad_timeout():
-    with pytest.raises(BattleLogError):
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+def test_simulate_rejects_bad_timeout(timeout):
+    with pytest.raises(BattleLogError, match="--timeout"):
         run_battle_simulate(
             FakeClient(_detail(_replay())),
             "Alice",
             battle_type="arena",
             oracle=FakeOracle(),
-            timeout=0,
+            timeout=timeout,
         )
 
 
@@ -737,3 +834,760 @@ def test_validate_battle_limit_rejects_api_overflow():
     for bad in (0, 21, True):
         with pytest.raises(BattleLogError, match="--limit"):
             validate_battle_limit(bad)
+
+
+def test_run_battle_import_reports_json(capsys):
+    _create_account()
+    client = FakeClient(_detail(_replay()))
+
+    stats = run_battle_import(
+        client, "Alice", battle_type="arena", limit=20, offset=0, as_json=True
+    )
+
+    report = json.loads(capsys.readouterr().out)
+    assert report == {
+        "account": "Alice",
+        "battle_type": "arena",
+        "limit": 20,
+        "offset": 0,
+        "dry_run": False,
+        "total": 1,
+        "inserted": 1,
+        "duplicates": 0,
+        "upgraded": 0,
+        "team_configs_inserted": 2,
+        "skipped": 0,
+        "errors": [],
+    }
+    assert stats.inserted == 1
+    assert client.calls == [("arena", 20, 0)]
+
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 1
+
+
+def test_run_battle_import_prints_summary(capsys):
+    _create_account()
+
+    run_battle_import(FakeClient(_detail(_replay())), "Alice", battle_type="arena")
+
+    out = capsys.readouterr().out
+    assert "imported: 1 battle(s)" in out
+    assert "fetched 1" in out
+    assert "new team configs 2" in out
+
+
+def test_run_battle_import_rejects_api_failure():
+    client = FakeClient(_detail(_replay()), is_success=False)
+
+    with pytest.raises(BattleLogError, match="battleGetByType failed"):
+        run_battle_import(client, "Alice", battle_type="arena")
+
+    assert client.calls == [("arena", 20, 0)]
+
+
+def test_run_battle_stats_reports_json(capsys):
+    _create_account()
+    run_battle_import(
+        FakeClient(_detail(_replay(start_time="1793075321"))),
+        "Alice",
+        battle_type="arena",
+    )
+    capsys.readouterr()
+
+    rows = run_battle_stats(account_alias="Alice", as_json=True)
+
+    report = json.loads(capsys.readouterr().out)
+    assert len(rows) == 1
+    assert len(report) == 1
+    assert set(report[0]) == {
+        "battle_type",
+        "defender_player_id",
+        "matchup_key",
+        "attacker_heroes",
+        "defender_heroes",
+        "battles",
+        "wins",
+        "win_rate",
+        "last_seen",
+    }
+    assert report[0]["battle_type"] == "arena"
+    assert report[0]["defender_player_id"] == "222"
+    assert report[0]["battles"] == 1
+    assert report[0]["wins"] == 1
+    assert report[0]["win_rate"] == 1.0
+    assert report[0]["last_seen"] == "2026-10-27T04:28:41"
+
+
+def test_run_battle_stats_prints_table(capsys):
+    _create_account()
+    run_battle_import(FakeClient(_detail(_replay())), "Alice", battle_type="arena")
+    capsys.readouterr()
+
+    run_battle_stats(account_alias="Alice")
+
+    assert "matchup stats" in capsys.readouterr().out
+
+
+def test_run_battle_stats_reports_empty_corpus(capsys):
+    run_battle_stats(account_alias=None)
+
+    assert "No matching battles" in capsys.readouterr().out
+
+
+def test_run_battle_prune_json_dry_run_and_execute(capsys):
+    _create_account()
+    old = _replay(battle_id="prune-old")
+    old["startTime"] = str(int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()))
+    run_battle_import(FakeClient(_detail(old)), "Alice", battle_type="arena")
+    capsys.readouterr()
+
+    cutoff = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    dry = run_battle_prune(cutoff, dry_run=True, as_json=True)
+    report = json.loads(capsys.readouterr().out)
+    assert report["dry_run"] is True
+    assert report["matched"] == 1
+    assert report["deleted"] == 0
+    assert report["comparisons"] == 0
+    assert report["before"] == "2030-01-01T00:00:00+00:00"
+    assert dry.deleted == 0
+
+    real = run_battle_prune(cutoff, dry_run=False, as_json=True)
+    report = json.loads(capsys.readouterr().out)
+    assert report["dry_run"] is False
+    assert report["matched"] == 1
+    assert report["deleted"] == 1
+    assert real.deleted == 1
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 0
+
+
+def test_run_battle_prune_prints_summary(capsys):
+    _create_account()
+    old = _replay(battle_id="prune-text")
+    old["startTime"] = str(int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()))
+    run_battle_import(FakeClient(_detail(old)), "Alice", battle_type="arena")
+    capsys.readouterr()
+
+    cutoff = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    run_battle_prune(cutoff, dry_run=True)
+    assert "would delete: 1 battle(s) and 0 comparison(s)" in capsys.readouterr().out
+
+    run_battle_prune(cutoff, dry_run=False)
+    assert "deleted: 1 battle(s) and 0 comparison(s)" in capsys.readouterr().out
+
+
+def _seed_battle_for_prune(battle_id: str = "prune-cli") -> None:
+    _create_account()
+    old = _replay(battle_id=battle_id)
+    old["startTime"] = str(
+        int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
+    )
+    run_battle_import(FakeClient(_detail(old)), "Alice", battle_type="arena")
+
+
+def _prune_args(**overrides) -> SimpleNamespace:
+    values = {
+        "execute": False,
+        "dry_run": False,
+        "before": "2030-01-01",
+        "days": None,
+        "json": True,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_cmd_battle_prune_without_execute_keeps_rows(capsys):
+    from hw_genie import main as cli
+
+    _seed_battle_for_prune()
+    capsys.readouterr()
+
+    cli.cmd_battle_prune(_prune_args())
+
+    report = json.loads(capsys.readouterr().out)
+    assert report["dry_run"] is True
+    assert report["matched"] == 1
+    assert report["deleted"] == 0
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 1
+
+
+def test_cmd_battle_prune_execute_deletes_rows(capsys):
+    from hw_genie import main as cli
+
+    _seed_battle_for_prune()
+    capsys.readouterr()
+
+    cli.cmd_battle_prune(_prune_args(execute=True))
+
+    report = json.loads(capsys.readouterr().out)
+    assert report["dry_run"] is False
+    assert report["deleted"] == 1
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 0
+
+
+def test_cmd_battle_prune_dry_run_wins_over_execute(capsys):
+    from hw_genie import main as cli
+
+    _seed_battle_for_prune()
+    capsys.readouterr()
+
+    cli.cmd_battle_prune(_prune_args(execute=True, dry_run=True))
+
+    report = json.loads(capsys.readouterr().out)
+    assert report["dry_run"] is True
+    assert report["deleted"] == 0
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 1
+
+
+def test_cmd_battle_prune_days_zero_warns(capsys):
+    from hw_genie import main as cli
+
+    _seed_battle_for_prune()
+    capsys.readouterr()
+
+    cli.cmd_battle_prune(_prune_args(execute=True, before=None, days=0))
+
+    captured = capsys.readouterr()
+    assert "--days 0 deletes ALL battle rows" in captured.err
+    report = json.loads(captured.out)
+    assert report["deleted"] == 1
+
+
+def test_cmd_battle_prune_defaults_to_90_day_window_and_dry_run(capsys, monkeypatch):
+    """``--execute`` / ``--dry-run`` / ``--days`` are read with ``getattr``.
+
+    An args namespace without those attributes (the CLI defaults) must prune a
+    90-day window and only report what it would delete.
+    """
+    from hw_genie import main as cli
+
+    _create_account()
+    now = datetime.now(timezone.utc)
+    old = _replay(battle_id="prune-default-old")
+    old["startTime"] = str(int((now - timedelta(days=100)).timestamp()))
+    recent = _replay(battle_id="prune-default-recent")
+    recent["startTime"] = str(int(now.timestamp()))
+    run_battle_import(
+        FakeClient(_detail(old, recent)), "Alice", battle_type="arena"
+    )
+    capsys.readouterr()
+
+    # Only ``json`` is accessed directly; the other flags are optional.
+    cli.cmd_battle_prune(SimpleNamespace(json=True))
+
+    report = json.loads(capsys.readouterr().out)
+    assert report["dry_run"] is True
+    assert report["matched"] == 1
+    assert report["deleted"] == 0
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 2
+
+
+def test_cmd_battle_simulate_getattr_defaults_and_toe_alias(monkeypatch):
+    """Optional simulate flags fall back to their documented defaults."""
+    from hw_genie import main as cli
+
+    captured: dict = {}
+    session_calls: list[tuple] = []
+
+    def fake_run(client, alias, **kwargs):
+        captured.update(kwargs)
+        return []
+
+    def _ensure_session(args, account=None):
+        session_calls.append((args, account))
+        return {"x-auth-token": "t"}
+
+    monkeypatch.setattr("hw_genie.commands.battle.run_battle_simulate", fake_run)
+    monkeypatch.setattr(cli, "_ensure_session", _ensure_session)
+    monkeypatch.setattr(cli, "HWClient", lambda headers: "fake-client")
+    monkeypatch.setattr(cli, "resolve_account", lambda account: "Alice")
+
+    # ``config_getter`` / ``seeds`` / ``headed`` / ``timeout`` /
+    # ``allow_partial`` / ``no_sync`` are omitted on purpose.
+    args = SimpleNamespace(
+        account="Alice",
+        battle_type="toe",
+        limit=5,
+        offset=0,
+        battle_id=None,
+        dry_run=True,
+        json=True,
+        recycle_every=100,
+    )
+    cli.cmd_battle_simulate(args)
+
+    assert session_calls == [(args, "Alice")]
+    assert captured["battle_type"] == "titan_arena"
+    assert captured["config_getter"] is None
+    assert captured["seeds"] == 1
+    assert captured["allow_partial"] is False
+    assert captured["headless"] is True
+    assert captured["timeout"] == 30.0
+    assert captured["no_sync"] is False
+    assert captured["recycle_every"] == 100
+
+
+def test_cmd_battle_simulate_forwards_seeds_partial_and_timeout(monkeypatch):
+    from hw_genie import main as cli
+
+    captured: dict = {}
+
+    def fake_run(client, alias, **kwargs):
+        captured["client"] = client
+        captured["alias"] = alias
+        captured.update(kwargs)
+        return []
+
+    def _ensure_session(args, account=None):
+        captured["session"] = (args, account)
+        return {"x-auth-token": "t"}
+
+    monkeypatch.setattr(
+        "hw_genie.commands.battle.run_battle_simulate", fake_run
+    )
+    monkeypatch.setattr(cli, "_ensure_session", _ensure_session)
+    monkeypatch.setattr(cli, "HWClient", lambda headers: "fake-client")
+    monkeypatch.setattr(cli, "resolve_account", lambda account: "Alice")
+
+    args = SimpleNamespace(
+        account="Alice",
+        battle_type="arena",
+        limit=5,
+        offset=0,
+        battle_id=None,
+        dry_run=True,
+        json=True,
+        recycle_every=7,
+        config_getter=None,
+        seeds=4,
+        headed=True,
+        timeout=None,
+        allow_partial=True,
+        no_sync=True,
+    )
+
+    cli.cmd_battle_simulate(args)
+
+    assert captured["session"] == (args, "Alice")
+    assert captured["alias"] == "Alice"
+    assert captured["client"] == "fake-client"
+    assert captured["seeds"] == 4
+    assert captured["allow_partial"] is True
+    assert captured["no_sync"] is True
+    assert captured["timeout"] == 120.0
+    assert captured["headless"] is False
+    assert captured["recycle_every"] == 7
+
+
+@pytest.mark.parametrize(
+    ("headed", "timeout", "expected_headless", "expected_timeout"),
+    [
+        (True, None, False, 120.0),
+        (False, None, True, 30.0),
+        (True, 45.0, False, 45.0),
+    ],
+    ids=["headed", "headless", "headed_explicit_timeout"],
+)
+def test_cmd_battle_config_getters_flips_headless_with_headed(
+    monkeypatch, headed, timeout, expected_headless, expected_timeout
+):
+    """``--headed`` must invert ``headless`` and only set the fallback timeout."""
+    from hw_genie import main as cli
+
+    captured: dict = {}
+
+    def fake_run(client, **kwargs):
+        captured.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(
+        "hw_genie.commands.battle.run_battle_config_getters", fake_run
+    )
+    monkeypatch.setattr(cli, "_ensure_session", lambda args, account=None: {})
+    monkeypatch.setattr(cli, "HWClient", lambda headers: "fake-client")
+
+    cli.cmd_battle_config_getters(
+        SimpleNamespace(json=True, headed=headed, timeout=timeout)
+    )
+
+    assert captured["headless"] is expected_headless
+    assert captured["timeout"] == expected_timeout
+    assert captured["as_json"] is True
+
+
+def test_battle_import_routine_raises_on_api_failure():
+    from hw_genie.runner import battle_import_routine
+
+    client = FakeClient(_detail(_replay()), is_success=False)
+
+    with pytest.raises(
+        RuntimeError, match=r"no replay could be imported"
+    ) as excinfo:
+        battle_import_routine(client, "Alice", types=("arena",), limit=10)
+
+    message = str(excinfo.value)
+    assert "fetching replays failed for 1 of 1 requested type(s)" in message
+    assert "arena:" in message
+
+
+def test_simulate_does_not_record_a_replay_without_seed():
+    _create_account()
+    replay = _replay(battle_id="no-seed")
+    replay.pop("seed")
+
+    with pytest.raises(BattleLogError, match="seed_missing"):
+        run_battle_simulate(
+            FakeClient(_detail(replay)), "Alice", battle_type="arena", oracle=FakeOracle()
+        )
+
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 0
+        assert db.query(BattleComparison).count() == 0
+
+
+def test_simulate_treats_type_mismatch_as_failure():
+    _create_account()
+
+    with pytest.raises(BattleLogError, match="type_mismatch"):
+        run_battle_simulate(
+            FakeClient(_detail(_replay())),
+            "Alice",
+            battle_type="grand",
+            oracle=FakeOracle(),
+        )
+
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 0
+
+
+def test_simulate_battle_id_selects_only_that_replay():
+    _create_account()
+    client = FakeClient(_detail(_replay(battle_id="9001"), _replay(battle_id="9002")))
+
+    comparisons = run_battle_simulate(
+        client,
+        "Alice",
+        battle_type="arena",
+        battle_id="9002",
+        dry_run=True,
+        oracle=FakeOracle(),
+    )
+
+    assert [comparison.battle_id for comparison in comparisons] == ["9002"]
+
+
+def test_simulate_unknown_battle_id_raises():
+    client = FakeClient(_detail(_replay(battle_id="9001")))
+
+    with pytest.raises(BattleLogError, match="was not found"):
+        run_battle_simulate(
+            client,
+            "Alice",
+            battle_type="arena",
+            battle_id="missing",
+            oracle=FakeOracle(),
+        )
+
+
+def test_simulate_battle_id_ignores_other_parse_errors():
+    """With --battle-id, a broken *other* replay must not fail the run."""
+    client = FakeClient(_detail(_replay(battle_id="9001"), "not-a-replay"))
+
+    comparisons = run_battle_simulate(
+        client,
+        "Alice",
+        battle_type="arena",
+        battle_id="9001",
+        dry_run=True,
+        oracle=FakeOracle(),
+    )
+
+    assert [comparison.battle_id for comparison in comparisons] == ["9001"]
+
+
+def test_simulate_reports_non_dict_replay_as_failure(capsys):
+    _create_account()
+    client = FakeClient(_detail(_replay(battle_id="9001"), "not-a-replay"))
+
+    comparisons = run_battle_simulate(
+        client,
+        "Alice",
+        battle_type="arena",
+        as_json=True,
+        oracle=FakeOracle(),
+        allow_partial=True,
+    )
+
+    assert [comparison.battle_id for comparison in comparisons] == ["9001"]
+    report = json.loads(capsys.readouterr().out)
+    assert report["processed"] == 2
+    assert report["succeeded"] == 1
+    assert report["failed"] == 1
+    assert report["failures"][0]["battle_id"] == "-"
+
+
+def test_simulate_parse_failure_raises_without_allow_partial():
+    _create_account()
+    client = FakeClient(_detail(_replay(battle_id="9001"), "not-a-replay"))
+
+    with pytest.raises(BattleLogError, match="--allow-partial"):
+        run_battle_simulate(
+            client,
+            "Alice",
+            battle_type="arena",
+            oracle=FakeOracle(),
+        )
+
+
+def test_simulate_propagates_unexpected_oracle_exception():
+    """Only BridgeError/BattleLogError/SQLAlchemyError are per-battle failures."""
+
+    class ExplodingOracle:
+        engine_name = "exploding"
+
+        def calc(self, battle: dict) -> BattleEstimate:
+            raise ValueError("implementation bug")
+
+    with pytest.raises(ValueError, match="implementation bug"):
+        run_battle_simulate(
+            FakeClient(_detail(_replay())),
+            "Alice",
+            battle_type="arena",
+            oracle=ExplodingOracle(),
+        )
+
+
+def test_simulate_raises_when_comparison_cannot_be_recorded(monkeypatch):
+    _create_account()
+    monkeypatch.setattr(
+        "hw_genie.commands.battle.record_comparison", lambda _battle_id: None
+    )
+
+    with pytest.raises(BattleLogError, match="comparison could not be recorded"):
+        run_battle_simulate(
+            FakeClient(_detail(_replay())),
+            "Alice",
+            battle_type="arena",
+            dry_run=False,
+            oracle=FakeOracle(),
+        )
+
+    with get_session_local()() as db:
+        assert db.query(BattleComparison).count() == 0
+
+
+def test_no_sync_defers_replica_sync_to_the_end(monkeypatch):
+    _create_account()
+    client = FakeClient(_detail(_replay()))
+    syncs: list[bool] = []
+    seen_env: list[str | None] = []
+
+    class EnvOracle:
+        engine_name = "env-oracle"
+
+        def calc(self, battle):
+            seen_env.append(os.environ.get("TURSO_SYNC_ON_CONNECT"))
+            return BattleEstimate(win=True, stars=3, progress=[])
+
+    monkeypatch.setattr(
+        "hw_genie.commands.battle._sync_replica_once",
+        lambda: syncs.append(True) or True,
+    )
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "true")
+
+    run_battle_simulate(
+        client, "Alice", battle_type="arena", oracle=EnvOracle(), no_sync=False
+    )
+    assert syncs == []
+    assert seen_env == ["true"]
+
+    run_battle_simulate(
+        client, "Alice", battle_type="arena", oracle=EnvOracle(), no_sync=True
+    )
+    # The per-connection sync is off while the writes happen and runs once at
+    # the end of the block.
+    assert seen_env == ["true", "false"]
+    assert syncs == [True]
+    assert os.environ["TURSO_SYNC_ON_CONNECT"] == "true"
+
+
+def test_persistent_engine_reports_missing_playwright(monkeypatch):
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
+    engine = PersistentPlaywrightBattleEngine()
+
+    with pytest.raises(OracleStartupError, match="playwright not installed"):
+        engine._ensure_page()
+
+
+def test_persistent_engine_startup_failure_is_oracle_startup_error(monkeypatch):
+    class FailingSyncPlaywright:
+        def start(self):
+            raise RuntimeError("launch boom")
+
+    module = ModuleType("playwright.sync_api")
+    module.sync_playwright = lambda: FailingSyncPlaywright()
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", module)
+    engine = PersistentPlaywrightBattleEngine()
+
+    with pytest.raises(OracleStartupError, match="failed to start"):
+        engine._ensure_page()
+
+    assert engine._playwright is None
+
+
+def test_persistent_engine_cleans_up_when_context_creation_fails(monkeypatch):
+    closed: list[str] = []
+
+    class FakeBrowser:
+        def new_context(self, **kwargs):
+            raise RuntimeError("context boom")
+
+        def close(self) -> None:
+            closed.append("browser")
+
+    class FakeChromium:
+        def launch(self, **kwargs):
+            return FakeBrowser()
+
+    class FakePlaywright:
+        chromium = FakeChromium()
+
+        def stop(self) -> None:
+            closed.append("playwright")
+
+    class FakeSyncPlaywright:
+        def start(self):
+            return FakePlaywright()
+
+    module = ModuleType("playwright.sync_api")
+    module.sync_playwright = lambda: FakeSyncPlaywright()
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", module)
+    engine = PersistentPlaywrightBattleEngine()
+
+    with pytest.raises(OracleStartupError, match="context boom"):
+        engine._ensure_page()
+
+    # The launched browser and Playwright itself must not leak.
+    assert closed == ["browser", "playwright"]
+    assert engine._browser is None
+    assert engine._playwright is None
+    assert engine._context is None
+    assert engine._page is None
+
+
+def test_persistent_engine_page_uses_filtered_auth_headers(monkeypatch):
+    captured: dict = {}
+
+    class FakePage:
+        def __init__(self) -> None:
+            self.goto_url = None
+
+        def goto(self, url, **kwargs) -> None:
+            self.goto_url = url
+
+        def wait_for_function(self, script, **kwargs) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    page = FakePage()
+
+    class FakeContext:
+        def new_page(self):
+            return page
+
+        def close(self) -> None:
+            pass
+
+    class FakeBrowser:
+        def new_context(self, **kwargs):
+            captured.update(kwargs)
+            return FakeContext()
+
+        def close(self) -> None:
+            pass
+
+    class FakeChromium:
+        def launch(self, **kwargs):
+            captured["launch"] = kwargs
+            return FakeBrowser()
+
+    class FakePlaywright:
+        chromium = FakeChromium()
+
+        def stop(self) -> None:
+            pass
+
+    class FakeSyncPlaywright:
+        def start(self):
+            return FakePlaywright()
+
+    module = ModuleType("playwright.sync_api")
+    module.sync_playwright = lambda: FakeSyncPlaywright()
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", module)
+
+    engine = PersistentPlaywrightBattleEngine(
+        headers={
+            "x-auth-token": "token",
+            "x-auth-session-id": "session",
+            "x-request-id": "42",
+            "Content-Type": "application/json",
+            "Accept": "*/*",
+        }
+    )
+    try:
+        assert engine._ensure_page() is page
+    finally:
+        engine.close()
+
+    assert captured["extra_http_headers"] == {
+        "x-auth-token": "token",
+        "x-auth-session-id": "session",
+        "x-request-id": "42",
+    }
+    assert page.goto_url == engine.game_url
+
+
+def test_simulate_aborts_when_oracle_cannot_start(monkeypatch):
+    _create_account()
+    calls: list[dict] = []
+
+    class BrokenEngine:
+        engine_name = "broken-start"
+
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def calc(self, battle):
+            calls.append(battle)
+            raise OracleStartupError("cannot start the page")
+
+    monkeypatch.setattr(
+        "hw_genie.commands.battle.PersistentPlaywrightBattleEngine", BrokenEngine
+    )
+
+    with pytest.raises(OracleStartupError):
+        run_battle_simulate(
+            FakeClient(_detail(_replay(battle_id="1"), _replay(battle_id="2"))),
+            "Alice",
+            battle_type="arena",
+            allow_partial=True,
+        )
+
+    # The first replay aborts the run instead of relaunching for the second.
+    assert len(calls) == 1
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 0

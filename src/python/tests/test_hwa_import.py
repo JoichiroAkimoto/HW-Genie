@@ -24,6 +24,7 @@ from hw_genie.core.database import (
     BattleComparison,
     BattleRecord,
     TeamConfig,
+    TeamConfigHero,
     get_session_local,
 )
 from hw_genie.core.hwa_log import (
@@ -32,120 +33,25 @@ from hw_genie.core.hwa_log import (
     iter_hwa_battles,
 )
 
-
-def _compact(
-    hero_id: int,
-    *,
-    hero_type: str = "hero",
-    hp: int = 1000,
-    power: int = 100,
-    level: int = 130,
-    star: int = 6,
-    pet_id: int | None = 6001,
-) -> dict:
-    c = [None] * 36
-    c[0] = 100
-    c[1] = 100
-    c[2] = 100
-    c[3] = [{"level": 130, "star": 6}]
-    c[4] = {}
-    c[5] = 18
-    c[6] = pet_id
-    c[7] = 0
-    c[8] = hp if hero_type == "hero" else None
-    c[9] = 100
-    c[10] = level
-    c[11] = 100
-    c[12] = 100
-    c[13] = []
-    c[14] = pet_id
-    c[15] = 100
-    c[16] = power
-    c[17] = [100]
-    c[18] = {}
-    c[19] = {}
-    c[20] = [0, 0, 0, 0, 0, 0]
-    c[21] = star
-    c[22] = 100
-    c[23] = 30
-    c[25] = hero_type
-    c[31] = 1
-    return {"id": hero_id, "c": c, "ts": 1793075321}
-
-
-def _hwa_battle(
-    battle_id: str,
-    *,
-    battle_type: str = "arena",
-    user: str = "111",
-    defender: str = "222",
-    win: bool = True,
-    order: int = 0,
-) -> dict:
-    attackers = {str(i): _compact(i) for i in range(1, 6)}
-    attackers["6001"] = _compact(6001, hero_type="pet", pet_id=None)
-    defenders = {str(i): _compact(i) for i in range(11, 16)}
-    defenders["6002"] = _compact(6002, hero_type="pet", pet_id=None)
-    return {
-        "id": battle_id,
-        "type": battle_type,
-        "userId": user,
-        "typeId": defender,
-        "seed": "1234567890",
-        "startTime": "1793075321",
-        "endTime": "1793075322",
-        "attackers": attackers,
-        "defenders": [defenders],
-        "effects": {
-            "attackersBanner": {"id": 2, "slots": [1, 2, 3]},
-            "defendersBanner": {"id": 1, "slots": [4, 5, 6]},
-        },
-        "result": {
-            "win": win,
-            "stars": 3 if win else 0,
-            "serverVersion": 298,
-            "battleOrder": order,
-        },
-        "attackerTeamPower": 1000,
-        "defenderTeamPower": 900,
-        "platform": "wb",
-        "dnow": 1793075321000,
-    }
-
-
-def _api_hero(hero_id: int) -> dict:
-    return {
-        "id": hero_id,
-        "type": "hero",
-        "level": 130,
-        "star": 6,
-        "power": 100,
-        "hp": 1000,
-        "petId": 6001,
-    }
+from .factories import create_account as _create_account
+from .factories import hwa_battle as _hwa_battle
+from .factories import hwa_hero as _compact
+from .factories import replay as _replay
 
 
 def _api_replay(battle_id: str = "api-1", *, win: bool = True) -> dict:
-    attackers = {str(i): _api_hero(i) for i in range(1, 6)}
-    attackers["6001"] = {"id": 6001, "type": "pet", "level": 130}
-    defenders = {str(i): _api_hero(i) for i in range(11, 16)}
-    defenders["6002"] = {"id": 6002, "type": "pet", "level": 130}
-    return {
-        "id": battle_id,
-        "type": "arena",
-        "userId": "111",
-        "typeId": "222",
-        "seed": "1234567890",
-        "startTime": "1793075321",
-        "endTime": "1793075322",
-        "attackers": attackers,
-        "defenders": [defenders],
-        "effects": {
-            "attackersBanner": {"id": 2, "slots": [1, 2, 3]},
-            "defendersBanner": {"id": 1, "slots": [4, 5, 6]},
-        },
-        "result": {"win": win, "stars": 3, "serverVersion": 298},
-    }
+    """``factories.replay`` with the values this module asserts made explicit."""
+    return _replay(
+        battle_id=battle_id,
+        battle_type="arena",
+        seed=1234567890,
+        win=win,
+        stars=3,
+        attacker_id="111",
+        defender_id="222",
+        game_version=298,
+        start_time="1793075321",
+    )
 
 
 def _write_hwa(path, *, arena=(), ga=()) -> None:
@@ -164,12 +70,6 @@ def _write_hwa(path, *, arena=(), ga=()) -> None:
 def _write_payload(path, payload: dict) -> None:
     with gzip.open(path, "wt", encoding="utf-8") as handle:
         json.dump(payload, handle)
-
-
-def _create_account(alias: str, player_id: str) -> None:
-    with get_session_local()() as db:
-        db.add(Account(player_id=player_id, alias=alias, player_name=alias))
-        db.commit()
 
 
 def test_expand_compact_hero_maps_combat_stats():
@@ -341,7 +241,8 @@ def test_run_battle_watch_once_imports_new_battles():
         assert row.source == "api_import"
 
 
-def test_run_battle_watch_once_prunes_old_battles(monkeypatch):
+def test_run_battle_watch_prune_is_opt_in():
+    """``keep_days`` alone must not delete history."""
     _create_account("Alice", "111")
     old = _api_replay("watch-old")
     old["startTime"] = "1000000000"
@@ -363,7 +264,46 @@ def test_run_battle_watch_once_prunes_old_battles(monkeypatch):
         keep_days=1,
     )
 
-    assert passes[0]["results"]["arena"]["inserted"] == 2
+    assert passes[0]["pruned"] is None
+    assert "prune_error" not in passes[0]
+    assert passes[0]["results"]["arena"] == {
+        "fetched": 2,
+        "filtered": 0,
+        "inserted": 2,
+        "duplicates": 0,
+        "upgraded": 0,
+        "skipped": 0,
+        "errors": [],
+    }
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 2
+
+
+def test_run_battle_watch_once_prunes_old_battles():
+    _create_account("Alice", "111")
+    seeded = _api_replay("seeded-old")
+    seeded["startTime"] = "1000000000"
+    seeded["endTime"] = "1000000001"
+    import_battles(
+        "Alice", parse_battle_get_response({"response": {"replays": [seeded]}})
+    )
+    recent = _api_replay("watch-recent")
+    now = int(time.time())
+    recent["startTime"] = str(now)
+    recent["endTime"] = str(now + 1)
+    client = FakeWatchClient({"response": {"replays": [recent], "users": {}}})
+
+    passes = run_battle_watch(
+        client,
+        "Alice",
+        types=("arena",),
+        once=True,
+        limit=10,
+        keep_days=1,
+        prune=True,
+    )
+
+    assert passes[0]["results"]["arena"]["inserted"] == 1
     assert passes[0]["pruned"] == {"battles": 1, "comparisons": 0}
     with get_session_local()() as db:
         remaining = {
@@ -372,10 +312,129 @@ def test_run_battle_watch_once_prunes_old_battles(monkeypatch):
     assert remaining == {"watch-recent"}
 
 
+def _seed_old_battle() -> None:
+    """Insert one ``BattleRecord`` old enough to prune with ``keep_days=1``."""
+    _create_account("Alice", "111")
+    seeded = _api_replay("seeded-old")
+    seeded["startTime"] = "1000000000"
+    seeded["endTime"] = "1000000001"
+    import_battles(
+        "Alice", parse_battle_get_response({"response": {"replays": [seeded]}})
+    )
+
+
+def _cmd_watch_args(**overrides) -> SimpleNamespace:
+    base = dict(
+        account="Alice",
+        types="arena",
+        interval=1,
+        limit=5,
+        offset=0,
+        once=True,
+        json=False,
+    )
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def _run_cmd_battle_watch(monkeypatch, client, args) -> list[dict]:
+    """Run ``cmd_battle_watch`` through the real watcher and return its passes."""
+    from hw_genie import main as cli
+    from hw_genie.commands import battle as battle_cmd
+
+    passes: list[dict] = []
+    real_watch = battle_cmd.run_battle_watch
+
+    def spy(*call_args, **kwargs):
+        result = real_watch(*call_args, **kwargs)
+        passes.extend(result)
+        return result
+
+    monkeypatch.setattr(cli, "resolve_account", lambda account: "Alice")
+    monkeypatch.setattr(cli, "_ensure_session", lambda args, account=None: {})
+    monkeypatch.setattr(cli, "HWClient", lambda headers: client)
+    monkeypatch.setattr(battle_cmd, "run_battle_watch", spy)
+    cli.cmd_battle_watch(args)
+    return passes
+
+
+def test_cmd_battle_watch_defaults_to_no_prune(monkeypatch):
+    """``cmd_battle_watch`` must not prune unless ``--prune`` was passed."""
+    _seed_old_battle()
+    client = FakeWatchClient({"response": {"replays": [], "users": {}}})
+
+    # Deliberately no ``prune`` attribute: the CLI must default it to False.
+    passes = _run_cmd_battle_watch(monkeypatch, client, _cmd_watch_args())
+
+    assert passes[0]["pruned"] is None
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 1
+
+
+def test_cmd_battle_watch_prunes_when_requested(monkeypatch):
+    """The same fixture is deleted when ``--prune`` (with keep_days) is given."""
+    _seed_old_battle()
+    recent = _api_replay("watch-recent")
+    now = int(time.time())
+    recent["startTime"] = str(now)
+    recent["endTime"] = str(now + 1)
+    client = FakeWatchClient({"response": {"replays": [recent], "users": {}}})
+
+    passes = _run_cmd_battle_watch(
+        monkeypatch, client, _cmd_watch_args(prune=True, keep_days=1)
+    )
+
+    assert passes[0]["pruned"] == {"battles": 1, "comparisons": 0}
+    with get_session_local()() as db:
+        remaining = {
+            row.source_record_id for row in db.query(BattleRecord).all()
+        }
+    assert remaining == {"watch-recent"}
+
+
+def test_run_battle_watch_prune_skips_replays_older_than_cutoff():
+    _create_account("Alice", "111")
+    old = _api_replay("cutoff-old")
+    old["startTime"] = "1000000000"
+    old["endTime"] = "1000000001"
+    recent = _api_replay("cutoff-recent")
+    now = int(time.time())
+    recent["startTime"] = str(now)
+    recent["endTime"] = str(now + 1)
+    client = FakeWatchClient(
+        {"response": {"replays": [old, recent], "users": {}}}
+    )
+
+    passes = run_battle_watch(
+        client,
+        "Alice",
+        types=("arena",),
+        once=True,
+        limit=10,
+        keep_days=1,
+        prune=True,
+    )
+
+    # ``fetched`` is pre-cutoff, ``filtered`` is what the cutoff dropped; the
+    # old replay is never re-inserted.
+    assert passes[0]["results"]["arena"]["fetched"] == 2
+    assert passes[0]["results"]["arena"]["filtered"] == 1
+    assert passes[0]["results"]["arena"]["inserted"] == 1
+    assert passes[0]["pruned"] == {"battles": 0, "comparisons": 0}
+    with get_session_local()() as db:
+        remaining = {
+            row.source_record_id for row in db.query(BattleRecord).all()
+        }
+    assert remaining == {"cutoff-recent"}
+
+
 def test_run_battle_watch_survives_prune_error(monkeypatch, capsys):
     _create_account("Alice", "111")
-    detail = {"response": {"replays": [_api_replay("watch-fail-prune")]}}
-    client = FakeWatchClient(detail)
+    replay = _api_replay("watch-fail-prune")
+    now = int(time.time())
+    replay["startTime"] = str(now)
+    replay["endTime"] = str(now + 1)
+    client = FakeWatchClient({"response": {"replays": [replay]}})
 
     def boom(_cutoff):
         raise RuntimeError("prune unavailable")
@@ -383,13 +442,84 @@ def test_run_battle_watch_survives_prune_error(monkeypatch, capsys):
     monkeypatch.setattr("hw_genie.commands.battle.prune_battles", boom)
 
     passes = run_battle_watch(
-        client, "Alice", types=("arena",), once=True, limit=10, keep_days=1
+        client,
+        "Alice",
+        types=("arena",),
+        once=True,
+        limit=10,
+        keep_days=1,
+        prune=True,
     )
 
     assert passes[0]["results"]["arena"]["inserted"] == 1
     assert passes[0]["pruned"] is None
     assert passes[0]["prune_error"] == "prune unavailable"
     assert "prune failed" in capsys.readouterr().err
+
+
+def test_run_battle_watch_prunes_when_one_type_fails():
+    """A partial fetch failure must not block the pass's prune."""
+    _create_account("Alice", "111")
+    seeded = _api_replay("stale-1")
+    seeded["startTime"] = "1000000000"
+    seeded["endTime"] = "1000000001"
+    import_battles(
+        "Alice", parse_battle_get_response({"response": {"replays": [seeded]}})
+    )
+    grand = _api_replay("watch-grand")
+    grand["type"] = "grand"
+    now = int(time.time())
+    grand["startTime"] = str(now)
+    grand["endTime"] = str(now + 1)
+    client = PartialFailureWatchClient(
+        {"response": {"replays": [grand], "users": {}}}
+    )
+
+    passes = run_battle_watch(
+        client,
+        "Alice",
+        types=("arena", "grand"),
+        once=True,
+        limit=5,
+        keep_days=1,
+        prune=True,
+    )
+
+    assert "error" in passes[0]["results"]["arena"]
+    assert passes[0]["results"]["grand"]["inserted"] == 1
+    # The grand fetch succeeded, so the global prune still runs.
+    assert passes[0]["pruned"] == {"battles": 1, "comparisons": 0}
+    assert "prune_skipped" not in passes[0]
+    with get_session_local()() as db:
+        remaining = {row.source_record_id for row in db.query(BattleRecord).all()}
+    assert remaining == {"watch-grand"}
+
+
+def test_run_battle_watch_skips_prune_when_all_types_fail():
+    """No successful fetch means no prune: polling must not erase history."""
+    _create_account("Alice", "111")
+    seeded = _api_replay("keep-on-failure")
+    seeded["startTime"] = "1000000000"
+    seeded["endTime"] = "1000000001"
+    import_battles(
+        "Alice", parse_battle_get_response({"response": {"replays": [seeded]}})
+    )
+
+    passes = run_battle_watch(
+        _ErrorWatchClient(),
+        "Alice",
+        types=("arena", "grand"),
+        once=True,
+        limit=5,
+        keep_days=1,
+        prune=True,
+    )
+
+    assert all("error" in result for result in passes[0]["results"].values())
+    assert passes[0]["prune_skipped"] == "all battle types failed"
+    assert passes[0]["pruned"] is None
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 1
 
 
 def test_parse_battle_types():
@@ -401,7 +531,7 @@ def test_parse_battle_types():
 
 @pytest.mark.parametrize(
     ("drop_first", "drop_second"),
-    [(False, True), (True, True)],
+    [(False, True), (True, True), (True, False)],
 )
 def test_ga_series_missing_ids_get_distinct_fallbacks(
     tmp_path, drop_first, drop_second
@@ -444,23 +574,30 @@ def test_ga_series_missing_ids_get_distinct_fallbacks(
 
 def test_list_shaped_sections_are_supported(tmp_path):
     path = tmp_path / "hwa.json.gz"
+    ga_without_id = _hwa_battle("unused", battle_type="grand")
+    ga_without_id.pop("id")
     _write_payload(
         path,
         {
             "arena_replays": [_hwa_battle("list-a")],
             "ga_replays": [
-                {"0": _hwa_battle("list-g", battle_type="grand")}
+                {"0": ga_without_id},
+                {"0": _hwa_battle("list-g", battle_type="grand")},
             ],
         },
     )
 
     battles = list(iter_hwa_battles(path))
 
-    assert [battle.source_record_id for battle in battles] == [
-        "list-a",
-        "list-g",
+    assert [battle.battle_type for battle in battles] == [
+        "arena",
+        "grand",
+        "grand",
     ]
-    assert [battle.battle_type for battle in battles] == ["arena", "grand"]
+    assert battles[0].source_record_id == "list-a"
+    # Positional keys are prefixed so they cannot collide with object keys.
+    assert battles[1].source_record_id.startswith("list-0-")
+    assert battles[2].source_record_id == "list-g"
 
 
 def test_duplicate_ids_in_one_file_are_skipped(tmp_path):
@@ -705,11 +842,11 @@ def test_import_batch_handles_new_upgrade_and_duplicate_together(tmp_path):
     path = tmp_path / "hwa.json.gz"
     _write_hwa(path, arena=[_hwa_battle("upgrade-me")])
     assert import_hwa_file("Alice", path).inserted == 1
-    duplicate = parse_battle_get_response(
+    prior = parse_battle_get_response(
         {"response": {"replays": [_api_replay("already-api")]}},
         battle_type="arena",
     )[0]
-    assert import_battles("Alice", [duplicate]).inserted == 1
+    assert import_battles("Alice", [prior]).inserted == 1
 
     batch = parse_battle_get_response(
         {
@@ -812,10 +949,26 @@ def test_malformed_epoch_does_not_drop_the_record(tmp_path):
     path = tmp_path / "hwa.json.gz"
     _write_hwa(path, arena=[battle])
 
+    before = datetime.now(timezone.utc).replace(tzinfo=None)
     parsed = next(iter(iter_hwa_battles(path, types=("arena",))))
+    after = datetime.now(timezone.utc).replace(tzinfo=None)
 
     assert parsed.source_record_id == "epoch-bad"
-    assert isinstance(parsed.occurred_at, datetime)
+    # Both timestamps are unusable, so the import time ("now") is used; bound
+    # it by the call instead of only checking the type.
+    assert before <= parsed.occurred_at <= after
+
+
+def test_hwa_dnow_milliseconds_fills_missing_start_time(tmp_path):
+    battle = _hwa_battle("dnow-ok")
+    battle.pop("startTime")
+    battle["dnow"] = 1793075321000
+    path = tmp_path / "hwa.json.gz"
+    _write_hwa(path, arena=[battle])
+
+    parsed = next(iter(iter_hwa_battles(path, types=("arena",))))
+
+    assert parsed.occurred_at == datetime(2026, 10, 27, 4, 28, 41)
 
 
 def test_empty_and_missing_sections_yield_nothing(tmp_path):
@@ -930,6 +1083,46 @@ def test_import_hwa_json_no_sync_keeps_stdout_clean(monkeypatch, capsys):
 
     captured = capsys.readouterr()
     assert json.loads(captured.out) == {"inserted": 1}
+    # The handler no longer owns the terminal sync: run_battle_import_hwa does,
+    # so a stubbed import must not sync from the CLI layer.
+    assert sync_calls == []
+    assert captured.err == ""
+
+
+def test_import_hwa_no_sync_syncs_once_quietly_after_import(
+    monkeypatch, capsys, tmp_path
+):
+    from hw_genie import main as cli
+    from hw_genie.commands import battle as battle_mod
+    from hw_genie.core.hwa_log import HwaImportStats
+
+    path = tmp_path / "snapshot.json.gz"
+    path.write_bytes(b"placeholder")
+    monkeypatch.setattr(
+        battle_mod,
+        "import_hwa_file",
+        lambda *args, **kwargs: HwaImportStats(inserted=1, total=1),
+    )
+    sync_calls: list[bool] = []
+
+    def _sync(quiet: bool = False) -> bool:
+        sync_calls.append(quiet)
+        return False
+
+    monkeypatch.setattr(cli, "_sync_replica", _sync)
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "true")
+
+    stats = battle_mod.run_battle_import_hwa(
+        "Alice",
+        str(path),
+        types=("arena",),
+        no_sync=True,
+        as_json=True,
+    )
+
+    assert stats.inserted == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["inserted"] == 1
     assert sync_calls == [True]
     assert "replica sync failed" in captured.err
 
@@ -967,8 +1160,14 @@ class _ErrorWatchClient:
 def test_watch_once_all_errors_exits_nonzero(monkeypatch, capsys):
     from hw_genie import main as cli
 
+    session_calls: list[tuple] = []
+
+    def _ensure_session(args, account=None):
+        session_calls.append((args, account))
+        return {}
+
     monkeypatch.setattr(cli, "resolve_account", lambda account: "Alice")
-    monkeypatch.setattr(cli, "_ensure_session", lambda args: {})
+    monkeypatch.setattr(cli, "_ensure_session", _ensure_session)
     monkeypatch.setattr(cli, "HWClient", lambda headers: _ErrorWatchClient())
 
     args = SimpleNamespace(
@@ -983,6 +1182,7 @@ def test_watch_once_all_errors_exits_nonzero(monkeypatch, capsys):
     with pytest.raises(SystemExit) as excinfo:
         cli.cmd_battle_watch(args)
 
+    assert session_calls == [(args, "Alice")]
     assert excinfo.value.code == 1
     payload = json.loads(capsys.readouterr().out)
     assert set(payload["results"]) == {"arena", "grand"}
@@ -1040,3 +1240,141 @@ def test_import_hwa_offset_limit_paginates(tmp_path):
             for row in db.query(BattleRecord).all()
         ]
     assert ids == ["page-2"]
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "expected_batches"),
+    [(1, [1, 1, 1]), (2, [2, 1])],
+)
+def test_import_hwa_file_flushes_intermediate_batches(
+    monkeypatch, tmp_path, batch_size, expected_batches
+):
+    """A full buffer is flushed while the snapshot is still being streamed."""
+    import hw_genie.core.hwa_log as hwa_log
+
+    _create_account("Alice", "111")
+    path = tmp_path / "hwa.json.gz"
+    _write_hwa(
+        path,
+        arena=[
+            _hwa_battle("batch-1"),
+            _hwa_battle("batch-2"),
+            _hwa_battle("batch-3"),
+        ],
+    )
+
+    yielded = {"n": 0}
+    original_iter = hwa_log.iter_hwa_battles
+
+    def counting_iter(*args, **kwargs):
+        for battle in original_iter(*args, **kwargs):
+            yielded["n"] += 1
+            yield battle
+
+    original = hwa_log.bulk_import_battles
+    flushes: list[tuple[int, int]] = []
+
+    def spy(alias, battles, **kwargs):
+        batch = list(battles)
+        # Record how many battles the file had yielded when this flush ran.
+        flushes.append((len(batch), yielded["n"]))
+        return original(alias, batch, **kwargs)
+
+    monkeypatch.setattr(hwa_log, "iter_hwa_battles", counting_iter)
+    monkeypatch.setattr(hwa_log, "bulk_import_battles", spy)
+    stats = import_hwa_file("Alice", path, batch_size=batch_size)
+
+    assert [size for size, _ in flushes] == expected_batches
+    # The first flush happens before the stream is drained (a read-all-then-
+    # import design would report all 3), and it holds exactly what it read.
+    assert flushes[0][1] < 3
+    assert flushes[0][1] == flushes[0][0]
+    assert stats.inserted == 3
+    assert stats.duplicates == 0
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 3
+
+
+def test_upgrade_failure_keeps_the_hwa_row(monkeypatch, tmp_path):
+    """A failed HWA->API upgrade rolls back and keeps the partial row."""
+    from hw_genie.core import battle_log
+
+    _create_account("Alice", "111")
+    path = tmp_path / "hwa.json.gz"
+    _write_hwa(path, arena=[_hwa_battle("rollback-me")])
+    assert import_hwa_file("Alice", path).inserted == 1
+
+    original = battle_log._upsert_team
+
+    def fail_full_upsert(db, team, cache):
+        if team.completeness == "full":
+            raise RuntimeError("team upsert failed")
+        return original(db, team, cache)
+
+    monkeypatch.setattr(battle_log, "_upsert_team", fail_full_upsert)
+
+    api = parse_battle_get_response(
+        {"response": {"replays": [_api_replay("rollback-me")]}},
+        battle_type="arena",
+    )[0]
+    stats = import_battles("Alice", [api])
+
+    assert stats.skipped == 1
+    assert stats.upgraded == 0
+    assert stats.inserted == 0
+    assert stats.errors
+    with get_session_local()() as db:
+        row = (
+            db.query(BattleRecord)
+            .filter(BattleRecord.source_record_id == "rollback-me")
+            .one()
+        )
+        assert row.source == "hwa_import"
+        assert row.completeness == "partial"
+
+
+def test_upgrade_defender_failure_rolls_back_attacker_config(monkeypatch, tmp_path):
+    """A defender failure must also undo the attacker config already inserted."""
+    from hw_genie.core import battle_log
+
+    _create_account("Alice", "111")
+    path = tmp_path / "hwa.json.gz"
+    _write_hwa(path, arena=[_hwa_battle("defender-rollback")])
+    assert import_hwa_file("Alice", path).inserted == 1
+    with get_session_local()() as db:
+        # Baseline: the HWA importer stored two partial configs (5 heroes each).
+        assert db.query(TeamConfig).count() == 2
+        assert db.query(TeamConfigHero).count() == 10
+
+    original = battle_log._upsert_team
+    calls = {"n": 0}
+
+    def fail_on_defender(db, team, cache):
+        calls["n"] += 1
+        if calls["n"] == 2:  # attacker succeeded, defender fails
+            raise RuntimeError("defender upsert failed")
+        return original(db, team, cache)
+
+    monkeypatch.setattr(battle_log, "_upsert_team", fail_on_defender)
+
+    api = parse_battle_get_response(
+        {"response": {"replays": [_api_replay("defender-rollback")]}},
+        battle_type="arena",
+    )[0]
+    stats = import_battles("Alice", [api])
+
+    assert stats.skipped == 1
+    assert stats.upgraded == 0
+    assert stats.inserted == 0
+    assert stats.errors
+    with get_session_local()() as db:
+        row = (
+            db.query(BattleRecord)
+            .filter(BattleRecord.source_record_id == "defender-rollback")
+            .one()
+        )
+        assert row.source == "hwa_import"
+        assert row.completeness == "partial"
+        # The attacker's full config and its hero rows were rolled back too.
+        assert db.query(TeamConfig).count() == 2
+        assert db.query(TeamConfigHero).count() == 10
