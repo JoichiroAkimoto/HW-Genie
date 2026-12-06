@@ -90,6 +90,19 @@ def test_skips_when_already_done_today():
     client.mission_end.assert_not_called()
 
 
+def test_malformed_tries_spent_refuses_to_start():
+    client = _client(
+        mission_get_all=[
+            _response({"response": [{"id": 219, "stars": 3, "triesSpent": "unknown"}]})
+        ]
+    )
+    result = run_survival(client, "The Best", confirm=True)
+    assert result.status == ResponseStatus.ERROR
+    assert "triesSpent" in result.error
+    client.team_get_all.assert_not_called()
+    client.mission_start.assert_not_called()
+
+
 def test_dry_run_checks_availability_and_team_only():
     client = _client()
     result = run_survival(client, "The Best", dry_run=True, confirm=True)

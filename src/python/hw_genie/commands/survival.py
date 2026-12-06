@@ -76,13 +76,19 @@ def _mission_entry(client: HWClient, mission_id: int) -> dict[str, Any] | None:
     return None
 
 
-def _tries_spent(entry: dict[str, Any] | None) -> int:
+def _tries_spent(entry: dict[str, Any] | None) -> int | None:
+    """``triesSpent`` を読む。欠落・非数値は ``None``（判定不能）にする。
+
+    判定不能を 0 とみなして実行してしまうと、既に挑戦済みのミッションへ
+    誤って missionStart を送る可能性があるため、呼び出し側は ``None`` を
+    エラー扱いする。
+    """
     if not isinstance(entry, dict):
-        return 0
+        return None
     try:
-        return int(entry.get("triesSpent", 0))
+        return int(entry.get("triesSpent"))
     except (TypeError, ValueError):
-        return 0
+        return None
 
 
 def _load_mission_team(client: HWClient) -> SurvivalTeam:
@@ -199,6 +205,10 @@ def run_survival(
 
     tries = _tries_spent(entry)
     result.tries_spent = tries
+    if tries is None:
+        result.error = "could not read triesSpent from missionGetAll; refusing to start"
+        print(f"  {Emojis.ERROR}{result.error}", flush=True)
+        return result
     if tries > 0:
         result.status = ResponseStatus.SKIPPED
         print(f"  {Emojis.INFO}Already completed today (triesSpent={tries}). Skipping.", flush=True)
@@ -344,7 +354,13 @@ def run_survival(
         return result
     after_tries = _tries_spent(after)
     result.tries_spent = after_tries
-    if after_tries == 0:
+    if after_tries is None:
+        print(
+            f"  {Emojis.WARNING}missionEnd succeeded but triesSpent could not be read; "
+            "verify the mission in the game.",
+            flush=True,
+        )
+    elif after_tries == 0:
         print(
             f"  {Emojis.WARNING}missionEnd returned success but triesSpent is still 0; "
             "verify the mission in the game.",
