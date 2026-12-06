@@ -203,6 +203,8 @@ class ApiAction(str, Enum):
     TEAM_GET_FAVOR = "teamGetFavor"
     TEAM_GET_BANNERS = "team_getBanners"
     MISSION_GET_ALL = "missionGetAll"
+    MISSION_START = "missionStart"
+    MISSION_END = "missionEnd"
     MISSION_RAID = "missionRaid"
     QUEST_GET_ALL = "questGetAll"
     QUEST_FARM = "questFarm"
@@ -528,6 +530,61 @@ class HWClient:
     def mission_get_all(self) -> HWResponse:
         """キャンペーン（ストーリーモード）の各ステージクリア状況を取得"""
         payload = {"calls": [{"name": ApiAction.MISSION_GET_ALL, "args": {}, "ident": "body"}]}
+        return self.call(payload)
+
+    def mission_start(
+        self,
+        mission_id: int,
+        heroes: list[int],
+        *,
+        pet: int | None = None,
+        favor: dict[str, int] | None = None,
+    ) -> HWResponse:
+        """キャンペーンのヒーロー戦を開始する（missionStart）。
+
+        ``missionGetAll`` の ``triesSpent`` が 0 のミッションだけが開始できる。
+        レスポンスの ``response`` にバトル定義（attackers / defenders / seed /
+        type）が入り、``mission_end`` にそのまま渡す。
+        """
+        args: dict[str, Any] = {"id": int(mission_id), "heroes": [int(h) for h in heroes]}
+        if pet is not None:
+            args["pet"] = int(pet)
+        if favor:
+            args["favor"] = {str(hero): int(patron) for hero, patron in favor.items()}
+        payload = {
+            "calls": [
+                {"name": ApiAction.MISSION_START, "args": args, "context": {"actionTs": 0}, "ident": "body"}
+            ]
+        }
+        return self.call(payload, max_retries=0)
+
+    def mission_end(self, mission_id: int, result: dict[str, Any], progress: list[Any]) -> HWResponse:
+        """ヒーロー戦の結果を送信する（missionEnd）。
+
+        サーバーは ``progress`` をクライアント側シミュレーションの結果として
+        検証する（serverVersion 304 実測）。空配列や加工したログは
+        ``response.error = "Invalid battle"`` で拒否され、``triesSpent`` は
+        消費されない。
+        """
+        payload = {
+            "calls": [
+                {
+                    "name": ApiAction.MISSION_END,
+                    "args": {
+                        "id": int(mission_id),
+                        "result": result,
+                        "progress": progress,
+                    },
+                    "context": {"actionTs": 0},
+                    "ident": "body",
+                }
+            ]
+        }
+        return self.call(payload, max_retries=0)
+
+    def team_get_favor(self) -> HWResponse:
+        """保存チームの Favor（ペット）設定を取得する（teamGetFavor）。"""
+        payload = {"calls": [{"name": ApiAction.TEAM_GET_FAVOR, "args": {}, "ident": "body"}]}
         return self.call(payload)
 
     def quest_get_all(self) -> HWResponse:

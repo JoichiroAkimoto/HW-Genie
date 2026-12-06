@@ -136,6 +136,17 @@ title: Quest API Reference
 ]
 ```
 
+*   **Tips**: `triesSpent` はその日の挑戦回数。通常ミッションは最大 3、サバイバル（`id=219`）は最大 1。
+
+### missionStart / missionEnd - ヒーロー戦（サバイバル含む）
+
+`missionRaid` はサバイバルミッションで `E_Internal` を返し、レイドできない。通常のヒーロー戦と同じく `missionStart` → `missionEnd` を使う。
+
+*   **missionStart Args**: `{"id": 219, "heroes": [46,58,13,37,60], "pet": 6006, "favor": {"46":6006,...}}`
+*   **missionStart Response**: `response` に `attackers` / `defenders`（ウェーブ配列）/ `seed` / `startTime` / `type`（`"mission"`）が入る。
+*   **missionEnd Args**: `{"id": 219, "result": {"win": true, "stars": 3}, "progress": [...]}`
+*   **Tips**: `missionEnd` の `progress` はサーバーがクライアント戦闘ログとして検証する（serverVersion 304 実測）。空配列 `[]`、`progress` 省略、`null`、他アカウントのログ、手組みの値は `response.error = "Invalid battle"`（HTTP 200）になり、`triesSpent` は消費されない。`progress` はゲーム内エンジン（`BattlePresets` / `BattleInstantPlay`）で計算する必要がある（`hw-genie survival` は ToE と同じ userscript ブリッジを使う）。
+
 ---
 
 ### battlePass_getInfo - バトルパス (Season Pass)

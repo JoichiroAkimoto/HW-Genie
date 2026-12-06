@@ -1,0 +1,225 @@
+"""Survival Campaign command tests.
+
+The command must check ``missionGetAll`` before touching the game, must not
+send ``missionEnd`` when the battle simulation fails, and must surface the
+server's 200-response ``Invalid battle`` error.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+from hw_genie.battle.engine import BattleEstimate, BridgeTimeoutError
+from hw_genie.commands.survival import SurvivalTeam, run_survival
+from hw_genie.core.client import HWClient, ResponseStatus
+
+
+def _response(detail=None, *, success=True, error_name=None):
+    return MagicMock(
+        status=ResponseStatus.SUCCESS if success else ResponseStatus.ERROR,
+        is_success=success,
+        detail=detail,
+        error_name=error_name,
+    )
+
+
+def _mission_get_all(tries: int):
+    return _response(
+        {
+            "response": [
+                {
+                    "id": 219,
+                    "stars": 3,
+                    "triesSpent": tries,
+                    "resetToday": 0,
+                    "attempts": 10,
+                    "wins": 10,
+                }
+            ]
+        }
+    )
+
+
+def _team_get_all():
+    return _response({"response": {"mission": [46, 58, 13, 37, 60, 6006]}})
+
+
+def _team_get_favor():
+    return _response(
+        {
+            "response": {
+                "mission": {"13": 6002, "37": 6009, "46": 6006, "58": 6005, "60": 6001}
+            }
+        }
+    )
+
+
+class FakeEngine:
+    def __init__(self, estimate=None, error=None):
+        self.estimate = estimate
+        self.error = error
+        self.calls = []
+
+    def calc(self, battle):
+        self.calls.append(battle)
+        if self.error:
+            raise self.error
+        return self.estimate
+
+
+def _client(**overrides):
+    client = HWClient(headers={"x-auth-user-id": "26754937", "x-auth-token": "t"})
+    client.mission_get_all = MagicMock(side_effect=overrides.get("mission_get_all", [_mission_get_all(0)]))
+    client.team_get_all = MagicMock(return_value=overrides.get("team_get_all", _team_get_all()))
+    client.team_get_favor = MagicMock(return_value=overrides.get("team_get_favor", _team_get_favor()))
+    client.mission_start = MagicMock(return_value=overrides.get("mission_start", _response(
+        {"response": {"seed": 123, "type": "mission", "defenders": [{}], "attackers": {}}}
+    )))
+    client.mission_end = MagicMock(return_value=overrides.get("mission_end", _response({"response": {"result": {"win": True}}})))
+    return client
+
+
+def test_skips_when_already_done_today():
+    client = _client(mission_get_all=[_mission_get_all(1)])
+    result = run_survival(client, "The Best", confirm=True)
+    assert result.status == ResponseStatus.SKIPPED
+    assert result.tries_spent == 1
+    client.team_get_all.assert_not_called()
+    client.mission_start.assert_not_called()
+    client.mission_end.assert_not_called()
+
+
+def test_dry_run_checks_availability_and_team_only():
+    client = _client()
+    result = run_survival(client, "The Best", dry_run=True, confirm=True)
+    assert result.status == ResponseStatus.SUCCESS
+    assert result.team == SurvivalTeam(
+        heroes=[46, 58, 13, 37, 60],
+        pet=6006,
+        favor={"13": 6002, "37": 6009, "46": 6006, "58": 6005, "60": 6001},
+    )
+    client.mission_start.assert_not_called()
+    client.mission_end.assert_not_called()
+
+
+def test_success_starts_simulates_and_ends(monkeypatch):
+    client = _client(
+        mission_get_all=[_mission_get_all(0), _mission_get_all(1)],
+    )
+    engine = FakeEngine(BattleEstimate(win=True, stars=3, progress=[{"seed": 1}]))
+    monkeypatch.setattr("hw_genie.commands.survival._bridge_health_ok", lambda *a, **k: True)
+
+    result = run_survival(
+        client,
+        "The Best",
+        confirm=True,
+        engine_factory=lambda **kwargs: engine,
+    )
+
+    assert result.status == ResponseStatus.SUCCESS
+    assert result.win is True
+    assert result.stars == 3
+    assert result.tries_spent == 1
+    client.mission_start.assert_called_once_with(
+        219,
+        [46, 58, 13, 37, 60],
+        pet=6006,
+        favor={"13": 6002, "37": 6009, "46": 6006, "58": 6005, "60": 6001},
+    )
+    client.mission_end.assert_called_once_with(
+        219,
+        {"win": True, "stars": 3},
+        [{"seed": 1}],
+    )
+
+
+def test_bridge_timeout_does_not_send_mission_end(monkeypatch):
+    client = _client()
+    engine = FakeEngine(error=BridgeTimeoutError("userscript did not answer"))
+    monkeypatch.setattr("hw_genie.commands.survival._bridge_health_ok", lambda *a, **k: True)
+
+    result = run_survival(
+        client,
+        "The Best",
+        confirm=True,
+        engine_factory=lambda **kwargs: engine,
+    )
+
+    assert result.status == ResponseStatus.ERROR
+    assert "battle bridge failed" in result.error
+    client.mission_start.assert_called_once()
+    client.mission_end.assert_not_called()
+
+
+def test_empty_progress_does_not_send_mission_end(monkeypatch):
+    client = _client()
+    engine = FakeEngine(BattleEstimate(win=False, stars=0, progress=[], diag="ordinal drift"))
+    monkeypatch.setattr("hw_genie.commands.survival._bridge_health_ok", lambda *a, **k: True)
+
+    result = run_survival(
+        client,
+        "The Best",
+        confirm=True,
+        engine_factory=lambda **kwargs: engine,
+    )
+
+    assert result.status == ResponseStatus.ERROR
+    assert "empty progress" in result.error
+    assert "ordinal drift" in result.error
+    client.mission_end.assert_not_called()
+
+
+def test_invalid_battle_is_reported(monkeypatch):
+    client = _client(
+        mission_end=_response({"response": {"error": "Invalid battle", "serverVersion": 304}}),
+    )
+    engine = FakeEngine(BattleEstimate(win=True, stars=3, progress=[{"seed": 1}]))
+    monkeypatch.setattr("hw_genie.commands.survival._bridge_health_ok", lambda *a, **k: True)
+
+    result = run_survival(
+        client,
+        "The Best",
+        confirm=True,
+        engine_factory=lambda **kwargs: engine,
+    )
+
+    assert result.status == ResponseStatus.ERROR
+    assert "Invalid battle" in result.error
+
+
+def test_unreachable_bridge_does_not_start_mission(monkeypatch):
+    client = _client()
+    monkeypatch.setattr("hw_genie.commands.survival._bridge_health_ok", lambda *a, **k: False)
+
+    result = run_survival(client, "The Best", confirm=True)
+
+    assert result.status == ResponseStatus.ERROR
+    assert "not reachable" in result.error
+    client.mission_start.assert_not_called()
+    client.mission_end.assert_not_called()
+
+
+def test_missing_mission_team_is_an_error():
+    client = _client(team_get_all=_response({"response": {}}))
+    result = run_survival(client, "The Best", confirm=True)
+    assert result.status == ResponseStatus.ERROR
+    assert "mission team" in result.error
+    client.mission_start.assert_not_called()
+
+
+def test_mission_start_failure_is_reported():
+    client = _client(mission_start=_response({"name": "NotEnough"}, success=False, error_name="NotEnough"))
+    result = run_survival(client, "The Best", confirm=True)
+    assert result.status == ResponseStatus.ERROR
+    assert "missionStart failed" in result.error
+    client.mission_end.assert_not_called()
+
+
+def test_cancelled_confirmation_sends_nothing(monkeypatch):
+    client = _client()
+    monkeypatch.setattr("builtins.input", lambda *a, **k: "n")
+    result = run_survival(client, "The Best", confirm=False)
+    assert result.status == ResponseStatus.SKIPPED
+    assert "cancelled" in result.error
+    client.mission_start.assert_not_called()
+    client.mission_end.assert_not_called()

@@ -18,6 +18,11 @@ from hw_genie.commands.hero_raid import run_hero_raid
 from hw_genie.commands.item_raid import run_item_raid
 from hw_genie.commands.hero_shopping import run_hero_shopping
 from hw_genie.commands.daily_raid import run_daily_raid
+from hw_genie.commands.survival import (
+    DEFAULT_SURVIVAL_MISSION_ID,
+    print_survival_result,
+    run_survival,
+)
 from hw_genie.commands.auth_server import run_server
 from hw_genie.commands.titan_arena import AUTO_RIVAL_SCORE_THRESHOLD
 from hw_genie.commands.power_tournament import (
@@ -1569,6 +1574,29 @@ def cmd_daily(args):
     )
 
 
+def cmd_survival(args):
+    """キャンペーンのサバイバルミッション（一日一回）を実行する。"""
+    resolved_account = resolve_account(args.account or None)
+    session_data = load_session(resolved_account)
+    if not session_data or not session_data.get("headers"):
+        print(f"Error: Session not found for account '{resolved_account}'")
+        sys.exit(1)
+
+    client = HWClient(session_data["headers"])
+    result = run_survival(
+        client,
+        resolved_account,
+        mission_id=args.mission_id,
+        dry_run=args.dry_run,
+        auth_server_url=args.bridge_url,
+        bridge_timeout=args.bridge_timeout,
+        confirm=args.yes,
+    )
+    print_survival_result(result)
+    if result.status.value == "error":
+        sys.exit(1)
+
+
 def cmd_sync(args):
     """Sync the local Turso replica with the remote cloud database."""
     sync_url = os.environ.get("TURSO_SYNC_URL")
@@ -3058,6 +3086,42 @@ def main():
         help="Item raid iteration count (each request raids 10 times). Default: until stamina runs out.",
     )
     p_daily.set_defaults(func=cmd_daily)
+
+    # Survival Campaign (daily one-shot mission)
+    p_survival = subparsers.add_parser(
+        "survival",
+        parents=[parent_parser],
+        help="Run the daily Survival Campaign mission after checking availability",
+    )
+    p_survival.add_argument(
+        "--mission-id",
+        type=int,
+        default=DEFAULT_SURVIVAL_MISSION_ID,
+        help=f"Mission ID (default: {DEFAULT_SURVIVAL_MISSION_ID})",
+    )
+    p_survival.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Check availability and show the team without sending missionStart/missionEnd",
+    )
+    p_survival.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        help="Skip the confirmation prompt (required for unattended runs)",
+    )
+    p_survival.add_argument(
+        "--bridge-url",
+        default="http://127.0.0.1:8765",
+        help="auth-server base URL used for battle simulation (default: http://127.0.0.1:8765)",
+    )
+    p_survival.add_argument(
+        "--bridge-timeout",
+        type=float,
+        default=120.0,
+        help="Seconds to wait for the userscript battle simulation (default: 120)",
+    )
+    p_survival.set_defaults(func=cmd_survival)
 
     # Quests
     p_quests = subparsers.add_parser("quests", parents=[parent_parser], help="Quest status (daily quests)")
