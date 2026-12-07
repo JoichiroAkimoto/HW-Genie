@@ -10,6 +10,7 @@ import pytest
 from hw_genie.commands import arena as arena_mod
 from hw_genie.commands.arena import (
     ArenaAttackRejected,
+    ArenaAttackUncertain,
     ArenaAttackResult,
     ArenaError,
     ArenaSnapshot,
@@ -1830,3 +1831,164 @@ def test_multi_watch_summary_uses_the_terminal_outcome():
     assert summary["win"] is True
     assert summary["target_user_id"] == 222
     assert summary["target_place"] == 20
+
+
+def test_live_watch_passes_a_callable_excluded_loader_that_rereads(monkeypatch):
+    """The last gate must be the loader, not the set read before the poll."""
+    reads = {"registered": 0, "clan": 0}
+
+    def registered():
+        reads["registered"] += 1
+        return set()
+
+    def clan(*_args, **_kwargs):
+        reads["clan"] += 1
+        return set()
+
+    _patch_watch(
+        monkeypatch,
+        statuses=[_status(), _status()],
+        candidates=[_entry(80, 222)],
+    )
+    monkeypatch.setattr(arena_mod, "fetch_registered_account_ids", registered)
+    monkeypatch.setattr(arena_mod, "fetch_clan_member_ids", clan)
+
+    captured = {}
+
+    def fake_attack(client, status, target, team, **kwargs):
+        captured.update(kwargs)
+        return ArenaAttackResult(
+            dry_run=False, accepted=True, win=True, old_place=100, new_place=80
+        )
+
+    monkeypatch.setattr(arena_mod, "run_arena_attack", fake_attack)
+
+    run_arena_target_watch(
+        MagicMock(),
+        "Alice",
+        team_name="auto",
+        target_heroes=TARGET_HEROES,
+        execute=True,
+        once=True,
+    )
+
+    loader = captured["excluded_loader"]
+    assert callable(loader)
+    before = dict(reads)
+    fresh = loader()
+    # Calling the loader re-reads both sources (registered accounts + clan) and
+    # still includes our own id, so a guild invite between poll and send is seen.
+    assert isinstance(fresh, set)
+    assert _status().user_id in fresh
+    assert reads == {
+        "registered": before["registered"] + 1,
+        "clan": before["clan"] + 1,
+    }
+
+
+def test_snapshot_watch_passes_a_callable_excluded_loader_that_rereads(monkeypatch):
+    reads = {"registered": 0, "clan": 0}
+
+    def registered():
+        reads["registered"] += 1
+        return set()
+
+    def clan(*_args, **_kwargs):
+        reads["clan"] += 1
+        return set()
+
+    def winning_attack(client, status, target, team, **kwargs):
+        return ArenaAttackResult(
+            dry_run=False, accepted=True, win=True, old_place=100, new_place=40
+        )
+
+    calls = _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(40, 222)),
+        top=_top(_entry(40, 222)),
+        statuses=[_status(), _status()],
+        attack=winning_attack,
+    )
+    monkeypatch.setattr(arena_mod, "fetch_registered_account_ids", registered)
+    monkeypatch.setattr(arena_mod, "fetch_clan_member_ids", clan)
+
+    run_arena_target_watch(
+        MagicMock(),
+        "Alice",
+        team_name="auto",
+        target_heroes=TARGET_HEROES,
+        from_snapshot=True,
+        execute=True,
+    )
+
+    assert len(calls) == 1
+    loader = calls[0]["excluded_loader"]
+    assert callable(loader)
+    before = dict(reads)
+    fresh = loader()
+    assert isinstance(fresh, set)
+    assert _status().user_id in fresh
+    assert reads == {
+        "registered": before["registered"] + 1,
+        "clan": before["clan"] + 1,
+    }
+
+
+def test_live_watch_aborts_immediately_on_uncertain_attack(monkeypatch, capsys):
+    _patch_watch(
+        monkeypatch,
+        statuses=[_status(), _status(), _status()],
+        candidates=[_entry(80, 222)],
+    )
+    calls: list[int] = []
+
+    def uncertain_attack(client, status, target, team, **kwargs):
+        calls.append(target.user_id)
+        raise ArenaAttackUncertain("outcome is unknown")
+
+    monkeypatch.setattr(arena_mod, "run_arena_attack", uncertain_attack)
+
+    with pytest.raises(ArenaAttackUncertain):
+        run_arena_target_watch(
+            MagicMock(),
+            "Alice",
+            team_name="auto",
+            target_heroes=TARGET_HEROES,
+            execute=True,
+            max_polls=3,
+        )
+
+    # The result is unknown: never resend and never report it as a preflight.
+    assert calls == [222]
+    out = capsys.readouterr().out
+    assert "Resuming the watch" not in out
+    assert "preflight failed" not in out
+
+
+def test_snapshot_watch_aborts_immediately_on_uncertain_attack(monkeypatch, capsys):
+    def uncertain_attack(client, status, target, team, **kwargs):
+        raise ArenaAttackUncertain("outcome is unknown")
+
+    calls = _patch_snapshot_watch(
+        monkeypatch,
+        snapshot=_snapshot(_entry(40, 222)),
+        top=_top(_entry(40, 222)),
+        statuses=[_status(), _status(), _status()],
+        attack=uncertain_attack,
+    )
+
+    with pytest.raises(ArenaAttackUncertain):
+        run_arena_target_watch(
+            MagicMock(),
+            "Alice",
+            team_name="auto",
+            target_heroes=TARGET_HEROES,
+            from_snapshot=True,
+            execute=True,
+            max_polls=3,
+        )
+
+    assert len(calls) == 1
+    out = capsys.readouterr().out
+    assert "Resuming the watch" not in out
+    assert "Snapshot attack preflight failed" not in out

@@ -3166,6 +3166,186 @@ def test_cmd_multi_arena_watch_allows_omitted_team(monkeypatch):
     assert captured["keywords"]["team_name"] is None
 
 
+def _battle_args(**overrides):
+    """cmd_multi battle-mode args (prune is opt-in via ``--prune``)."""
+    values = {
+        "mode": "battle",
+        "accounts": ["Alice"],
+        "parallel": 1,
+        "debug": False,
+        "prune": False,
+        "keep_days": 90,
+        "battle_types": "arena",
+        "battle_limit": 20,
+    }
+    values.update(overrides)
+    return type("A", (), values)()
+
+
+def _stub_battle_prune(monkeypatch):
+    """Patch the prune path and the run-log write; return recorded cutoffs."""
+    from hw_genie.core.battle_log import PruneStats
+
+    calls: list = []
+
+    def fake_prune(before):
+        calls.append(before)
+        return PruneStats(before=before)
+
+    monkeypatch.setattr("hw_genie.core.battle_log.prune_battles", fake_prune)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", lambda **_k: 1)
+    return calls
+
+
+def _fake_battle_run(monkeypatch, results):
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        return dict(results)
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+
+
+def _seed_old_battle(battle_id: str = "battle-prune-old") -> None:
+    from datetime import datetime
+
+    from hw_genie.core.database import Account, BattleRecord, get_session_local
+
+    with get_session_local()() as db:
+        account = Account(player_id="111", alias="Alice", player_name="Alice")
+        db.add(account)
+        db.flush()
+        db.add(
+            BattleRecord(
+                account_id=account.id,
+                battle_type="arena",
+                source="api_import",
+                source_record_id=battle_id,
+                battle_id=battle_id,
+                occurred_at=datetime(2020, 1, 1),
+                attacker_lineup_key="attacker-key",
+                defender_lineup_key="defender-key",
+                matchup_key="matchup-key",
+            )
+        )
+        db.commit()
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_battle_without_prune_keeps_old_rows(monkeypatch):
+    """Without --prune the multi battle run never deletes existing rows."""
+    from hw_genie import main
+    from hw_genie.core.battle_log import ImportStats
+    from hw_genie.core.database import BattleRecord, get_session_local
+
+    _seed_old_battle()
+    calls = _stub_battle_prune(monkeypatch)
+    _fake_battle_run(monkeypatch, {"Alice": (ImportStats(inserted=1), None)})
+
+    main.cmd_multi(_battle_args())
+
+    assert calls == []
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 1
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_battle_prune_uses_keep_days(monkeypatch):
+    """--prune --keep-days 90 calls prune_battles once with a ~90-day cutoff."""
+    from datetime import datetime, timedelta, timezone
+
+    from hw_genie import main
+    from hw_genie.core.battle_log import ImportStats
+
+    calls = _stub_battle_prune(monkeypatch)
+    _fake_battle_run(monkeypatch, {"Alice": (ImportStats(inserted=2), None)})
+
+    before = datetime.now(timezone.utc)
+    main.cmd_multi(_battle_args(prune=True, keep_days=90))
+    after = datetime.now(timezone.utc)
+
+    assert len(calls) == 1
+    cutoff = calls[0]
+    assert cutoff.tzinfo is not None
+    assert before - timedelta(days=90, seconds=5) <= cutoff
+    assert cutoff <= after - timedelta(days=90) + timedelta(seconds=5)
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_battle_prune_skips_when_keep_days_zero(monkeypatch):
+    """--keep-days 0 means keep everything, so prune_battles is not called."""
+    from hw_genie import main
+    from hw_genie.core.battle_log import ImportStats
+
+    calls = _stub_battle_prune(monkeypatch)
+    _fake_battle_run(monkeypatch, {"Alice": (ImportStats(inserted=1), None)})
+
+    main.cmd_multi(_battle_args(prune=True, keep_days=0))
+
+    assert calls == []
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_battle_prune_skips_zero_processed_with_warning(
+    monkeypatch, capsys
+):
+    """A zero-replay success skips the prune and prints a warning."""
+    from hw_genie import main
+    from hw_genie.core.battle_log import ImportStats
+
+    calls = _stub_battle_prune(monkeypatch)
+    _fake_battle_run(monkeypatch, {"Alice": (ImportStats(total=0), None)})
+
+    main.cmd_multi(_battle_args(prune=True, keep_days=90))
+
+    assert calls == []
+    err = capsys.readouterr().err
+    assert "skipping the prune" in err
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_battle_partial_failure_still_prunes(monkeypatch, capsys):
+    """Partial fetch errors are warnings: the prune runs and nothing fails."""
+    from hw_genie import main
+    from hw_genie.core.battle_log import ImportStats
+
+    calls = _stub_battle_prune(monkeypatch)
+    _fake_battle_run(
+        monkeypatch,
+        {
+            "Alice": (
+                ImportStats(inserted=1, errors=["fetch arena: expired"]),
+                None,
+            )
+        },
+    )
+
+    # No SystemExit: the failed count stays 0 for partial successes.
+    main.cmd_multi(_battle_args(prune=True, keep_days=90))
+
+    assert len(calls) == 1
+    assert "❌ Failed" not in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_battle_prune_failure_keeps_summary(monkeypatch, capsys):
+    """A prune exception warns but the summary still prints and the run is ok."""
+    from hw_genie import main
+    from hw_genie.core.battle_log import ImportStats
+
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", lambda **_k: 1)
+
+    def boom(before):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr("hw_genie.core.battle_log.prune_battles", boom)
+    _fake_battle_run(monkeypatch, {"Alice": (ImportStats(inserted=1), None)})
+
+    main.cmd_multi(_battle_args(prune=True, keep_days=90))
+
+    captured = capsys.readouterr()
+    assert "battle prune failed (db locked)" in captured.err
+    assert "Multi battle import summary" in captured.out
+
+
 def test_wait_for_cancel_reports_a_pending_request():
     from hw_genie import runner
 

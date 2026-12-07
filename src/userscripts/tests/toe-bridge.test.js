@@ -995,6 +995,18 @@ test("battleConfigFor maps PvP types and keeps ToE fallback", () => {
   assert.strictEqual(battleConfigFor(null), "get_titanPvpManual");
   assert.strictEqual(battleConfigFor(undefined), "get_titanPvpManual");
 });
+
+test("battleConfigFor expands the Python battle-type aliases", () => {
+  // Python's config_getter_for maps ga -> grand -> get_pvp and
+  // toe -> titan_arena -> get_titanClanPvp; the bridge must agree so a
+  // challenge replay is never simulated with the ToE config (or vice versa).
+  assert.strictEqual(battleConfigFor("ga"), "get_pvp");
+  assert.strictEqual(battleConfigFor("GA"), "get_pvp");
+  assert.strictEqual(battleConfigFor("toe"), "get_titanClanPvp");
+  assert.strictEqual(battleConfigFor(" ToE "), "get_titanClanPvp");
+  // Unknown types still fall back to the ToE getter, never to get_pvp.
+  assert.strictEqual(battleConfigFor("ga_wall"), "get_titanPvpManual");
+});
 test("formatLiveDiag reports visibility, controller capture and Auto state", () => {
   const diag = formatLiveDiag({
     visibility: "hidden",
