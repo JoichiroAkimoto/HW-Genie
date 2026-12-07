@@ -96,4 +96,9 @@ sqlite3 data/hw_genie.db ".schema"
 # 3. データ確認
 sqlite3 data/hw_genie.db "SELECT * FROM accounts;"
 sqlite3 data/hw_genie.db "SELECT * FROM account_configs;"
+
+# 4. スキーマバージョン（コードの SCHEMA_VERSION と一致していれば最新）
+sqlite3 data/hw_genie.db "PRAGMA user_version;"
 ```
+
+スキーマ（テーブル・カラム・索引）を変更した場合は、`src/python/hw_genie/core/database.py` の `SCHEMA_VERSION` を +1 してください。一致したままにするとマイグレーションがスキップされ、既存 DB に変更が適用されません（[docs/db/schema.md](../../../docs/db/schema.md#スキーマバージョン)）。

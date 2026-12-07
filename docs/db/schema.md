@@ -17,6 +17,15 @@ HW-Genie のデータベース構成と各テーブルの説明です。
 | クラウド | Turso `hw-genie-db` |
 | ORM | SQLAlchemy 2.x |
 
+## スキーマバージョン
+
+`src/python/hw_genie/core/database.py` の `SCHEMA_VERSION` が現在のスキーマ版です。`PRAGMA user_version` に保存され、`init_db` は起動時にこの値を1クエリで読みます。
+
+- 一致した場合: `create_all` と `_apply_light_migrations` をスキップします（起動が速い）
+- 不一致の場合: マイグレーションを実行し、成功後に新しい版を書き込みます
+
+**テーブル・カラム・索引を追加・変更したら `SCHEMA_VERSION` を必ず +1 してください。** 上げ忘れると、既存 DB ではバージョンが一致したままになり、新しいスキーマが適用されません。バージョンを上げた次の1回だけ起動時にマイグレーションが走ります。
+
 ## テーブル定義
 
 ### `accounts`
