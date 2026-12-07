@@ -6,19 +6,34 @@ title: Arena API Reference
 # Arena API Reference
 
 ## 概要
-Arena / Grand Arena の順位・防衛チーム・攻撃候補を取得し、指定プレイヤーを攻撃するための RPC 群です。ここに記載したレスポンス形状は 2026-10-27 に実機で確認したものです（読み取り API に加え、`arenaAttack` は 22→11 位の勝利、`grandAttack` は Bo3 勝利の応答を確認済み）。
+Arena / Grand Arena の順位・防衛チーム・攻撃候補を取得して指定プレイヤーを攻撃する RPC 群と、戦闘リプレイ履歴（`battleGetByType`）を扱います。レスポンス形状の実測日は**節ごと**に記載しています（文書全体を一括で確認した日はありません。`arenaAttack` は 22→11 位の勝利、`grandAttack` は Bo3 勝利の応答を確認済み）。
 
 - 通常 Arena の CLI 実装は `src/python/hw_genie/commands/arena.py` です。
 - 攻撃先は **自分より上位のプレイヤーのみ** を許可します（同順位・下位は拒否）。`topGet` の `place`（自分の順位）が取得できた場合は、古い `arenaGetAll` の値より優先します。通常攻撃の直前にも `arenaGetAll` を再取得して上位のみを再確認します（`--from-snapshot` は `topGet` 優先）。
-- **実攻撃で確認できた条件**: 対象が **最新の `arenaFindEnemies` レスポンスに含まれる** こと。範囲チェック `true` だけでは不十分です（22位から 2 / 4 / 6 / 8 位は `true` でも候補外のため `NotAvailable`。11位は候補に現れた回に `WIN (22 -> 11)`）。
-- **`arenaAttack` が現在の順位ウィンドウを再チェックするかは未検証** です。候補リストはスナップショットとして扱われ、生成後に自分/相手の順位が動くと、現在の順位差と一致しなくなる可能性があります（下記 TODO）。
+- **実攻撃で確認できた条件**: 対象が **直近の `arenaFindEnemies` レスポンスに含まれる** こと。範囲チェック `true` だけでは不十分です（22位から 2 / 4 / 6 / 8 位は `true` でも候補外のため `NotAvailable`。11位は候補に現れた回に `WIN (22 -> 11)`）。2026-11-26 には、50位で取得した候補（当時19位、31位上）へ、**`arenaFindEnemies` を再取得せず** `topGet` / `arenaGetAll` / `arenaCheckTargetRange` を挟んで `arenaAttack` し、`WIN (50 -> 19)` を確認しました。さらに rank29 から保存候補 rank10（19位上、現在の最大13を超える out-of-band）へ攻撃し、`CheckTargetRange=true` で `WIN (29 -> 10)` も確認しています。最後の `findEnemies` 候補は、今回試した3RPC（`topGet` / `arenaGetAll` / `arenaCheckTargetRange`）では失効しませんでした（他の読み取りRPCは未検証）。
+- **`arenaAttack` が現在の順位ウィンドウを再チェックするかは未検証** です。候補リストはスナップショットとして扱われ、生成後に自分/相手の順位が動くと、現在の順位差と一致しなくなる可能性があります（下記 TODO）。2026-11-26 の29→10は `CheckTargetRange=true` での受理であり、false時の挙動は未検証です。
 - `arenaCheckTargetRange` は **1リクエスト最大3件** です。4件以上は `ERROR TooMany`（`"Too many ids to process!"`）になります。
 - `arenaCheckTargetRange` のウィンドウは **順位/リーグに依存** します。22位/34位では ±21（22位 → 1〜43位、34位 → 13〜50位）でしたが、**Grand Arena 51位では 5〜50位まで `true`**（46位上まで）でした。±21 を固定ルールとして扱わず、実際の判定は `arenaCheckTargetRange` の結果を優先してください。
 - **候補の範囲に固定上限はありません**。トップ帯（Arena 16〜19位）では候補は1〜13位上が中心でしたが、**Grand Arena 51位では候補が18〜24位（27〜33位上）** に現れました（読み取り確認）。候補は `arenaCheckTargetRange` の `true` 範囲内に収まっていました。CLI は「-13位まで」のような固定制限を設けず、候補への登場と範囲チェックで判定します。候補リストを `arenaFindEnemies` で再取得すれば対象が現れる場合があるため、CLI は `--candidate-retries`（既定 10）回まで追加取得します。
 - `topGet` はトップ50のみ返し、ページングはありません。50位より下（およびトップ50外のターゲット）は `arenaFindEnemies` の候補に依存します。
 
+### 攻撃可能範囲（外部情報）
+
+外部攻略サイトの順位別テーブル（2025-01、非公式）では、攻撃可能な上位範囲は単純な「-13」ではなく、順位帯で次のように広がります。ただし最終判定は候補レスポンスと `arenaCheckTargetRange` です。
+
+| 自分の順位 | 外部情報の攻撃可能範囲 | 最大の上位差 |
+|---|---|---|
+| 1〜14 | 1位〜(自分-1)位（自分が1位のときは攻撃不可） | 順位-1 |
+| 15〜49 | (自分-13)位〜(自分-1)位 | 13 |
+| 50〜99 | (自分-33)〜(自分-27)位、および (自分-13)〜(自分-2)位 | 33 |
+| 100以上 | (自分-55)〜(自分-45)位、(自分-35)〜(自分-25)位、(自分-15)〜(自分-5)位 | 55 |
+
+> **この表の位置づけ**: この表は外部情報の候補出現バンドです。実測の候補出現（トップ帯は1〜13位上、GA 51位は27〜33位上）はこれと一致しましたが、**受理はこれに限りません**。`arenaCheckTargetRange` の窓はこれより広いことがあり、同じ文書の実測では22位が1〜43位（±21）、GA 51位が5〜50位でした。**最終判定は候補レスポンスと `arenaCheckTargetRange`** です（ゲーム更新で変わる可能性があります）。出典: [h-w.fun アリーナとグランドアリーナの攻撃可能範囲](https://h-w.fun/arena-challenge-range/)。
+
+例: 15位は2〜14位、50位は17〜23位と37〜48位、100位は45〜55位・65〜75位・85〜95位。したがって「50位なら-13を超える」「100位なら-50以上」という理解は概ね正しく、最大差は50〜99位で33、100位以上で55です。外部情報上はバンド間（例: 50〜99位の差14〜26、100位以上の差16〜24・36〜44）は攻撃不可とされていますが、**反例があります**。同文書の実測では rank29 から保存候補 rank10（19位上、差19）へ `CheckTargetRange=true` で `WIN (29 -> 10)` を確認しており、29位の帯（15〜49位、最大13）を超える差でも受理されました。そのため `target-watch --from-snapshot` の out-of-band 判定は「最大幅を超えたか」だけを見ます。1〜14位は最大幅=順位-1なので out-of-band は発生しません。
+
 ### Endpoint
-```
+```http
 POST https://heroes-wb.nextersglobal.com/api/
 Content-Type: application/json; charset=UTF-8
 ```
@@ -26,6 +41,8 @@ Content-Type: application/json; charset=UTF-8
 ---
 
 ## arenaGetAll - 自分の Arena 状態
+
+実測: 2026-10-27
 
 ### Request
 ```json
@@ -82,6 +99,8 @@ Content-Type: application/json; charset=UTF-8
 
 ## topGet - ランキング上位50件
 
+実測: 2026-10-27
+
 ### Request
 ```json
 {"calls":[{"name":"topGet","args":{"type":"arena","extraId":0},"ident":"body"}]}
@@ -132,6 +151,8 @@ Content-Type: application/json; charset=UTF-8
 
 ## arenaFindEnemies / grandFindEnemies - 攻撃候補
 
+実測: 2026-10-27（候補の範囲は 2026-11-26 に追加確認）
+
 ### Request
 ```json
 {"calls":[{"name":"arenaFindEnemies","args":{},"ident":"body"}]}
@@ -170,6 +191,8 @@ Content-Type: application/json; charset=UTF-8
 ---
 
 ## arenaCheckTargetRange / grandCheckTargetRange - 攻撃可否チェック
+
+実測: 2026-10-27
 
 ### Request
 ```json
@@ -223,6 +246,8 @@ Content-Type: application/json; charset=UTF-8
 
 ## arenaAttack / grandAttack - 攻撃
 
+実測: 2026-10-27（22→11）、2026-11-26（50→19 / 29→10）
+
 ### Request（Arena）
 ```json
 {
@@ -263,7 +288,7 @@ Content-Type: application/json; charset=UTF-8
 }
 ```
 
-CLI は `response.battles[0].result` の `win` / `oldPlace` / `newPlace` を表示します。形状が異なる場合は警告を出して exit 0 とし、再試行で攻撃回数を消費しないよう促します。
+CLI は `response.battles[0].result` の `win` / `oldPlace` / `newPlace` を表示します。形状が異なる場合は警告を出して exit 0 とし、再試行で攻撃回数を消費しないよう促します。受理済みでも `win` が取れない場合は `Attack result: win=unknown` と表示し、`None->None` のような順位表示は出しません。
 
 ### Request（Grand Arena・実機確認済み）
 ```json
@@ -320,7 +345,9 @@ CLI は `response.battles[0].result` の `win` / `oldPlace` / `newPlace` を表�
 
 ## battleGetByType - 戦闘リプレイ履歴
 
-Arena / Grand Arena / ToE の戦闘リプレイを取得します。`arenaAttack` のレスポンスには勝敗と順位しか含まれませんが、この RPC では攻撃側・防衛側の**完全な構成**と `seed` が取得できます（`hw-genie battle import` の取得元）。
+実測: 個別の日付は未記録（`battle import` の取り込みで実データを確認）
+
+Arena / Grand Arena / ToE の戦闘リプレイを取得します。`arenaAttack` のレスポンスには勝敗と順位しか含まれませんが、この RPC では攻撃側・防衛側の構成と `seed` が取得できます（`hw-genie battle import` の取得元）。
 
 ### Request
 ```json
@@ -329,8 +356,8 @@ Arena / Grand Arena / ToE の戦闘リプレイを取得します。`arenaAttack
 
 | 引数 | 説明 |
 |------|------|
-| `type` | `arena` / `grand` / `titan_arena`（すべて実測済み。CLI の `toe` は `titan_arena` のエイリアス） |
-| `limit` / `offset` | ページング |
+| `type` | `arena` / `grand` / `titan_arena`。CLI の別名は `toe` → `titan_arena`、`ga` → `grand` で、`src/python/hw_genie/battle/engine.py` の `BATTLE_TYPE_ALIASES` に集約。フラグ別の受理値は [README の battle 節](../../README.md#戦闘ログコーパスbattle) を参照 |
+| `limit` / `offset` | ページング。`limit` は **最大20**（21以上は `ArgumentError: value overflow/underflow`） |
 
 ### Response Structure
 ```json
@@ -377,11 +404,14 @@ Arena / Grand Arena / ToE の戦闘リプレイを取得します。`arenaAttack
 
 - `progress` は空配列です。`attackers` / `defenders` の dict 順が編成順として使えます（明示的な位置フィールドはありません）。
 - ペットは `type: "pet"`（ID 6000 以上）で、5 体のヒーローとは別エントリです。
-- 取り込み時の `lineup_key` / `config_hash` / `matchup_key` の定義は `docs/db/schema.md` と `core/battle_log.py` を参照してください。
+- 複数の防衛編成（`defenders` が 2 件以上）を含むリプレイは、取り込み時に**先頭チームのみ**保存し、`completeness=partial` になります（全編成は保存しません）。
+- 取り込み時の `lineup_key` / `config_hash` / `matchup_key` の定義は `docs/db/schema.md` と `src/python/hw_genie/core/battle_log.py` を参照してください。
 
 ---
 
 ## チーム取得
+
+実測: 2026-10-27
 
 ### teamGetAll
 ```json
@@ -417,15 +447,21 @@ Arena / Grand Arena / ToE の戦闘リプレイを取得します。`arenaAttack
 
 ---
 
-## 手動検証用スナップショット
+## スナップショット（保存候補）
 
-`arenaFindEnemies` の結果を保存し、候補を更新せずに後から状態確認・攻撃するための実験用機能です。
+実測: 2026-10-29（保存形状）、2026-11-26（`findEnemies` 非更新での攻撃）
+
+`arenaFindEnemies` の結果を保存し、候補を更新せずに後から状態確認・攻撃するための機能です。`arena find-enemies` が保存候補を作成し、`arena target-watch --from-snapshot` がその保存候補を入力として監視・攻撃します。`arena snapshot` は通常の表示コマンドで、`arena attack --from-snapshot` のみ実験用です。
+
+`arena target-watch` の exit 1 は、監視ループの preflight が同一ターゲットで3回失敗した場合（live も同じ）と、dry-run で preflight を1件以上試行して全て失敗し検証済みが0件の場合に加え、準備段階の `ArenaError`（保存スナップショットなし・防衛一致0件・プリセット不明・初期 status 取得失敗など）と `ArenaAttackUncertain`（送信後の結果不明）でも発生します。これら以外（preflight を試行しなかった `--once` の条件一致なし、`--max-polls` 到達、ポーリング失敗による停止など）は警告のみで exit 0 です。送信後にサーバーが拒否した場合（`NotAvailable` 等）は `ArenaAttackRejected` として preflight 失敗と区別し、再送せず `attacked=false` + `warning` で停止します（`error` は付きません）。
+
+`arena target-watch --from-snapshot` は range が false でも送信します（内部 forced。target-watch に `--force` フラグはありません）。その表示は live では `Range check: not allowed (forced: snapshot mode; sending anyway)`、dry-run では `Range check: not allowed (forced: snapshot mode; would be sent on a live run)` です。dry-run の完了文言も既定モードの `Dry-run: preflight passed; no arenaAttack was sent.` とは別に range の結果を明示します（`arena attack --from-snapshot` は `--force` がなければ停止します）。
 
 - `arena find-enemies -a <account>`: `arenaGetAll` + `arenaFindEnemies` を1回ずつ呼び、結果を `account_configs.arena_snapshot` に保存します。攻撃はしません。
-- `arena snapshot -a <account>`: 保存済みスナップショットと現在の順位を比較します。`topGet`（自分の順位と候補の現在順位）と `arenaCheckTargetRange`（読み取り）を呼び、**`arenaFindEnemies` は呼びません**。`topGet` に自分の `place` がない（または 0 以下の）場合のみ `arenaGetAll` にフォールバックします。`topGet` はトップ50のみ対応です。
+- `arena snapshot -a <account>`: 保存済みスナップショットと現在の順位を**表示するだけ**です（`--force` はありません）。`topGet`（自分の順位と候補の現在順位）と `arenaCheckTargetRange`（読み取り）を呼び、**`arenaFindEnemies` は呼びません**。`topGet` に自分の `place` がない（または 0 以下の）場合のみ `arenaGetAll` にフォールバックします。`topGet` はトップ50のみ対応です。
 - `arena attack -a <account> --from-snapshot (--rank N | --user-id ID)`: 保存済み候補に `arenaAttack` を送ります。**`arenaFindEnemies` は呼びません**。`--rank N` / `--user-id ID` は**保存済みスナップショットの順位・候補**に対して解決されます（現在の `arena top` の順位とは異なる場合があるため、攻撃前に `arena snapshot` で対象を確認してください）。上位のみは `topGet` の現在順位で再チェックし（`place` がない、または 0 以下の場合のみ `arenaGetAll` にフォールバック）、対象が**現在のトップ50に存在しない場合は順位を検証できないため攻撃しません**。`arenaCheckTargetRange` が false の場合は既定で停止し、`--force` を付けた時だけ送信します（上位のみの制約は `--force` でも解除されません）。
 
-`arena snapshot` の `>13` 列は、現在の順位差が 13 位より上かどうかを示す**診断用**の表示です（固定ルールではなく、攻撃可否は `arenaCheckTargetRange` の結果が正）。
+`arena snapshot` の `OOB` 列は、現在の順位差が現在順位の最大攻撃幅（1〜14位は順位-1、15〜49位は13、50〜99位は33、100位以上は55）を超えているか（out-of-band）を示す**診断用**の表示です（攻撃可否は `arenaCheckTargetRange` とサーバー応答が正）。
 
 保存形状:
 
@@ -435,13 +471,21 @@ Arena / Grand Arena / ToE の戦闘リプレイを取得します。`arenaAttack
     "saved_at": "2026-10-29T16:10:15+09:00",
     "own_place": 16,
     "candidates": [
-      {"user_id": 11111111, "place": 4, "name": "Bob", "power": 5000}
+      {
+        "user_id": 11111111,
+        "place": 4,
+        "name": "Bob",
+        "power": 5000,
+        "heroes": [46, 62, 71, 35, 70],
+        "pet": 6008,
+        "banner": 2
+      }
     ]
   }
 }
 ```
 
-> **注意**: `topGet` が候補リストを更新するかは未検証です。スナップショット検証では、`arena snapshot` / `--from-snapshot` が `arenaFindEnemies` を呼ばないことを前提にしています。`--from-snapshot` は実験用で、通常の `arena attack` は候補プリフライト付きの安全側デフォルトのままです。
+> **注意**: 今回試した3RPC（`topGet` / `arenaGetAll` / `arenaCheckTargetRange`）は候補リストを更新しませんでした（2026-11-26 実測: 50→19。他の読み取りRPCは未検証）。ただし新しい `arenaFindEnemies` を呼ぶと候補リストは置き換わります。
 
 ---
 
@@ -466,15 +510,16 @@ Arena / Grand Arena / ToE の戦闘リプレイを取得します。`arenaAttack
 | `NotEnough`（攻撃回数切れ、例: `Refillable 6`） | 攻撃せず警告して exit 0 |
 | `Refillable`（クールダウン。`Refillable 5` や `NotEnough` + description も含む） | 攻撃せず、`status.cooldown` があれば残り時間を表示して exit 0 |
 | 攻撃送信後にタイムアウト / 結果不明 | exit 1。「結果不明・攻撃回数を消費した可能性があるためゲーム側で確認」と表示（自動リトライしない） |
+| 送信後にサーバーが拒否（`NotAvailable` 等） | `ArenaAttackRejected` として preflight 失敗と区別し、再送せず警告（`attacked=false` + `warning`、`error` なし）で停止（`arena auto` / `arena target-watch`） |
 | 攻撃受理後に結果を解析できない | 警告して exit 0（再試行で消費しない） |
 | 認証エラー | 既存の `HWAuthError` 共通ハンドラ |
 
 ## TODO / 未解明事項
-- **候補スナップショット + 順位ドリフト**: `arenaFindEnemies` が返した候補リストを保持したまま、自分または相手の順位が外部要因で変動すると、現在の順位差では13位より上（あるいは ±21 の外）なのに候補としては残り、`arenaAttack` が通る可能性がある。検証手順: `arenaFindEnemies` を1回だけ呼んでスナップショットを取り、以降は `arenaFindEnemies` を呼ばずに `arenaGetAll` / `topGet` で順位変動を待ち、候補が14位以上上になった時点で `arenaCheckTargetRange` → その `userId` を1回だけ攻撃する。
+- **候補スナップショット + 順位ドリフト（out-of-band検証済み）**: 2026-11-26、Arena 50位で `arenaFindEnemies` を1回だけ呼び、保存候補の19位（31位上）へ `findEnemies` 非更新で攻撃して **WIN (50 → 19)** を確認（50位のバンド17〜23内）。さらに同日、検証アカウントが rank29 から保存候補 rank10（19位上、rank29のバンド最大13を超える out-of-band）へ `target-watch --from-snapshot` で攻撃し、`CheckTargetRange=true` で **WIN (29 → 10)** を確認。findEnemies の候補バンド外でも `CheckTargetRange=true` で受理された例が少なくとも1件あります（一般則としての可否は追加検証が必要です）。`CheckTargetRange=false` で送る場合（`--force`相当）の受理は未検証です。`target-watch --from-snapshot` は out-of-band候補のみを送信（上位のみ・防衛一致・除外は維持）。ただし上位のみ検証のため対象がトップ50にいる必要があり、100位以上のワイドバンド（例: 150位の95〜105 / 115〜125 / 135〜145位）のうちトップ50外は現状扱えません。
 - **範囲チェックの動的ウィンドウ**: `arenaCheckTargetRange` の ±21 は22位/34位での実測。Grand Arena 51位では5〜50位まで `true`（46位上）で、候補も27〜33位上に現れた（読み取り確認済み）。順位/リーグ境界の正確な規則は未解明。Arena の21位以下では未計測のため、各順位帯でのマッピングを継続する。
-- **`arenaAttack` の範囲再チェック**: `arenaAttack` が候補 membership に加えて現在の順位ウィンドウも再チェックするかは未検証。「候補内だが `arenaCheckTargetRange` が `false`」の相手を1回攻撃して確認する。
+- **`arenaAttack` の範囲再チェック（未検証部分）**: 29→10 は `CheckTargetRange=true` で受理済み。「候補内だが `arenaCheckTargetRange` が `false`」の相手を1回攻撃して、false時も受理されるか確認する。
 - **候補ウィンドウの条件**: `arenaFindEnemies` が 13 位より上を含む条件は未解明。自分の順位変動・サーバー側の候補生成タイミング・防衛編成などが候補か。`--candidate-retries` を増やしても見つからない場合があるため、候補生成の規則を追加調査する。
 - **Grand Arena CLI**: `grandAttack` のペイロード/レスポンスは実機確認済み（上記）。CLI 対応時は3チーム・3ペット・3バナー、refillable id=20/21、最後の `battles[].result` からの順位読み取りが必要。
 
 ## 関連
-- CLI: `.agents/skills/arena/SKILL.md`
+- CLI: [.agents/skills/arena/SKILL.md](../../.agents/skills/arena/SKILL.md)

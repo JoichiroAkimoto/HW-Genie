@@ -682,7 +682,14 @@ def test_cmd_asgard_shop_fetch_failure_exits_nonzero():
         gold_buffs = None
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(main_mod, "_ensure_session", lambda args: {"auth": "dummy"})
+        session_accounts: list[str] = []
+
+        def _ensure_session(args, account):
+            session_accounts.append(account)
+            return {"auth": "dummy"}
+
+        mp.setattr(main_mod, "_ensure_session", _ensure_session)
+        mp.setattr(main_mod, "resolve_account", lambda alias: "Alice")
 
         def _run(*a, **k):
             return AsgardRunResult(
@@ -700,6 +707,8 @@ def test_cmd_asgard_shop_fetch_failure_exits_nonzero():
         with pytest.raises(SystemExit) as exc_info:
             main_mod.cmd_asgard_shop(_Args())
     assert exc_info.value.code == 1
+    # _ensure_session は解決済み account をそのまま受け取る（再解決しない）。
+    assert session_accounts == ["Alice"]
 
 
 def test_cmd_asgard_shop_success_exits_zero():
@@ -715,7 +724,14 @@ def test_cmd_asgard_shop_success_exits_zero():
         gold_buffs = None
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(main_mod, "_ensure_session", lambda args: {"auth": "dummy"})
+        session_accounts: list[str] = []
+
+        def _ensure_session(args, account):
+            session_accounts.append(account)
+            return {"auth": "dummy"}
+
+        mp.setattr(main_mod, "_ensure_session", _ensure_session)
+        mp.setattr(main_mod, "resolve_account", lambda alias: "Alice")
         mp.setattr(main_mod.HWClient, "__init__", lambda self, headers: None)
 
         def _run(*a, **k):
@@ -730,6 +746,8 @@ def test_cmd_asgard_shop_success_exits_zero():
 
         mp.setattr("hw_genie.commands.asgard_shop.run_asgard_shop", _run)
         assert main_mod.cmd_asgard_shop(_Args()) is None
+    # _ensure_session は解決済み account をそのまま受け取る（再解決しない）。
+    assert session_accounts == ["Alice"]
 
 
 def test_cmd_asgard_shop_purchase_error_exits_zero():
@@ -745,7 +763,14 @@ def test_cmd_asgard_shop_purchase_error_exits_zero():
         gold_buffs = None
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(main_mod, "_ensure_session", lambda args: {"auth": "dummy"})
+        session_accounts: list[str] = []
+
+        def _ensure_session(args, account):
+            session_accounts.append(account)
+            return {"auth": "dummy"}
+
+        mp.setattr(main_mod, "_ensure_session", _ensure_session)
+        mp.setattr(main_mod, "resolve_account", lambda alias: "Alice")
         mp.setattr(main_mod.HWClient, "__init__", lambda self, headers: None)
 
         def _run(*a, **k):
@@ -760,6 +785,8 @@ def test_cmd_asgard_shop_purchase_error_exits_zero():
 
         mp.setattr("hw_genie.commands.asgard_shop.run_asgard_shop", _run)
         assert main_mod.cmd_asgard_shop(_Args()) is None
+    # _ensure_session は解決済み account をそのまま受け取る（再解決しない）。
+    assert session_accounts == ["Alice"]
 
 
 def test_main_gold_flags_are_mutually_exclusive(monkeypatch):

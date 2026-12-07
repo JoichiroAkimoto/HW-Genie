@@ -4,17 +4,24 @@ All API access is mocked; no live calls and no real account names are used.
 """
 
 import pytest
+from unittest.mock import MagicMock
 
+from hw_genie.commands import arena as arena_mod
 from hw_genie.commands.arena import (
     ARENA_MODE,
     ARENA_SNAPSHOT_KEY,
     ArenaError,
     ArenaSnapshot,
+    ArenaTarget,
     ArenaTeam,
     ArenaTopEntry,
+    _format_target,
+    _format_user_id,
+    arena_max_attack_gap,
     build_attack_args,
     deserialize_snapshot,
     deserialize_team,
+    fetch_arena_status,
     load_arena_presets,
     load_arena_snapshot,
     parse_attack_result,
@@ -34,6 +41,42 @@ from hw_genie.commands.arena import (
 )
 from hw_genie.core.client import ApiAction
 from hw_genie.core.session_manager import SessionManager
+
+
+def _status_detail(
+    place: int = 22,
+    grand: int = 34,
+    uid: str = "900",
+    name: str = "Alice",
+    attempts: int = 5,
+    cooldown: int = 0,
+    defense: list[int] | None = None,
+    defense_pet: int | None = 6008,
+) -> dict:
+    """Shared ``arenaGetAll``/``userGetInfo`` payload (also used by the flow tests)."""
+    arena_response: dict = {
+        "arenaPlace": str(place),
+        "grandPlace": str(grand),
+    }
+    if defense is not None:
+        arena_response["arenaHeroes"] = [{"id": hero} for hero in defense]
+        if defense_pet is not None:
+            arena_response["arenaHeroes"].append({"id": defense_pet})
+    return {
+        "user": {
+            "result": {
+                "response": {
+                    "id": uid,
+                    "name": name,
+                    "refillable": [
+                        {"id": 5, "amount": cooldown},
+                        {"id": 6, "amount": attempts},
+                    ],
+                }
+            }
+        },
+        "arena": {"result": {"response": arena_response}},
+    }
 
 
 # --- ApiAction ---
@@ -451,6 +494,9 @@ def test_snapshot_save_load_roundtrip():
         "place": 4,
         "name": "Bob",
         "power": 5000,
+        "heroes": [],
+        "pet": None,
+        "banner": None,
     }
 
 
@@ -498,10 +544,126 @@ def test_deserialize_snapshot_rejects_invalid_own_place():
     assert deserialize_snapshot("not-a-dict") is None
 
 
+def test_deserialize_snapshot_filters_stale_heroes_and_null_pet_banner():
+    snapshot = deserialize_snapshot(
+        {
+            "own_place": 16,
+            "candidates": [
+                {
+                    "user_id": 111,
+                    "place": 4,
+                    "heroes": ["7000", "bad", 0, 46, 62, 71, 35, 70],
+                    "pet": 1200,
+                    "banner": 0,
+                }
+            ],
+        }
+    )
+    assert snapshot is not None
+    entry = snapshot.candidates[0]
+    assert entry.heroes == [46, 62, 71, 35, 70]
+    assert entry.pet is None
+    assert entry.banner is None
+
+
+# --- defense team parsing ---
+
+
+@pytest.mark.parametrize(
+    ("arena_heroes", "ok"),
+    [
+        ([{"id": 46}, {"id": 62}, {"id": 71}, {"id": 35}, {"id": 70}], True),
+        ([{"id": 46}, {"id": 62}, {"id": 71}, {"id": 35}], False),
+        ([{"id": 46}, {"id": 62}, {"id": 71}, {"id": 35}, {"id": 35}], False),
+        ([46, 62, 71, 35, "bad"], False),
+    ],
+    ids=["five", "four", "duplicate", "unparseable"],
+)
+def test_parse_defense_team_requires_five_unique_heroes(arena_heroes, ok):
+    team = arena_mod._parse_defense_team({"arenaHeroes": arena_heroes})
+    if not ok:
+        assert team is None
+    else:
+        assert team is not None
+        assert team.heroes == [46, 62, 71, 35, 70]
+        assert team.pet is None
+
+
+def test_fetch_arena_status_reads_five_hero_defense_without_pet(
+    mock_client, mock_sleep
+):
+    client, mock_call = mock_client
+    status_res = MagicMock()
+    status_res.is_success = True
+    status_res.detail = _status_detail(
+        place=22,
+        grand=34,
+        uid="900",
+        attempts=5,
+        defense=[46, 62, 71, 35, 70],
+        defense_pet=None,
+    )
+    saved_res = MagicMock()
+    saved_res.is_success = True
+    saved_res.detail = {"team": {"result": {"response": {"arena": [1, 2, 3, 4, 5]}}}}
+    mock_call.side_effect = [status_res, saved_res]
+
+    status = fetch_arena_status(client)
+
+    assert status.defense_team is not None
+    assert status.defense_team.heroes == [46, 62, 71, 35, 70]
+    assert status.defense_team.pet is None
+    assert status.saved_team is not None
+    assert status.saved_team.pet is None
+
+
+def test_arena_max_attack_gap_matches_rank_bands():
+    assert arena_max_attack_gap(1) == 0
+    assert arena_max_attack_gap(2) == 1
+    assert arena_max_attack_gap(14) == 13
+    assert arena_max_attack_gap(15) == 13
+    assert arena_max_attack_gap(49) == 13
+    assert arena_max_attack_gap(50) == 33
+    assert arena_max_attack_gap(99) == 33
+    assert arena_max_attack_gap(100) == 55
+    assert arena_max_attack_gap(200) == 55
+
+
+def test_format_user_id_puts_name_first():
+    assert _format_user_id(111, "Bob") == "Bob (userId 111)"
+    assert _format_user_id(111, None) == "unknown (userId 111)"
+    assert _format_user_id(111, "   ") == "unknown (userId 111)"
+    assert _format_target(ArenaTarget(user_id=111, place=10, name="Bob")) == (
+        "rank 10 - Bob (userId 111)"
+    )
+    assert _format_target(ArenaTarget(user_id=111, place=10, name=None)) == (
+        "rank 10 - unknown (userId 111)"
+    )
+
+
 def test_serialize_snapshot_handles_empty_candidates():
     data = serialize_snapshot(ArenaSnapshot(own_place=16))
     assert data["own_place"] == 16
     assert data["candidates"] == []
+
+
+def test_snapshot_roundtrip_preserves_defense_and_pet():
+    entry = ArenaTopEntry(
+        place=19,
+        user_id=222,
+        name="Bob",
+        power=1000,
+        heroes=[46, 62, 71, 35, 70],
+        pet=6008,
+        banner=2,
+    )
+    loaded = deserialize_snapshot(
+        serialize_snapshot(
+            ArenaSnapshot(own_place=50, candidates=[entry], saved_at="now")
+        )
+    )
+    assert loaded is not None
+    assert loaded.candidates == [entry]
 
 
 @pytest.mark.parametrize("name", ["", "   ", "atk 1", "atk/1", "../x", "a" * 41])

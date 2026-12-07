@@ -5,6 +5,7 @@ from hw_genie.battle.engine import (
     BattleEstimate,
     PythonBattleEngine,
     battle_estimate_from_bridge_result,
+    config_getter_for,
     get_default_engine,
 )
 
@@ -273,9 +274,12 @@ def test_playwright_battle_js_uses_titan_clan_pvp_and_instant_presets():
 
     # Scope the getter check to the config lookup so unrelated mentions of
     # ``get_titanPvpManual`` elsewhere in the script cannot make it brittle.
-    assert "game.BattleConfigStorage, 'get_titanClanPvp'" in PLAYWRIGHT_BATTLE_JS
+    # The getter is passed in by the caller (Python default: get_titanClanPvp).
+    assert "getF(game.BattleConfigStorage, configGetter)" in PLAYWRIGHT_BATTLE_JS
     assert "game.BattleConfigStorage, 'get_titanPvpManual'" not in PLAYWRIGHT_BATTLE_JS
     assert "new game.BattlePresets(false, false, true, config, false)" in PLAYWRIGHT_BATTLE_JS
+    assert config_getter_for("titan_arena") == "get_titanClanPvp"
+    assert config_getter_for("toe") == "get_titanClanPvp"
 
 
 def test_playwright_browser_headers_keep_only_auth_headers():

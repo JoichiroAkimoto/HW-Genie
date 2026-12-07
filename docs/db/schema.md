@@ -17,7 +17,82 @@ HW-Genie のデータベース構成と各テーブルの説明です。
 | クラウド | Turso `hw-genie-db` |
 | ORM | SQLAlchemy 2.x |
 
+## スキーマバージョン
+
+`src/python/hw_genie/core/database.py` の `SCHEMA_VERSION` が現在のスキーマ版です。`schema_meta` テーブルの `key='version'` 行に保存され、`TURSO_SYNC_URL` 設定時は通常の DML として Turso（クラウド側）と同期されるため、同期した端末間で共有されます（未設定時はローカル DB のみ）。`TURSO_WRITE_REMOTE=true` のように write engine を primary へ直接つなぐ構成では、版は primary に直接書かれ、レプリカは sync で受け取ります。
+
+```sql
+select CAST(value AS INTEGER) from schema_meta where key='version';
+```
+
+`init_db` は最初の読み取りより前に、ローカル DB の親ディレクトリ（`data/` 等）を作成します（新規 clone でも `unable to open database file` にならないため）。そのうえで起動時に次の判定を一度だけ行います。
+
+1. 対象 engine のローカル値で判定します。plain SQLite / embedded replica はその**ファイル**から読み、remote engine（`TURSO_READ_REMOTE=true` など）はネットワーク読み取りになります。**embedded replica のファイルが未作成の場合は version 0 ではなく「不明」として扱い**、同期を要求します（plain SQLite は新規作成して migration します）。`schema_meta` の形は、版を読むのと同じ接続で `PRAGMA table_info` を実行して検証します。往復を減らすため正常時は版の SELECT 1回だけですが、**migration に進む値（不明・0・`SCHEMA_VERSION` 未満）のときは必ず検証**し、成功した結果は engine ごとにキャッシュします。stale な非ゼロ版でも形状が不正なら migration を実行せず停止します（不正なまま migration → UPSERT 失敗 → 毎起動 migration のループを防ぐため）。`key` / `value` があり、**PRIMARY KEY が `key` 1列だけ**（`PRIMARY KEY (key, value)` のような複合 PK は `ON CONFLICT(key)` が失敗するため不可）、`key` が**テキスト系（TEXT / CLOB / CHAR / VARCHAR）または無型**（`INTEGER PRIMARY KEY` は rowid 別名になり `'version'` の INSERT が `datatype mismatch` で失敗するため不可。`INT` / `REAL` / `BLOB` なども不可）、`value` が `CAST` で数値として読める型（TEXT / INTEGER / REAL など。無型も可。BLOB は不可）であれば有効です。`key` / `value` 以外に **`NOT NULL` かつデフォルト無しの列**があると版の INSERT が失敗するため、これも形状エラーです。列名は大文字小文字を区別しません。欠落・PK 不一致・型異常・追加 `NOT NULL` 列は `SchemaVersionError` にします。
+2. **ローカルファイルを持つ全 engine が `SCHEMA_VERSION` と一致**（remote engine は一致または読み取り不能 `None` のいずれか）: 高速パス。`create_all` と `_apply_light_migrations` をスキップし、権威値の読み取りも replica の sync も行いません。remote engine の値が `None` の場合は「remote の版を確認できない。ローカルスナップショットを信頼する」旨を warning に出します。ローカルファイルが 1 つも無い構成では、全 engine が一致する場合だけ高速パスです（remote の `None` はここでは通りません）。**この判定はローカル値だけを見るため、レプリカのローカル値が一致していれば primary が新しい版に上がっていても検出されません**（on-connect sync で新しいスキーマを引き込むと、旧コードが動く窓があり、**その1コマンドでは読み書きが失敗し得ます**）。remote engine の読み取り値が既知で一致しない場合は高速パスを通らず、次の権威判定に進みます。
+3. **既知の値に `SCHEMA_VERSION` より新しいものがある**（local / remote とも）: このクライアントが古いため、migration の前に **`SchemaVersionError`（`RuntimeError` の派生）で起動を止めます**。メッセージには該当 engine の DB パスまたは接続先が入り、ヒントには「HW-Genie を更新する（または一致する DB を復元する）」と表示されます。
+4. **1つでも一致しない**: 手順1で読んだ値をそのまま権威値として使います（別 write engine があればその engine、同一なら read engine の値。通常経路では各 engine を1回だけ読み、pre-sync 後の再読と不明時の再読を除きます）。ローカルファイルを持たない engine も同じく手順1の読み取り値を使います。
+   - 権威値を読む前に、**version_engine が embedded replica の場合だけ**明示 `sync()` を実行してローカルスナップショットを最新化します。新規接続時の on-connect sync には依存せず、プールが空でも必ず明示 sync します（明示 sync の間は on-connect sync を止めるため、1回の呼び出しで二重に pull しません）。plain SQLite / remote engine は sync しません。他のレプリカは書き込み後の sync に任せ、二重 sync しません。
+   - sync 後はローカル値を読み直し、`SCHEMA_VERSION` に一致した engine は migration をスキップします。
+   - **pre-read sync が失敗し、ローカル値が `SCHEMA_VERSION` と異なる場合**は、stale なローカルへ migration を実行せず **`SchemaVersionError`（fail closed）で起動を止めます**。sync 失敗はネットワーク確認と `hw-genie sync` 後の再起動を促し、`--no-sync` の場合は「sync が無効（--no-sync）でローカルが古い」と区別したメッセージにします。
+   - 権威値が読めない（`None`）ときは、ローカル値と権威値を1回ずつ再読して同じ判定をやり直します。それでも不明で、**version engine がローカルファイルを持たない（remote 直結）場合は、レプリカの有無に関係なく `SchemaVersionError`** にします（版を知らずに remote primary へ DDL を適用しないため）。このときのヒントは `hw-genie sync` ではなく**接続の確認**を促します。ローカルファイルを持つ engine なら、ローカルスナップショットを根拠に migration を続けます。
+   - 権威値 **> `SCHEMA_VERSION`**: このクライアントが古いため、**`SchemaVersionError` で起動を止めます**（HW-Genie のアップグレードが必要）。
+   - 権威値 == `SCHEMA_VERSION`: **別 write engine がリモートの場合**は migration も版の書き込みもしません（stale なローカルレプリカだけを書き込み後の sync で追随させます）。write engine がローカルファイルの場合は、ローカル値が古い engine だけを migration します（権威値が一致しているため版は書きません）。
+   - 権威値 < `SCHEMA_VERSION` または不明（ローカルファイル engine）: ローカル値が `SCHEMA_VERSION` と異なる engine だけ migration を実行し、成功後に新しい版を書き込みます。
+
+バージョンは権威側（別 write engine があればそちら、なければ read engine）へ、**権威値が `<` または不明のときだけ**書き込みます（既に一致していれば書きません）。UPSERT は保存値を引き上げる方向にのみ更新し（NULL は 0 扱い）、古いクライアントが新しい版を巻き戻すことはありません。最新値のときは no-op です。権威側への書き込みが失敗した場合は warning を出し、次回起動で権威値が古い/不明のままなら migration が再実行されます。書き込み後、**ローカルファイルを持つ他の replica engine をそれぞれ1回明示 sync** して新しい行を取り込みます。`TURSO_WRITE_REMOTE=true` の構成で post-sync が失敗した場合、または sync 後もレプリカが `SCHEMA_VERSION` でない場合は、**warning ではなく `SchemaVersionError` で起動を止めます**（`hw-genie sync` を促します）。単一レプリカ構成など post-sync が書き込み後の追随だけの場合は、失敗してもデータは失われず次回起動まで遅延する旨を warning で出します。
+
+`TURSO_WRITE_REMOTE=true` で version_engine がリモートのときは、migration は version_engine だけで行い、ローカルレプリカは post-sync に任せます。**レプリカをローカルで migration するフォールバックは行いません**。`--no-sync` で stale なレプリカがある場合は migration せず `SchemaVersionError`（`hw-genie sync` を要求）にします。未作成のレプリカも同様です。
+
+`TURSO_SYNC_ON_CONNECT=false`（`--no-sync`）はローカル優先の明示モードです。このときは replica の明示 sync（起動前・バージョン書き込み後とも）を行わず、**そのレプリカについては権威値の検証も行われません**（ローカル値だけで migration を判定します）。別の write engine をリモート直結する構成では、その engine 経由の権威読みは行われます。ただし**レプリカ構成で同期が成立せず、ローカル値が `SCHEMA_VERSION` と異なる場合は fail closed**（migration を実行せず `SchemaVersionError`）になります。事前に `hw-genie sync` で最新化してから使ってください。なお `--no-sync` は dry-run には適用されません（dry-run は書き込みが無いため、on-connect sync で最新のレプリカを読みます）。
+
+sync に失敗した場合、権威値が実際より古い可能性があります。レプリカ構成で同期が成立せずローカル値が現在の版と異なる場合、`init_db` は migration を実行せず `SchemaVersionError` で停止します（fail closed）。plain SQLite では従来どおりローカル migration を実行し、DDL は `IF NOT EXISTS` / 重複許容です。
+
+`hw-genie sync` で復旧できるのは、**権威値を確認できない／ローカルが古い**場合です（ネットワーク回復後に再起動）。保存値が `SCHEMA_VERSION` より**新しすぎる**場合はクライアント側が古いので、sync では直らず **HW-Genie の更新が必要**です。
+
+判定は起動時のみです。sync 直後や同一プロセス内で再判定はされないため、長命プロセス（auth-server 等）はスキーマ変更後に再起動が必要です。
+
+保証範囲は構成で異なります。read/write が同一のローカルレプリカなら「バージョン書き込み→同一ファイルへの反映」まで、`TURSO_WRITE_REMOTE=true` の別 write engine 構成なら「リモート write engine への書き込み→ローカルレプリカの sync」までを `init_db` が行い、post-sync の失敗は `SchemaVersionError` にします。`--no-sync` または sync 失敗時にレプリカが現在の版でなければ migration を実行せず fail closed です（次回 `hw-genie sync` 後に再起動してください）。plain SQLite のみの構成ではローカル migration がそのまま適用されます。
+
+ダウングレードは非対応です。`SCHEMA_VERSION` を下げると、保存値の方が新しいため通常の起動は `SchemaVersionError` で止まります。`hw-genie sync` は**バージョン判定をスキップして実行できる**ため、復旧手順はこれを前提にします。共有 DB は `turso db shell hw-genie-db`、ローカル専用 DB は `sqlite3 data/hw_genie.db` で `schema_meta` の `version` を下げ、その後 `hw-genie sync` を実行してから起動し直してください（共有 DB を直さずローカルレプリカだけを下げると、sync で新しい値に戻ります）。sync は「確認不能／古いローカル」の復旧手段であり、保存値が新しすぎる場合はクライアント更新が必要です。
+
+`schema_meta` が存在するのに `key` / `value` 列が無い、PRIMARY KEY が `key` 1列だけでない（複合 PK を含む）、`key` がテキスト系でも無型でもない（`INTEGER PRIMARY KEY` は rowid 別名で `datatype mismatch`、BLOB 等も不可）、`value` が数値として読めない型（BLOB）、または `key` / `value` 以外に `NOT NULL` かつデフォルト無しの列がある異常形は、毎起動 migration を繰り返す恒久ループや INSERT 失敗を避けるため、**`SchemaVersionError` で起動を止めます**（`value` は `CAST` で読むため INTEGER 等も有効です）。復旧手順:
+
+1. 該当 DB をリストアする。
+2. リストアできない場合は、異常な `schema_meta` を持つ DB で作り直す。共有 DB（レプリカ構成の Turso）は `turso db shell hw-genie-db`、プレーンなローカル DB は `sqlite3 data/hw_genie.db` で実行する（既存の版情報は失われるため、必要なら手動で `version` 行を再作成する）。
+
+```sql
+DROP TABLE schema_meta;
+CREATE TABLE schema_meta (key VARCHAR PRIMARY KEY NOT NULL, value VARCHAR NOT NULL);
+-- 必要なら（'2' は現在の `SCHEMA_VERSION`。コードの値を確認すること）:
+-- INSERT INTO schema_meta(key, value) VALUES('version', '2');
+```
+
+共有 DB を直した場合は、各端末で `hw-genie sync` を実行してから起動し直してください。プレーンなローカル DB は作り直してから起動すれば、`init_db` が `schema_meta` と各テーブルを作成します（バックアップからリストアできる場合はそちらを優先してください）。
+
+`key='version'` 行が無ければ、次回起動時の `init_db` が現在の `SCHEMA_VERSION` で作成します。
+
+`SchemaVersionError` の CLI ヒントは原因別です。保存値が新しすぎる場合は HW-Genie の更新、共有スキーマを確認できない（fail closed）場合はネットワーク確認と `hw-genie sync`、remote の権威値を読めない場合は接続確認と `schema_meta` の修復、`schema_meta` の形が不正な場合は構成に応じて「共有 DB を `turso db shell` で直して `hw-genie sync`」または「ローカル DB をリストア／再作成」を案内します。
+
+`PRAGMA user_version` は未使用です（値は古いまま残っている場合があります）。バージョンの正は `schema_meta` です。
+
+この保護は `schema_meta` を知っているクライアント同士でのみ機能します。旧クライアント（`schema_meta` を導入する前の版）は新しい版を検知できないため、**スキーマ変更時は全端末を更新してください**。
+
+**テーブル・カラム・索引を追加・変更したら `SCHEMA_VERSION` を必ず +1 してください。** 上げ忘れると、既存 DB ではバージョンが一致したままになり、新しいスキーマが適用されません。バージョンを上げた場合、通常は次の1回だけ起動時にマイグレーションが走ります（書き込みまたは sync に失敗してローカル値が古いままの場合のみ、次回も走ります）。
+
 ## テーブル定義
+
+### `schema_meta`
+
+スキーマのメタデータを保持する Key-Value テーブル。`init_db` の `create_all` で作成され、`TURSO_SYNC_URL` 設定時は Turso と同期されます。`TURSO_WRITE_REMOTE=true` のように write engine を primary へ直接つなぐ構成では、このテーブルは primary に直接作成・更新され、ローカルレプリカは sync で受け取ります。
+
+| カラム | 型 | 制約 | 説明 |
+|--------|----|------|------|
+| `key` | VARCHAR | PK, NOT NULL | メタデータキー |
+| `value` | VARCHAR | NOT NULL | 値（文字列） |
+
+`key='version'` 行にスキーマバージョン（`SCHEMA_VERSION`）を保存します。
+
+---
 
 ### `accounts`
 
@@ -61,10 +136,10 @@ Unique constraint: `(account_id, config_key)`
 | `"headers"` | `dict[str, str]` | リクエストヘッダー。`x-auth-*` に限らず `Content-Type` 等も保存され得る（キーの大小文字は保持）。`x-auth-signature` は `SessionManager.load` が無視し、`save` 時に除去する（既存行は次回 save まで物理的に残り得る） |
 | `"status"` | `str` | `"success"` / `"error"` |
 | `"last_updated"` | `str` | ISO-8601 タイムスタンプ |
-| `"arena_team_presets"` | `dict[str, dict[str, dict]]` | Arena チームプリセット。`{"arena": {"atk1": {"heroes": [...], "pet": 6008, "favor": {"13": 6003}, "banners": [2]}}}` の形（`pet` / `banners` は任意、Grand Arena 用の `grand` キーは将来拡張） |
-| `"arena_snapshot"` | `dict[str, dict]` | 手動検証用の直近 `arenaFindEnemies` スナップショット。`{"arena": {"saved_at": "2026-10-29T16:10:15+09:00", "own_place": 16, "candidates": [{"user_id": 111, "place": 4, "name": "Bob", "power": 5000}]}}` |
+| `"arena_team_presets"` | `dict[str, dict[str, dict]]` | Arena チームプリセット。`{"arena": {"atk1": {"heroes": [...], "pet": 6008, "favor": {"13": 6003}, "banners": [2]}}}` の形（`pet` / `banners` は任意）。モード別キーを持つ（`save_arena_preset` は1キーだけ書き、CLI が書き込むのは `arena` のみ。Grand Arena の CLI は未実装） |
+| `"arena_snapshot"` | `dict[str, dict]` | 直近の `arenaFindEnemies` スナップショット。`arena find-enemies` が保存し、`arena target-watch --from-snapshot` が入力として参照する（`arena snapshot` は表示のみ、`arena attack --from-snapshot` は実験用）。`{"arena": {"saved_at": "2026-10-29T16:10:15+09:00", "own_place": 16, "candidates": [{"user_id": 111, "place": 4, "name": "Bob", "power": 5000, "heroes": [46, 62, 71, 35, 70], "pet": 6008, "banner": 2}]}}`。書き込み時は `heroes` / `pet` / `banner` のキーを常に含むが、値は `null`（`pet` / `banner`）や空配列（`heroes`）になり得る。キー自体を持たない旧スナップショットも読み込める |
 | `"challenge_defaults"` | `dict[str, str]` | フレンドリーチャレンジの既定値。`{"user_id": "12345678", "type": "titan"}`。`hw-genie challenge config` で設定し、`send` / `accept` / `list` / `battle` / `multi challenge` が `--user-id` 省略時に使う（`type` は `titan` / `hero`） |
-| `"player_{key}"` | 任意 | **レガシー**: 旧バージョンの保存ロジックが書き込んだ Player 情報（新規書き込みは行われず、`SessionManager.load` の読み取り互換のためにのみ使用） |
+| `"player_{key}"` | 任意 | 読み取り互換用の Player 情報キー（新規書き込みは行われず、`SessionManager.load` が読み取り時のみ参照） |
 
 ---
 
@@ -101,10 +176,10 @@ Unique constraint: `(account_id, boss, slot)`
 | `id` | INTEGER | PK, AUTOINCREMENT | 内部ID |
 | `started_at` | DATETIME | NOT NULL | 実行開始時刻（UTC） |
 | `finished_at` | DATETIME | NOT NULL | 実行終了時刻（UTC） |
-| `mode` | VARCHAR | NOT NULL | ルーチン種別（`daily` / `full` / `quests` / `asgard-shop` / `asgard-raid` / `consumable` / `toe` / `seers-game` / `power-tournament` / `gift-up` / `gift-reset` / `challenge`） |
+| `mode` | VARCHAR | NOT NULL | ルーチン種別（`daily` / `full` / `quests` / `asgard-shop` / `asgard-raid` / `consumable` / `toe` / `seers-game` / `power-tournament` / `gift-up` / `gift-reset` / `challenge` / `battle` / `arena-watch`） |
 | `status` | VARCHAR | NOT NULL | `ok` / `failed`（スタミナ切れ等の正常終了は `ok`。クエスト失敗・consumable 失敗・購入エラー・ステータス取得不能・例外・割り込みは `failed`） |
 | `exit_code` | INTEGER | | プロセスの終了コード |
-| `accounts` | JSON | NOT NULL | アカウント別結果 `[{account, ok, error}]`（`error` は失敗理由） |
+| `accounts` | JSON | NOT NULL | アカウント別結果 `[{account, ok, error, interrupted, warnings?}]`（`error` は失敗理由、`interrupted` は協調キャンセルの影響を受けたか、`warnings` は非致命警告の件数。`warnings` は現在 `battle` モードの部分失敗・パース不能/取り込みスキップ時のみ付き、`ok` は true のまま） |
 | `error_summary` | VARCHAR | | 失敗アカウント一覧とエラー要約（1 件以上失敗した場合のみ） |
 | `log_text` | TEXT | | 出力全文（ANSI 除去済み） |
 | `log_file` | VARCHAR | | 対応する `data/logs/` のログファイルパス（`HWGENIE_LOG_FILE` 経由。ラッパーが export した場合のみ記録され、CLI 直実行・Docker では `NULL`） |
@@ -131,12 +206,14 @@ Unique constraint: `(account_id, boss, slot)`
 | `pet_id` | INTEGER | | ペットID（API が「なし」を `0` で返す場合は `NULL`） |
 | `banner_id` | INTEGER | | バナーID（API が「なし」を `0` で返す場合は `NULL`） |
 | `config_json` | JSON | NOT NULL | 正規化した完全構成（ハッシュの元データ） |
-| `completeness` | VARCHAR(16) | NOT NULL | `full`（ステータスあり）/ `ids_only`（ID のみ） |
-| `created_at` | DATETIME | DEFAULT CURRENT_TIMESTAMP | 作成日時 |
+| `completeness` | VARCHAR(16) | NOT NULL | `full`（ステータスあり）/ `ids_only`（ID のみ）/ `partial`（HWA の圧縮取り込みなど一部フィールド欠落） |
+| `created_at` | DATETIME | NOT NULL, DEFAULT CURRENT_TIMESTAMP | 作成日時 |
+
+---
 
 ### `team_config_heroes`
 
-`team_configs` の検索用スロット行。「ヒーロー X を含む構成」を索引で引くために使います。
+`team_configs` のスロット行（書き込み専用）。取り込み時に `team_configs` と同時に書き込みますが、現状このテーブルを読むクエリは実装されていません（「ヒーロー X を含む構成」の索引検索は未実装）。
 
 | カラム | 型 | 制約 | 説明 |
 |--------|----|------|------|
@@ -148,17 +225,19 @@ Unique constraint: `(account_id, boss, slot)`
 
 Unique constraint: `(team_config_id, slot)`
 
+---
+
 ### `battle_records`
 
-1 戦闘 = 1 行。`source` は現状 `api_import`（サーバーが生成したリプレイ）で、将来の `sim` / `attack` も同じ表に載せます。
+1 行 = 1 戦闘または 1 シミュレーション（`source` は `api_import`（サーバーが生成したリプレイ）/ `hwa_import`（HWA スナップショット）/ `sim`（`battle simulate` の再シミュレーション））。`battle simulate` は観測 seed 行に加え、追加 seed ごとに `source='sim'`・`source_record_id=<battle_id>#seed=<seed>` の行を作るため、1 リプレイが複数行になることがあります。
 
 | カラム | 型 | 制約 | 説明 |
 |--------|----|------|------|
 | `id` | INTEGER | PK, AUTOINCREMENT | 内部ID |
 | `account_id` | INTEGER | FK -> accounts.id (CASCADE), NOT NULL | 取り込み元アカウント |
-| `battle_type` | VARCHAR(16) | NOT NULL | `arena` / `grand` / `titan_arena`（`toe` は CLI の別名で、保存値は `titan_arena`） |
-| `source` | VARCHAR(16) | NOT NULL | `api_import`（将来: `sim` / `attack`） |
-| `source_record_id` | VARCHAR(64) | NOT NULL | リプレイID（重複排除キー） |
+| `battle_type` | VARCHAR(16) | NOT NULL | `arena` / `grand` / `titan_arena`（`toe` / `ga` は CLI の別名で、保存値は `titan_arena` / `grand`。フラグ別の受理値は [README](../../README.md#戦闘ログコーパスbattle) を参照） |
+| `source` | VARCHAR(16) | NOT NULL | `api_import` / `hwa_import` / `sim`（`battle simulate`）。`sim` 行は stats / plan の集計から除外 |
+| `source_record_id` | VARCHAR(64) | NOT NULL | リプレイID（重複排除キー）。sim の追加 seed 行は `<battle_id>#seed=<seed>` |
 | `battle_id` | VARCHAR(64) | | 元の battle ID |
 | `occurred_at` | DATETIME | NOT NULL | `startTime`（naive UTC） |
 | `ended_at` | DATETIME | | `endTime` |
@@ -168,28 +247,36 @@ Unique constraint: `(team_config_id, slot)`
 | `matchup_key` | VARCHAR(64) | NOT NULL | `(type, attacker lineup, defender lineup)` のハッシュ |
 | `attacker_player_id` / `defender_player_id` | VARCHAR(32) | | プレイヤーID |
 | `viewer_role` | VARCHAR(16) | | 取り込み元アカウントの立場: `attacker` / `defender` / `unknown`（リプレイの `userId` / `typeId` と `accounts.player_id` を比較。既存行は `NULL`） |
-| `seed` | BIGINT | | リプレイの seed |
+| `seed` | BIGINT | | リプレイ／シミュレーションの seed（sim の追加 seed 行はその seed） |
 | `win` / `stars` | BOOLEAN / INTEGER | | 結果（`win` はリプレイの `result.win`。攻撃側 `userId` 視点と仮定） |
 | `deterministic` | BOOLEAN | | 決定性の検証結果（未検証は NULL） |
-| `authoritative` | BOOLEAN | NOT NULL | サーバー生成なら true |
+| `authoritative` | BOOLEAN | NOT NULL | サーバー生成なら true（`source='sim'` は false） |
 | `engine` | VARCHAR(24) | NOT NULL | `game-server` など |
-| `completeness` | VARCHAR(16) | NOT NULL | `full` / `ids_only` / `partial`（`partial` は防衛側が複数編成で先頭のみ保存した場合） |
-| `created_at` | DATETIME | DEFAULT CURRENT_TIMESTAMP | 作成日時 |
+| `completeness` | VARCHAR(16) | NOT NULL | `full` / `ids_only` / `partial`（`partial` は防衛側が複数編成で先頭のみ保存した場合や HWA の圧縮取り込み） |
+| `created_at` | DATETIME | NOT NULL, DEFAULT CURRENT_TIMESTAMP | 作成日時 |
 
 Unique constraint: `(source, source_record_id)`（**グローバル**。アカウント単位ではない。
-同一リプレイは最初に取り込んだ 1 行だけが残り、別アカウントでの再取り込みは重複として
-スキップされる。このため `battle stats -a <account>` は取り込み元 `account_id` ではなく、
-`attacker_player_id` / `defender_player_id` がそのアカウントの `player_id` と一致する行
-（関与ベース）を集計する）
+観測ソース（`api_import` / `hwa_import`）は replay id で重複排除され、
+同一リプレイは最初に取り込んだ 1 行だけが残る。ただし `source='hwa_import'` の
+`completeness != 'full'` な行に同一 replay id の**完全な**（`completeness = 'full'`）
+`api_import` リプレイが後から届いた場合のみ、その行を `api_import` の完全な構成へ
+in-place で upgrade する（新しい行は増やさない）。`ids_only` の API リプレイは
+HWA のデータを置き換えず重複として扱い、`account_id` / `viewer_role` は upgrade
+後も元の HWA 行の値を保持する。別アカウントでの再取り込みは重複としてスキップ
+される。このため `battle stats -a <account>` は取り込み元 `account_id` ではなく、
+`attacker_player_id` / `defender_player_id` がそのアカウントの `player_id` と
+一致する行（関与ベース）を集計する）
 
-Indexes: `(battle_type, matchup_key, game_version)`, `(defender_player_id, occurred_at)`, `(attacker_lineup_key, defender_lineup_key)`, `(battle_type, defender_lineup_key)`
+Indexes: `(source, source_record_id)` UNIQUE（`_battle_source_uc`）、部分 UNIQUE `(source_record_id) WHERE source <> 'sim'`（`uq_battle_records_observation_source_record_id`）、`(battle_type, game_version, matchup_key)`（`ix_battle_records_matchup`）、`(defender_player_id, occurred_at)`、`(attacker_player_id, occurred_at)`、`(battle_type, defender_lineup_key)`、`(source_record_id)`（両 ID 空間の重複判定用）、`(occurred_at)`（prune 用）、`(account_id)`。索引はモデル定義から導出して作成され、既存索引とは列順・UNIQUE・部分索引の `WHERE` 述語まで比較します。不一致なら `DROP` してモデル定義から再作成します（UNIQUE の定義変更で既存行が重複する場合のみ、警告を出して旧索引を残します。`core/database.py`）。既存行の重複検査では、部分索引の `WHERE` 述語に加えて NULL 許容列を `IS NOT NULL` で絞り、SQLite が NULL 同士を重複とみなさない挙動に合わせます。
 
 複数の防衛編成（`defenders` が 2 件以上のリスト）を含むリプレイは、先頭の編成のみを
 保存し、`completeness` を `partial` にして警告ログを出します。
 
+---
+
 ### `battle_comparisons`
 
-予測（sim）と実攻撃の突き合わせ。Oracle 導入後に使用します（現状は空）。
+予測（sim）と実攻撃の突き合わせ。`hw-genie battle simulate` が `source='sim'` 行と取り込み済みリプレイを比較して記録します。
 
 | カラム | 型 | 制約 | 説明 |
 |--------|----|------|------|
@@ -198,11 +285,15 @@ Indexes: `(battle_type, matchup_key, game_version)`, `(defender_player_id, occur
 | `predicted_battle_id` / `actual_battle_id` | INTEGER | FK -> battle_records.id, NOT NULL | 比較する 2 行 |
 | `expected_win` / `actual_win` | BOOLEAN | | 勝敗 |
 | `expected_stars` / `actual_stars` | INTEGER | | スター |
-| `mismatch_type` | VARCHAR(16) | NOT NULL | `win_flip` / `star_delta` / `unknown` など |
+| `mismatch_type` | VARCHAR(16) | NOT NULL | `match` / `win_flip` / `star_delta` / `unknown` |
 | `delta_stars` | INTEGER | | スター差 |
-| `evaluated_at` | DATETIME | DEFAULT CURRENT_TIMESTAMP | 評価日時 |
+| `evaluated_at` | DATETIME | NOT NULL, DEFAULT CURRENT_TIMESTAMP | 評価日時 |
 
 Unique constraint: `(predicted_battle_id, actual_battle_id)`
+
+Indexes: `(account_id)`, `(predicted_battle_id)`（`ix_battle_comparisons_predicted_battle_id`）、`(actual_battle_id)`（`ix_battle_comparisons_actual_battle_id`）。prune は両カラムで comparison を削除するため、それぞれ索引を持ちます。
+
+---
 
 ## 型定義
 
@@ -242,12 +333,12 @@ class AccountData(TypedDict, total=False):
 
 ### Read
 
-```
+```text
 SessionManager.load(alias)
   → SessionRepository.get_data(alias)
     → Account (alias で検索)
     → AccountConfig (account_id で一括取得)
-    → 各 config_key を data dict にマージ（`player_*` はレガシー行として player_info へ再構成）
+    → 各 config_key を data dict にマージ（`player_*` は読み取り互換行として player_info へ再構成）
     → Account カラムを player_info にオーバーレイ
     → AccountData を返す
   → `x-auth-signature` を除外（読み取り境界）
@@ -255,7 +346,7 @@ SessionManager.load(alias)
 
 ### Write
 
-```
+```text
 SessionManager.save(alias, data)
   → `x-auth-signature` を除外（保存境界）
   → SessionRepository.update_config(alias, data)

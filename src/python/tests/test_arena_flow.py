@@ -7,6 +7,7 @@ import pytest
 from requests.exceptions import Timeout
 
 from hw_genie.commands.arena import (
+    ArenaAttackRejected,
     ArenaAttackResult,
     ArenaError,
     ArenaSnapshot,
@@ -27,6 +28,8 @@ from hw_genie.commands.arena import (
     run_arena_snapshot,
 )
 from hw_genie.core.client import HWClient, ResponseStatus
+
+from tests.test_arena import _status_detail
 
 
 def _ok(detail: dict) -> MagicMock:
@@ -63,35 +66,6 @@ def _unexpected(name: str = "network_or_parse_error") -> MagicMock:
 
 def _own_place_response(place: int = 22) -> dict:
     return {"response": {"arenaPlace": str(place)}}
-
-
-def _status_detail(
-    place: int = 22,
-    grand: int = 34,
-    uid: str = "900",
-    name: str = "Alice",
-    attempts: int = 5,
-    cooldown: int = 0,
-) -> dict:
-    return {
-        "user": {
-            "result": {
-                "response": {
-                    "id": uid,
-                    "name": name,
-                    "refillable": [
-                        {"id": 5, "amount": cooldown},
-                        {"id": 6, "amount": attempts},
-                    ],
-                }
-            }
-        },
-        "arena": {
-            "result": {
-                "response": {"arenaPlace": str(place), "grandPlace": str(grand)}
-            }
-        },
-    }
 
 
 def _saved_team_detail(
@@ -163,7 +137,14 @@ def test_fetch_arena_status_parses_rank_attempts_and_saved_team(
 ):
     client, mock_call = mock_client
     mock_call.side_effect = [
-        _ok(_status_detail(place=22, attempts=4, cooldown=120)),
+        _ok(
+            _status_detail(
+                place=22,
+                attempts=4,
+                cooldown=120,
+                defense=[46, 62, 71, 35, 70],
+            )
+        ),
         _ok(
             _saved_team_detail(
                 heroes=[29, 13, 73, 71, 35],
@@ -185,6 +166,9 @@ def test_fetch_arena_status_parses_rank_attempts_and_saved_team(
         pet=6008,
         favor={13: 6002, 29: 6011},
         banners=[2],
+    )
+    assert status.defense_team == ArenaTeam(
+        heroes=[46, 62, 71, 35, 70], pet=6008, banners=[]
     )
 
 
@@ -505,6 +489,166 @@ def test_run_arena_attack_dry_run_does_not_call_attack(mock_client, mock_sleep):
     ]
 
 
+def test_run_arena_attack_min_gap_uses_fresh_own_place(mock_client, mock_sleep):
+    # The first read says 22 (gap 12), the re-read after the candidate fetch
+    # says 30 (gap 20): only the second read can satisfy --min-gap 15.
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _ok(_own_place_response(22)),
+        _ok(_candidates_response([_candidate()])),
+        _ok(_own_place_response(30)),
+        _ok(_range_response(111, True)),
+    ]
+    result = run_arena_attack(
+        client,
+        _make_status(place=5),
+        _target(),
+        _team(),
+        dry_run=True,
+        min_gap=15,
+    )
+    assert result.dry_run is True
+    names = _call_names(mock_call)
+    assert names == [
+        "arenaGetAll",
+        "arenaFindEnemies",
+        "arenaGetAll",
+        "arenaCheckTargetRange",
+    ]
+
+
+def test_run_arena_attack_min_gap_rejects_too_small_gap(
+    mock_client, mock_sleep
+):
+    # own rank 22, target at 10: gap 12 < --min-gap 15. The check runs after
+    # the fresh rank is re-read and before the range check, so nothing is sent.
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _ok(_own_place_response(22)),
+        _ok(_candidates_response([_candidate(place=10)])),
+        _ok(_own_place_response(22)),
+    ]
+    with pytest.raises(ArenaError) as exc:
+        run_arena_attack(
+            client,
+            _make_status(place=22),
+            _target(),
+            _team(),
+            min_gap=15,
+        )
+    message = str(exc.value)
+    assert "only 12 rank(s) above" in message
+    assert "--min-gap 15 is not met" in message
+    assert "No attack was sent" in message
+    assert _call_names(mock_call) == [
+        "arenaGetAll",
+        "arenaFindEnemies",
+        "arenaGetAll",
+    ]
+
+
+@pytest.mark.parametrize("bad_min_gap", [-1, -15], ids=["negative", "more_negative"])
+def test_run_arena_attack_rejects_negative_min_gap(mock_client, mock_sleep, bad_min_gap):
+    client, mock_call = mock_client
+    with pytest.raises(ArenaError, match="min_gap must be >= 0"):
+        run_arena_attack(
+            client, _make_status(), _target(), _team(), min_gap=bad_min_gap
+        )
+    assert mock_call.call_count == 0
+
+
+def test_run_arena_attack_reads_excluded_loader_after_range_check(
+    mock_client, mock_sleep
+):
+    """The own/guild gate must be the last read before the dry-run result."""
+    client, mock_call = mock_client
+    responses = [
+        _ok(_own_place_response()),
+        _ok(_candidates_response([_candidate()])),
+        _ok(_own_place_response()),
+        _ok(_range_response(111, True)),
+    ]
+    order: list[str] = []
+
+    def fake_call(payload, **_kwargs):
+        order.extend(call["name"] for call in payload["calls"])
+        return responses.pop(0)
+
+    mock_call.side_effect = fake_call
+
+    def loader() -> set[int]:
+        order.append("excluded_loader")
+        return set()
+
+    result = run_arena_attack(
+        client,
+        _make_status(),
+        _target(),
+        _team(),
+        dry_run=True,
+        excluded_loader=loader,
+    )
+
+    assert result.dry_run is True
+    assert order == [
+        "arenaGetAll",
+        "arenaFindEnemies",
+        "arenaGetAll",
+        "arenaCheckTargetRange",
+        "excluded_loader",
+    ]
+
+
+def test_run_arena_attack_loader_exclusion_stops_before_send(
+    mock_client, mock_sleep
+):
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _ok(_own_place_response()),
+        _ok(_candidates_response([_candidate()])),
+        _ok(_own_place_response()),
+        _ok(_range_response(111, True)),
+    ]
+    with pytest.raises(ArenaError, match="own/guild"):
+        run_arena_attack(
+            client,
+            _make_status(),
+            _target(),
+            _team(),
+            excluded_loader=lambda: {111},
+        )
+    names = _call_names(mock_call)
+    assert names[-1] == "arenaCheckTargetRange"
+    assert "arenaAttack" not in names
+
+
+def test_run_arena_attack_dry_run_propagates_loader_failure(
+    mock_client, mock_sleep
+):
+    """A loader read failure must abort the dry-run, not report it verified."""
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _ok(_own_place_response()),
+        _ok(_candidates_response([_candidate()])),
+        _ok(_own_place_response()),
+        _ok(_range_response(111, True)),
+    ]
+
+    def failing_loader() -> set[int]:
+        raise ArenaError("could not refresh the guild exclusion set")
+
+    with pytest.raises(ArenaError, match="guild exclusion set"):
+        run_arena_attack(
+            client,
+            _make_status(),
+            _target(),
+            _team(),
+            dry_run=True,
+            excluded_loader=failing_loader,
+        )
+    assert "arenaAttack" not in _call_names(mock_call)
+
+
 def test_run_arena_attack_range_false_does_not_attack(mock_client, mock_sleep):
     client, mock_call = mock_client
     mock_call.side_effect = [
@@ -653,7 +797,6 @@ def test_resolved_candidate_is_not_refetched_by_attack(mock_client, mock_sleep):
         client, _make_status(), target, _team(), candidate_retries=3
     )
     names = _call_names(mock_call)
-    assert names.count("arenaFindEnemies") == 1
     assert names == [
         "topGet",
         "arenaFindEnemies",
@@ -865,7 +1008,7 @@ def test_hwclient_call_max_retries_zero_makes_single_attempt(mock_sleep):
     assert session.post.call_count == 1
 
 
-def test_run_arena_attack_not_enough_returns_stopped(mock_client, mock_sleep):
+def test_run_arena_attack_warns_not_enough(mock_client, mock_sleep, capsys):
     client, mock_call = mock_client
     mock_call.side_effect = [
         _ok(_own_place_response()),
@@ -876,8 +1019,13 @@ def test_run_arena_attack_not_enough_returns_stopped(mock_client, mock_sleep):
     ]
     result = run_arena_attack(client, _make_status(), _target(), _team())
     assert result.accepted is False
-    assert result.stopped == "NotEnough"
-    assert result.warning
+    assert result.win is None
+    assert result.dry_run is False
+    assert "not enough attack attempts" in (result.warning or "")
+    out = capsys.readouterr().out
+    # One reporter only: the warning line is not duplicated.
+    assert out.count("not enough attack attempts") == 1
+    assert "Result:" not in out
 
 
 @pytest.mark.parametrize(
@@ -890,7 +1038,7 @@ def test_run_arena_attack_not_enough_returns_stopped(mock_client, mock_sleep):
     ],
 )
 def test_run_arena_attack_classifies_refillable_detail(
-    mock_client, mock_sleep, name, detail, expected
+    mock_client, mock_sleep, capsys, name, detail, expected
 ):
     client, mock_call = mock_client
     mock_call.side_effect = [
@@ -900,33 +1048,48 @@ def test_run_arena_attack_classifies_refillable_detail(
         _ok(_range_response(111, True)),
         _err_detail(name, detail),
     ]
-    result = run_arena_attack(
-        client, _make_status(cooldown=120), _target(), _team()
-    )
+    # The status reports no cooldown, so the request is sent and the server's
+    # rejection is what gets classified (a positive cooldown stops earlier).
+    result = run_arena_attack(client, _make_status(cooldown=0), _target(), _team())
     assert result.accepted is False
-    assert result.stopped == expected
+    assert result.win is None
+    out = capsys.readouterr().out
     if expected == "Refillable":
-        assert "120s" in (result.warning or "")
+        assert "on cooldown (Refillable)" in (result.warning or "")
+        assert out.count("on cooldown (Refillable)") == 1
     else:
         assert "not enough attack attempts" in (result.warning or "")
+        assert out.count("not enough attack attempts") == 1
+    assert "Result:" not in out
 
 
-def test_run_arena_attack_refillable_returns_stopped(mock_client, mock_sleep):
+def test_run_arena_attack_stops_before_send_when_cooldown_is_positive(
+    mock_client, mock_sleep, capsys
+):
+    """A positive cooldown must stop before arenaAttack is sent."""
     client, mock_call = mock_client
     mock_call.side_effect = [
         _ok(_own_place_response()),
         _ok(_candidates_response([_candidate()])),
         _ok(_own_place_response()),
         _ok(_range_response(111, True)),
-        _err("Refillable"),
     ]
     result = run_arena_attack(
         client, _make_status(cooldown=120), _target(), _team()
     )
     assert result.accepted is False
-    assert result.stopped == "Refillable"
-    assert result.warning
-    assert "120s" in result.warning
+    assert result.win is None
+    assert result.dry_run is False
+    assert "cooldown" in (result.warning or "").lower()
+    assert "120s" in (result.warning or "")
+    assert _call_names(mock_call) == [
+        "arenaGetAll",
+        "arenaFindEnemies",
+        "arenaGetAll",
+        "arenaCheckTargetRange",
+    ]
+    out = capsys.readouterr().out
+    assert out.count("120s") == 1
 
 
 def test_run_arena_attack_unknown_result_warns_but_accepts(mock_client, mock_sleep):
@@ -953,7 +1116,9 @@ def test_run_arena_attack_other_error_raises(mock_client, mock_sleep):
         _ok(_range_response(111, True)),
         _err("SomeError"),
     ]
-    with pytest.raises(ArenaError, match="arenaAttack failed"):
+    # 送信後にサーバーが拒否したケースは preflight の ArenaError ではなく
+    # ArenaAttackRejected（ArenaError のサブクラス）で通知される。
+    with pytest.raises(ArenaAttackRejected, match="arenaAttack was sent but the server rejected it"):
         run_arena_attack(client, _make_status(), _target(), _team())
 
 
@@ -1043,10 +1208,17 @@ def test_run_arena_snapshot_shows_current_ranks_without_find_enemies(
     assert "arenaFindEnemies" not in _call_names(mock_call)
     out = capsys.readouterr().out
     assert "Own rank: 16 -> 16" in out
-    assert ">13" in out
-    assert "yes" in out
-    assert "false" in out
+    assert "OOB" in out
     assert "topGet covers the top 50 only" in out
+    # Parse each table row so columns cannot silently shift or merge.
+    rows = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if parts and parts[0] in {"Bob", "Carol", "Dave"}:
+            rows[parts[0]] = parts[1:]
+    assert rows["Bob"] == ["111", "4", "2", "-14", "yes", "true"]
+    assert rows["Carol"] == ["222", "9", "10", "-6", "no", "false"]
+    assert rows["Dave"] == ["333", "14", "14", "-2", "no", "true"]
 
 
 def test_run_arena_snapshot_without_saved_snapshot_raises(
@@ -1081,6 +1253,239 @@ def test_run_arena_attack_from_snapshot_skips_find_enemies(
         "arenaAttack",
     ]
     assert "arenaFindEnemies" not in _call_names(mock_call)
+
+
+@pytest.mark.parametrize(
+    ("extra", "match"),
+    [
+        ({"min_gap": 15}, "--min-gap 15"),
+        ({"required_heroes": frozenset({6, 7, 8, 9, 10})}, "required defense lineup"),
+        ({"require_out_of_band": True}, "not out-of-band"),
+    ],
+    ids=["min_gap", "required_heroes", "in_band"],
+)
+def test_run_arena_attack_from_snapshot_rejects_preconditions(
+    mock_client, mock_sleep, extra, match
+):
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _ok(
+            _top_response(
+                [
+                    {
+                        "place": "14",
+                        "userId": "111",
+                        "heroes": [{"id": 1 + i} for i in range(5)],
+                    }
+                ],
+                own_place=16,
+            )
+        ),
+    ]
+    target = ArenaTarget(user_id=111, place=14, name="Bob", power=5000)
+    with pytest.raises(ArenaError, match=match):
+        run_arena_attack_from_snapshot(
+            client,
+            _make_status(place=16),
+            target,
+            _team(),
+            **extra,
+        )
+    assert _call_names(mock_call) == ["topGet"]
+
+
+def test_run_arena_attack_from_snapshot_out_of_band_uses_current_place(
+    mock_client, mock_sleep
+):
+    client, mock_call = mock_client
+    # Stale snapshot place 3 is exactly 13 above rank16 (in-band), but topGet
+    # moved the target to rank2: 14 above (max+1, out-of-band).
+    mock_call.side_effect = [
+        _ok(_top_response([{"place": "2", "userId": "111"}], own_place=16)),
+        _ok(_range_response(111, False)),
+        _ok(_attack_response(old=16, new=2)),
+    ]
+    target = ArenaTarget(user_id=111, place=3, name="Bob", power=5000)
+    result = run_arena_attack_from_snapshot(
+        client,
+        _make_status(place=16),
+        target,
+        _team(),
+        force=True,
+        min_gap=14,
+        require_out_of_band=True,
+    )
+    assert result.accepted is True
+    assert _call_names(mock_call) == [
+        "topGet",
+        "arenaCheckTargetRange",
+        "arenaAttack",
+    ]
+
+
+def test_run_arena_attack_from_snapshot_rejects_gap_equal_to_max(
+    mock_client, mock_sleep
+):
+    client, mock_call = mock_client
+    # rank 16 max is 13; rank 3 is exactly 13 above -> not out-of-band.
+    mock_call.side_effect = [
+        _ok(_top_response([{"place": "3", "userId": "111"}], own_place=16)),
+    ]
+    target = ArenaTarget(user_id=111, place=3, name="Bob", power=5000)
+    with pytest.raises(ArenaError, match="not out-of-band"):
+        run_arena_attack_from_snapshot(
+            client,
+            _make_status(place=16),
+            target,
+            _team(),
+            force=True,
+            require_out_of_band=True,
+        )
+    assert _call_names(mock_call) == ["topGet"]
+
+
+def test_run_arena_attack_from_snapshot_sends_out_of_band_at_edge(
+    mock_client, mock_sleep
+):
+    client, mock_call = mock_client
+    # rank 16 allows at most 13 above; rank 2 is 14 above (max+1).
+    mock_call.side_effect = [
+        _ok(_top_response([{"place": "2", "userId": "111"}], own_place=16)),
+        _ok(_range_response(111, False)),
+        _ok(_attack_response(old=16, new=2)),
+    ]
+    target = ArenaTarget(user_id=111, place=2, name="Bob", power=5000)
+    result = run_arena_attack_from_snapshot(
+        client,
+        _make_status(place=16),
+        target,
+        _team(),
+        force=True,
+        require_out_of_band=True,
+    )
+    assert result.accepted is True
+    assert _call_names(mock_call) == [
+        "topGet",
+        "arenaCheckTargetRange",
+        "arenaAttack",
+    ]
+
+
+def test_run_arena_attack_from_snapshot_rejects_excluded_target(
+    mock_client, mock_sleep
+):
+    """The own/guild gate runs after topGet/range and before any send."""
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _ok(_top_response([{"place": "14", "userId": "111"}], own_place=16)),
+        _ok(_range_response(111, True)),
+    ]
+    target = ArenaTarget(user_id=111, place=14, name="Bob", power=5000)
+    with pytest.raises(ArenaError, match="own/guild"):
+        run_arena_attack_from_snapshot(
+            client,
+            _make_status(place=16),
+            target,
+            _team(),
+            excluded_user_ids={111},
+        )
+    assert _call_names(mock_call) == ["topGet", "arenaCheckTargetRange"]
+
+
+def test_run_arena_attack_from_snapshot_loader_excludes_before_send(
+    mock_client, mock_sleep
+):
+    client, mock_call = mock_client
+    responses = [
+        _ok(_top_response([{"place": "14", "userId": "111"}], own_place=16)),
+        _ok(_range_response(111, True)),
+    ]
+    order: list[str] = []
+
+    def fake_call(payload, **_kwargs):
+        order.extend(call["name"] for call in payload["calls"])
+        return responses.pop(0)
+
+    mock_call.side_effect = fake_call
+
+    def loader() -> set[int]:
+        order.append("excluded_loader")
+        return {111}
+
+    target = ArenaTarget(user_id=111, place=14, name="Bob", power=5000)
+    with pytest.raises(ArenaError, match="own/guild"):
+        run_arena_attack_from_snapshot(
+            client,
+            _make_status(place=16),
+            target,
+            _team(),
+            excluded_user_ids=set(),
+            excluded_loader=loader,
+        )
+    assert order == ["topGet", "arenaCheckTargetRange", "excluded_loader"]
+    assert "arenaAttack" not in order
+
+
+def test_run_arena_attack_from_snapshot_without_user_id_still_enforces_upper_only(
+    mock_client, mock_sleep
+):
+    """An unknown own user id skips the self-check but not the rank checks.
+
+    ``run_arena_target_watch`` refuses to run with an unknown player id, so the
+    library path is the only caller that can reach this state. It must still
+    reject a same-rank target and never send.
+    """
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _ok(_top_response([{"place": "16", "userId": "111"}], own_place=16)),
+    ]
+    target = ArenaTarget(user_id=111, place=14, name="Bob", power=5000)
+    status = ArenaStatus(
+        place=16,
+        grand_place=20,
+        user_id=None,
+        name="Alice",
+        attempts=5,
+        cooldown=0,
+        saved_team=None,
+    )
+    with pytest.raises(ArenaError, match="upper-only"):
+        run_arena_attack_from_snapshot(client, status, target, _team())
+    assert _call_names(mock_call) == ["topGet"]
+
+
+def test_run_arena_attack_from_snapshot_without_user_id_sends_above_rank(
+    mock_client, mock_sleep
+):
+    """Documented behavior: the self-check is skipped when the id is unknown.
+
+    The upper-only rule, the range check and the exclusion set still gate the
+    send, so a target above the own rank is attacked. Callers that require a
+    known own id (the watcher) reject it before reaching this function.
+    """
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _ok(_top_response([{"place": "14", "userId": "111"}], own_place=16)),
+        _ok(_range_response(111, True)),
+        _ok(_attack_response(old=16, new=14)),
+    ]
+    target = ArenaTarget(user_id=111, place=14, name="Bob", power=5000)
+    status = ArenaStatus(
+        place=16,
+        grand_place=20,
+        user_id=None,
+        name="Alice",
+        attempts=5,
+        cooldown=0,
+        saved_team=None,
+    )
+    result = run_arena_attack_from_snapshot(client, status, target, _team())
+    assert result.accepted is True
+    assert _call_names(mock_call) == [
+        "topGet",
+        "arenaCheckTargetRange",
+        "arenaAttack",
+    ]
 
 
 def test_run_arena_attack_from_snapshot_range_false_stops_without_force(
@@ -1396,7 +1801,13 @@ def _patch_attack_handler(monkeypatch):
     import hw_genie.main as main_mod
     import hw_genie.commands.arena as arena_mod
 
-    monkeypatch.setattr(main_mod, "_ensure_session", lambda args: {"x-auth-token": "t"})
+    session_calls: list[tuple] = []
+
+    def _ensure_session(args, account=None):
+        session_calls.append((args, account))
+        return {"x-auth-token": "t"}
+
+    monkeypatch.setattr(main_mod, "_ensure_session", _ensure_session)
     monkeypatch.setattr(main_mod, "HWClient", lambda headers: MagicMock())
     monkeypatch.setattr(main_mod, "resolve_account", lambda account: "Alice")
     monkeypatch.setattr(
@@ -1414,11 +1825,41 @@ def _patch_attack_handler(monkeypatch):
         "resolve_target",
         lambda client, status, **kwargs: _target(),
     )
-    return main_mod, arena_mod
+    return main_mod, arena_mod, session_calls
 
 
 def test_cmd_arena_attack_error_exits_1(monkeypatch):
-    main_mod, arena_mod = _patch_attack_handler(monkeypatch)
+    main_mod, arena_mod, session_calls = _patch_attack_handler(monkeypatch)
+
+    def _raise(*args, **kwargs):
+        raise ArenaError("target out of range")
+
+    monkeypatch.setattr(arena_mod, "run_arena_attack", _raise)
+    args = _attack_args()
+    with pytest.raises(SystemExit) as exc:
+        main_mod.cmd_arena_attack(args)
+    assert exc.value.code == 1
+    # The resolved alias is forwarded so _ensure_session does not resolve twice.
+    assert session_calls == [(args, "Alice")]
+
+
+def test_cmd_arena_attack_warning_result_is_not_an_error(monkeypatch, capsys):
+    """A consumed-attempt/cooldown stop is a clean exit; only ArenaError exits 1."""
+    main_mod, arena_mod, session_calls = _patch_attack_handler(monkeypatch)
+    monkeypatch.setattr(
+        arena_mod,
+        "run_arena_attack",
+        lambda *args, **kwargs: ArenaAttackResult(
+            dry_run=False,
+            accepted=False,
+            warning="Arena attack not sent: not enough attack attempts (NotEnough).",
+        ),
+    )
+    args = _attack_args()
+    assert main_mod.cmd_arena_attack(args) is None
+    captured = capsys.readouterr()
+    assert "Error:" not in captured.err
+    assert session_calls == [(args, "Alice")]
 
     def _raise(*args, **kwargs):
         raise ArenaError("target out of range")
@@ -1429,22 +1870,8 @@ def test_cmd_arena_attack_error_exits_1(monkeypatch):
     assert exc.value.code == 1
 
 
-@pytest.mark.parametrize("stopped", ["NotEnough", "Refillable"])
-def test_cmd_arena_attack_consumption_stop_exits_0(monkeypatch, stopped):
-    main_mod, arena_mod = _patch_attack_handler(monkeypatch)
-    monkeypatch.setattr(
-        arena_mod,
-        "run_arena_attack",
-        lambda *args, **kwargs: ArenaAttackResult(
-            dry_run=False, accepted=False, stopped=stopped, warning="stop"
-        ),
-    )
-    # No SystemExit: a consumed-attempt/cooldown stop is a clean exit 0.
-    main_mod.cmd_arena_attack(_attack_args())
-
-
 def test_cmd_arena_attack_passes_candidate_retries(monkeypatch):
-    main_mod, arena_mod = _patch_attack_handler(monkeypatch)
+    main_mod, arena_mod, _session_calls = _patch_attack_handler(monkeypatch)
     captured: dict = {}
     monkeypatch.setattr(
         arena_mod,
@@ -1456,7 +1883,7 @@ def test_cmd_arena_attack_passes_candidate_retries(monkeypatch):
 
 
 def test_cmd_arena_attack_passes_dry_run_and_favor(monkeypatch):
-    main_mod, arena_mod = _patch_attack_handler(monkeypatch)
+    main_mod, arena_mod, _session_calls = _patch_attack_handler(monkeypatch)
     attack_kwargs: dict = {}
     team_kwargs: dict = {}
     monkeypatch.setattr(arena_mod, "parse_favor_args", lambda raw: {13: 6002})
@@ -1479,14 +1906,14 @@ def test_cmd_arena_attack_passes_dry_run_and_favor(monkeypatch):
 
 
 def test_cmd_arena_attack_warns_when_saved_team_missing(monkeypatch, capsys):
-    main_mod, arena_mod = _patch_attack_handler(monkeypatch)
+    main_mod, arena_mod, _session_calls = _patch_attack_handler(monkeypatch)
     monkeypatch.setattr(arena_mod, "run_arena_attack", lambda *args, **kwargs: None)
     main_mod.cmd_arena_attack(_attack_args(heroes=[1, 2, 3, 4, 5]))
     assert "saved Arena team" in capsys.readouterr().err
 
 
 def test_cmd_arena_attack_unknown_preset_fails_before_status(monkeypatch):
-    main_mod, arena_mod = _patch_attack_handler(monkeypatch)
+    main_mod, arena_mod, _session_calls = _patch_attack_handler(monkeypatch)
     called: dict = {}
     monkeypatch.setattr(arena_mod, "load_arena_presets", lambda account: {})
     monkeypatch.setattr(
@@ -1501,7 +1928,7 @@ def test_cmd_arena_attack_unknown_preset_fails_before_status(monkeypatch):
 
 
 def test_cmd_arena_attack_force_without_snapshot_errors(monkeypatch, capsys):
-    main_mod, _arena_mod = _patch_attack_handler(monkeypatch)
+    main_mod, _arena_mod, _session_calls = _patch_attack_handler(monkeypatch)
     with pytest.raises(SystemExit) as exc:
         main_mod.cmd_arena_attack(_attack_args(force=True))
     assert exc.value.code == 1
@@ -1509,7 +1936,7 @@ def test_cmd_arena_attack_force_without_snapshot_errors(monkeypatch, capsys):
 
 
 def test_cmd_arena_attack_from_snapshot_uses_snapshot_runner(monkeypatch):
-    main_mod, arena_mod = _patch_attack_handler(monkeypatch)
+    main_mod, arena_mod, session_calls = _patch_attack_handler(monkeypatch)
     monkeypatch.setattr(
         arena_mod, "load_arena_snapshot", lambda account, mode=None: _snapshot()
     )
@@ -1530,10 +1957,11 @@ def test_cmd_arena_attack_from_snapshot_uses_snapshot_runner(monkeypatch):
     main_mod.cmd_arena_attack(_attack_args(from_snapshot=True, force=True))
     assert captured["force"] is True
     assert captured["dry_run"] is False
+    assert session_calls[0][1] == "Alice"
 
 
 def test_cmd_arena_attack_from_snapshot_without_snapshot_errors(monkeypatch):
-    main_mod, arena_mod = _patch_attack_handler(monkeypatch)
+    main_mod, arena_mod, _session_calls = _patch_attack_handler(monkeypatch)
     monkeypatch.setattr(arena_mod, "load_arena_snapshot", lambda account, mode=None: None)
     with pytest.raises(SystemExit) as exc:
         main_mod.cmd_arena_attack(_attack_args(from_snapshot=True))
@@ -1662,3 +2090,478 @@ def test_cmd_arena_team_list_unregistered_account_exits_1(monkeypatch, capsys):
         main_mod.cmd_arena_team_list(_team_args(account="Ghost"))
     assert exc.value.code == 1
     assert "not registered" in capsys.readouterr().err
+
+
+# --- arena auto / target-watch CLI wiring ---
+
+
+def _auto_args(**overrides) -> argparse.Namespace:
+    base = dict(
+        account="Alice",
+        execute=False,
+        dry_run=False,
+        max_attacks=2,
+        min_samples=4,
+        min_win_rate=0.75,
+        game_version="1.2.3",
+        candidate_retries=3,
+        no_stop_on_loss=True,
+        allow_same_lineup=True,
+        debug=False,
+    )
+    base.update(overrides)
+    return argparse.Namespace(**base)
+
+
+def _patch_auto_handler(monkeypatch):
+    import hw_genie.main as main_mod
+    import hw_genie.commands.arena as arena_mod
+
+    monkeypatch.setattr(main_mod, "_ensure_session", lambda args: {"x-auth-token": "t"})
+    monkeypatch.setattr(main_mod, "HWClient", lambda headers: MagicMock())
+    captured: dict = {}
+    monkeypatch.setattr(
+        arena_mod,
+        "run_arena_auto",
+        lambda client, **kwargs: captured.update(kwargs),
+    )
+    return main_mod, arena_mod, captured
+
+
+@pytest.mark.parametrize("execute", [True, False])
+def test_cmd_arena_auto_passes_flags(monkeypatch, execute):
+    main_mod, _arena_mod, captured = _patch_auto_handler(monkeypatch)
+
+    main_mod.cmd_arena_auto(_auto_args(execute=execute))
+
+    assert captured == {
+        "execute": execute,
+        "max_attacks": 2,
+        "min_samples": 4,
+        "min_win_rate": 0.75,
+        "game_version": "1.2.3",
+        "candidate_retries": 3,
+        "stop_on_loss": False,
+        "allow_same_lineup": True,
+    }
+
+
+def test_cmd_arena_auto_error_exits_1(monkeypatch, capsys):
+    main_mod, arena_mod, _captured = _patch_auto_handler(monkeypatch)
+
+    def _raise(*args, **kwargs):
+        raise ArenaError("no eligible target")
+
+    monkeypatch.setattr(arena_mod, "run_arena_auto", _raise)
+    with pytest.raises(SystemExit) as exc:
+        main_mod.cmd_arena_auto(_auto_args())
+    assert exc.value.code == 1
+    assert "no eligible target" in capsys.readouterr().err
+
+
+def _watch_args(**overrides) -> argparse.Namespace:
+    base = dict(
+        account="Alice",
+        team="auto",
+        target_heroes=[46, 62, 71, 35, 70],
+        min_gap=15,
+        interval=30,
+        once=True,
+        max_polls=5,
+        capture_retries=2,
+        from_snapshot=True,
+        execute=False,
+        dry_run=False,
+        debug=False,
+    )
+    base.update(overrides)
+    return argparse.Namespace(**base)
+
+
+def _patch_watch_handler(monkeypatch):
+    import hw_genie.main as main_mod
+    import hw_genie.commands.arena as arena_mod
+
+    session_calls: list[tuple] = []
+    registered: list[str] = []
+    resolved: list[str] = []
+    monkeypatch.setattr(
+        main_mod,
+        "resolve_account",
+        lambda account: resolved.append(account) or "Alice",
+    )
+    monkeypatch.setattr(main_mod, "_require_registered_account", registered.append)
+
+    def _ensure_session(args, account=None):
+        session_calls.append((args, account))
+        return {"x-auth-token": "t"}
+
+    monkeypatch.setattr(main_mod, "_ensure_session", _ensure_session)
+    monkeypatch.setattr(main_mod, "HWClient", lambda headers: MagicMock())
+    captured: dict = {}
+    monkeypatch.setattr(
+        arena_mod,
+        "run_arena_target_watch",
+        lambda client, account, **kwargs: captured.update(
+            {"account": account, **kwargs}
+        ),
+    )
+    return main_mod, arena_mod, captured, session_calls, registered, resolved
+
+
+@pytest.mark.parametrize("execute", [True, False])
+def test_cmd_arena_target_watch_passes_flags(monkeypatch, execute):
+    (
+        main_mod,
+        _arena_mod,
+        captured,
+        session_calls,
+        registered,
+        resolved,
+    ) = _patch_watch_handler(monkeypatch)
+
+    args = _watch_args(execute=execute)
+    main_mod.cmd_arena_target_watch(args)
+
+    assert session_calls == [(args, "Alice")]
+    # One resolve_account + one registration check per invocation (B7).
+    assert resolved == ["Alice"]
+    assert registered == ["Alice"]
+    assert captured == {
+        "account": "Alice",
+        "team_name": "auto",
+        "target_heroes": [46, 62, 71, 35, 70],
+        "min_gap": 15,
+        "interval": 30,
+        "once": True,
+        "max_polls": 5,
+        "capture_retries": 2,
+        "from_snapshot": True,
+        "execute": execute,
+    }
+
+
+def test_cmd_arena_target_watch_error_exits_1(monkeypatch, capsys):
+    (
+        main_mod,
+        arena_mod,
+        _captured,
+        session_calls,
+        registered,
+        resolved,
+    ) = _patch_watch_handler(monkeypatch)
+
+    def _raise(*args, **kwargs):
+        raise ArenaError("no saved Arena snapshot")
+
+    monkeypatch.setattr(arena_mod, "run_arena_target_watch", _raise)
+    args = _watch_args()
+    with pytest.raises(SystemExit) as exc:
+        main_mod.cmd_arena_target_watch(args)
+    assert session_calls == [(args, "Alice")]
+    assert resolved == ["Alice"]
+    assert registered == ["Alice"]
+    assert exc.value.code == 1
+    assert "no saved Arena snapshot" in capsys.readouterr().err
+
+
+def _parse_arena_args(monkeypatch, argv: list[str], handler: str) -> dict:
+    import sys
+
+    import hw_genie.main as main_mod
+
+    captured: dict = {}
+    monkeypatch.setattr(sys, "argv", ["hw-genie", *argv])
+    monkeypatch.setattr(main_mod, handler, lambda args: captured.update(vars(args)))
+    monkeypatch.setattr("hw_genie.core.database.init_db", lambda: None)
+    monkeypatch.setattr(
+        "hw_genie.core.database.install_token_masking_filter", lambda: None
+    )
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False: None)
+    main_mod.main()
+    return captured
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], False),
+        (["--execute"], True),
+        (["--dry-run"], False),
+        (["--execute", "--dry-run"], False),
+        (["--dry-run", "--execute"], False),
+    ],
+    ids=[
+        "omitted",
+        "execute",
+        "dry_run",
+        "execute_then_dry_run",
+        "dry_run_then_execute",
+    ],
+)
+def test_arena_auto_parser_maps_execute_and_dry_run(monkeypatch, flags, expected):
+    captured = _parse_arena_args(
+        monkeypatch,
+        ["arena", "auto", *flags, "--no-stop-on-loss"],
+        "cmd_arena_auto",
+    )
+    # ``--dry-run`` wins over ``--execute`` regardless of argument order, and
+    # omitting both is a dry run. This mirrors the handler-level contract.
+    effective_execute = captured["execute"] and not captured["dry_run"]
+    assert effective_execute is expected
+    assert captured["no_stop_on_loss"] is True
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], False),
+        (["--execute"], True),
+        (["--dry-run"], False),
+        (["--execute", "--dry-run"], False),
+        (["--dry-run", "--execute"], False),
+    ],
+    ids=[
+        "omitted",
+        "execute",
+        "dry_run",
+        "execute_then_dry_run",
+        "dry_run_then_execute",
+    ],
+)
+def test_arena_target_watch_parser_maps_flags(monkeypatch, flags, expected):
+    captured = _parse_arena_args(
+        monkeypatch,
+        [
+            "arena",
+            "target-watch",
+            "--team",
+            "auto",
+            "--target-heroes",
+            "46",
+            "62",
+            "71",
+            "35",
+            "70",
+            "--min-gap",
+            "7",
+            "--from-snapshot",
+            *flags,
+        ],
+        "cmd_arena_target_watch",
+    )
+    assert captured["team"] == "auto"
+    assert captured["target_heroes"] == [46, 62, 71, 35, 70]
+    assert captured["min_gap"] == 7
+    assert captured["from_snapshot"] is True
+    # ``--dry-run`` wins over ``--execute`` regardless of argument order, and
+    # omitting both is a dry run. This mirrors the handler-level contract.
+    effective_execute = captured["execute"] and not captured["dry_run"]
+    assert effective_execute is expected
+
+
+def test_multi_arena_watch_parser_maps_flags(monkeypatch):
+    captured = _parse_arena_args(
+        monkeypatch,
+        [
+            "multi",
+            "arena-watch",
+            "--team",
+            "atk1",
+            "--target-heroes",
+            "46",
+            "62",
+            "71",
+            "35",
+            "70",
+            "--interval",
+            "30",
+            "--max-polls",
+            "5",
+            "--once",
+            "--capture",
+            "--dry-run",
+        ],
+        "cmd_multi",
+    )
+    assert captured["mode"] == "arena-watch"
+    assert captured["team"] == "atk1"
+    assert captured["target_heroes"] == [46, 62, 71, 35, 70]
+    assert captured["interval"] == 30
+    assert captured["max_polls"] == 5
+    assert captured["once"] is True
+    assert captured["capture"] is True
+    assert captured["execute"] is False
+    assert captured["dry_run"] is True
+    assert captured["yes"] is False
+
+
+def test_multi_arena_watch_parser_omits_optional_flags(monkeypatch):
+    captured = _parse_arena_args(
+        monkeypatch, ["multi", "arena-watch", "--team", "atk1"], "cmd_multi"
+    )
+    assert captured["target_heroes"] is None
+    assert captured["interval"] == 60
+    assert captured["max_polls"] is None
+    assert captured["once"] is False
+    assert captured["capture"] is False
+    assert captured["execute"] is False
+
+
+def test_multi_arena_watch_execute_without_yes_exits_2(monkeypatch, capsys):
+    import hw_genie.main as main_mod
+
+    args = argparse.Namespace(
+        mode="arena-watch",
+        accounts=["Alice"],
+        dry_run=False,
+        yes=False,
+        team="atk1",
+        execute=True,
+    )
+    with pytest.raises(SystemExit) as exc:
+        main_mod.cmd_multi(args)
+    assert exc.value.code == 2
+    assert "--yes" in capsys.readouterr().err
+
+
+def test_multi_arena_watch_execute_with_dry_run_needs_no_yes(monkeypatch, capsys):
+    import hw_genie.main as main_mod
+
+    monkeypatch.setattr(
+        main_mod, "_preflight_multi_accounts", lambda accounts: (list(accounts), {})
+    )
+    captured: dict = {}
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        captured["execute"] = routine.keywords["execute"]
+        captured["max_parallel"] = max_parallel
+        return {
+            "Alice": (
+                {
+                    "account": "Alice",
+                    "state": "dry-run",
+                    "target_user_id": None,
+                    "target_place": None,
+                    "gap": None,
+                    "win": None,
+                    "dry_run": True,
+                    "message": "ok",
+                },
+                None,
+            )
+        }
+
+    monkeypatch.setattr(main_mod, "run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", lambda **_k: 1)
+
+    args = argparse.Namespace(
+        mode="arena-watch",
+        accounts=["Alice"],
+        dry_run=True,
+        yes=False,
+        team="atk1",
+        target_heroes=None,
+        interval=60,
+        max_polls=None,
+        once=False,
+        execute=True,
+        parallel=4,
+    )
+    main_mod.cmd_multi(args)
+
+    # --dry-run wins over --execute, so no --yes is required and workers run
+    # with execute=False. The watch keeps the requested parallelism in both
+    # modes: a sequential dry-run would stagger accounts by hours.
+    assert captured == {"execute": False, "max_parallel": 4}
+    assert "Error" not in capsys.readouterr().err
+
+
+# --- Arena default team resolution ---
+
+
+def _register_account(name: str = "Alice") -> None:
+    from hw_genie.core.session_manager import SessionManager
+
+    SessionManager.save(
+        name,
+        {"headers": {"x-auth-token": "test"}, "player": {"id": "a1", "name": name}},
+    )
+
+
+def test_arena_team_set_default_writes_and_list_marks(capsys):
+    from hw_genie.commands.arena import (
+        get_default_team_name,
+        load_arena_presets,
+        run_arena_team_list,
+        run_arena_team_set,
+    )
+
+    _register_account()
+    run_arena_team_set(
+        "Alice", "atk1", heroes=[1, 2, 3, 4, 5], default=True
+    )
+    run_arena_team_set("Alice", "atk2", heroes=[6, 7, 8, 9, 10])
+
+    assert get_default_team_name("Alice") == "atk1"
+    assert set(load_arena_presets("Alice")) == {"atk1", "atk2"}
+
+    capsys.readouterr()
+    run_arena_team_list("Alice")
+    out = capsys.readouterr().out
+    assert "* atk1:" in out
+    assert "* atk2:" not in out
+
+
+def test_arena_team_remove_clears_default(capsys):
+    from hw_genie.commands.arena import (
+        get_default_team_name,
+        run_arena_team_remove,
+        run_arena_team_set,
+    )
+
+    _register_account()
+    run_arena_team_set(
+        "Alice", "atk1", heroes=[1, 2, 3, 4, 5], default=True
+    )
+    run_arena_team_set("Alice", "atk2", heroes=[6, 7, 8, 9, 10])
+
+    capsys.readouterr()
+    run_arena_team_remove("Alice", "atk2")
+    assert get_default_team_name("Alice") == "atk1"
+
+    run_arena_team_remove("Alice", "atk1")
+    assert get_default_team_name("Alice") is None
+    assert "Cleared the default Arena team" in capsys.readouterr().out
+
+
+def test_resolve_team_name_prefers_stored_default_then_only_preset():
+    from hw_genie.commands.arena import (
+        resolve_team_name,
+        run_arena_team_remove,
+        run_arena_team_set,
+        set_default_team_name,
+    )
+
+    _register_account()
+    run_arena_team_set("Alice", "atk1", heroes=[1, 2, 3, 4, 5])
+    assert resolve_team_name("Alice", None) == "atk1"
+
+    run_arena_team_set("Alice", "atk2", heroes=[6, 7, 8, 9, 10])
+    with pytest.raises(ArenaError, match="--team"):
+        resolve_team_name("Alice", None)
+
+    set_default_team_name("Alice", "atk2")
+    assert resolve_team_name("Alice", None) == "atk2"
+    assert resolve_team_name("Alice", "atk1") == "atk1"
+
+    run_arena_team_remove("Alice", "atk2")
+    assert resolve_team_name("Alice", None) == "atk1"
+
+
+def test_resolve_team_name_without_presets_guides_team_set():
+    from hw_genie.commands.arena import resolve_team_name
+
+    _register_account()
+    with pytest.raises(ArenaError, match="arena team set"):
+        resolve_team_name("Alice", None)

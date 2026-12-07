@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
 from hw_genie.core.client import (
     Emojis,
@@ -32,6 +32,9 @@ from hw_genie.core.client import (
 )
 from hw_genie.core.session_manager import SessionManager
 from hw_genie.core.utils import display_width, pad, rank_color, style
+
+if TYPE_CHECKING:
+    from hw_genie.core.battle_log import ImportStats
 
 # Auth-expiry recovery for opt-in long-running routines (ToE live): wait for
 # the auth-capture userscript to re-sync the stored session, then retry.
@@ -58,6 +61,15 @@ def is_cancelled() -> bool:
 def reset_cancel() -> None:
     """Clear the cancellation flag (call before starting a new run)."""
     _cancel_event.clear()
+
+
+def wait_for_cancel(timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for a cancellation request.
+
+    Returns True when cancelled during the wait, False when the timeout
+    elapsed without a request.
+    """
+    return _cancel_event.wait(timeout)
 
 
 def list_account_aliases() -> list[str]:
@@ -659,6 +671,58 @@ def challenge_routine(
     return run
 
 
+def arena_watch_routine(
+    client: HWClient,
+    account: str,
+    *,
+    team_name: str | None = None,
+    target_heroes: list[int] | None = None,
+    interval: int = 60,
+    max_polls: int | None = None,
+    once: bool = False,
+    execute: bool = False,
+    capture: bool = False,
+) -> dict:
+    """Watch this account's saved Arena candidates for one out-of-band attack.
+
+    Thin wrapper over :func:`hw_genie.commands.arena.run_multi_arena_watch`.
+    ``execute=False`` is a dry-run (no ``arenaAttack``). ``capture=True``
+    captures and saves the candidates once before the watch starts; polling
+    never re-fetches. ``team_name=None`` resolves per account (stored default
+    preset, else the only preset). A setup error (missing preset/snapshot, no
+    usable candidate) becomes the account's ``error`` row instead of raising,
+    so one account never stops the others.
+    """
+    from hw_genie.commands.arena import run_multi_arena_watch
+
+    try:
+        return run_multi_arena_watch(
+            client,
+            account,
+            team_name=team_name,
+            target_heroes=target_heroes,
+            interval=interval,
+            max_polls=max_polls,
+            once=once,
+            execute=execute,
+            capture=capture,
+        )
+    except Exception as exc:  # noqa: BLE001 - one account's error must not stop the run
+        message = str(exc).strip().splitlines()
+        text = message[0] if message else type(exc).__name__
+        return {
+            "account": account,
+            "state": "error",
+            "target_user_id": None,
+            "target_place": None,
+            "gap": None,
+            "win": None,
+            "dry_run": not execute,
+            "message": text,
+            "error": text,
+        }
+
+
 def full_routine(
     client: HWClient, account: str, item_max_iterations: int = 9999
 ) -> object:
@@ -675,6 +739,77 @@ def full_routine(
     )
     client.exchange_stones()
     return daily_routine(client, account, item_max_iterations=item_max_iterations)
+
+
+def battle_import_routine(
+    client: HWClient,
+    account: str,
+    *,
+    types: tuple[str, ...] = ("arena", "grand"),
+    limit: int = 20,
+) -> "ImportStats":
+    """Import the account's latest battle replays into the corpus.
+
+    One ``battleGetByType`` pass per requested type. Safe to run repeatedly:
+    duplicate replay ids are skipped. A fetch (API) failure for one type is
+    recorded in the returned stats (``errors``) while the remaining types
+    still run, so a partial outage does not throw away the replays already
+    imported. ``RuntimeError`` is raised only when every requested type
+    failed (nothing was imported). Used by ``multi battle``, whose prune gate
+    counts partial successes too.
+    """
+    from hw_genie.commands.battle import validate_battle_limit
+    from hw_genie.core.battle_log import (
+        ImportStats,
+        import_battles,
+        parse_battle_get_response,
+    )
+    from hw_genie.core.client import ResponseStatus
+
+    limit = validate_battle_limit(limit)
+    total = ImportStats()
+    failures: list[str] = []
+    succeeded = 0
+    for battle_type in types:
+        res = client.battle_get_by_type(battle_type, limit=limit)
+        client.sleep()
+        if not res.is_success:
+            # Same status guard as commands.battle._payload: the status is a
+            # ResponseStatus on real responses and a plain string in fakes.
+            status = (
+                res.status.value
+                if isinstance(res.status, ResponseStatus)
+                else str(res.status)
+            )
+            failures.append(f"{battle_type}: {res.error_name or status}")
+            continue
+        succeeded += 1
+        errs: list[str] = []
+        parsed = parse_battle_get_response(
+            res.detail, battle_type, on_error=errs.append
+        )
+        result = import_battles(
+            account,
+            parsed,
+            source="api_import",
+            engine="game-server",
+        )
+        if errs:
+            result.merge(ImportStats(skipped=len(errs), errors=errs))
+        total.merge(result)
+    if failures:
+        total.errors.extend(f"fetch {failure}" for failure in failures)
+        if succeeded == 0:
+            # No type succeeded, so nothing was fetched at all: report that
+            # plainly instead of a misleading "imported N battle(s)" (N is
+            # always 0 and there is no "remaining type" that imported them).
+            raise RuntimeError(
+                f"no replay could be imported: fetching replays failed for "
+                f"{len(failures)} of {len(types)} requested type(s) "
+                f"({'; '.join(failures)}). If the session expired, re-sync it "
+                "via auth-server/curl, then retry."
+            )
+    return total
 
 
 def _probe_host_label(auth_server_url: str) -> str:
@@ -1308,6 +1443,98 @@ def _render_quest_table(rows: list[list[str]]) -> str:
     return _render_table(_QUEST_SUMMARY_HEADERS, rows, _quest_cell_styler)
 
 
+_BATTLE_HEADERS = ["Account", "Fetched", "New", "Dup", "Upgraded", "Errors"]
+
+
+def _battle_cell_styler(i: int, cell: str, padded: str, dim: bool) -> str:
+    """Cell styling for the battle import summary table."""
+    if i == 0:
+        return style(padded, bold=True, dim=dim)
+    if i == len(_BATTLE_HEADERS) - 1 and cell not in ("0", ""):
+        return style(padded, fg="red", dim=False)
+    return style(padded, dim=dim)
+
+
+# Reasons printed per account under the battle summary (the rest are only
+# counted; ``--json``/the run log still carry every entry).
+_BATTLE_WARNING_PREVIEW = 3
+
+
+def _print_battle_warnings(errors: list[str], limit: int = _BATTLE_WARNING_PREVIEW) -> None:
+    """Print the first ``limit`` warning reasons, then how many were hidden.
+
+    Mirrors ``commands.battle._print_skips`` so the multi-account summary shows
+    *why* an import was partial (unparseable replay, per-type fetch failure)
+    instead of only a count.
+    """
+    for error in errors[:limit]:
+        print(f"    ⚠️  {error}")
+    hidden = len(errors) - limit
+    if hidden > 0:
+        print(f"    ℹ️  ... and {hidden} more warning(s)")
+
+
+def summarize_battle(
+    results: Iterable[tuple[str, tuple[object | None, BaseException | None]]],
+) -> int:
+    """Print a per-account battle import table and return the failed count.
+
+    Only API/worker failures (``err`` set, or no ``ImportStats`` result) count
+    as failed, matching the single-account commands: unparseable replays,
+    per-battle import errors and *partial* per-type fetch failures (recorded
+    in ``ImportStats.errors`` by ``battle_import_routine``) are warnings, not
+    failures. Such accounts still count as imported, and their rows show the
+    processed counts; the ``Errors`` column lists the warning count and the
+    first few reasons are printed under the table so the cause is visible.
+    """
+    from hw_genie.core.battle_log import ImportStats
+
+    ok = 0
+    failed: list[str] = []
+    warned: list[tuple[str, list[str]]] = []
+    rows: list[list[str]] = []
+    for account, (res, err) in results:
+        if err is None and isinstance(res, ImportStats):
+            rows.append(
+                [
+                    account,
+                    str(res.total),
+                    str(res.inserted),
+                    str(res.duplicates),
+                    str(res.upgraded),
+                    str(len(res.errors)),
+                ]
+            )
+            if res.errors:
+                warned.append((account, [str(e) for e in res.errors]))
+            ok += 1
+        elif err is None:
+            failed.append(f"{account} (battle result unavailable)")
+        else:
+            failed.append(account)
+
+    width = _table_layout(_BATTLE_HEADERS, rows)[1] if rows else 48
+    print("\n" + "=" * width)
+    print("📊 --- Multi battle import summary ---")
+    if rows:
+        print(_render_table(_BATTLE_HEADERS, rows, _battle_cell_styler))
+    if warned:
+        print("-" * width)
+        print(
+            f"⚠️  Warnings ({len(warned)}): "
+            + ", ".join(f"{account} ({len(errors)} warning(s))" for account, errors in warned)
+        )
+        for account, errors in warned:
+            print(f"  {account}:")
+            _print_battle_warnings(errors)
+    if failed:
+        print("-" * width)
+        print(f"❌ Failed ({len(failed)}): {', '.join(failed)}")
+    print("=" * width)
+    print(f"✅ {ok} account(s) imported, ❌ {len(failed)} failed.\n")
+    return len(failed)
+
+
 def summarize_quests(
     results: Iterable[tuple[str, tuple[object | None, BaseException | None]]],
     dry_run: bool = False,
@@ -1798,6 +2025,85 @@ def summarize_challenge(
     return len(failed)
 
 
+_ARENA_WATCH_HEADERS = ["Account", "State", "Target", "Rank", "Result"]
+
+
+def _arena_watch_cell_styler(i: int, cell: str, padded: str, dim: bool) -> str:
+    """Cell styling for the multi arena-watch summary table."""
+    if i == 0:
+        return style(padded, bold=True, dim=dim)
+    if i == len(_ARENA_WATCH_HEADERS) - 1 and cell.startswith("error:"):
+        return style(padded, fg="red", dim=False)
+    return style(padded, dim=dim)
+
+
+def summarize_arena_watch(
+    results: Iterable[tuple[str, tuple[object | None, BaseException | None]]],
+    dry_run: bool = False,
+) -> int:
+    """Print a per-account Arena watch table and return the failed count.
+
+    Results come from :func:`arena_watch_routine`: per account a dict with
+    ``state`` (``attacked`` / ``rejected`` / ``no-attack`` / ``dry-run``) or
+    an ``error`` row. Only routine errors, a missing result, or an explicit
+    ``error`` row count as failed: a server refusal (``rejected``), an
+    out-of-band target that never appeared (``no-attack``), and a verified
+    dry-run are not failures, matching ``arena target-watch``'s exit 0 paths.
+    """
+    ok = 0
+    failed: list[str] = []
+    rows: list[list[str]] = []
+    for account, (res, err) in results:
+        if err is not None:
+            message = str(err).strip().splitlines()
+            note = message[0] if message else type(err).__name__
+            rows.append([account, "error", "-", "-", f"error: {note}"])
+            failed.append(account)
+            continue
+        if not isinstance(res, dict):
+            rows.append(
+                [account, "error", "-", "-", "error: arena-watch result unavailable"]
+            )
+            failed.append(account)
+            continue
+        state = str(res.get("state") or "error")
+        target = res.get("target_user_id")
+        rank = res.get("target_place")
+        message = str(res.get("message") or "-")
+        if state == "error" or res.get("error"):
+            result_cell = f"error: {res.get('error') or message}"
+            failed.append(account)
+        elif state == "attacked":
+            win = res.get("win")
+            result_cell = "win=unknown" if win is None else f"win={win}"
+            ok += 1
+        else:
+            result_cell = message
+            ok += 1
+        rows.append(
+            [
+                account,
+                state,
+                "-" if target is None else str(target),
+                "-" if rank is None else str(rank),
+                result_cell,
+            ]
+        )
+
+    width = _table_layout(_ARENA_WATCH_HEADERS, rows)[1] if rows else 48
+    print("\n" + "=" * width)
+    print("📊 --- Multi arena-watch summary ---")
+    if rows:
+        print(_render_table(_ARENA_WATCH_HEADERS, rows, _arena_watch_cell_styler))
+    if failed:
+        print("-" * width)
+        print(f"❌ Failed ({len(failed)}): {', '.join(failed)}")
+    print("=" * width)
+    verb = "watched" if dry_run else "processed"
+    print(f"✅ {ok} account(s) {verb}, ❌ {len(failed)} failed.\n")
+    return len(failed)
+
+
 def _is_toe_interrupt_exc(err: BaseException | None) -> bool:
     """True when ``err`` is a cooperative user cancel (not a real failure)."""
     if err is None:
@@ -1961,6 +2267,7 @@ __all__ = [
     "run_all_accounts",
     "request_cancel",
     "is_cancelled",
+    "wait_for_cancel",
     "reset_cancel",
     "ToeProgressDashboard",
     "sanitize_progress_log",
@@ -1972,6 +2279,7 @@ __all__ = [
     "_toe_real_errors",
     "daily_routine",
     "full_routine",
+    "battle_import_routine",
     "quests_routine",
     "asgard_shop_routine",
     "asgard_raid_routine",
@@ -1979,13 +2287,16 @@ __all__ = [
     "consumable_routine",
     "gift_up_routine",
     "gift_reset_routine",
+    "arena_watch_routine",
     "toe_routine",
     "summarize_toe",
+    "summarize_arena_watch",
     "summarize",
     "summarize_quests",
     "summarize_asgard_shop",
     "summarize_asgard_raid",
     "summarize_seers_game",
     "summarize_consumable",
+    "summarize_battle",
     "summarize_gift",
 ]

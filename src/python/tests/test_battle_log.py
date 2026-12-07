@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
+from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
 import pytest
@@ -10,96 +12,37 @@ from sqlalchemy.exc import IntegrityError
 from hw_genie.core import battle_log
 from hw_genie.core.battle_log import (
     BattleLogError,
+    ImportStats,
     build_team,
+    bulk_import_battles,
+    compare_result,
+    delete_stale_sim_seeds,
     import_battles,
     lineup_key_from_ids,
     parse_battle_get_response,
+    parse_battle_replays,
+    prune_battles,
     query_matchups,
     query_plans,
+    upsert_simulation,
     wilson_lower_bound,
 )
 from hw_genie.core.client import ApiAction, HWClient
 from hw_genie.core.database import (
-    Account,
+    BattleComparison,
     BattleRecord,
     TeamConfig,
+    TeamConfigHero,
     get_session_local,
 )
 
-
-def _hero(hero_id: int, *, hp: int = 1000, power: int = 100, level: int = 130) -> dict:
-    return {
-        "id": hero_id,
-        "type": "hero",
-        "level": level,
-        "star": 6,
-        "power": power,
-        "hp": hp,
-        "slots": [0, 0, 0, 0, 0, 0],
-        "artifacts": [{"level": 130, "star": 6}],
-        "petId": 6001,
-    }
-
-
-def _pet(pet_id: int = 6001) -> dict:
-    return {"id": pet_id, "type": "pet", "level": 130, "star": 6, "power": 500}
-
-
-def _team(hero_ids: list[int], pet_id: int = 6001) -> dict:
-    team = {str(hero_id): _hero(hero_id) for hero_id in hero_ids}
-    team[str(pet_id)] = _pet(pet_id)
-    return team
-
-
-def _replay(
-    *,
-    battle_id: str = "1001",
-    seed: int = 1234567890,
-    win: bool = True,
-    heroes: dict | None = None,
-    defender: dict | None = None,
-    banner: int = 2,
-    defender_id: str = "222",
-    game_version: int = 298,
-) -> dict:
-    heroes = heroes or {
-        "1": _hero(1),
-        "2": _hero(2),
-        "3": _hero(3),
-        "4": _hero(4),
-        "5": _hero(5),
-        "6001": _pet(),
-    }
-    defender = defender or {
-        "11": _hero(11),
-        "12": _hero(12),
-        "13": _hero(13),
-        "14": _hero(14),
-        "15": _hero(15),
-        "6002": _pet(6002),
-    }
-    return {
-        "id": battle_id,
-        "type": "arena",
-        "userId": "111",
-        "typeId": defender_id,
-        "seed": str(seed),
-        "startTime": "1793075321",
-        "endTime": "1793075322",
-        "attackers": heroes,
-        "defenders": [defender],
-        "effects": {
-            "attackersBanner": {"id": banner, "slots": [1, 2, 3]},
-            "defendersBanner": {"id": 1, "slots": [4, 5, 6]},
-        },
-        "result": {"win": win, "stars": 3 if win else 0, "serverVersion": game_version},
-    }
-
-
-def _create_account(alias: str = "Alice", player_id: str = "111") -> None:
-    with get_session_local()() as db:
-        db.add(Account(player_id=player_id, alias=alias, player_name=alias))
-        db.commit()
+from .factories import (
+    create_account as _create_account,
+    hero as _hero,
+    pet as _pet,
+    replay as _replay,
+    team as _team,
+)
 
 
 def test_lineup_key_ignores_stats_but_config_hash_does_not():
@@ -129,7 +72,25 @@ def test_lineup_key_includes_order_pet_and_banner():
 
 
 def test_parse_battle_get_response():
-    detail = {"response": {"replays": [_replay()], "users": {}}}
+    # Every asserted value is passed explicitly; the factory defaults the test
+    # does not care about (banner, endTime) stay implicit.
+    detail = {
+        "response": {
+            "replays": [
+                _replay(
+                    stars=3,
+                    attacker_id="111",
+                    defender_id="222",
+                    game_version=298,
+                    start_time="1793075321",
+                    seed=1234567890,
+                    heroes=_team([1, 2, 3, 4, 5], 6001),
+                    defender=_team([11, 12, 13, 14, 15], 6002),
+                )
+            ],
+            "users": {},
+        }
+    }
     parsed = parse_battle_get_response(detail)
 
     assert len(parsed) == 1
@@ -247,7 +208,18 @@ def test_wilson_lower_bound_penalizes_small_samples():
     assert wilson_lower_bound(0, 0) == 0.0
     assert wilson_lower_bound(1, 1) < 0.5
     assert wilson_lower_bound(10, 10) > wilson_lower_bound(3, 3)
-    assert wilson_lower_bound(8, 10) < 1.0
+
+
+@pytest.mark.parametrize(
+    ("wins", "battles", "expected"),
+    [
+        (1, 1, 0.20654329147389294),
+        (10, 10, 0.7224598312333834),
+        (8, 10, 0.49015684672072346),
+    ],
+)
+def test_wilson_lower_bound_matches_closed_form(wins, battles, expected):
+    assert wilson_lower_bound(wins, battles) == pytest.approx(expected)
 
 
 def test_query_plans_prefers_same_defender_tier():
@@ -280,6 +252,71 @@ def test_query_plans_prefers_same_defender_tier():
     assert weak.tier == "same_defender"
     assert weak.battles == 2
     assert weak.recommended is False
+
+
+def test_query_plans_uses_latest_observed_favor():
+    _create_account()
+    old = _replay(battle_id="7001")
+    new = _replay(battle_id="7002")
+    old["startTime"] = "1793075300"
+    new["startTime"] = "1793075400"
+    for hero_id in range(1, 6):
+        old["attackers"][str(hero_id)]["favorPetId"] = 6002
+        new["attackers"][str(hero_id)]["favorPetId"] = 6011
+    parsed = parse_battle_get_response(
+        {"response": {"replays": [old, new], "users": {}}}
+    )
+    import_battles("Alice", parsed)
+
+    key = lineup_key_from_ids([11, 12, 13, 14, 15], 6002, 1)
+    plans = query_plans(
+        defender_lineup_key=key,
+        defender_id="222",
+        min_samples=1,
+    )
+
+    plan = next(p for p in plans if p.heroes_summary == "1,2,3,4,5")
+    assert plan.favor == {hero_id: 6011 for hero_id in range(1, 6)}
+
+
+def test_query_plans_tier_filter_runs_before_limit():
+    _create_account()
+    replays = [
+        _replay(battle_id="7101", win=True),
+        *[
+            _replay(
+                battle_id=f"71{i:02d}",
+                win=True,
+                defender_id="333",
+                heroes=_team([6, 7, 8, 9, 10], 6003),
+            )
+            for i in range(2, 7)
+        ],
+    ]
+    parsed = parse_battle_get_response(
+        {"response": {"replays": replays, "users": {}}}
+    )
+    import_battles("Alice", parsed)
+
+    key = lineup_key_from_ids([11, 12, 13, 14, 15], 6002, 1)
+    unfiltered = query_plans(
+        defender_lineup_key=key,
+        defender_id="222",
+        min_samples=1,
+        limit=1,
+    )
+    assert unfiltered[0].heroes_summary == "6,7,8,9,10"
+    assert unfiltered[0].tier == "same_lineup"
+
+    filtered = query_plans(
+        defender_lineup_key=key,
+        defender_id="222",
+        min_samples=1,
+        limit=1,
+        tiers=("same_defender",),
+    )
+    assert filtered[0].heroes_summary == "1,2,3,4,5"
+    assert filtered[0].tier == "same_defender"
 
 
 def test_query_plans_falls_back_to_same_lineup():
@@ -429,6 +466,81 @@ def test_integrity_error_does_not_block_next_battle(monkeypatch):
         assert db.query(TeamConfig).count() == 2
 
 
+def test_per_battle_savepoint_rolls_back_partial_team_configs(monkeypatch):
+    """A defender failure must undo the attacker config of the same battle.
+
+    The first battle uses a lineup the second one never has, so a leaked
+    attacker config would raise ``TeamConfig`` from 2 to 3 rows instead of
+    hiding behind a shared ``config_hash``.
+    """
+    _create_account()
+    replays = [
+        _replay(battle_id="8101", heroes=_team([6, 7, 8, 9, 10], 6003)),
+        _replay(battle_id="8102"),
+    ]
+    parsed = parse_battle_get_response({"response": {"replays": replays}})
+    original = battle_log._upsert_team
+    calls = {"n": 0}
+
+    def flaky_upsert(db, team, cache):
+        calls["n"] += 1
+        if calls["n"] == 2:  # first battle: attacker ok, defender fails
+            raise IntegrityError("INSERT INTO team_configs", {}, Exception("conflict"))
+        return original(db, team, cache)
+
+    monkeypatch.setattr(battle_log, "_upsert_team", flaky_upsert)
+
+    stats = import_battles("Alice", parsed)
+
+    assert stats.inserted == 1
+    assert stats.skipped == 1
+    assert stats.team_configs_inserted == 2
+    with get_session_local()() as db:
+        rows = db.query(BattleRecord).all()
+        assert [row.source_record_id for row in rows] == ["8102"]
+        # Only the second battle's configs survive; the first attacker config
+        # (6-10, pet 6003) and its hero rows were rolled back with the
+        # per-battle savepoint.
+        assert db.query(TeamConfig).count() == 2
+        assert db.query(TeamConfigHero).count() == 10
+
+
+def test_upsert_team_recovers_from_integrity_error_by_requerying():
+    """The real ``_upsert_team`` re-SELECTs after a concurrent-insert conflict."""
+    _create_account()
+    parsed = parse_battle_get_response({"response": {"replays": [_replay()]}})
+    import_battles("Alice", parsed)
+    team = parsed[0].attacker
+
+    with get_session_local()() as db:
+        real_query = db.query
+        state = {"missed": False}
+
+        class MissFirstQuery:
+            def __init__(self, query):
+                self._query = query
+
+            def filter(self, *args, **kwargs):
+                return MissFirstQuery(self._query.filter(*args, **kwargs))
+
+            def first(self):
+                if not state["missed"]:
+                    # Simulate the SELECT losing the race to another importer.
+                    state["missed"] = True
+                    return None
+                return self._query.first()
+
+        db.query = lambda *args, **kwargs: MissFirstQuery(
+            real_query(*args, **kwargs)
+        )
+        row, created = battle_log._upsert_team(db, team, {})
+
+    assert created is False
+    assert row.config_hash == team.config_hash
+    with get_session_local()() as db:
+        assert db.query(TeamConfig).count() == 2
+
+
 def test_viewer_role_and_cross_account_involvement():
     _create_account("Alice", "111")
     _create_account("Bob", "222")
@@ -532,32 +644,379 @@ def test_query_matchups_rejects_account_without_player_id():
         query_matchups(account_alias="Dave")
 
 
-def test_light_migration_adds_viewer_role_and_index():
-    """既存の battle_records（viewer_role なし）に列と索引が後付けされる。"""
-    from sqlalchemy import text
+def test_prune_deletes_old_battles_and_comparisons():
+    _create_account()
+    old = _replay(battle_id="old-1")
+    old["startTime"] = str(
+        int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
+    )
+    new = _replay(battle_id="new-1")
+    new["startTime"] = str(
+        int(datetime(2026, 10, 1, tzinfo=timezone.utc).timestamp())
+    )
+    parsed = parse_battle_get_response(
+        {"response": {"replays": [old, new], "users": {}}}
+    )
+    import_battles("Alice", parsed)
 
-    from hw_genie.core.database import _apply_light_migrations, get_engine
-
-    eng = get_engine()
-    with eng.begin() as conn:
-        conn.execute(text("DROP TABLE battle_records"))
-        conn.execute(
-            text(
-                "CREATE TABLE battle_records ("
-                "id INTEGER PRIMARY KEY, battle_type VARCHAR(16) NOT NULL, "
-                "defender_lineup_key VARCHAR(64) NOT NULL)"
+    with get_session_local()() as db:
+        rows = {row.source_record_id: row for row in db.query(BattleRecord).all()}
+        db.add(
+            BattleComparison(
+                account_id=rows["old-1"].account_id,
+                predicted_battle_id=rows["old-1"].id,
+                actual_battle_id=rows["new-1"].id,
+                mismatch_type="match",
             )
         )
+        db.commit()
 
-    _apply_light_migrations(eng)
-    _apply_light_migrations(eng)  # 冪等
+    cutoff = datetime(2026, 8, 1, tzinfo=timezone.utc)
+    dry = prune_battles(cutoff, dry_run=True)
+    assert dry.matched == 1
+    assert dry.deleted == 0
+    assert dry.comparisons == 1
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 2
+        assert db.query(BattleComparison).count() == 1
 
-    with eng.connect() as conn:
-        columns = {
-            row[1] for row in conn.execute(text("PRAGMA table_info(battle_records)"))
+    real = prune_battles(cutoff)
+    assert real.deleted == 1
+    assert real.comparisons == 1
+    with get_session_local()() as db:
+        remaining = db.query(BattleRecord).all()
+        assert [row.source_record_id for row in remaining] == ["new-1"]
+        assert db.query(BattleComparison).count() == 0
+
+
+def test_summarize_battle_reports_errors_as_warnings(capsys):
+    """Per-battle import errors are warnings, not account failures."""
+    from hw_genie.runner import summarize_battle
+
+    stats = ImportStats(total=2, inserted=1, duplicates=1, errors=["boom"])
+
+    failed = summarize_battle([("Alice", (stats, None))])
+
+    assert failed == 0
+    out = capsys.readouterr().out
+    assert "Multi battle import summary" in out
+    assert "Alice" in out
+    assert "Warnings (1): Alice (1 warning(s))" in out
+
+
+def test_summarize_battle_counts_api_failure_as_failed(capsys):
+    """Only an API/worker failure (``err`` set) counts as a failed account."""
+    from hw_genie.runner import summarize_battle
+
+    failed = summarize_battle([("Carol", (None, RuntimeError("api down")))])
+
+    assert failed == 1
+    out = capsys.readouterr().out
+    assert "Failed (1): Carol" in out
+
+
+def test_summarize_battle_clean_result_returns_zero(capsys):
+    from hw_genie.runner import summarize_battle
+
+    failed = summarize_battle([("Bob", (ImportStats(total=1, inserted=1), None))])
+
+    assert failed == 0
+    assert "Bob" in capsys.readouterr().out
+
+
+def test_parse_battle_replays_survives_oversized_start_time():
+    """A seconds value beyond ``datetime``'s range falls back to "now"."""
+    replay = _replay(battle_id="epoch-oversized")
+    replay["startTime"] = str(10**20)
+    before = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    parsed = parse_battle_get_response({"response": {"replays": [replay]}})
+
+    after = datetime.now(timezone.utc).replace(tzinfo=None)
+    assert len(parsed) == 1
+    assert parsed[0].source_record_id == "epoch-oversized"
+    # The fallback is "now", not a specific wall clock; bound it by the call.
+    assert before <= parsed[0].occurred_at <= after
+
+
+def test_parse_battle_replays_survives_millisecond_start_time():
+    """A millisecond timestamp is not usable as seconds; it falls back to "now".
+
+    ``parse_epoch`` deliberately does not divide by 1000 (that would hide a
+    genuinely broken value), so the replay is kept with the import time.
+    """
+    replay = _replay(battle_id="epoch-milliseconds")
+    replay["startTime"] = "1793075321000"
+    before = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    parsed = parse_battle_get_response({"response": {"replays": [replay]}})
+
+    after = datetime.now(timezone.utc).replace(tzinfo=None)
+    assert len(parsed) == 1
+    assert parsed[0].source_record_id == "epoch-milliseconds"
+    assert before <= parsed[0].occurred_at <= after
+
+
+@pytest.mark.parametrize("detail", [None, "x", {"response": {}}])
+def test_parse_battle_replays_returns_empty_for_unusable_detail(detail):
+    """A detail that is not a ``{"response": {...}}`` object yields nothing."""
+    errors: list[str] = []
+
+    assert parse_battle_replays(detail, on_error=errors.append) == []
+    assert errors == []
+
+
+@pytest.mark.parametrize("replays", ["x", {"0": {}}, 3])
+def test_parse_battle_replays_returns_empty_for_non_list_replays(replays):
+    """A ``replays`` container that is not a list yields no pairs.
+
+    The parser has no per-entry label to report here, so the current
+    implementation stays silent; this test pins only the returned pairs, not
+    that silence, so reporting the malformed container later stays possible.
+    """
+    assert (
+        parse_battle_replays({"response": {"replays": replays}}) == []
+    )
+
+
+def test_parse_battle_replays_reports_non_object_entries():
+    """Non-object entries are skipped *and* reported so callers can count them."""
+    errors: list[str] = []
+
+    assert (
+        parse_battle_replays(
+            {"response": {"replays": [None, 1]}}, on_error=errors.append
+        )
+        == []
+    )
+    assert errors == [
+        "replay[0]: replay is not an object",
+        "replay[1]: replay is not an object",
+    ]
+
+
+def test_compare_result_with_unknown_actual_win_is_unknown():
+    replay = _replay(battle_id="unknown-win")
+    replay["result"].pop("win")
+    parsed = parse_battle_get_response({"response": {"replays": [replay]}})[0]
+
+    comparison = compare_result(parsed, True, 3)
+
+    assert comparison.actual_win is None
+    assert comparison.mismatch_type == "unknown"
+    assert comparison.matched is False
+
+
+def test_import_and_prune_handle_multiple_chunks():
+    """Replay ids above the 500-row chunk size import and prune completely."""
+    _create_account()
+    total = 501
+    replays = [_replay(battle_id=f"chunk-{i}") for i in range(total)]
+    parsed = parse_battle_get_response({"response": {"replays": replays}})
+
+    first = import_battles("Alice", parsed)
+    assert first.inserted == total
+
+    second = import_battles("Alice", parsed)
+    assert second.duplicates == total
+
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == total
+
+    stats = prune_battles(datetime(2030, 1, 1, tzinfo=timezone.utc))
+
+    assert stats.matched == total
+    assert stats.deleted == total
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 0
+
+
+def test_bulk_import_dedupes_observation_rows_across_chunks():
+    """The 501st id lives in ``_existing_observation_rows``' second chunk.
+
+    The per-battle attacker stats differ, so the batch also builds >500 team
+    configs: the config lookup must read its second chunk too.
+    """
+    _create_account()
+    total = 501
+    replays = []
+    for index in range(total):
+        attackers = _team([1, 2, 3, 4, 5], 6001)
+        attackers["1"]["hp"] = 1000 + index
+        replays.append(_replay(battle_id=f"bulk-chunk-{index}", heroes=attackers))
+    parsed = parse_battle_get_response({"response": {"replays": replays}})
+
+    first = bulk_import_battles(
+        "Alice", parsed, source="hwa_import", engine="hwa"
+    )
+    assert first.inserted == total
+    assert first.duplicates == 0
+    assert first.team_configs_inserted == total + 1
+
+    # 502 distinct hashes cross `_existing_config_ids`' 500-row chunk boundary.
+    hashes = [
+        team.config_hash
+        for battle in parsed
+        for team in (battle.attacker, battle.defender)
+    ]
+    with get_session_local()() as db:
+        found = battle_log._existing_config_ids(db, hashes)
+    assert len(set(hashes)) == total + 1
+    assert len(found) == total + 1
+
+    second = bulk_import_battles(
+        "Alice", parsed, source="hwa_import", engine="hwa"
+    )
+    assert second.inserted == 0
+    assert second.duplicates == total
+    assert second.team_configs_inserted == 0
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == total
+
+
+def test_bulk_import_recovers_from_config_unique_conflict(monkeypatch):
+    """A config inserted by a concurrent importer is re-resolved, not fatal.
+
+    The first ``_existing_config_ids`` call is made to "miss" the rows another
+    writer already committed, so the batch insert raises ``IntegrityError`` and
+    the conflict-retry path must re-resolve the hashes and continue.
+    """
+    _create_account()
+    parsed = parse_battle_get_response(
+        {"response": {"replays": [_replay(battle_id="race-1")]}}
+    )
+    bulk_import_battles("Alice", parsed, source="hwa_import", engine="hwa")
+
+    parsed_new = parse_battle_get_response(
+        {"response": {"replays": [_replay(battle_id="race-2")]}}
+    )
+    original = battle_log._existing_config_ids
+    calls = {"n": 0}
+
+    def miss_first(db, hashes):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Pretend this SELECT ran before the other importer committed.
+            return {}
+        return original(db, hashes)
+
+    monkeypatch.setattr(battle_log, "_existing_config_ids", miss_first)
+
+    stats = bulk_import_battles(
+        "Alice", parsed_new, source="hwa_import", engine="hwa"
+    )
+
+    assert calls["n"] == 2
+    assert stats.inserted == 1
+    assert stats.team_configs_inserted == 0
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 2
+        assert db.query(TeamConfig).count() == 2
+        row = (
+            db.query(BattleRecord)
+            .filter(BattleRecord.source_record_id == "race-2")
+            .one()
+        )
+        assert row.attacker_config_id is not None
+        assert row.defender_config_id is not None
+
+
+def test_delete_stale_sim_seeds_escapes_like_wildcards():
+    """``%`` and ``_`` in a replay id must match literally, not as wildcards."""
+    _create_account()
+    parsed = parse_battle_get_response({"response": {"replays": [_replay()]}})
+    observed = parsed[0]
+    import_battles("Alice", parsed)
+    for record_id in ("900%#seed=1", "900_#seed=2", "9001#seed=1"):
+        upsert_simulation(
+            "Alice",
+            replace(
+                observed,
+                source_record_id=record_id,
+                seed=1,
+                win=True,
+                stars=3,
+            ),
+            engine="fake-oracle",
+        )
+    with get_session_local()() as db:
+        sim_ids = {
+            row.source_record_id
+            for row in db.query(BattleRecord).filter(
+                BattleRecord.source == "sim"
+            )
         }
-        indexes = {
-            row[1] for row in conn.execute(text("PRAGMA index_list(battle_records)"))
+    assert sim_ids == {"900%#seed=1", "900_#seed=2", "9001#seed=1"}
+
+    assert delete_stale_sim_seeds("900%", set()) == 1
+    with get_session_local()() as db:
+        remaining = {
+            row.source_record_id
+            for row in db.query(BattleRecord).filter(
+                BattleRecord.source == "sim"
+            )
         }
-    assert "viewer_role" in columns
-    assert "ix_battle_records_type_defender_lineup" in indexes
+    # The literal "9001#seed=1" must not be swept by the "900%" prefix.
+    assert remaining == {"900_#seed=2", "9001#seed=1"}
+
+    # ``_`` is a single-character wildcard in LIKE, so it needs the same escape.
+    assert delete_stale_sim_seeds("900_", set()) == 1
+    with get_session_local()() as db:
+        remaining = {
+            row.source_record_id
+            for row in db.query(BattleRecord).filter(
+                BattleRecord.source == "sim"
+            )
+        }
+    assert remaining == {"9001#seed=1"}
+
+
+def test_delete_stale_sim_seeds_deletes_linked_comparisons():
+    """Comparisons pointing at a deleted sim row are removed in the same pass."""
+    _create_account()
+    parsed = parse_battle_get_response({"response": {"replays": [_replay()]}})
+    observed = parsed[0]
+    import_battles("Alice", parsed)
+    for seed in (1, 2):
+        upsert_simulation(
+            "Alice",
+            replace(
+                observed,
+                source_record_id=f"9001#seed={seed}",
+                seed=seed,
+                win=True,
+                stars=3,
+            ),
+            engine="fake-oracle",
+        )
+
+    with get_session_local()() as db:
+        rows = {row.source_record_id: row for row in db.query(BattleRecord).all()}
+        account_id = rows["9001"].account_id
+        # The stale sim row appears as predicted in one comparison and as
+        # actual in the other, so both FK columns are exercised.
+        db.add_all(
+            [
+                BattleComparison(
+                    account_id=account_id,
+                    predicted_battle_id=rows["9001#seed=1"].id,
+                    actual_battle_id=rows["9001"].id,
+                    mismatch_type="match",
+                ),
+                BattleComparison(
+                    account_id=account_id,
+                    predicted_battle_id=rows["9001"].id,
+                    actual_battle_id=rows["9001#seed=1"].id,
+                    mismatch_type="match",
+                ),
+            ]
+        )
+        db.commit()
+
+    assert delete_stale_sim_seeds("9001", {"9001#seed=2"}) == 1
+
+    with get_session_local()() as db:
+        remaining = {row.source_record_id for row in db.query(BattleRecord).all()}
+        assert remaining == {"9001", "9001#seed=2"}
+        # Both comparisons touched the deleted sim row, so neither may survive.
+        assert db.query(BattleComparison).count() == 0

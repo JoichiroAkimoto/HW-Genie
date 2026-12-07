@@ -1503,7 +1503,9 @@ def _gift_cmd_args(action, **overrides):
 def _patch_gift_cmd(monkeypatch):
     from hw_genie import main
 
-    monkeypatch.setattr(main, "_ensure_session", lambda args: {"x-auth-token": "t"})
+    monkeypatch.setattr(
+        main, "_ensure_session", lambda args, account=None: {"x-auth-token": "t"}
+    )
     monkeypatch.setattr(main, "resolve_account", lambda alias=None: alias or "Alice")
     monkeypatch.setattr(main, "HWClient", lambda headers: object())
 
@@ -1566,7 +1568,13 @@ def test_cmd_gift_passes_resolved_alias_when_account_is_omitted(monkeypatch):
     """
     from hw_genie import main
 
-    monkeypatch.setattr(main, "_ensure_session", lambda args: {"x-auth-token": "t"})
+    sessions = []
+
+    def _session(args, account=None):
+        sessions.append(account)
+        return {"x-auth-token": "t"}
+
+    monkeypatch.setattr(main, "_ensure_session", _session)
     monkeypatch.setattr(main, "resolve_account", lambda alias=None: alias or "Alice")
     monkeypatch.setattr(main, "HWClient", lambda headers: object())
 
