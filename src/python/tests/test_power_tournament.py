@@ -1930,13 +1930,13 @@ def test_multi_help_lists_power_tournament(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "power-tournament" in out
     assert "default: 3" in out
-    # The --dry-run help must list every mode the gate accepts, not a stale
-    # subset (power-tournament / asgard-raid were missing before).
+    # The --dry-run help must list every mode the gate accepts, so the help and
+    # the gate stay in sync.
     flat = " ".join(out.split())
     assert (
         "dry-run Show the execution plan without running anything "
         "(quests/consumable/seers-game/power-tournament/gift-up/gift-reset/"
-        "challenge/asgard-raid modes only)" in flat
+        "challenge/asgard-raid/arena-watch modes only)" in flat
     )
 
 

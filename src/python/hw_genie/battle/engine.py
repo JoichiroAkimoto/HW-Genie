@@ -12,8 +12,25 @@ Pluggable interface so we can swap implementations:
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
+
+logger = logging.getLogger(__name__)
+
+# Default live ``--min-gap`` for ``arena target-watch``. This module is part of
+# the lightweight import graph (only stdlib at import time), so the CLI parser
+# can read the default without eagerly importing ``commands.arena`` (and the
+# rest of the arena stack) for every subcommand. ``commands.arena`` re-exports
+# the name, so ``from hw_genie.commands.arena import DEFAULT_WATCH_MIN_GAP``
+# keeps working.
+DEFAULT_WATCH_MIN_GAP = 15
+
+# Default extra ``arenaFindEnemies`` refreshes for ``arena attack`` while
+# waiting for the target to appear. Kept here (stdlib-only module) for the
+# same reason as ``DEFAULT_WATCH_MIN_GAP``: the CLI parser reads it without
+# importing the arena command stack. ``commands.arena`` re-exports it.
+DEFAULT_CANDIDATE_RETRIES = 10
 
 
 @dataclass
@@ -415,6 +432,14 @@ class BridgeTimeoutError(BridgeError):
     """Raised when the userscript does not answer the job in time."""
 
 
+class OracleStartupError(BridgeError):
+    """Raised when the persistent oracle page cannot be started.
+
+    Distinct from a per-battle ``BridgeError`` so callers can abort the run
+    instead of retrying the same startup failure for every replay.
+    """
+
+
 class BridgeDeadError(BridgeError):
     """Raised when the JS bridge is considered dead (consecutive timeouts).
 
@@ -443,7 +468,10 @@ class BridgeCalcError(BridgeDeadError):
 #: Haxe-minified names and must throw a descriptive error (naming the missing
 #: key) when resolution fails — otherwise a game update surfaces only as
 #: ``TypeError: Cannot read properties of undefined`` inside ``evaluate``.
-PLAYWRIGHT_BATTLE_JS = """(battleJson) => {
+PLAYWRIGHT_BATTLE_JS = """(arg) => {
+                        const battleJson = arg.battle;
+                        const configGetter = arg.configGetter;
+                        if (!configGetter) throw new Error("BattleConfigStorage getter is required");
                         const getF = (cls, name) => {
                             const found = Object.entries(cls.prototype.__properties__ || {}).filter(e => e[1] === name).pop();
                             if (!found) throw new Error("Property " + name + " not found in Haxe class prototype");
@@ -463,7 +491,7 @@ PLAYWRIGHT_BATTLE_JS = """(battleJson) => {
                         const game = window.Game;
                         if (!game || !game.BattlePresets || !game.BattleInstantPlay || !game.DataStorage) return null;
                         const ds = game.DataStorage;
-                        const config = ds[getFn(ds, 25)][getF(game.BattleConfigStorage, 'get_titanClanPvp')]();
+                        const config = ds[getFn(ds, 25)][getF(game.BattleConfigStorage, configGetter)]();
                         const presets = new game.BattlePresets(false, false, true, config, false);
                         const instant = new game.BattleInstantPlay(battle, presets);
                         const isSignal = (v) => !!v && typeof v.add === 'function' && (typeof v.dispatch === 'function' || typeof v.subscribe === 'function');
@@ -508,13 +536,63 @@ PLAYWRIGHT_BATTLE_JS = """(battleJson) => {
                     }"""
 
 
+#: Accepted battle-type aliases mapped to the canonical corpus type. Shared
+#: by :func:`normalize_battle_type` (CLI parsing) and
+#: :func:`config_getter_for` so the two cannot drift apart.
+BATTLE_TYPE_ALIASES: dict[str, str] = {
+    "toe": "titan_arena",
+    "ga": "grand",
+}
+
+#: ``BattleConfigStorage`` getters ``battle simulate --config-getter`` accepts.
+#: Lives here (not in ``commands.battle``) so the CLI parser can build its
+#: ``choices`` without importing the heavier command module on ``--help``.
+SIMULATE_CONFIG_GETTERS: tuple[str, ...] = (
+    "get_pvp",
+    "get_pvpManual",
+    "get_titanClanPvp",
+)
+
+
+def normalize_battle_type(value: str | None) -> str:
+    """Lowercase a battle type and apply :data:`BATTLE_TYPE_ALIASES`."""
+    text = str(value or "").strip().lower()
+    return BATTLE_TYPE_ALIASES.get(text, text)
+
+
+def config_getter_for(battle_type: str | None) -> str:
+    """Map a battle type to its ``BattleConfigStorage`` getter.
+
+    Arena / Grand Arena / regular PvP use ``get_pvp``; manual PvP and Combat
+    Training use ``get_pvpManual``; Titan Arena uses ``get_titanClanPvp`` (the
+    getter the game client itself uses; the server rejects
+    ``get_titanPvpManual`` progress as ``Invalid battle``).
+
+    An unrecognised or missing type raises ``ValueError`` when the caller has
+    no explicit getter: silently falling back to the ToE getter would let
+    arena replays be simulated with the ToE config and saved as valid parity.
+    ToE callers pin the getter explicitly (``get_default_engine``).
+    """
+    value = normalize_battle_type(battle_type)
+    if "titan" in value:
+        return "get_titanClanPvp"
+    if value in ("pvp_manual", "challenge"):
+        return "get_pvpManual"
+    if value in ("arena", "grand", "pvp", "clan_domination"):
+        return "get_pvp"
+    raise ValueError(
+        f"unknown battle type {battle_type!r}; pass an explicit config getter"
+    )
+
+
 def _browser_headers(headers: dict[str, str] | None) -> dict[str, str] | None:
-    """Keep only the auth-related headers for ``browser.new_context``.
+    """Keep only the auth/session headers for ``browser.new_context``.
 
     Playwright's ``extra_http_headers`` applies to **every** request the page
     makes (HTML/JS/images included). Stored session headers may grow beyond
     auth (``Content-Type``, ...), and sending those on plain GETs can confuse
-    the game/CDN, so filter down to the headers the game API actually uses.
+    the game/CDN, so filter down to the headers the game API actually uses
+    (``x-auth-*`` and ``x-request-id``).
     """
     if not headers:
         return None
@@ -545,11 +623,13 @@ class PlaywrightBattleEngine:
         headless: bool = True,
         timeout: float = 30.0,
         game_url: str = "https://www.hero-wars.com/",
+        config_getter: str | None = None,
     ) -> None:
         self.headers = dict(headers or {})
         self.headless = headless
         self.timeout = timeout
         self.game_url = game_url
+        self.config_getter = config_getter
 
     def calc(self, battle: dict[str, Any]) -> BattleEstimate:  # pragma: no cover - browser
         try:
@@ -597,7 +677,11 @@ class PlaywrightBattleEngine:
                     js_battle = json.dumps(battle)
                     result_json = page.evaluate(
                         PLAYWRIGHT_BATTLE_JS,
-                        js_battle,
+                        {
+                            "battle": js_battle,
+                            "configGetter": self.config_getter
+                            or config_getter_for(battle.get("type")),
+                        },
                     )
                     if not result_json:
                         raise BridgeError("playwright battle engine returned null (engine unavailable or timeout)")
@@ -615,6 +699,169 @@ class PlaywrightBattleEngine:
             raise BridgeError(str(exc)) from exc
 
 
+CONFIG_GETTERS_JS = """() => {
+                        const g = window.Game;
+                        if (!g || !g.BattleConfigStorage) return null;
+                        const cls = g.BattleConfigStorage;
+                        const props = cls.prototype && cls.prototype.__properties__
+                            ? Object.entries(cls.prototype.__properties__).map(([k, v]) => k + "=" + v)
+                            : [];
+                        return JSON.stringify({staticKeys: Object.keys(cls), properties: props});
+                    }"""
+
+
+class PersistentPlaywrightBattleEngine:
+    """Reuse one headless game page across many battles.
+
+    ``PlaywrightBattleEngine`` launches and closes Chromium for every battle,
+    which is slow and fragments memory. This engine keeps a single page alive,
+    recycles it every ``recycle_every`` battles, and must be closed by the
+    caller. It is not thread-safe.
+    """
+
+    def __init__(
+        self,
+        headers: dict[str, str] | None = None,
+        *,
+        headless: bool = True,
+        timeout: float = 30.0,
+        game_url: str = "https://www.hero-wars.com/",
+        recycle_every: int = 100,
+        config_getter: str | None = None,
+    ) -> None:
+        self.headers = dict(headers or {})
+        self.headless = headless
+        self.timeout = timeout
+        self.game_url = game_url
+        self.recycle_every = max(0, int(recycle_every))
+        self.config_getter = config_getter
+        self.engine_name = "oracle-playwright"
+        self._playwright = None
+        self._browser = None
+        self._context = None
+        self._page = None
+        # Counts every calc() call, including failures: a failed attempt may
+        # leave the page in an unknown state, so it must advance the recycle
+        # schedule exactly like a success.
+        self._attempts = 0
+
+    def _ensure_page(self):  # pragma: no cover - browser
+        if self._page is not None:
+            return self._page
+        try:
+            from playwright.sync_api import sync_playwright  # type: ignore
+        except ImportError as exc:
+            raise OracleStartupError(
+                "playwright not installed; run `pip install playwright && playwright install chromium`"
+            ) from exc
+        try:
+            self._playwright = sync_playwright().start()
+            self._browser = self._playwright.chromium.launch(headless=self.headless)
+            self._context = self._browser.new_context(
+                extra_http_headers=_browser_headers(self.headers)
+            )
+            self._page = self._context.new_page()
+            self._page.goto(
+                self.game_url,
+                wait_until="domcontentloaded",
+                timeout=int(self.timeout * 1000),
+            )
+            self._page.wait_for_function(
+                "() => window.Game && window.Game.BattlePresets",
+                timeout=int(self.timeout * 1000),
+            )
+        except Exception as exc:
+            self.close()
+            raise OracleStartupError(
+                f"failed to start persistent Playwright page: {exc}"
+            ) from exc
+        return self._page
+
+    def calc(self, battle: dict[str, Any]) -> BattleEstimate:  # pragma: no cover - browser
+        import json
+
+        self._attempts += 1
+        page = self._ensure_page()
+        try:
+            result_json = page.evaluate(
+                PLAYWRIGHT_BATTLE_JS,
+                {
+                    "battle": json.dumps(battle),
+                    "configGetter": self.config_getter
+                    or config_getter_for(battle.get("type")),
+                },
+            )
+        except Exception as exc:
+            self.close()
+            raise BridgeError(str(exc)) from exc
+        if not result_json:
+            # A null result usually means the game failed to load or the sim
+            # timed out; the page may be suspect, so drop it before raising.
+            self.close()
+            raise BridgeError(
+                "playwright battle engine returned null (engine unavailable or timeout)"
+            )
+        try:
+            result = (
+                json.loads(result_json)
+                if isinstance(result_json, str)
+                else result_json
+            )
+        except Exception as exc:
+            self.close()
+            raise BridgeError(f"invalid oracle response: {exc}") from exc
+        estimate = BattleEstimate(
+            win=bool(result.get("result", {}).get("win", False)),
+            stars=_safe_int(result.get("result", {}).get("stars", 0)),
+            progress=result.get("progress") or [],
+        )
+        if self.recycle_every and self._attempts % self.recycle_every == 0:
+            self.close()
+        return estimate
+
+    def close(self) -> None:
+        for obj in (self._context, self._browser):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception as exc:
+                    logger.warning(
+                        "failed to close %s: %s", type(obj).__name__, exc
+                    )
+        if self._playwright is not None:
+            try:
+                self._playwright.stop()
+            except Exception as exc:
+                logger.warning("failed to stop Playwright: %s", exc)
+        self._page = None
+        self._context = None
+        self._browser = None
+        self._playwright = None
+
+    def list_config_getters(self) -> dict[str, Any]:  # pragma: no cover - browser
+        """Return ``BattleConfigStorage`` getter names for the loaded build."""
+        import json
+
+        page = self._ensure_page()
+        try:
+            raw = page.evaluate(CONFIG_GETTERS_JS)
+            if not raw:
+                raise BridgeError(
+                    "could not read BattleConfigStorage from the game page"
+                )
+            return json.loads(raw) if isinstance(raw, str) else raw
+        except BridgeError:
+            raise
+        except Exception as exc:
+            raise BridgeError(str(exc)) from exc
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+
 def get_default_engine(
     mode: str = "estimate",
     *,
@@ -630,9 +877,17 @@ def get_default_engine(
       server job queue. Falls back to the estimator if the bridge fails.
     * ``playwright``: headless Chromium via Playwright, auto-navigates to
       the game and runs the battle. No manual screen operation required.
+
+    The persistent (``oracle``) engine is not exposed here: ``battle
+    simulate`` instantiates :class:`PersistentPlaywrightBattleEngine` itself
+    so it can close the long-lived page deterministically.
     """
     if mode in ("estimate", "offline", "python"):
         return PythonBattleEngine()
     if mode == "playwright":
-        return PlaywrightBattleEngine(headers=headers)
+        # This engine is used by ToE, whose StartBattle payload may omit type;
+        # pin the ToE getter so an omitted type cannot use the arena config.
+        return PlaywrightBattleEngine(
+            headers=headers, config_getter="get_titanClanPvp"
+        )
     return JsBridgeBattleEngine(auth_server_url=auth_server_url, user_id=user_id)

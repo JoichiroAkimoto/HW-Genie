@@ -19,6 +19,10 @@ from hw_genie.core.signing import (
 )
 from hw_genie.core.utils import max_energy_for_level
 
+#: ``battleGetByType`` が 1 回に受け付ける ``limit`` の上限。サーバーは 21 以上を
+#: ``ArgumentError`` で拒否するため、送信前にクライアント側でも検証する。
+BATTLE_GET_MAX_LIMIT = 20
+
 
 def _safe_int(value: Any, default: int = 0) -> int:
     """Convert value to int safely, returning default on failure."""
@@ -237,6 +241,7 @@ class ApiAction(str, Enum):
     USER_GET_INFO_BY_IDS = "userGetInfoByIds"
     # TODO: chatServerSubscribe は現在未使用（将来的なリアルタイム購読用に予約）。不要になれば削除を検討。
     CHAT_SERVER_SUBSCRIBE = "chatServerSubscribe"
+    BATTLE_GET_BY_TYPE = "battleGetByType"
     TITAN_ARENA_GET_STATUS = "titanArenaGetStatus"
     TITAN_ARENA_START_BATTLE = "titanArenaStartBattle"
     TITAN_ARENA_END_BATTLE = "titanArenaEndBattle"
@@ -553,6 +558,50 @@ class HWClient:
     def quest_operation(self, action: ApiAction, args: dict[str, Any]) -> HWResponse:
         """デイリークエストを進めるゲーム操作（強化/召喚/購入等）を実行"""
         payload = {"calls": [{"name": action, "args": args, "ident": "body"}]}
+        return self.call(payload)
+
+    def battle_get_by_type(
+        self,
+        battle_type: str = "arena",
+        *,
+        limit: int = BATTLE_GET_MAX_LIMIT,
+        offset: int = 0,
+    ) -> HWResponse:
+        """戦闘リプレイ履歴を取得する（battleGetByType）。
+
+        レスポンスの ``response.replays`` には attackers/defenders の完全な
+        構成と ``result``（win/stars/serverVersion）、``seed`` が含まれる。
+        ``response.users`` は replay に登場する userId のプロフィール。
+
+        Args:
+            battle_type: リプレイ種別（``arena`` / ``grand`` など）。
+            limit: 取得件数。``1`` 以上 :data:`BATTLE_GET_MAX_LIMIT`
+                （20）以下。上限を超える値はサーバーが ``ArgumentError`` で
+                拒否するため、送信前に検証する。
+            offset: 読み飛ばす件数。
+
+        Raises:
+            ValueError: ``limit`` が整数でない、または 1..20 の範囲外の場合。
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError(
+                "battleGetByType limit must be an int between 1 and "
+                f"{BATTLE_GET_MAX_LIMIT} (got {limit!r})."
+            )
+        if not 1 <= limit <= BATTLE_GET_MAX_LIMIT:
+            raise ValueError(
+                "battleGetByType limit must be between 1 and "
+                f"{BATTLE_GET_MAX_LIMIT} (got {limit})."
+            )
+        payload = {
+            "calls": [
+                {
+                    "name": ApiAction.BATTLE_GET_BY_TYPE,
+                    "args": {"type": battle_type, "limit": limit, "offset": int(offset)},
+                    "ident": "body",
+                }
+            ]
+        }
         return self.call(payload)
 
     def clan_get_info(self) -> HWResponse:

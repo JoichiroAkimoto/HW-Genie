@@ -27,7 +27,7 @@ Hero WarsのAPIは、**「機能ごとに独立したメソッド (`xxxGetAll` �
 - [USER_API.md](./USER_API.html) (ユーザー・アカウント関連)
 - [UNIT_API.md](./UNIT_API.html) (ヒーロー・タイタン・ペット)
 - [GUILD_API.md](./GUILD_API.html) (ギルド・PvP関連)
-- [ARENA_API.md](./ARENA_API.html) (アリーナ・ランキング・チーム・指定攻撃)
+- [ARENA_API.md](./ARENA_API.html) (アリーナ・ランキング・チーム・攻撃候補/範囲チェック・指定攻撃・スナップショット監視・戦闘リプレイ履歴)
 - [QUEST_API.md](./QUEST_API.html) (クエスト・ミッション・報酬)
 - [POWER_TOURNAMENT_API.md](./POWER_TOURNAMENT_API.html) (Power Tournament: 開催状態・グループランキング・報酬受取)
 - [SHOP_API.md](./SHOP_API.html) (ショップ・資産関連)
@@ -95,6 +95,8 @@ Hero WarsのAPIは、**「機能ごとに独立したメソッド (`xxxGetAll` �
 ### 6. ゲームモード（PvP / PvE）
 各コンテンツの攻略状況です。
 *   **`arenaGetAll`**: アリーナの順位、防衛編成、報酬タイム。
+*   **`arenaFindEnemies` / `arenaCheckTargetRange` / `arenaAttack`**: 攻撃候補の取得（1回最大3件）、攻撃可否チェック（1リクエスト最大3件）、攻撃送信（受理には最新候補への在籍が必要。詳細は ARENA_API.md）。
+*   **`battleGetByType`**: 戦闘リプレイ履歴を取得。攻撃/防衛の編成・ステータス（複数の防衛編成は先頭チームのみ保存）、`seed`、勝敗を含み、コーパス取り込みと編成別勝率集計に使う（詳細は ARENA_API.md）。
 *   **`towerGetInfo`**: タワーの登頂状況。
 *   **`expeditionGet`**: 飛行船（遠征）の進行状況と回収可能な報酬。
 *   **`adventure_getActiveData`**: ペットアドベンチャーの進行状況。

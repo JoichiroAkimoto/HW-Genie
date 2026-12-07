@@ -1836,7 +1836,7 @@ def test_main_keyboard_interrupt_exits_130(monkeypatch, capsys):
 
     from hw_genie import main
 
-    def interrupt():
+    def interrupt(**_kwargs):
         raise KeyboardInterrupt
 
     monkeypatch.setattr("hw_genie.core.database.init_db", interrupt)
@@ -2944,3 +2944,235 @@ def test_sync_replica_is_rate_limited(monkeypatch):
     monkeypatch.setattr(db.time, "monotonic", lambda: 1000.0 + db._REPLICA_SYNC_INTERVAL + 1)
     db.sync_replica()
     assert len(disposes) == 2
+
+
+def test_arena_watch_routine_converts_error_row(monkeypatch):
+    """A setup error becomes the account's error row, never a worker crash."""
+    from hw_genie import runner
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("no snapshot")
+
+    monkeypatch.setattr("hw_genie.commands.arena.run_multi_arena_watch", boom)
+
+    result = runner.arena_watch_routine(
+        MagicMock(), "Alice", team_name="auto", target_heroes=None
+    )
+
+    assert result["account"] == "Alice"
+    assert result["state"] == "error"
+    assert result["error"] == "no snapshot"
+
+
+def test_arena_watch_routine_forwards_capture(monkeypatch):
+    from hw_genie import runner
+
+    captured: dict = {}
+
+    def fake(*_args, **kwargs):
+        captured.update(kwargs)
+        return {"account": "Alice", "state": "no-attack"}
+
+    monkeypatch.setattr("hw_genie.commands.arena.run_multi_arena_watch", fake)
+
+    result = runner.arena_watch_routine(
+        MagicMock(), "Alice", team_name="auto", capture=True
+    )
+
+    assert captured["capture"] is True
+    assert result["account"] == "Alice"
+
+
+def test_summarize_arena_watch_error_row_exits_1(capsys):
+    from hw_genie.runner import summarize_arena_watch
+
+    failed = summarize_arena_watch(
+        [
+            (
+                "Alice",
+                (
+                    {
+                        "account": "Alice",
+                        "state": "error",
+                        "error": "no snapshot",
+                        "message": "no snapshot",
+                    },
+                    None,
+                ),
+            )
+        ]
+    )
+
+    assert failed == 1
+    out = capsys.readouterr().out
+    assert "Multi arena-watch summary" in out
+    assert "error: no snapshot" in out
+
+
+def test_summarize_arena_watch_no_attack_and_dry_run_are_ok(capsys):
+    from hw_genie.runner import summarize_arena_watch
+
+    failed = summarize_arena_watch(
+        [
+            (
+                "Alice",
+                (
+                    {
+                        "account": "Alice",
+                        "state": "no-attack",
+                        "target_user_id": None,
+                        "target_place": None,
+                        "message": "waiting",
+                    },
+                    None,
+                ),
+            ),
+            (
+                "Bob",
+                (
+                    {
+                        "account": "Bob",
+                        "state": "dry-run",
+                        "target_user_id": 222,
+                        "target_place": 20,
+                        "message": "ok",
+                    },
+                    None,
+                ),
+            ),
+            (
+                "Carol",
+                (
+                    {
+                        "account": "Carol",
+                        "state": "rejected",
+                        "target_user_id": 333,
+                        "target_place": 30,
+                        "message": "NotAvailable",
+                    },
+                    None,
+                ),
+            ),
+        ]
+    )
+
+    assert failed == 0
+    out = capsys.readouterr().out
+    assert "no-attack" in out and "dry-run" in out and "rejected" in out
+
+
+def test_summarize_arena_watch_worker_error_is_failure(capsys):
+    from hw_genie.runner import summarize_arena_watch
+
+    failed = summarize_arena_watch([("Alice", (None, RuntimeError("worker down")))])
+
+    assert failed == 1
+    assert "worker down" in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_arena_watch_threads_execute_and_parallel(monkeypatch):
+    from hw_genie import main
+
+    captured: dict = {}
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        captured["keywords"] = dict(routine.keywords)
+        captured["max_parallel"] = max_parallel
+        return {
+            "Alice": (
+                {
+                    "account": "Alice",
+                    "state": "attacked",
+                    "target_user_id": 222,
+                    "target_place": 20,
+                    "gap": 80,
+                    "win": True,
+                    "dry_run": False,
+                    "message": "arenaAttack accepted.",
+                },
+                None,
+            )
+        }
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", lambda **_k: 1)
+
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "arena-watch",
+            "accounts": ["Alice"],
+            "parallel": 3,
+            "debug": False,
+            "dry_run": False,
+            "yes": True,
+            "team": "atk1",
+            "target_heroes": [1, 2, 3, 4, 5],
+            "interval": 30,
+            "max_polls": 5,
+            "once": True,
+            "execute": True,
+            "capture": True,
+        },
+    )()
+    main.cmd_multi(args)
+
+    assert captured["keywords"]["team_name"] == "atk1"
+    assert captured["keywords"]["interval"] == 30
+    assert captured["keywords"]["max_polls"] == 5
+    assert captured["keywords"]["once"] is True
+    assert captured["keywords"]["execute"] is True
+    assert captured["keywords"]["capture"] is True
+    assert captured["max_parallel"] == 3
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_arena_watch_allows_omitted_team(monkeypatch):
+    """Omitting --team forwards None so each account resolves its own preset."""
+    from hw_genie import main
+
+    captured: dict = {}
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        captured["keywords"] = dict(routine.keywords)
+        return {}
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", lambda **_k: 1)
+
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "arena-watch",
+            "accounts": ["Alice"],
+            "parallel": 1,
+            "debug": False,
+            "dry_run": True,
+            "yes": False,
+            "team": None,
+            "target_heroes": None,
+            "interval": 60,
+            "max_polls": None,
+            "once": True,
+            "execute": False,
+            "capture": False,
+        },
+    )()
+    main.cmd_multi(args)
+
+    assert captured["keywords"]["team_name"] is None
+
+
+def test_wait_for_cancel_reports_a_pending_request():
+    from hw_genie import runner
+
+    runner.reset_cancel()
+    try:
+        runner.request_cancel()
+        assert runner.wait_for_cancel(10) is True
+    finally:
+        runner.reset_cancel()
+    assert runner.wait_for_cancel(0.01) is False
