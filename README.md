@@ -406,11 +406,17 @@ uv run hw-genie --help
 
 #### 明示的同期
 
-`uv run hw-genie sync` で、ローカルレプリカを Turso クラウドと明示的に同期できます。`TURSO_SYNC_URL` 未設定時は何もせず終了します。
+`uv run hw-genie sync` で、ローカルレプリカを Turso クラウドと明示的に同期できます。`TURSO_SYNC_URL` 未設定時は何もせず終了します。明示 `sync()` が失敗した場合は **exit code 1** を返します。
 
 ```bash
 uv run hw-genie sync
 ```
+
+`sync` はスキーマバージョン判定をスキップして実行されるため、他のコマンドが `SchemaVersionError` で fail closed している状態のうち、**権威値を確認できない／ローカルスナップショットが古い**場合の復旧手段として使えます。sync 成功後は通常のコマンドを再実行してください。保存値が `SCHEMA_VERSION` より新しすぎる場合はクライアントが古いため、sync では復旧せず HW-Genie の更新が必要です。
+
+スキーマ更新後に `TURSO_SYNC_ON_CONNECT=false`（`--no-sync`）を使うと、レプリカが `SCHEMA_VERSION` に追従できず **fail closed（`SchemaVersionError`、exit code 1）** になることがあります。その場合は先に `uv run hw-genie sync` でレプリカを最新化してください。
+
+`SCHEMA_VERSION` を下げた（ダウングレード）場合も通常起動は fail closed になりますが、`sync` 自体はバージョン判定をスキップして実行できるため、対象 DB の `schema_meta.version` を下げた後に `uv run hw-genie sync` を実行して復旧できます。レプリカ構成（`TURSO_SYNC_URL`）では**共有 DB（Turso）側**の版を下げてください。ローカルレプリカだけを下げても、`sync` で新しい共有値に戻ります。ローカル専用 DB の場合は `data/hw_genie.db` を直接下げます。
 
 #### 実行ログの確認
 

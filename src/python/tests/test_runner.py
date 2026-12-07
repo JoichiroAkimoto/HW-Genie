@@ -1836,7 +1836,7 @@ def test_main_keyboard_interrupt_exits_130(monkeypatch, capsys):
 
     from hw_genie import main
 
-    def interrupt():
+    def interrupt(**_kwargs):
         raise KeyboardInterrupt
 
     monkeypatch.setattr("hw_genie.core.database.init_db", interrupt)

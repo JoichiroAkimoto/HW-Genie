@@ -6,7 +6,9 @@ import signal
 import sqlite3
 import threading
 import time
+import weakref
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import NotRequired, TypedDict
 import urllib.parse
@@ -23,6 +25,7 @@ from sqlalchemy import (
     Integer,
     DateTime,
     ForeignKey,
+    Table,
     Text,
     UniqueConstraint,
     inspect,
@@ -35,6 +38,15 @@ from sqlalchemy.dialects import registry
 from sqlalchemy_libsql.libsql import SQLiteDialect_libsql
 
 Base = declarative_base()
+
+# `TURSO_SYNC_URL` 設定時に Turso と同期される key-value メタデータ。
+# `key='version'` 行にスキーマバージョンを保存する。
+schema_meta = Table(
+    "schema_meta",
+    Base.metadata,
+    Column("key", String, primary_key=True, nullable=False),
+    Column("value", String, nullable=False),
+)
 
 # Substrings that identify SQLite WAL single-writer contention. When multiple
 # SEPARATE processes share the same libSQL Embedded Replica file (e.g. a
@@ -1122,10 +1134,40 @@ engine = None  # replaced lazily; accessible for introspection / patching
 SessionLocal = _LazySessionLocal()
 
 
-# ``PRAGMA user_version`` に保存するスキーマバージョン。索引・列を追加・変更
-# したら必ず +1 する。``init_db`` は起動時にこの値を1クエリで読み、一致すれば
-# ``create_all`` と ``_apply_light_migrations`` を両方スキップする。
-SCHEMA_VERSION = 1
+class SchemaVersionError(RuntimeError):
+    """The stored schema version cannot be used by this client.
+
+    Raised when a local snapshot or the authoritative value is newer than
+    ``SCHEMA_VERSION``, when a replica's shared schema cannot be verified
+    (fail closed), when a remote primary's version cannot be read, or when
+    ``schema_meta`` has an unusable shape. ``hint`` carries the cause-specific
+    recovery step so the CLI can print it without parsing the message.
+    """
+
+    def __init__(self, message: str, *, hint: str | None = None) -> None:
+        super().__init__(message)
+        self.hint = hint
+
+
+# ``schema_meta`` に保存するスキーマバージョン。``TURSO_SYNC_URL`` 設定時は
+# Turso と同期される。索引・列を追加・変更したら必ず +1 する。``init_db`` は
+# 起動時にまずメモリ DB 以外の各 engine のローカル値を読み、すべて一致して
+# いれば ``create_all`` と ``_apply_light_migrations`` をスキップする。
+SCHEMA_VERSION = 2
+
+# スキーマバージョンの読み書き SQL。読み取りは書き込み側の UPSERT と同じ
+# 数値解釈（``CAST``）に揃え、``"2abc"`` のような値が毎回 migration を
+# 誘発しないようにする。UPSERT の比較は NULL 行も昇順に扱う（``COALESCE``）
+# ため、値が NULL でも次の書き込みで修復される。
+_SCHEMA_VERSION_SELECT = (
+    "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='version'"
+)
+_SCHEMA_VERSION_UPSERT = (
+    "INSERT INTO schema_meta(key, value) VALUES('version', ?) "
+    "ON CONFLICT(key) DO UPDATE SET value=excluded.value "
+    "WHERE COALESCE(CAST(schema_meta.value AS INTEGER), 0) "
+    "< CAST(excluded.value AS INTEGER)"
+)
 
 # 既存テーブルに後から追加されたカラム（create_all はテーブル作成のみで、
 # 既存テーブルへのカラム追加は行わないため、init_db で ALTER する）。
@@ -1320,14 +1362,17 @@ def _ensure_ddl_transaction(conn) -> None:
         conn.exec_driver_sql("BEGIN")
 
 
-def _local_schema_version_path(engine) -> str | None:
-    """Return the local DB file whose schema version ``engine`` should use.
+def _local_db_file_path(engine) -> str | None:
+    """Return the absolute path of the engine's local DB file.
 
-    ``None`` for remote (host-bearing) libSQL connections and for in-memory
-    databases. Local file engines (plain SQLite and Turso embedded replicas)
-    store the version in that file.
+    ``None`` for remote (host-bearing) libSQL connections, in-memory
+    databases, and objects that do not expose a SQLAlchemy URL. Local file
+    engines (plain SQLite and Turso embedded replicas) read and sync that
+    file.
     """
-    url = engine.url
+    url = getattr(engine, "url", None)
+    if url is None:
+        return None
     if not url.drivername.startswith(("sqlite", "libsql")):
         return None
     if url.host:
@@ -1338,70 +1383,643 @@ def _local_schema_version_path(engine) -> str | None:
     return os.path.abspath(database)
 
 
-def _read_schema_version(engine) -> int | None:
-    """Read the stored schema version with a single query.
+def _is_memory_engine(engine) -> bool:
+    """True for an in-memory database (no persisted schema or version).
 
-    For a local file (including a Turso embedded replica) the version is read
-    straight from that file: the replica driver routes ``PRAGMA`` statements to
-    the synced primary, where the assignment form is rejected, and the version
-    is local schema state anyway. Remote connections use the engine.
+    The check is made on the URL's database component, so a file whose path
+    merely contains ``:memory:`` is not misclassified. An absent database
+    component (``sqlite://``), ``:memory:``, and URI filenames that select
+    shared memory (``file:...?mode=memory``) are all in-memory.
+    """
+    url = getattr(engine, "url", None)
+    if url is None:
+        return False
+    database = url.database or ""
+    if not database or database == ":memory:":
+        return True
+    if database.startswith("file::memory:"):
+        return True
+    if not database.startswith("file:"):
+        return False
+    return "mode=memory" in database or url.query.get("mode") == "memory"
 
-    Returns the stored version, or ``None`` when it cannot be read (the
-    caller then runs the migrations, which is always safe because the version
-    is only written after they succeed). Transient DB errors are retried like
-    any other startup statement.
+
+def _ensure_local_db_directory(engine) -> None:
+    """Create the parent directory of a local file database.
+
+    ``init_db`` must do this before the first read: SQLite cannot open a file
+    whose parent directory is missing (``unable to open database file``), and
+    a fresh clone has no ``data/`` yet. Remote engines have no local file, so
+    there is nothing to create.
+    """
+    path = _local_db_file_path(engine)
+    if path is None:
+        return
+    db_dir = os.path.dirname(path)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+
+
+def _describe_engine(engine) -> str:
+    """Return a safe identifier for ``engine`` for error messages.
+
+    Local file databases are identified by their path; remote engines by
+    driver/host/database without credentials.
+    """
+    path = _local_db_file_path(engine)
+    if path is not None:
+        return path
+    url = getattr(engine, "url", None)
+    if url is None:
+        return repr(engine)
+    return f"{url.drivername}://{url.host or 'local'}/{url.database or ''}"
+
+
+def _column_affinity(declared: str) -> str:
+    """Return SQLite's type affinity for a declared column type.
+
+    Follows SQLite's documented substring rules in order (``INT`` first, then
+    ``CHAR``/``CLOB``/``TEXT``, then ``BLOB``, then ``REAL``/``FLOA``/``DOUB``,
+    else ``NUMERIC``). Matching whole affinity classes avoids the accidental
+    substring hits of a plain type-name search (e.g. ``POINT`` is INTEGER
+    affinity, ``STRING`` is NUMERIC, not text).
+    """
+    normalized = declared.upper()
+    if "INT" in normalized:
+        return "INTEGER"
+    if any(marker in normalized for marker in ("CHAR", "CLOB", "TEXT")):
+        return "TEXT"
+    if "BLOB" in normalized or not normalized.strip():
+        return "BLOB"
+    if any(marker in normalized for marker in ("REAL", "FLOA", "DOUB")):
+        return "REAL"
+    return "NUMERIC"
+
+
+def _column_accepts_text_key(declared: str) -> bool:
+    """True when ``key`` can hold the ``'version'`` text.
+
+    ``key`` must have TEXT affinity or no declared type. An INTEGER-affinity
+    ``key`` is a rowid alias (``key INTEGER PRIMARY KEY``), so inserting
+    ``'version'`` fails with ``datatype mismatch``; numeric, BLOB and numeric-
+    affinity declarations are rejected as well.
+    """
+    if not declared:
+        return True
+    return _column_affinity(declared) == "TEXT"
+
+
+def _column_is_numeric_readable(declared: str) -> bool:
+    """True when a declared column type can be read with ``CAST(... AS INTEGER)``.
+
+    SQLite's dynamic typing lets any stored value be cast, so every affinity
+    other than BLOB is accepted, as is an untyped column.
+    """
+    if not declared:
+        return True
+    return _column_affinity(declared) != "BLOB"
+
+
+def _schema_meta_shape_error(
+    source: str, reason: str, *, shared: bool = False
+) -> SchemaVersionError:
+    """Build the error for a ``schema_meta`` table with an unusable shape.
+
+    ``shared`` selects the recovery hint: a replica/remote database is fixed on
+    the shared Turso primary and then pulled with ``hw-genie sync``, whereas a
+    plain local database must be restored or recreated.
+    """
+    if shared:
+        hint = (
+            "Fix schema_meta on the shared database with `turso db shell "
+            "<database>` (recreate it as key VARCHAR PRIMARY KEY, value "
+            "VARCHAR), run `hw-genie sync`, then restart (see "
+            "docs/db/schema.md#スキーマバージョン)."
+        )
+    else:
+        hint = (
+            "Restore this local database from a backup, or recreate it (see "
+            "docs/db/schema.md#スキーマバージョン). Recreating it drops the "
+            "stored version, so the next start re-creates schema_meta and "
+            "migrates from scratch."
+        )
+    return SchemaVersionError(
+        f"schema_meta in {source} {reason}; expected "
+        "(key ... PRIMARY KEY, value ...) with a numeric-readable value.",
+        hint=hint,
+    )
+
+
+def _validate_schema_meta_rows(rows, source: str, *, shared: bool = False) -> None:
+    """Reject a ``schema_meta`` shape that cannot store or read a version.
+
+    ``rows`` are ``PRAGMA table_info(schema_meta)`` rows from the same
+    connection that reads the version: ``(cid, name, type, notnull,
+    default, pk)``. The primary key must be exactly the single column
+    ``key`` (``ON CONFLICT(key)`` fails for any other key set, including a
+    composite one). ``key``/``value`` are matched case-insensitively. The
+    table is unusable without both columns, with a ``key`` that is not TEXT
+    affinity or untyped (``INTEGER PRIMARY KEY`` is a rowid alias and the
+    version INSERT fails with ``datatype mismatch``), with a
+    non-numeric-readable ``value``, or with another ``NOT NULL`` column that
+    has no default (the version INSERT would fail). ``shared`` selects the
+    recovery hint. A table that does not exist yet (empty ``rows``) is the
+    normal "not initialised" case and is left to the version query.
+    """
+    if not rows:
+        return
+    columns = {}
+    for row in rows:
+        name = str(row[1])
+        columns[name.lower()] = (
+            name,
+            str(row[2] or "").strip().lower(),
+            bool(row[3]) if len(row) > 3 else False,
+            row[4] if len(row) > 4 else None,
+            int(row[5]) if len(row) > 5 and row[5] else 0,
+        )
+    key = columns.get("key")
+    if key is None:
+        raise _schema_meta_shape_error(source, "has no 'key' column", shared=shared)
+    key_type = key[1]
+    if not _column_accepts_text_key(key_type):
+        raise _schema_meta_shape_error(
+            source,
+            f"declares 'key' as {key_type!r}, which cannot hold the "
+            "'version' text (use TEXT affinity or leave it untyped)",
+            shared=shared,
+        )
+    pk_columns = sorted(
+        (entry[4], entry[0].lower())
+        for entry in columns.values()
+        if entry[4]
+    )
+    if pk_columns != [(1, "key")]:
+        if not pk_columns or pk_columns[0][1] != "key":
+            raise _schema_meta_shape_error(
+                source,
+                "does not declare 'key' as the PRIMARY KEY",
+                shared=shared,
+            )
+        names = ", ".join(name for _position, name in pk_columns)
+        raise _schema_meta_shape_error(
+            source,
+            f"declares a PRIMARY KEY over ({names}); only (key) is supported",
+            shared=shared,
+        )
+    value = columns.get("value")
+    if value is None:
+        raise _schema_meta_shape_error(
+            source, "has no 'value' column", shared=shared
+        )
+    value_type = value[1]
+    if not _column_is_numeric_readable(value_type):
+        raise _schema_meta_shape_error(
+            source,
+            f"declares 'value' as a non-numeric type {value_type!r}",
+            shared=shared,
+        )
+    for name, _type, notnull, default, _pk in columns.values():
+        if name.lower() in ("key", "value"):
+            continue
+        if notnull and default is None:
+            raise _schema_meta_shape_error(
+                source,
+                f"has NOT NULL column {name!r} without a default; the "
+                "version INSERT would fail",
+                shared=shared,
+            )
+
+
+
+def _is_missing_schema_meta(exc: BaseException) -> bool:
+    """True when a query failed because the ``schema_meta`` table is absent.
+
+    The table name is matched with a word boundary so a look-alike table
+    (``schema_meta_old``) is not mistaken for ``schema_meta``. ``no such
+    column`` is deliberately not matched here; a table without the ``value``
+    column is a different (fatal) schema handled by
+    :func:`_is_schema_meta_missing_value_column`.
+    """
+    message = str(exc).lower()
+    return (
+        re.search(
+            r"no such table:\s*(?:[a-z0-9_]+\.)?[\"']?schema_meta\b", message
+        )
+        is not None
+    )
+
+
+def _is_schema_meta_missing_value_column(exc: BaseException) -> bool:
+    """True when ``schema_meta`` exists but has no ``value`` column.
+
+    ``init_db`` cannot read or repair the version in this shape, so it stops
+    with ``SchemaVersionError`` instead of running migrations on every start.
+    """
+    message = str(exc).lower()
+    return (
+        re.search(
+            r"no such column:\s*(?:[a-z0-9_]+\.)*[\"']?value\b", message
+        )
+        is not None
+    )
+
+
+def _read_version_via(read, *, source: str, shared: bool = False) -> int | None:
+    """Run a version read with transient retries and missing-table handling.
+
+    ``read`` is a zero-arg callable that acquires its own connection and
+    returns the raw stored value. A missing ``schema_meta`` table is the normal
+    "not initialised yet" case and maps to ``0``; any other failure maps to
+    ``None`` (unknown), which the caller resolves per configuration (migrate a
+    local file or fail closed for a remote primary). A ``schema_meta`` table
+    without the ``value`` column is an unrecoverable shape and raises
+    ``SchemaVersionError`` naming ``source``; ``shared`` selects its hint.
     """
 
     def _read() -> int:
-        path = _local_schema_version_path(engine)
-        if path is not None:
-            conn = sqlite3.connect(path)
-            try:
-                row = conn.execute("PRAGMA user_version").fetchone()
-            finally:
-                conn.close()
-            return int(row[0] or 0) if row else 0
-        with engine.connect() as conn:
-            return int(conn.exec_driver_sql("PRAGMA user_version").scalar() or 0)
+        raw = read()
+        return 0 if raw is None else int(raw)
 
     try:
         return retry_on_wal_contention(_read, logger=logger)
-    except Exception:  # pragma: no cover - best-effort
+    except SchemaVersionError:
+        # A shape error cannot be fixed by retrying and must not be downgraded
+        # to "unknown" (that would run migrations on every start).
+        raise
+    except Exception as exc:
+        if _is_missing_schema_meta(exc):
+            logger.debug("schema_meta is not available yet: %s", exc)
+            return 0
+        if _is_schema_meta_missing_value_column(exc):
+            raise _schema_meta_shape_error(
+                source, "has no 'value' column", shared=shared
+            ) from exc
         logger.warning(
-            "Failed to read schema version; running migrations.", exc_info=True
+            "Failed to read the schema version from %s; the value is unknown, "
+            "so migrations may run or the command may fail closed depending "
+            "on the configuration.",
+            source,
+            exc_info=True,
         )
         return None
 
 
-def _write_schema_version(engine, version: int) -> None:
-    """Persist ``version`` to ``PRAGMA user_version`` (best-effort).
+# Engines whose ``schema_meta`` shape has already been validated. Remote
+# connections are a network round-trip per statement, so a healthy database
+# is read with the single version SELECT; ``PRAGMA table_info`` runs only when
+# the version would trigger a migration (unknown, 0, or older than
+# ``SCHEMA_VERSION``), and the result is remembered for the life of the engine
+# object.
+_validated_schema_meta_engines: "weakref.WeakSet" = weakref.WeakSet()
+_schema_meta_shape_lock = threading.Lock()
 
-    A read-only replica cannot store it; startup continues and the migrations
-    simply run again on the next start.
+
+def _schema_meta_shape_is_cached(engine) -> bool:
+    """True when this engine's ``schema_meta`` shape was already validated."""
+    try:
+        with _schema_meta_shape_lock:
+            return engine in _validated_schema_meta_engines
+    except TypeError:
+        return False
+
+
+def _cache_schema_meta_shape(engine) -> None:
+    """Remember that ``engine`` has a usable ``schema_meta`` shape."""
+    try:
+        with _schema_meta_shape_lock:
+            _validated_schema_meta_engines.add(engine)
+    except TypeError:
+        pass
+
+
+def _version_triggers_migration(value: int | None) -> bool:
+    """True when ``value`` makes ``init_db`` run (or attempt) a migration."""
+    return value is None or value == 0 or value < SCHEMA_VERSION
+
+
+def _ensure_schema_meta_shape(fetch_rows, engine, source: str) -> None:
+    """Validate ``engine``'s ``schema_meta`` shape once, unless already cached."""
+    if _schema_meta_shape_is_cached(engine):
+        return
+    _validate_schema_meta_rows(
+        fetch_rows(), source, shared=_engine_uses_shared_database(engine)
+    )
+    _cache_schema_meta_shape(engine)
+
+
+def _read_version_with_shape_check(
+    read_version, fetch_rows, engine, source: str
+) -> int | None:
+    """Read a version, validating the shape whenever migration may follow.
+
+    Any version that is unknown, 0, or older than ``SCHEMA_VERSION`` can lead
+    to DDL and an ``ON CONFLICT(key)`` UPSERT, so the shape is inspected even
+    for a stale non-zero value (a bad shape must not turn into a migration loop
+    that fails on every start). A current or newer version needs no DDL and is
+    read with the single SELECT. A failed SELECT (e.g. a missing ``value``
+    column) is inspected as well. A successful validation is cached per engine.
+    """
+    try:
+        value = read_version()
+    except Exception:
+        _ensure_schema_meta_shape(fetch_rows, engine, source)
+        raise
+    if _version_triggers_migration(value):
+        _ensure_schema_meta_shape(fetch_rows, engine, source)
+    return value
+
+
+def _read_schema_version(engine) -> int | None:
+    """Read the stored schema version for ``engine``'s database.
+
+    Local file engines (including a Turso embedded replica) read the row
+    straight from that file: the replica's on-connect ``sync()`` would turn
+    this fast startup check into a network round-trip. Remote connections use
+    the engine. The shape check (``PRAGMA table_info``) runs on the same
+    connection as the version read, so the two cannot disagree, and is
+    performed whenever the value would trigger a migration (unknown, ``0``, or
+    older than ``SCHEMA_VERSION``).
+
+    The value is read with ``CAST(... AS INTEGER)``, so a non-numeric stored
+    value reads as ``0`` and triggers migrations. Returns ``0`` when the
+    table or row is absent. A missing local file is ``0`` for plain SQLite
+    (the next migration creates it) but ``None`` for an embedded replica: the
+    replica must be created by ``sync()`` first, so its shared schema is not
+    known yet. Returns ``None`` when the value cannot be determined at all
+    (e.g. the read failed), which is distinct from a known version of ``0``.
+    """
+    path = _local_db_file_path(engine)
+    if path is not None and not os.path.exists(path):
+        if _is_embedded_replica(engine):
+            logger.debug(
+                "Embedded replica %s has not been created yet; sync it before "
+                "reading its schema version.",
+                path,
+            )
+            return None
+        # 空の DB ファイルを作らずに済ませる（テーブルも無いので 0）。
+        return 0
+
+    source = _describe_engine(engine)
+    shared = _engine_uses_shared_database(engine)
+
+    def _read() -> int | None:
+        if path is not None:
+            # WAL モードのレプリカは read-only URI だと読めないことがあるため
+            # read-write で開く（このクエリは読み取りのみ）。短い timeout で
+            # 開き、競合は retry_on_wal_contention に任せる。
+            conn = sqlite3.connect(path, timeout=5)
+            try:
+                try:
+                    row = conn.execute(_SCHEMA_VERSION_SELECT).fetchone()
+                except sqlite3.OperationalError:
+                    rows = conn.execute(
+                        "PRAGMA table_info(schema_meta)"
+                    ).fetchall()
+                    _validate_schema_meta_rows(rows, source, shared=shared)
+                    raise
+                raw = row[0] if row else None
+                value = 0 if raw is None else int(raw)
+                if _version_triggers_migration(
+                    value
+                ) and not _schema_meta_shape_is_cached(engine):
+                    rows = conn.execute(
+                        "PRAGMA table_info(schema_meta)"
+                    ).fetchall()
+                    _validate_schema_meta_rows(rows, source, shared=shared)
+                    _cache_schema_meta_shape(engine)
+            finally:
+                conn.close()
+            return raw
+        with engine.connect() as conn:
+            return _read_version_with_shape_check(
+                lambda: conn.exec_driver_sql(_SCHEMA_VERSION_SELECT).scalar(),
+                lambda: conn.exec_driver_sql(
+                    "PRAGMA table_info(schema_meta)"
+                ).all(),
+                engine,
+                source,
+            )
+
+    return _read_version_via(_read, source=source, shared=shared)
+
+
+def _sync_on_connect_enabled() -> bool:
+    """True unless ``TURSO_SYNC_ON_CONNECT=false`` (the ``--no-sync`` mode)."""
+    return os.environ.get("TURSO_SYNC_ON_CONNECT", "true").lower() != "false"
+
+
+def _is_embedded_replica(engine) -> bool:
+    """True for a local libSQL embedded replica (``sync_url`` and no host)."""
+    url = getattr(engine, "url", None)
+    if url is None:
+        return False
+    return not url.host and bool(url.query.get("sync_url"))
+
+
+def _engine_uses_shared_database(engine) -> bool:
+    """True when ``engine``'s schema is owned by a shared/replica database.
+
+    A remote engine and an embedded replica both mirror a shared Turso
+    database, so a broken ``schema_meta`` must be repaired there and pulled
+    with ``hw-genie sync``. A plain local file has no shared owner and is
+    restored or recreated instead.
+    """
+    if getattr(engine, "url", None) is None:
+        return False
+    return _local_db_file_path(engine) is None or _is_embedded_replica(engine)
+
+
+_on_connect_sync_suspend_depth = 0
+_on_connect_sync_suspended_previous: str | None = None
+
+
+@contextmanager
+def _suspend_on_connect_sync():
+    """Disable the dialect's on-connect sync for the duration of an explicit sync.
+
+    An explicit ``sync()`` already pulls the snapshot once; keeping the
+    on-connect sync enabled would make ``engine.connect()`` pull it a second
+    time. The flag is process-global, so entry/exit is reference-counted under
+    :data:`_wal_io_lock`: the first entrant remembers the previous value and
+    sets ``false``, nested or concurrent entrants only bump the depth, and the
+    last exit restores the remembered value. Without the count, an inner exit
+    would re-enable sync while an outer explicit sync is still running. The
+    lock is only held for the switch: the caller's body (including retry
+    backoff sleeps) runs unlocked so other threads are not blocked.
+    """
+    global _on_connect_sync_suspend_depth, _on_connect_sync_suspended_previous
+    with _wal_io_lock:
+        if _on_connect_sync_suspend_depth == 0:
+            _on_connect_sync_suspended_previous = os.environ.get(
+                "TURSO_SYNC_ON_CONNECT"
+            )
+            os.environ["TURSO_SYNC_ON_CONNECT"] = "false"
+        _on_connect_sync_suspend_depth += 1
+    try:
+        yield
+    finally:
+        with _wal_io_lock:
+            _on_connect_sync_suspend_depth -= 1
+            if _on_connect_sync_suspend_depth == 0:
+                previous = _on_connect_sync_suspended_previous
+                _on_connect_sync_suspended_previous = None
+                if previous is None:
+                    os.environ.pop("TURSO_SYNC_ON_CONNECT", None)
+                else:
+                    os.environ["TURSO_SYNC_ON_CONNECT"] = previous
+
+
+def sync_engine_once(
+    engine, *, raise_errors: bool = False, attempts: int = 3
+) -> bool:
+    """Sync ``engine``'s embedded replica once and report whether it succeeded.
+
+    A non-replica engine with a SQLAlchemy URL returns ``False`` before opening
+    a connection (nothing to sync). For an embedded replica the snapshot is
+    refreshed with exactly one explicit ``sync()`` on a connection; the
+    dialect's on-connect sync is suspended for the call so a single invocation
+    cannot pull twice. The return value therefore reflects whether this sync
+    succeeded. A failure is logged as a warning and returns ``False``;
+    ``raise_errors=True`` re-raises it so a CLI caller can print the underlying
+    cause. ``attempts`` controls the transient-error retry count (``hw-genie
+    sync`` uses more attempts than the startup check).
+    """
+    if getattr(engine, "url", None) is not None and not _is_embedded_replica(engine):
+        return False
+
+    def _sync() -> None:
+        with _suspend_on_connect_sync():
+            with engine.connect() as conn:
+                raw = conn.connection.dbapi_connection
+                sync = getattr(raw, "sync", None)
+                if sync is None:
+                    raise RuntimeError(
+                        "the libSQL connection does not expose sync(); the replica "
+                        "snapshot cannot be refreshed"
+                    )
+                # WAL への書き込みはプロセス内の他の書き込みと直列化する。
+                # ロックはこの試行内だけ保持し、再試行のバックオフ中は解放する。
+                with _wal_io_lock:
+                    sync()
+
+    try:
+        retry_on_wal_contention(
+            _sync, attempts=attempts, base_delay=0.25, logger=logger
+        )
+    except Exception:
+        if raise_errors:
+            raise
+        logger.warning(
+            "Failed to sync a local replica; its snapshot may be stale until "
+            "the next successful sync.",
+            exc_info=True,
+        )
+        return False
+    return True
+
+
+def _sync_replica_for_version_check(engine) -> bool:
+    """Sync an embedded replica before the authoritative version is read.
+
+    A replica's local snapshot can lag behind the primary, and the local
+    version is what decides whether migrations run. Pulling once per engine
+    here keeps the authoritative read from using a stale snapshot. Plain local
+    files and remote (host-bearing) connections have nothing to sync.
+
+    ``TURSO_SYNC_ON_CONNECT=false`` (``--no-sync``) is the explicit
+    local-first mode: no sync is performed and the authoritative value is not
+    verified for that replica. Returns ``True`` only when an explicit sync was
+    performed and succeeded; ``init_db`` treats ``False`` on a stale replica as
+    a fail-closed error.
+    """
+    if not _is_embedded_replica(engine):
+        return False
+    if not _sync_on_connect_enabled():
+        logger.debug(
+            "TURSO_SYNC_ON_CONNECT=false: skipping replica sync before the "
+            "authoritative schema version check."
+        )
+        return False
+    synced = sync_engine_once(engine)
+    if not synced:
+        logger.warning(
+            "Failed to sync a replica before the authoritative schema version "
+            "check; the shared schema cannot be verified from this snapshot."
+        )
+    return synced
+
+
+def _read_schema_version_via_engine(engine) -> int | None:
+    """Read ``engine``'s stored schema version through a live connection.
+
+    ``_read_schema_version`` reads a local file directly for the startup fast
+    path; this helper always goes through the engine (a network read for a
+    remote primary, a pooled connection for a local file). It is used to
+    re-read the authoritative value when the first read returned ``None``,
+    and performs the shape check on the same connection whenever the version
+    would trigger a migration (unknown, 0, or older than ``SCHEMA_VERSION``).
+
+    Returns ``0`` when the table/row is absent and ``None`` when the value
+    cannot be determined. A remote call whose value stays unknown is a
+    fail-closed error in :func:`init_db`, because migrating a remote primary
+    without knowing its version could apply DDL to a newer schema.
+    """
+    source = _describe_engine(engine)
+
+    def _read() -> int | None:
+        with engine.connect() as conn:
+            return _read_version_with_shape_check(
+                lambda: conn.exec_driver_sql(_SCHEMA_VERSION_SELECT).scalar(),
+                lambda: conn.exec_driver_sql(
+                    "PRAGMA table_info(schema_meta)"
+                ).all(),
+                engine,
+                source,
+            )
+
+    return _read_version_via(
+        _read, source=source, shared=_engine_uses_shared_database(engine)
+    )
+
+
+def _write_schema_version(engine, version: int) -> bool:
+    """Persist ``version`` monotonically to ``schema_meta``; return success.
+
+    The row is written with a plain DML upsert, so an embedded replica forwards
+    it to the Turso primary and other machines pick it up on their next sync.
+    The upsert only raises the stored value (a NULL value counts as ``0``), so
+    an older client cannot roll a newer schema version back. Returns ``True``
+    when the value was stored and ``False`` on failure. The next start must
+    migrate again when the write failed, so a failure is never treated as a
+    successful version update.
     """
 
     def _write() -> None:
-        path = _local_schema_version_path(engine)
-        if path is not None:
-            conn = sqlite3.connect(path)
-            try:
-                conn.execute(f"PRAGMA user_version = {int(version)}")
-                conn.commit()
-            finally:
-                conn.close()
-            return
         with engine.begin() as conn:
-            conn.exec_driver_sql(f"PRAGMA user_version = {int(version)}")
+            conn.exec_driver_sql(_SCHEMA_VERSION_UPSERT, (str(int(version)),))
+
+    def _write_maybe_locked() -> None:
+        # ローカルファイル（レプリカ含む）だけが共有 WAL を持つ。リモート
+        # 直結の write engine はプロセス内ロックを必要としない。
+        if _local_db_file_path(engine) is not None:
+            with _wal_io_lock:
+                _write()
+        else:
+            _write()
 
     try:
-        retry_on_wal_contention(_write, logger=logger)
-    except Exception:  # pragma: no cover - best-effort
+        retry_on_wal_contention(_write_maybe_locked, logger=logger)
+    except Exception:
         logger.warning(
-            "Failed to persist schema version %d; migrations will run again "
-            "on the next start.",
+            "Failed to persist schema version %d; the local snapshot is not "
+            "updated, so the migrations run again on the next start.",
             version,
             exc_info=True,
         )
+        return False
+    return True
 
 
 # Migration DDL retries. Shared WAL writers (residual auth-server, parallel
@@ -1611,59 +2229,378 @@ def _apply_light_migrations(engine) -> None:
             logger.warning("Failed to apply index migration (%s): %s", statement, exc)
 
 
-def init_db():
-    # Ensure the schema exists on BOTH the read (replica) and write (remote,
-    # when TURSO_WRITE_REMOTE is enabled) engines so that writes can persist
-    # directly to the remote primary.
+def _raise_if_newer(engine, version) -> None:
+    """Stop when ``version`` is newer than this client's ``SCHEMA_VERSION``."""
+    if version is not None and version > SCHEMA_VERSION:
+        raise SchemaVersionError(
+            f"Database schema version {version} in {_describe_engine(engine)} "
+            f"is newer than this client's {SCHEMA_VERSION}.",
+            hint=(
+                "Upgrade HW-Genie to the latest version, or restore a "
+                "database that matches this client."
+            ),
+        )
+
+
+def _run_locked(operation) -> None:
+    """Run ``operation`` while holding the shared WAL writer lock."""
+    with _wal_io_lock:
+        operation()
+
+
+def _migrate_engine(engine) -> None:
+    """Run ``create_all`` and light migrations for one engine with retries.
+
+    ``create_all`` writes to the local WAL too, so the operation is serialised
+    with the other WAL writers and retried on transient contention. The lock is
+    taken per attempt, so backoff sleeps do not block other threads. A remote
+    (host-bearing) engine has no local WAL and runs without the lock.
+    """
+
+    def _migrate() -> None:
+        Base.metadata.create_all(engine)
+        _apply_light_migrations(engine)
+
+    operation = _migrate
+    if _local_db_file_path(engine) is not None:
+        operation = partial(_run_locked, _migrate)
+    retry_on_wal_contention(operation, logger=logger)
+
+
+def _shared_schema_unverified(
+    reason: str, *, hint: str | None = None
+) -> SchemaVersionError:
+    """Build the fail-closed error for a replica whose shared schema is unknown.
+
+    A stale local replica must not run migrations against the primary: the DDL
+    could hit an ``already exists`` / ``duplicate column`` error. Stopping here
+    keeps the local and shared schemas untouched until the user syncs. ``hint``
+    overrides the default network-focused recovery advice per cause (e.g.
+    ``--no-sync`` leaves nothing to check on the network).
+    """
+    return SchemaVersionError(
+        f"Cannot verify the shared schema version: {reason}",
+        hint=hint
+        or (
+            "The embedded replica may be stale, so the shared schema cannot be "
+            "confirmed. Check your network, run `hw-genie sync`, then restart."
+        ),
+    )
+
+
+def init_db(enforce_version: bool = True):
+    # Ensure the schema exists on the read engine (a local snapshot or a remote
+    # connection) and on the write engine when ``TURSO_WRITE_REMOTE=true``
+    # connects to the primary directly. In-memory databases always receive the
+    # full schema; persisted engines are migrated according to the version
+    # stored in ``schema_meta``.
     read_engine = get_engine()
     write_engine = get_write_engine()
+
+    engines = [read_engine]
+    if write_engine is not read_engine:
+        engines.append(write_engine)
+
+    # ``data/`` is absent in a fresh clone, and SQLite refuses to open a file
+    # whose parent directory is missing. Create every local file's directory
+    # before ANY read below (the version checks open the engines).
+    for eng in engines:
+        _ensure_local_db_directory(eng)
+
     # Pre-warm the session factories on the (single) main thread BEFORE any
     # thread-pool work, so the lazy getters don't race to build competing
     # singletons when ``hw-genie multi`` runs accounts in parallel.
     get_session_local()
     if write_engine is not read_engine:
         get_write_session_local()
-    engines = {read_engine}
-    if write_engine is not read_engine:
-        engines.add(write_engine)
 
+    if not enforce_version:
+        # ``hw-genie sync`` must stay reachable even when the version check
+        # would fail closed (e.g. the database was written by a newer client).
+        # It only refreshes the local replica; the next normal start re-checks
+        # the schema and runs any required migration.
+        logger.debug(
+            "Schema version enforcement is disabled; preparing the database "
+            "for an explicit sync only."
+        )
+        return
+
+    # In-memory databases start empty and cannot carry a persisted version, so
+    # they always get the full schema. Keep them out of the version-based
+    # decision below.
     for eng in engines:
-        url_str = str(eng.url)
-        if ":memory:" in url_str:
-            # インメモリ DB は毎回空なので、従来どおり全スキーマを作成する。
+        if _is_memory_engine(eng):
             Base.metadata.create_all(eng)
             _write_schema_version(eng, SCHEMA_VERSION)
-            continue
-        if url_str.startswith(("sqlite:///", "sqlite+libsql:///")):
-            parsed = urllib.parse.urlparse(url_str)
-            # Strip exactly one leading "/" (the scheme authority delimiter).
-            db_path = parsed.path[1:] if parsed.path.startswith("/") else parsed.path
-            db_dir = os.path.dirname(os.path.abspath(db_path))
-            if db_dir and not os.path.exists(db_dir):
-                os.makedirs(db_dir, exist_ok=True)
 
-        # 1クエリでスキーマバージョンを確認し、一致していれば create_all と
-        # _apply_light_migrations（Turso への往復を伴う索引分）を両方
-        # スキップする。バージョンは全 migration 成功後にのみ書き込むため、
-        # 不一致・読み取り失敗時は安全に再実行できる。
-        if _read_schema_version(eng) == SCHEMA_VERSION:
+    non_memory_engines = [eng for eng in engines if not _is_memory_engine(eng)]
+    if not non_memory_engines:
+        return
+
+    versions = {eng: _read_schema_version(eng) for eng in non_memory_engines}
+    local_file_engines = [
+        eng for eng in non_memory_engines if _local_db_file_path(eng) is not None
+    ]
+
+    # Fast path: every local file already carries the current version. A remote
+    # engine that cannot be read (``None``) is treated as unknown rather than
+    # stale, so an unreachable primary does not stop commands while the local
+    # replica is current. Without any local file, an unknown remote value is
+    # not a fast path: it must be resolved before migrating the remote.
+    if local_file_engines:
+        fast_path = all(
+            versions[eng] == SCHEMA_VERSION for eng in local_file_engines
+        ) and all(
+            versions[eng] in (SCHEMA_VERSION, None)
+            for eng in non_memory_engines
+            if eng not in local_file_engines
+        )
+    else:
+        fast_path = all(version == SCHEMA_VERSION for version in versions.values())
+    if fast_path:
+        for eng in non_memory_engines:
+            if eng in local_file_engines or versions[eng] is not None:
+                continue
+            # The local snapshot is current, so keep running without a network
+            # round-trip; the remote value may simply be unreachable.
+            logger.warning(
+                "Cannot verify the remote schema version for %s; trusting the "
+                "local snapshot.",
+                _describe_engine(eng),
+            )
+        logger.debug(
+            "Schema version %d is current in every local snapshot; skipping "
+            "migrations.",
+            SCHEMA_VERSION,
+        )
+        return
+
+    # A snapshot newer than this client was written by a newer client. Stop
+    # before any migration; an unreadable (``None``) value is handled below.
+    for eng, version in versions.items():
+        _raise_if_newer(eng, version)
+
+    # The authoritative value is the write engine's stored version when it is
+    # distinct (it talks to the primary directly), else the read engine's.
+    # Reuse the value read above: each engine is read once on the normal path.
+    # Only that engine is synced before the check; other replicas are refreshed
+    # after the write below.
+    version_engine = write_engine if write_engine is not read_engine else read_engine
+    version_engine_has_local_file = _local_db_file_path(version_engine) is not None
+    version_engine_is_replica = _is_embedded_replica(version_engine)
+    if version_engine_has_local_file and version_engine_is_replica:
+        pre_sync_ok = _sync_replica_for_version_check(version_engine)
+        # An explicit sync may have advanced the snapshot; re-read so an engine
+        # that is now current skips migrations.
+        versions[version_engine] = _read_schema_version(version_engine)
+        _raise_if_newer(version_engine, versions[version_engine])
+        if not pre_sync_ok and versions[version_engine] != SCHEMA_VERSION:
+            # Migrating a stale replica can hit the primary's existing DDL
+            # (``already exists`` / ``duplicate column``), so stop instead.
+            if not _sync_on_connect_enabled():
+                raise _shared_schema_unverified(
+                    "sync is disabled (--no-sync) and the embedded replica at "
+                    f"{_describe_engine(version_engine)} is not at schema "
+                    f"version {SCHEMA_VERSION}.",
+                    hint=(
+                        "`--no-sync` skips the replica update. Run "
+                        "`hw-genie sync` to refresh it, then restart."
+                    ),
+                )
+            raise _shared_schema_unverified(
+                f"the embedded replica at {_describe_engine(version_engine)} "
+                "could not be synced before the schema version was checked."
+            )
+
+    authoritative = versions.get(version_engine)
+    _raise_if_newer(version_engine, authoritative)
+
+    if authoritative is None:
+        # The read failed transiently or the primary is unreachable. Re-read
+        # both the local snapshots and the authority once, then apply the same
+        # decisions with the refreshed values.
+        for eng in non_memory_engines:
+            versions[eng] = _read_schema_version(eng)
+            _raise_if_newer(eng, versions[eng])
+        authoritative = _read_schema_version_via_engine(version_engine)
+        if authoritative is None and version_engine_has_local_file:
+            # The file re-read above may have recovered even when the live
+            # connection read did not.
+            authoritative = versions.get(version_engine)
+        _raise_if_newer(version_engine, authoritative)
+        if authoritative is None and not version_engine_has_local_file:
+            # A remote primary must never be migrated without knowing its
+            # version; doing so could apply DDL to a newer schema. This holds
+            # whether or not a local replica is configured.
+            raise SchemaVersionError(
+                "Cannot read the authoritative schema version from "
+                f"{_describe_engine(version_engine)}; refusing to migrate the "
+                "remote database without knowing its version.",
+                hint=(
+                    "Check the connection to the database, then retry. If the "
+                    "database is reachable, repair schema_meta "
+                    "(see docs/db/schema.md#スキーマバージョン)."
+                ),
+            )
+
+    # Use the resolved authority for the migration decision below: the re-read
+    # may have succeeded even when the first read returned ``None``.
+    versions[version_engine] = authoritative
+
+    # A distinct remote write engine is migrated alone; the read replica picks
+    # the schema up from the post-write sync or must already be current. A
+    # stale replica is never migrated locally: without sync there is no way to
+    # know the shared schema, so the command fails closed instead.
+    remote_write_engine = (
+        version_engine is not read_engine and not version_engine_has_local_file
+    )
+    if remote_write_engine:
+        migrate_engines = (
+            [version_engine]
+            if versions.get(version_engine) != SCHEMA_VERSION
+            else []
+        )
+        stale_replicas = [
+            eng
+            for eng in non_memory_engines
+            if eng is not version_engine
+            and _is_embedded_replica(eng)
+            and versions.get(eng) != SCHEMA_VERSION
+        ]
+        if stale_replicas and not _sync_on_connect_enabled():
+            raise _shared_schema_unverified(
+                "sync is disabled (--no-sync) and the embedded replica at "
+                f"{_describe_engine(stale_replicas[0])} is not at schema "
+                f"version {SCHEMA_VERSION}.",
+                hint=(
+                    "`--no-sync` skips the replica update. Run `hw-genie sync` "
+                    "to refresh it, then restart."
+                ),
+            )
+    else:
+        migrate_engines = [
+            eng for eng in non_memory_engines if versions.get(eng) != SCHEMA_VERSION
+        ]
+
+    # Two engines can point at the same local file (e.g. read and write engines
+    # built from one URL). Migrating it twice would run the same DDL twice, so
+    # keep only the first engine per local path.
+    deduped_engines: list[object] = []
+    seen_local_paths: set[str] = set()
+    for eng in migrate_engines:
+        path = _local_db_file_path(eng)
+        if path is not None:
+            if path in seen_local_paths:
+                logger.debug("Skipping duplicate migration target %s.", path)
+                continue
+            seen_local_paths.add(path)
+        deduped_engines.append(eng)
+    migrate_engines = deduped_engines
+
+    # Migrate only the selected engines. The same-version DDL is idempotent;
+    # an engine whose version already matches (including one refreshed by the
+    # pre-read sync) skips it. The re-read here is the TOCTOU guard: another
+    # device may have upgraded the stored version since the read above.
+    for eng in migrate_engines:
+        current = _read_schema_version(eng)
+        if current is None and _local_db_file_path(eng) is None:
+            # A remote engine must never receive DDL while its version is
+            # unknown. Re-read once through the live connection, then fail
+            # closed rather than guessing.
+            current = _read_schema_version_via_engine(eng)
+            if current is not None:
+                versions[eng] = current
+            else:
+                raise SchemaVersionError(
+                    "Cannot read the schema version of the remote database at "
+                    f"{_describe_engine(eng)}; refusing to apply migrations "
+                    "without knowing its version.",
+                    hint=(
+                        "Check the connection to the database, then retry. If "
+                        "the database is reachable, repair schema_meta (see "
+                        "docs/db/schema.md#スキーマバージョン)."
+                    ),
+                )
+        if current == SCHEMA_VERSION:
             logger.debug(
-                "Schema version %d is current; skipping migrations.", SCHEMA_VERSION
+                "Schema version %d is current in this local snapshot; "
+                "skipping migrations for it.",
+                SCHEMA_VERSION,
             )
             continue
+        # ``current > SCHEMA_VERSION`` means another device upgraded first;
+        # running the older DDL would corrupt the newer schema. Stop instead
+        # of migrating; ``None``/older values are safe to migrate.
+        _raise_if_newer(eng, current)
 
-        # create_all も WAL に書き込むため、複数プロセスが同時に起動した場合
-        # の競合 (wal_insert_begin failed) に備えてロック + リトライする。
-        # ロックは試行ごとに取り直し、バックオフ sleep 中は保持しない。
+        _migrate_engine(eng)
 
-        def _locked_migrate(eng=eng):
-            with _wal_io_lock:
-                Base.metadata.create_all(eng)
-                _apply_light_migrations(eng)
+    # 成功後にのみバージョンを書く（途中失敗なら次回また実行される）。
+    # 権威値が既に SCHEMA_VERSION なら UPSERT は no-op なので呼ばない。
+    # 別 write engine がある場合はそちら（primary 直結）に書き、レプリカの
+    # write を避ける。同一なら read engine に書く。
+    version_written = True
+    if authoritative is None or authoritative < SCHEMA_VERSION:
+        version_written = _write_schema_version(version_engine, SCHEMA_VERSION)
+    if not version_written:
+        # The authoritative value is still stale/unknown, so the next start
+        # must migrate again.
+        logger.warning(
+            "Failed to persist the authoritative schema version; the next "
+            "start runs the migrations again."
+        )
 
-        retry_on_wal_contention(_locked_migrate, logger=logger)
-        # 成功後にのみバージョンを書く（途中失敗なら次回また実行される）。
-        _write_schema_version(eng, SCHEMA_VERSION)
+    # The version now lives on the authoritative engine (a remote write engine
+    # when TURSO_WRITE_REMOTE=true). Pull it into every other local replica
+    # once so the next start takes the fast path instead of reading the
+    # authority and running the idempotent migrations again. A remote write
+    # config must confirm the replica actually caught up: a stale read replica
+    # is a fail-closed error so the next command cannot run against it.
+    if not _sync_on_connect_enabled():
+        return
+    for eng in non_memory_engines:
+        if eng is version_engine or not _is_embedded_replica(eng):
+            continue
+        if not sync_engine_once(eng):
+            if remote_write_engine:
+                raise _shared_schema_unverified(
+                    f"the embedded replica at {_describe_engine(eng)} could "
+                    "not be synced after the schema version was written."
+                )
+            logger.warning(
+                "Failed to sync a local replica during init_db; the next start "
+                "re-checks the authoritative version (slower, still correct)."
+            )
+            continue
+        synced_version = _read_schema_version(eng)
+        _raise_if_newer(eng, synced_version)
+        if synced_version is None:
+            reason = (
+                "the schema version of the embedded replica at "
+                f"{_describe_engine(eng)} cannot be read after syncing."
+            )
+            if remote_write_engine:
+                raise _shared_schema_unverified(reason)
+            logger.warning(
+                "Cannot read the schema version of the local replica %s after "
+                "syncing; the next start re-checks the authoritative version "
+                "(slower, still correct).",
+                _describe_engine(eng),
+            )
+            continue
+        if synced_version != SCHEMA_VERSION:
+            if remote_write_engine:
+                raise _shared_schema_unverified(
+                    f"the embedded replica at {_describe_engine(eng)} still "
+                    f"reports schema version {synced_version} after syncing."
+                )
+            logger.warning(
+                "Local replica still reports schema version %s after syncing "
+                "version %d; the next start re-checks the authoritative version "
+                "(slower, still correct).",
+                synced_version,
+                SCHEMA_VERSION,
+            )
 
 
 # At most one replica sync per window per process. Without this, parallel

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import random
 import sys
 import time
@@ -115,7 +114,8 @@ def _sync_replica_once() -> bool:
     if _sync_replica(quiet=True):
         return True
     print(
-        f"{Emojis.WARNING}replica sync failed; run `hw-genie sync`",
+        f"{Emojis.WARNING}replica sync failed; the local snapshot may be stale "
+        "until the next successful `hw-genie sync`",
         file=sys.stderr,
     )
     return False
@@ -127,21 +127,19 @@ def _suppress_remote_sync(enabled: bool):
     if not enabled:
         yield
         return
-    previous = os.environ.get("TURSO_SYNC_ON_CONNECT")
-    os.environ["TURSO_SYNC_ON_CONNECT"] = "false"
-    try:
-        yield
-    finally:
+    from hw_genie.core.database import _suspend_on_connect_sync
+
+    # The shared manager serialises the env save/restore with ``_wal_io_lock``
+    # and keeps the flag off for the terminal sync below (it restores only when
+    # the outer block exits).
+    with _suspend_on_connect_sync():
         try:
+            yield
+        finally:
             # Run the terminal sync while sync-on-connect is still "false":
             # it opens its own connection, and restoring the env first would
             # let that connection sync again (block body + terminal = twice).
             _sync_replica_once()
-        finally:
-            if previous is None:
-                os.environ.pop("TURSO_SYNC_ON_CONNECT", None)
-            else:
-                os.environ["TURSO_SYNC_ON_CONNECT"] = previous
 
 
 def validate_battle_limit(limit: int) -> int:

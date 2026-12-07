@@ -37,7 +37,7 @@ ln -s /path/to/main-worktree/.env .env
 
 - シンボリックリンク方式は main の `.env` を共有するため、更新に自動で追従します。
   独立した設定にしたい場合は `cp` でコピーしてください（main の更新に追従しない）。
-- `core/database.py` は `.env` に記載されたキーのみを `os.environ` に上書きします（`database.py:569-577`）。そのため symlink / コピーした `.env` が存在する場合、`.env` 記載のキー（`DATABASE_URL` / `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` 等）はシェルから上書きしても効きません。独立した設定を使う場合は `cp` でコピーした `.env` を直接編集してください。一方、`.env` に載っていないキー（例: `TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` / `TURSO_SYNC_INTERVAL`）は `.env` が存在してもシェルから注入できます。
+- `core/database.py` は `.env` に記載されたキーのみを `os.environ` に上書きします（`.env` 読み込み処理）。そのため symlink / コピーした `.env` が存在する場合、`.env` 記載のキー（`DATABASE_URL` / `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` 等）はシェルから上書きしても効きません。独立した設定を使う場合は `cp` でコピーした `.env` を直接編集してください。一方、`.env` に載っていないキー（例: `TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` / `TURSO_SYNC_INTERVAL`）は `.env` が存在してもシェルから注入できます。
 - `.env` は `.gitignore` 済みなので、リンク/コピーしても git の差分やコミットに
   含まれません。不要になったら worktree 側で `unlink .env`（symlink のみ削除）で
   解除できます。**`rm` は使わないこと**: カレントを間違えると main の `.env`
@@ -54,7 +54,7 @@ ln -s /path/to/main-worktree/.env .env
 `.env` の `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` があれば、Turso CLI のセットアップなしで DB を確認できます。
 
 ```bash
-# 同期してから
+# 同期してから（TURSO_SYNC_URL 未設定なら何もせず終了）
 uv run hw-genie sync
 
 # sqlite3 で参照
@@ -62,6 +62,8 @@ sqlite3 data/hw_genie.db "SELECT * FROM accounts;"
 sqlite3 data/hw_genie.db ".tables"
 sqlite3 data/hw_genie.db ".schema accounts"
 ```
+
+新規 DB（レプリカ未作成）では `hw-genie sync` はスナップショットを取得するだけで、テーブルを作りません。`schema_meta` が無い場合は、任意の `hw-genie` コマンド（例: `uv run hw-genie auth --list`）を1回実行して `init_db` を通してください。
 
 ### 2. Turso クラウドを直接確認（アカウント所有者のみ）
 
@@ -74,20 +76,26 @@ turso db shell hw-genie-db "SELECT * FROM accounts;"
 turso db shell hw-genie-db "SELECT * FROM account_configs WHERE account_id = 1;"
 ```
 
-### 3. 同期のみ実行
+### 3. スキーマバージョンの確認と復旧
+
+`schema_meta` の `version` は上記「1.」の `hw-genie sync` でローカルへ取り込みます。`hw-genie sync` は明示 `sync()` を実行し、失敗すると exit code 1 で終了します（on-connect sync の成否に依存しません）。またバージョン判定をスキップして実行されるため、他のコマンドが `SchemaVersionError` で fail closed している状態のうち、**権威値を確認できない／ローカルが古い**場合に限り復旧に使えます（保存値が新しすぎる場合はクライアント更新が必要です）。
 
 ```bash
-uv run hw-genie sync
+# ローカルスナップショットのバージョン
+sqlite3 data/hw_genie.db "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='version';"
+
+# 共有 DB（アカウント所有者のみ）
+turso db shell hw-genie-db "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='version';"
 ```
 
-`TURSO_SYNC_URL` が設定されていない環境では何もせず終了します。
+`SchemaVersionError` が出た場合はメッセージとヒントに従ってください。保存値が新しすぎる場合は HW-Genie を更新します（`hw-genie sync` では復旧しません）。共有スキーマを確認できない／ローカルが古い場合は、ネットワークを確認して `uv run hw-genie sync` を実行してから再起動します。`schema_meta` に `value` 列が無い、`key` が PRIMARY KEY でない、`key` がテキスト系（TEXT / CLOB / CHAR / VARCHAR）でも無型でもない（`INTEGER PRIMARY KEY` は rowid 別名で `datatype mismatch`）、または `value` が数値として読めない型（BLOB 等）の場合は、**共有 DB（レプリカ構成）なら `turso db shell hw-genie-db` で `schema_meta` を直してから各端末で `hw-genie sync`**、**プレーンなローカル DB ならリストアまたは再作成**を行います（[docs/db/schema.md](../../../docs/db/schema.md#スキーマバージョン)）。
 
 ## AI エージェント向け
 
 機能開発時の DB 確認は以下の手順で行ってください。
 
 ```bash
-# 1. 最新の状態に同期
+# 1. 最新の状態に同期（この1コマンドだけ。詳細は上記「1.」）
 uv run hw-genie sync
 
 # 2. スキーマ確認
@@ -98,7 +106,12 @@ sqlite3 data/hw_genie.db "SELECT * FROM accounts;"
 sqlite3 data/hw_genie.db "SELECT * FROM account_configs;"
 
 # 4. スキーマバージョン（コードの SCHEMA_VERSION と一致していれば最新）
-sqlite3 data/hw_genie.db "PRAGMA user_version;"
+sqlite3 data/hw_genie.db "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='version';"
 ```
+
+`schema_meta` の行が無い、または `schema_meta` テーブル自体が `.tables` に出ない場合は、sync が未了（`--no-sync` や sync 失敗を含む）か、write をリモート直結する構成（`TURSO_WRITE_REMOTE=true`）でレプリカへの反映がまだ済んでいない可能性があります。
+まず `uv run hw-genie sync` でレプリカを最新化してください（`sync` はバージョン判定をスキップするため、他のコマンドが `SchemaVersionError` で fail closed していても実行できます）。その後、任意の `hw-genie` コマンド（例: `uv run hw-genie auth --list`）で `init_db` を通します。
+
+この SQL はローカルスナップショットの値です。他端末の更新を見るには先に `hw-genie sync` を実行してください。
 
 スキーマ（テーブル・カラム・索引）を変更した場合は、`src/python/hw_genie/core/database.py` の `SCHEMA_VERSION` を +1 してください。一致したままにするとマイグレーションがスキップされ、既存 DB に変更が適用されません（[docs/db/schema.md](../../../docs/db/schema.md#スキーマバージョン)）。

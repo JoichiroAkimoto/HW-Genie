@@ -1895,48 +1895,34 @@ def cmd_daily(args):
 def _sync_replica(quiet: bool = False) -> bool:
     """Sync the local Turso replica with the remote cloud database.
 
-    Never raises or calls ``sys.exit``: returns ``True`` on success (including
-    "nothing to sync") and ``False`` on failure. ``quiet`` suppresses both the
-    success line and the failure message, so the caller that owns the output
-    (``commands/battle.py``'s ``_sync_replica_once``, which wraps the deferred
-    terminal sync of ``battle import`` / ``battle import-hwa`` with
-    ``--no-sync``) can keep stdout JSON-clean and report the failure itself on
-    stderr.
+    Never raises or calls ``sys.exit``: returns ``True`` when a replica was
+    synced (or the engine has nothing to sync) and ``False`` when the replica
+    sync failed. ``quiet`` suppresses both the success line and the failure
+    message, so the caller that owns the output (``commands/battle.py``'s
+    ``_sync_replica_once``, which wraps the deferred terminal sync of
+    ``battle import`` / ``battle import-hwa`` with ``--no-sync``) can keep
+    stdout JSON-clean and report the failure itself on stderr.
     """
     sync_url = os.environ.get("TURSO_SYNC_URL")
     if not sync_url:
         if not quiet:
-            print("TURSO_SYNC_URL is not set — nothing to sync.")
+            print("Nothing to sync: TURSO_SYNC_URL is not set.")
         return True
 
-    from hw_genie.core.database import (
-        get_engine,
-        retry_on_wal_contention,
-        _wal_io_lock,
-    )
-
     try:
+        from hw_genie.core.database import get_engine, sync_engine_once
+
         engine = get_engine()
-        with engine.connect() as conn:
-            raw = conn.connection.dbapi_connection
-            if hasattr(raw, "sync"):
-                # sync() は WAL にフレームを書くため、他の書き込み操作と
-                # 同じ共有ロックで直列化する（試行ごとに取り直し）。
-                def _sync(raw=raw):
-                    with _wal_io_lock:
-                        raw.sync()
-
-                retry_on_wal_contention(
-                    _sync, logger=logging.getLogger(__name__)
-                )
-            else:
-                from sqlalchemy import text
-
-                conn.execute(text("SELECT 1"))
+        synced = sync_engine_once(engine, raise_errors=True, attempts=5)
     except Exception as e:
         if not quiet:
             print(f"✗ Sync failed: {e}", file=sys.stderr)
         return False
+
+    if not synced:
+        if not quiet:
+            print("Nothing to sync: the read engine is not an embedded replica.")
+        return True
 
     if not quiet:
         print(f"✓ Local replica synced with Turso cloud ({sync_url})")
@@ -2339,8 +2325,6 @@ def cmd_multi(args):
             if _probe_bridge is not None:
                 _probe_bridge(_toe_url)
         if _toe_engine == "live":
-            from hw_genie.core.client import Emojis
-
             print(
                 f"{Emojis.WARNING}Live ToE: each account's game tab must stay visible/rendering. "
                 "Use --parallel 1 (or keep all game windows visible) and enable Auto in the game.",
@@ -3507,7 +3491,9 @@ def main():
         action="store_true",
         help=(
             "Skip the per-connection Turso replica sync while writing and "
-            "sync once at the end (ignored with --dry-run)"
+            "sync once at the end (ignored with --dry-run). A replica that is "
+            "not at SCHEMA_VERSION fails closed at startup; run `hw-genie "
+            "sync` first"
         ),
     )
     p_battle_import.add_argument(
@@ -3646,7 +3632,9 @@ def main():
         action="store_true",
         help=(
             "Skip the per-connection Turso replica sync while writing and "
-            "sync once at the end (ignored with --dry-run)"
+            "sync once at the end (ignored with --dry-run). A replica that is "
+            "not at SCHEMA_VERSION fails closed at startup; run `hw-genie "
+            "sync` first"
         ),
     )
     p_battle_simulate.add_argument(
@@ -3730,7 +3718,8 @@ def main():
         help=(
             "Skip the per-connection Turso replica sync during the import and "
             "sync once at the end (recommended for large snapshots; ignored "
-            "with --dry-run)"
+            "with --dry-run). A replica that is not at SCHEMA_VERSION fails "
+            "closed at startup; run `hw-genie sync` first"
         ),
     )
     p_battle_import_hwa.add_argument(
@@ -4528,7 +4517,7 @@ def main():
         os.environ["TURSO_SYNC_ON_CONNECT"] = "false"
 
     from hw_genie.core.client import HWAuthError
-    from hw_genie.core.database import init_db
+    from hw_genie.core.database import SchemaVersionError, init_db
 
     setup_logging(getattr(args, "debug", False))
 
@@ -4538,29 +4527,40 @@ def main():
     install_token_masking_filter()
 
     try:
-        # Ensure DB tables exist
-        init_db()
+        # ``sync`` is the recovery path for a fail-closed version check, so it
+        # initializes without enforcing the stored schema version and then
+        # refreshes the replica. Every other command enforces it.
+        if args.command == "sync":
+            init_db(enforce_version=False)
+        else:
+            init_db()
 
         if hasattr(args, "func"):
             args.func(args)
         else:
             print(f"Command {args.command} not implemented yet.")
     except HWAuthError as e:
-        from hw_genie.core.client import Emojis
-
         print(f"\n{Emojis.ERROR}Authentication Error: {e}", file=sys.stderr)
         sys.exit(1)
     except AccountResolutionError as e:
-        from hw_genie.core.client import Emojis
-
         print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
+        sys.exit(1)
+    except SchemaVersionError as e:
+        print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
+        print(
+            "  • "
+            + (
+                e.hint
+                or "Upgrade HW-Genie to the latest version, or restore a "
+                "database that matches this client."
+            ),
+            file=sys.stderr,
+        )
         sys.exit(1)
     except KeyboardInterrupt:
         print("\nInterrupted (Ctrl+C).", file=sys.stderr)
         sys.exit(130)
     except Exception as e:
-        from hw_genie.core.client import Emojis
-
         print(f"\n{Emojis.ERROR}Unexpected Error: {e}", file=sys.stderr)
         sys.exit(1)
 
