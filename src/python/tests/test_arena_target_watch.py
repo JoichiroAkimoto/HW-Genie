@@ -1835,6 +1835,7 @@ def test_multi_watch_summary_uses_the_terminal_outcome():
 
 def test_live_watch_passes_a_callable_excluded_loader_that_rereads(monkeypatch):
     """The last gate must be the loader, not the set read before the poll."""
+    user_id = 111
     reads = {"registered": 0, "clan": 0}
 
     def registered():
@@ -1847,7 +1848,7 @@ def test_live_watch_passes_a_callable_excluded_loader_that_rereads(monkeypatch):
 
     _patch_watch(
         monkeypatch,
-        statuses=[_status(), _status()],
+        statuses=[_status(user_id=user_id), _status(user_id=user_id)],
         candidates=[_entry(80, 222)],
     )
     monkeypatch.setattr(arena_mod, "fetch_registered_account_ids", registered)
@@ -1879,7 +1880,7 @@ def test_live_watch_passes_a_callable_excluded_loader_that_rereads(monkeypatch):
     # Calling the loader re-reads both sources (registered accounts + clan) and
     # still includes our own id, so a guild invite between poll and send is seen.
     assert isinstance(fresh, set)
-    assert _status().user_id in fresh
+    assert user_id in fresh
     assert reads == {
         "registered": before["registered"] + 1,
         "clan": before["clan"] + 1,
@@ -1887,6 +1888,7 @@ def test_live_watch_passes_a_callable_excluded_loader_that_rereads(monkeypatch):
 
 
 def test_snapshot_watch_passes_a_callable_excluded_loader_that_rereads(monkeypatch):
+    user_id = 111
     reads = {"registered": 0, "clan": 0}
 
     def registered():
@@ -1906,7 +1908,7 @@ def test_snapshot_watch_passes_a_callable_excluded_loader_that_rereads(monkeypat
         monkeypatch,
         snapshot=_snapshot(_entry(40, 222)),
         top=_top(_entry(40, 222)),
-        statuses=[_status(), _status()],
+        statuses=[_status(user_id=user_id), _status(user_id=user_id)],
         attack=winning_attack,
     )
     monkeypatch.setattr(arena_mod, "fetch_registered_account_ids", registered)
@@ -1927,7 +1929,7 @@ def test_snapshot_watch_passes_a_callable_excluded_loader_that_rereads(monkeypat
     before = dict(reads)
     fresh = loader()
     assert isinstance(fresh, set)
-    assert _status().user_id in fresh
+    assert user_id in fresh
     assert reads == {
         "registered": before["registered"] + 1,
         "clan": before["clan"] + 1,

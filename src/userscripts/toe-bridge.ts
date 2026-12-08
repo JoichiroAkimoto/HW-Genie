@@ -646,7 +646,7 @@ export function resolveSignalKey(
  * rejecting ``get_titanPvpManual`` progress as ``Invalid battle``, so the
  * offline sim must use the same config as the client.
  */
-//: Same aliases as Python's ``BATTLE_TYPE_ALIASES`` in ``battle.engine``.
+// Same aliases as Python's ``BATTLE_TYPE_ALIASES`` in ``battle.engine``.
 const BATTLE_TYPE_ALIASES: Record<string, string> = {
   toe: "titan_arena",
   ga: "grand",

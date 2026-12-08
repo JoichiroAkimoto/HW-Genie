@@ -3238,7 +3238,7 @@ def test_cmd_multi_battle_without_prune_keeps_old_rows(monkeypatch):
 
     _seed_old_battle()
     calls = _stub_battle_prune(monkeypatch)
-    _fake_battle_run(monkeypatch, {"Alice": (ImportStats(inserted=1), None)})
+    _fake_battle_run(monkeypatch, {"Alice": (ImportStats(inserted=1, total=1), None)})
 
     main.cmd_multi(_battle_args())
 
@@ -3256,7 +3256,7 @@ def test_cmd_multi_battle_prune_uses_keep_days(monkeypatch):
     from hw_genie.core.battle_log import ImportStats
 
     calls = _stub_battle_prune(monkeypatch)
-    _fake_battle_run(monkeypatch, {"Alice": (ImportStats(inserted=2), None)})
+    _fake_battle_run(monkeypatch, {"Alice": (ImportStats(inserted=2, total=2), None)})
 
     before = datetime.now(timezone.utc)
     main.cmd_multi(_battle_args(prune=True, keep_days=90))
@@ -3276,7 +3276,7 @@ def test_cmd_multi_battle_prune_skips_when_keep_days_zero(monkeypatch):
     from hw_genie.core.battle_log import ImportStats
 
     calls = _stub_battle_prune(monkeypatch)
-    _fake_battle_run(monkeypatch, {"Alice": (ImportStats(inserted=1), None)})
+    _fake_battle_run(monkeypatch, {"Alice": (ImportStats(inserted=1, total=1), None)})
 
     main.cmd_multi(_battle_args(prune=True, keep_days=0))
 
@@ -3312,7 +3312,7 @@ def test_cmd_multi_battle_partial_failure_still_prunes(monkeypatch, capsys):
         monkeypatch,
         {
             "Alice": (
-                ImportStats(inserted=1, errors=["fetch arena: expired"]),
+                ImportStats(inserted=1, total=1, errors=["fetch arena: expired"]),
                 None,
             )
         },
@@ -3337,7 +3337,7 @@ def test_cmd_multi_battle_prune_failure_keeps_summary(monkeypatch, capsys):
         raise RuntimeError("db locked")
 
     monkeypatch.setattr("hw_genie.core.battle_log.prune_battles", boom)
-    _fake_battle_run(monkeypatch, {"Alice": (ImportStats(inserted=1), None)})
+    _fake_battle_run(monkeypatch, {"Alice": (ImportStats(inserted=1, total=1), None)})
 
     main.cmd_multi(_battle_args(prune=True, keep_days=90))
 
