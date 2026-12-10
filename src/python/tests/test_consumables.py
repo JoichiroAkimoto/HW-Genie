@@ -289,7 +289,7 @@ def test_use_consumable_empty_response_falls_back_to_requested(mock_client):
 
 def test_registry_covers_all_use_targets():
     """CONSUMABLE_USE_TARGETS の全対象がレジストリ登録済みで lootbox メソッドを持つ。"""
-    assert len(CONSUMABLE_USE_TARGETS) == 69  # Titan/Artifact(8) + Crystals(7) + Equipment(21) + Other(33)
+    assert len(CONSUMABLE_USE_TARGETS) == 69
     for lib_id in CONSUMABLE_USE_TARGETS:
         assert lib_id in CONSUMABLE_REGISTRY
         assert CONSUMABLE_REGISTRY[lib_id].method == "consumableUseLootBox"
@@ -321,9 +321,9 @@ def test_registry_covers_all_use_targets():
 
 
 def test_registry_recursive_flags_confirmed():
-    """recursive=True（本番実測済み 3 件：478/509/513）。"""
-    confirmed = {478, 509, 513}
-    assert len(confirmed) == 3
+    """recursive=True（本番実測済み 4 件：478/509/513/525）。"""
+    confirmed = {478, 509, 513, 525}
+    assert len(confirmed) == 4
     for lib_id in confirmed:
         assert CONSUMABLE_REGISTRY[lib_id].recursive is True
 
@@ -344,15 +344,15 @@ def test_registry_recursive_flags_documented_unmeasured():
     assert CONSUMABLE_REGISTRY[520].name == "Adventure Chest"
     assert CONSUMABLE_REGISTRY[520].recursive is True
     assert 520 in CONSUMABLE_USE_TARGETS
-    # 新規追加した宝箱は recursive=True を基本とする
-    new_recursive = {458, 514, 909, 914, 915, 525}
+    # 未実測の宝箱は recursive=True を基本とする（525 は confirmed 側で検証）
+    new_recursive = {458, 514, 909, 914, 915}
     for lib_id in new_recursive:
         assert CONSUMABLE_REGISTRY[lib_id].recursive is True
     # サーバー側 recursive 対象は計 14 件
     recursive_true = {
         lib_id for lib_id in CONSUMABLE_USE_TARGETS if CONSUMABLE_REGISTRY[lib_id].recursive
     }
-    assert recursive_true == documented | {478, 509, 513, 520} | new_recursive
+    assert recursive_true == documented | {478, 509, 513, 520, 525} | new_recursive
     assert len(recursive_true) == 14
     for lib_id in CONSUMABLE_USE_TARGETS:
         assert CONSUMABLE_REGISTRY[lib_id].recursive is (lib_id in recursive_true)
@@ -481,23 +481,26 @@ def test_run_consumable_use_passes_reward_choice_index(mock_client, mock_sleep):
     }
 
 
-def test_run_consumable_use_passes_recursive_for_other_chests(mock_client, mock_sleep):
-    """509（Other Chests）は recursive を付けて消費する。"""
+@pytest.mark.parametrize(("lib_id", "stock"), [(509, 17), (525, 9)])
+def test_run_consumable_use_passes_recursive_for_other_chests(
+    mock_client, mock_sleep, lib_id: int, stock: int
+):
+    """509/525（Other Chests）は recursive を付けて消費する。"""
     client, mock_call = mock_client
     inv = MagicMock()
     inv.is_success = True
     inv.error_name = None
-    inv.detail = {"response": {"consumable": {"509": 17}}}
+    inv.detail = {"response": {"consumable": {str(lib_id): stock}}}
     mock_call.side_effect = [
         inv,  # ラウンド1: 在庫取得
-        _lootbox_success(17),  # 消費 17
+        _lootbox_success(stock),  # 消費
         _res_from(dummy.INVENTORY_GET_NO_STOCK),  # 検証: 残りなし
     ]
 
-    results = run_consumable_use(client, lib_ids=[509])
+    results = run_consumable_use(client, lib_ids=[lib_id])
 
     assert results[0].status == ResponseStatus.SUCCESS
-    assert results[0].consumed == 17
+    assert results[0].consumed == stock
     use_calls = [
         c
         for c in mock_call.call_args_list
@@ -505,8 +508,8 @@ def test_run_consumable_use_passes_recursive_for_other_chests(mock_client, mock_
     ]
     assert len(use_calls) == 1
     assert use_calls[0].args[0]["calls"][0]["args"] == {
-        "libId": 509,
-        "amount": 17,
+        "libId": lib_id,
+        "amount": stock,
         "recursive": True,
     }
 
