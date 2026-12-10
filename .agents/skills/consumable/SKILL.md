@@ -25,7 +25,7 @@ description: HW-Genie を使用して所持している consumable（消費ア�
    uv run hw-genie consumable run --dry-run -a <アカウント名>
    ```
 4. **消費量**: 引数指定は不要。実行直前に `inventoryGet` で取得した実在庫数を全量消費します。在庫が無いアイテムはスキップされます。
-5. **再帰消費（自動）**: 全対象の消費後、再度 `inventoryGet` で残りを確認し、マトリョーシカ系アイテム（Ancient Titan Artifact Chest / Adventure Chest / Cosmic Titans Battle Chest / Cosmic Battle Chest 等＝クライアント側ラウンドループで再出現を検出する範囲であり、サーバー側 recursive 付与の 13 件に限定されない）や取り残しが無くなるまでラウンドを繰り返します。1000 上限アイテム（Random Crystal 等）は 1 リクエスト 1000 個ずつに分割して消費します。サーバー側 recursive 開封により開封リクエスト数・ラウンド数の削減が見込まれるが、定量比較は未実施。残り確認のラウンドループ自体は取り残し検出のフォールバックとして残ります。
+5. **再帰消費（自動）**: 全対象の消費後、再度 `inventoryGet` で残りを確認し、マトリョーシカ系アイテム（Ancient Titan Artifact Chest / Adventure Chest / Cosmic Titans Battle Chest / Cosmic Battle Chest 等＝クライアント側ラウンドループで再出現を検出する範囲であり、サーバー側 recursive 付与の 14 件に限定されない）や取り残しが無くなるまでラウンドを繰り返します。1000 上限アイテム（Random Crystal 等）は 1 リクエスト 1000 個ずつに分割して消費します。サーバー側 recursive 開封により開封リクエスト数・ラウンド数の削減が見込まれるが、定量比較は未実施。残り確認のラウンドループ自体は取り残し検出のフォールバックとして残ります。
 
 ## 登録管理（開発者向け）
 - アイテムの名前・消費 RPC メソッドは `src/python/hw_genie/core/consumables.py` の `CONSUMABLE_REGISTRY` に登録します（例: `215: ConsumableInfo("Equipment Fragment Chest", "consumableUseLootBox")`）。レジストリと `CONSUMABLE_USE_TARGETS` はカテゴリ（Titan・Artifact Chests / Crystals / Equipment Fragment Boxes / Other Chests）ごとにセクション分けされており、追加時は両方に同じセクション順で追記します。なお `17`（Stamina Potion）はレジストリにのみ登録し、`CONSUMABLE_USE_TARGETS`（一括消費対象）には含めません（手動消費のため）。
