@@ -229,6 +229,7 @@ CONSUMABLE_REGISTRY: dict[int, ConsumableInfo] = {
         method="consumableUseLootBox",
         recursive=True,
     ),
+    525: ConsumableInfo(name="Pet Box", method="consumableUseLootBox", recursive=True),
 }
 
 #: 一括消費（``consumable run``・``multi consumable``）の対象 libId。
@@ -306,6 +307,7 @@ CONSUMABLE_USE_TARGETS: list[int] = [
     909,
     914,
     915,
+    525,
 ]
 
 
