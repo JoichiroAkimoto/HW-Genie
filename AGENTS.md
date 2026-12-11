@@ -32,7 +32,7 @@ uv run hw-genie db-check
 ```
 
 - アカウントは実名（プレイヤー名）。`-a` 省略時は登録1件なら自動、複数なら指定が必要。`multi` は未指定で全アカウント。
-- 破壊的・資源消費操作はまず `--dry-run`。`--debug` はサブコマンドの後ろに置く（例: `hw-genie daily --debug`）。
+- 破壊的・資源消費操作はまず `--dry-run`。`-a/--account`・`--debug` は最初のサブコマンド以降の任意の階層に置ける（正規形は葉の直前。例: `hw-genie arena status -a Alice --debug`、`hw-genie arena -a Alice status` も可）。複数階層に書いた場合は最後の指定が勝つ。
 - `multi --dry-run` の対応モードは README の multi 節を参照（`arena-watch` は対応。`daily` / `full` / `asgard-shop` / `toe` / `battle` は非対応）。
 - コマンドの引数・挙動は README と各スキルに書く（このファイルには重複して書かない）。
 

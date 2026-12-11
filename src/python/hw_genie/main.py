@@ -3,7 +3,9 @@ import getpass
 import logging
 import os
 import socket
+import shutil
 import sys
+import textwrap
 import json
 from functools import partial
 from hw_genie.core.client import (
@@ -1527,10 +1529,10 @@ def cmd_battle_prune(args):
 
     from hw_genie.commands.battle import BattleLogError, run_battle_prune
 
-    # The battle corpus is shared by every account, so ``-a/--account`` is
-    # accepted by the parent parser but cannot scope the deletion. Reject it
-    # loudly: silently pruning all accounts after the user asked for one would
-    # delete data they never targeted.
+    # The battle corpus is shared by every account, so ``-a/--account``
+    # cannot scope the deletion. Reject it loudly: silently pruning all
+    # accounts after the user asked for one would delete data they never
+    # targeted.
     if getattr(args, "account", None):
         print(
             "Error: battle prune is corpus-wide; --account is not supported "
@@ -2865,95 +2867,327 @@ def cmd_log_show(args):
         print(row.log_text, end="" if row.log_text.endswith("\n") else "\n")
 
 
-def main():
-    parser = argparse.ArgumentParser(prog="hw-genie", description="Hero Wars Genie CLI")
+_MULTI_MODES = (
+    "daily",
+    "full",
+    "quests",
+    "asgard-shop",
+    "asgard-raid",
+    "consumable",
+    "toe",
+    "seers-game",
+    "power-tournament",
+    "gift-up",
+    "gift-reset",
+    "challenge",
+    "battle",
+    "arena-watch",
+)
 
-    # Parent parser for common arguments
-    parent_parser = argparse.ArgumentParser(add_help=False)
-    parent_parser.add_argument("--account", "-a", help="Account alias")
-    parent_parser.add_argument("--debug", action="store_true", help="Enable debug logging")
 
-    subparsers = parser.add_subparsers(dest="command", help="Subcommands")
+class _ClampedHelpFormatter(argparse.HelpFormatter):
+    """Help formatter whose width is clamped to 60-100 columns."""
 
-    # Auth
-    p_auth = subparsers.add_parser("auth", parents=[parent_parser], help="Authentication management")
-    p_auth.add_argument("--update", "-u", help="Update session with JSON headers")
-    p_auth.add_argument("--curl", "-c", help="Update session with curl command")
-    p_auth.add_argument("--info", "-i", action="store_true", help="Get player info and update session")
-    p_auth.add_argument("--list", "-l", action="store_true", help="List all accounts in database")
-    p_auth.add_argument("--fresh", action="store_true", help="Fetch the latest player status from the game API before --list")
-    p_auth.add_argument("--list-names", action="store_true", help="List all account names in plain text")
-    p_auth.add_argument("--memo", help="Set or update the memo for the account")
-    p_auth.set_defaults(func=cmd_auth)
+    def __init__(self, prog, indent_increment=2, max_help_position=24, width=None):
+        if width is None:
+            width = min(100, max(60, shutil.get_terminal_size().columns))
+        super().__init__(
+            prog,
+            indent_increment=indent_increment,
+            max_help_position=max_help_position,
+            width=width,
+        )
 
-    # Auth Server
-    p_auth_server = subparsers.add_parser("auth-server", help="Start auth capture server")
-    p_auth_server.add_argument("--port", "-p", type=int, help="Port to listen on (default: 8765, env: HW_GENIE_AUTH_PORT)")
-    p_auth_server.add_argument("--once", action="store_true", help="Exit after first successful auth capture")
-    p_auth_server.add_argument("--debug", action="store_true", help="Enable debug logging")
-    p_auth_server.set_defaults(func=cmd_auth_server)
+    def _fill_text(self, text, width, indent):
+        """Wrap description/epilog text line by line.
 
-    # Raid
-    p_raid = subparsers.add_parser("raid", help="Raid operations")
-    raid_sub = p_raid.add_subparsers(dest="raid_type", help="Raid type")
+        Authored line breaks (for example the ``examples:`` block) are
+        kept, while each line is wrapped to the clamped width.
+        """
+        lines = []
+        paragraph = []
 
-    # Raid Hero
-    p_raid_hero = raid_sub.add_parser("hero", parents=[parent_parser], help="Hero mission raid")
-    p_raid_hero.add_argument("mission_ids", type=int, nargs="*", help="Mission IDs (space separated)")
-    p_raid_hero.add_argument("--curl", "-c", help="Curl command to extract auth headers")
-    p_raid_hero.add_argument("--times", "-t", type=int, default=3, help="Number of raids")
-    p_raid_hero.set_defaults(func=cmd_raid_hero)
+        def flush_paragraph():
+            if paragraph:
+                lines.extend(
+                    textwrap.wrap(
+                        " ".join(paragraph),
+                        width=max(width + len(indent), 11),
+                        initial_indent=indent,
+                        subsequent_indent=indent,
+                        break_long_words=False,
+                        break_on_hyphens=False,
+                    )
+                )
+                paragraph.clear()
 
-    # Raid Item
-    p_raid_item = raid_sub.add_parser("item", parents=[parent_parser], help="Item raid using payload")
-    p_raid_item.add_argument("payload", nargs="?", help="JSON payload string or path to JSON file")
-    p_raid_item.add_argument("--curl", "-c", help="Curl command to extract item raid payload")
-    p_raid_item.add_argument("--times", "-t", type=int, default=9999, help="Item raid iteration count (alias of --iterations)")
-    p_raid_item.add_argument("--iterations", type=int, default=None, help="Item raid iteration count (alias of --times)")
-    p_raid_item.set_defaults(func=cmd_raid_item)
+        for raw in text.strip("\n").splitlines():
+            if not raw.strip():
+                flush_paragraph()
+                lines.append("")
+                continue
+            author_indent = raw[: len(raw) - len(raw.lstrip())]
+            content = " ".join(raw.split())
+            if author_indent:
+                flush_paragraph()
+                lines.extend(
+                    textwrap.wrap(
+                        content,
+                        width=max(width + len(indent), 11),
+                        initial_indent=indent + author_indent,
+                        subsequent_indent=indent + author_indent,
+                        break_long_words=False,
+                        break_on_hyphens=False,
+                    )
+                    or [indent + author_indent]
+                )
+            else:
+                paragraph.append(content)
+        flush_paragraph()
+        return "\n".join(lines)
 
-    # Shop
-    p_shop = subparsers.add_parser("shop", parents=[parent_parser], help="Shop operations")
-    p_shop.set_defaults(func=cmd_shop)
 
-    # Inventory (consumable 等の在庫表示)
-    p_inventory = subparsers.add_parser(
-        "inventory", parents=[parent_parser], help="Show inventory (consumable by default)"
+def _subparser_choices(parser):
+    """Return the subparser choice mapping of ``parser`` ({} when absent)."""
+    for action in getattr(parser, "_actions", []):
+        if isinstance(action, argparse._SubParsersAction):
+            return dict(action.choices)
+    return {}
+
+
+def _reorder_multi_accounts(argv, parser):
+    """Move ``multi <mode>`` accounts after that mode's options.
+
+    argparse cannot intermix a ``nargs="*"`` positional with options, so
+    ``multi toe Alice --engine live Bob`` is rewritten to
+    ``multi toe --engine live Alice Bob`` before parsing. Other argv
+    shapes are returned unchanged.
+    """
+    try:
+        if not argv or argv[0] != "multi":
+            return argv
+        mode = None
+        mode_idx = None
+        i = 1
+        while i < len(argv):
+            tok = argv[i]
+            if tok in _MULTI_MODES:
+                mode = tok
+                mode_idx = i
+                break
+            if tok in ("--parallel", "-p"):
+                i += 2
+                continue
+            if tok.startswith("--parallel=") or tok in ("--debug", "-h", "--help"):
+                i += 1
+                continue
+            if tok.startswith("-p") and len(tok) > 2:
+                i += 1
+                continue
+            return argv
+        if mode is None or mode_idx is None:
+            return argv
+        multi_parser = _subparser_choices(parser).get("multi")
+        if multi_parser is None:
+            return argv
+        leaf = _subparser_choices(multi_parser).get(mode)
+        if leaf is None:
+            return argv
+        opt_map = {}
+        for action in getattr(leaf, "_actions", []):
+            for opt in getattr(action, "option_strings", []):
+                opt_map[opt] = action
+        for action in getattr(multi_parser, "_actions", []):
+            for opt in getattr(action, "option_strings", []):
+                opt_map.setdefault(opt, action)
+
+        def option_like(tok):
+            return (
+                tok.startswith("-")
+                and tok != "-"
+                and not (len(tok) > 1 and tok[1].isdigit())
+            )
+
+        def consume_count(action, rest):
+            n = action.nargs
+            if n == 0:
+                return 0
+            if n is None or n == "?":
+                return 1 if rest else 0
+            if isinstance(n, int):
+                return min(n, len(rest))
+            count = 0
+            for tok in rest:
+                if option_like(tok):
+                    break
+                count += 1
+            return count
+
+        options = []
+        accounts = []
+        end_of_options = False
+        rest = argv[mode_idx + 1 :]
+        j = 0
+        while j < len(rest):
+            tok = rest[j]
+            if end_of_options:
+                accounts.append(tok)
+                j += 1
+                continue
+            if tok == "--":
+                end_of_options = True
+                j += 1
+                continue
+            if tok.startswith("--"):
+                name, eq, _val = tok.partition("=")
+                action = opt_map.get(name)
+                options.append(tok)
+                j += 1
+                if action is not None and not eq:
+                    count = consume_count(action, rest[j:])
+                    options.extend(rest[j : j + count])
+                    j += count
+                continue
+            if option_like(tok) and len(tok) >= 2:
+                name = tok[:2]
+                action = opt_map.get(name)
+                options.append(tok)
+                j += 1
+                if action is not None and len(tok) == 2:
+                    count = consume_count(action, rest[j:])
+                    options.extend(rest[j : j + count])
+                    j += count
+                continue
+            accounts.append(tok)
+            j += 1
+        rebuilt = list(argv[: mode_idx + 1]) + options
+        if end_of_options and accounts and accounts[0].startswith("-"):
+            rebuilt.append("--")
+        rebuilt.extend(accounts)
+        return rebuilt
+    except Exception:  # noqa: BLE001 - fall back to plain argparse handling
+        return argv
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that accepts intermixed ``multi`` accounts."""
+
+    def parse_args(self, args=None, namespace=None):
+        argv = list(sys.argv[1:]) if args is None else list(args)
+        argv = _reorder_multi_accounts(argv, self)
+        return super().parse_args(argv, namespace)
+
+
+def _subparser(subparsers, name, **kwargs):
+    """Create a subparser with the clamped help formatter."""
+    kwargs.setdefault("formatter_class", _ClampedHelpFormatter)
+    return subparsers.add_parser(name, **kwargs)
+
+
+def _get_or_create_group(parser, title):
+    for group in parser._action_groups:  # noqa: SLF001 - argparse group registry
+        if group.title == title:
+            return group
+    return parser.add_argument_group(title)
+
+
+def _execution_group(parser):
+    """Return the ``execution control`` option group of ``parser``."""
+    return _get_or_create_group(parser, "execution control")
+
+
+def _output_group(parser):
+    """Return the ``output`` option group of ``parser``."""
+    return _get_or_create_group(parser, "output")
+
+
+def _add_common_options(parser, *, account=True):
+    """Add ``-a/--account`` (optional) and ``--debug`` as the last group.
+
+    Both options default to :data:`argparse.SUPPRESS` so a value given at
+    an intermediate level is not overwritten by a leaf default; missing
+    values are filled by :func:`_normalize_parsed_args`. When the same
+    option is given at several levels, the last occurrence wins.
+    """
+    group = _get_or_create_group(parser, "common options")
+    if account:
+        group.add_argument(
+            "--account",
+            "-a",
+            default=argparse.SUPPRESS,
+            help="Account alias",
+        )
+    group.add_argument(
+        "--debug",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Enable debug logging",
     )
-    p_inventory.add_argument("--all", action="store_true", help="Show all inventory categories")
-    p_inventory.add_argument("--min", type=int, default=0, help="Only show items with at least N in stock")
-    p_inventory.add_argument("--raw", action="store_true", help="Print the raw inventoryGet response as JSON")
-    p_inventory.set_defaults(func=cmd_inventory)
+    return group
 
-    # Consumable
-    p_consumable = subparsers.add_parser("consumable", help="Consumable operations")
-    consumable_sub = p_consumable.add_subparsers(dest="consumable_type", help="Consumable operation")
 
-    # Consumable Run (登録済みアイテムの一括消費)
-    p_consumable_run = consumable_sub.add_parser(
-        "run", parents=[parent_parser], help="Consume all registered consumables"
-    )
-    p_consumable_run.add_argument(
-        "lib_ids", type=int, nargs="*", help="Target libIds (default: CONSUMABLE_USE_TARGETS)"
-    )
-    p_consumable_run.add_argument(
-        "--method", help="Override the RPC method (e.g. consumableUseLootBox)"
-    )
-    p_consumable_run.add_argument(
-        "--dry-run", action="store_true", help="Show the consumption plan without consuming anything"
-    )
-    p_consumable_run.set_defaults(func=cmd_consumable_run)
+def _normalize_parsed_args(args) -> None:
+    """Fill SUPPRESS-defaulted common options that were not supplied."""
+    if not hasattr(args, "account"):
+        args.account = None
+    if not hasattr(args, "debug"):
+        args.debug = False
+    if getattr(args, "command", None) == "multi":
+        if not hasattr(args, "parallel"):
+            args.parallel = None
+        if not hasattr(args, "accounts"):
+            args.accounts = []
 
-    # Asgard Shop (Guild Raid merchant; Osh / Maestro weeks)
-    p_asgard_shop = subparsers.add_parser(
-        "asgard-shop",
-        parents=[parent_parser],
-        help="Asgard Guild Raid shop operations (Osh / Maestro weeks)",
+
+def _order_parser_option_groups(parser) -> None:
+    """Order custom option groups as execution, output, then common.
+
+    Mutually exclusive groups are stored separately by argparse and keep
+    their display position in the default options group.
+    """
+    priority = {"execution control": 0, "output": 1, "common options": 3}
+    head = [
+        g
+        for g in parser._action_groups  # noqa: SLF001
+        if g.title in ("positional arguments", "options")
+    ]
+    rest = [g for g in parser._action_groups if g not in head]  # noqa: SLF001
+    parser._action_groups = head + sorted(  # noqa: SLF001
+        rest, key=lambda g: priority.get(g.title, 2)
     )
-    p_asgard_shop.add_argument(
-        "--dry-run", action="store_true", help="Show the purchase plan without buying anything"
+    for sub in _subparser_choices(parser).values():
+        _order_parser_option_groups(sub)
+
+
+def _add_multi_common(parser, *, include_accounts=True):
+    """Add ``multi`` common options: accounts, ``--parallel``, ``--debug``."""
+    if include_accounts:
+        parser.add_argument(
+            "accounts",
+            nargs="*",
+            default=argparse.SUPPRESS,
+            help="Optional account aliases to limit the run (default: all)",
+        )
+    group = _get_or_create_group(parser, "common options")
+    group.add_argument(
+        "--parallel",
+        "-p",
+        type=int,
+        default=argparse.SUPPRESS,
+        help="Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)",
     )
-    gold_group = p_asgard_shop.add_mutually_exclusive_group()
+    group.add_argument(
+        "--debug",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Enable debug logging",
+    )
+    return group
+
+
+def _add_gold_options(parser) -> None:
+    """Add the mutually exclusive ``--gold``/``--no-gold`` options."""
+    gold_group = parser.add_mutually_exclusive_group()
     gold_group.add_argument(
         "--gold",
         dest="gold_buffs",
@@ -2967,27 +3201,213 @@ def main():
         action="store_false",
         help="Skip gold buff purchases (slot 1-5)",
     )
+
+
+def _add_toe_tier_options(parser, *, engine_default, engine_help) -> None:
+    """Add the shared ``toe run`` / ``multi toe`` tier options.
+
+    ``--engine`` uses the caller-supplied default and help text; every
+    other default is shared by both commands.
+    """
+    parser.add_argument(
+        "--engine",
+        choices=["estimate", "hybrid", "playwright", "live"],
+        default=engine_default,
+        help=engine_help,
+    )
+    parser.add_argument(
+        "--auth-server-url",
+        default="http://127.0.0.1:8765",
+        help="auth server base URL for the JS bridge (used with --engine hybrid or live)",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=int,
+        default=AUTO_RIVAL_SCORE_THRESHOLD,
+        help=f"attackScore threshold that defines 'rivals worth finishing' (default: {AUTO_RIVAL_SCORE_THRESHOLD} = cleared)",
+    )
+    parser.add_argument(
+        "--no-bank-best-loss",
+        action="store_true",
+        help="Disable improving-loss banking (with --no-end-on-loss, sweeps bank only a new best; the default banks every loss)",
+    )
+    parser.add_argument(
+        "--seeds",
+        type=int,
+        default=10,
+        help="Seeds tried per team per rival (each seed = fresh StartBattle; loss banking follows --end-on-loss/--no-end-on-loss, default: bank every loss)",
+    )
+    toe_loss_group = parser.add_mutually_exclusive_group()
+    toe_loss_group.add_argument(
+        "--end-on-loss",
+        action="store_true",
+        help="Bank EndBattle on every losing sim (default; a no-win pass keeps sweeping while banked scores rise)",
+    )
+    toe_loss_group.add_argument(
+        "--no-end-on-loss",
+        action="store_true",
+        help="Abandon losing sims except a new best (fastest sweep; combine with --no-bank-best-loss to never bank a loss)",
+    )
+    parser.add_argument(
+        "--max-attempts",
+        type=int,
+        default=None,
+        help="Cap StartBattle attempts per rival per round (default: full pass = teams x seeds; estimate runs should pass an explicit cap)",
+    )
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=1,
+        help="Live engine: repeat the full team rotation up to this many rounds while a rival is still below the threshold (default: 1)",
+    )
+    _output_group(parser).add_argument(
+        "--progress",
+        choices=["quiet", "line", "verbose"],
+        default="line",
+        help="Output compactness: 'quiet' (rival-decided + summary + errors), 'line' (one updating status line per account), or 'verbose' (full per-attempt output)",
+    )
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = _ArgumentParser(
+        prog="hw-genie",
+        description="Hero Wars Genie CLI",
+        usage="hw-genie [-h] <command> [options]",
+        formatter_class=_ClampedHelpFormatter,
+    )
+
+
+    subparsers = parser.add_subparsers(prog="hw-genie", dest="command", metavar="<command>", help="Subcommands")
+
+    # Auth
+    p_auth = _subparser(subparsers, "auth",  help="Authentication management", description='Manage stored Hero Wars session authentication: update credentials from a curl command or JSON headers, show account information, or list registered accounts.\nWithout --fresh, --list shows cached values; --fresh requires --list and refreshes player status first.', epilog="examples:\n  hw-genie auth --list\n  hw-genie auth --list --fresh\n  hw-genie auth --curl '<curl>' -a Alice")
+    p_auth.add_argument("--update", "-u", help="Update session with JSON headers")
+    p_auth.add_argument("--curl", "-c", help="Update session with curl command")
+    p_auth.add_argument("--info", "-i", action="store_true", help="Get player info and update session")
+    p_auth.add_argument("--list", "-l", action="store_true", help="List all accounts in database")
+    p_auth.add_argument("--fresh", action="store_true", help="Fetch the latest player status from the game API before --list")
+    p_auth.add_argument("--list-names", action="store_true", help="List all account names in plain text")
+    p_auth.add_argument("--memo", help="Set or update the memo for the account")
+    _add_common_options(p_auth)
+    p_auth.set_defaults(func=cmd_auth)
+
+    # Auth Server
+    p_auth_server = _subparser(subparsers, "auth-server", help="Start auth capture server", description='Start the local auth capture server used by the browser userscript to capture session headers.\nBinds to 127.0.0.1 by default; --port and HW_GENIE_AUTH_PORT change the listening port.')
+    p_auth_server.add_argument("--port", "-p", type=int, help="Port to listen on (default: 8765, env: HW_GENIE_AUTH_PORT)")
+    p_auth_server.add_argument("--once", action="store_true", help="Exit after first successful auth capture")
+    _get_or_create_group(p_auth_server, "common options").add_argument(
+        "--debug", action="store_true", help="Enable debug logging"
+    )
+    p_auth_server.set_defaults(func=cmd_auth_server)
+
+    # Raid
+    p_raid = _subparser(subparsers, "raid", help="Raid operations", usage='hw-genie raid [-h] <subcommand>', description='Raid operations.\nChoose hero or item; -a/--account and --debug may be placed before or after the subcommand.')
+    _add_common_options(p_raid)
+    raid_sub = p_raid.add_subparsers(prog="hw-genie raid", metavar="<subcommand>", dest="raid_type", help="Raid type", required=True)
+
+    # Raid Hero
+    p_raid_hero = _subparser(raid_sub, "hero",  help="Hero mission raid", description='Run hero mission raids for the given mission IDs.\nReads the stored session for the account (or registers it from --curl) and consumes raid attempts in game.', epilog='examples:\n  hw-genie raid hero 101 102 -a Alice\n  hw-genie raid hero 101 --times 3 -a Alice')
+    p_raid_hero.add_argument("mission_ids", type=int, nargs="*", help="Mission IDs (space separated)")
+    p_raid_hero.add_argument("--curl", "-c", help="Curl command to extract auth headers")
+    p_raid_hero.add_argument("--times", "-t", type=int, default=3, help="Number of raids")
+    _add_common_options(p_raid_hero)
+    p_raid_hero.set_defaults(func=cmd_raid_hero)
+
+    # Raid Item
+    p_raid_item = _subparser(raid_sub, "item",  help="Item raid using payload", description='Run item raids repeatedly with a JSON payload given as a string or a file path.\nDefaults to a large iteration count; use --iterations/--times to cap the run.', epilog="examples:\n  hw-genie raid item '<payload-json>' -a Alice --iterations 10")
+    p_raid_item.add_argument("payload", nargs="?", help="JSON payload string or path to JSON file")
+    p_raid_item.add_argument("--curl", "-c", help="Curl command to extract item raid payload")
+    p_raid_item.add_argument("--times", "-t", type=int, default=9999, help="Item raid iteration count (alias of --iterations)")
+    p_raid_item.add_argument("--iterations", type=int, default=None, help="Item raid iteration count (alias of --times)")
+    _add_common_options(p_raid_item)
+    p_raid_item.set_defaults(func=cmd_raid_item)
+
+    # Shop
+    p_shop = _subparser(subparsers, "shop",  help="Shop operations", description='Buy the configured hero shop items and exchange stones.\nConsumes in-game resources for the selected account.')
+    _add_common_options(p_shop)
+    p_shop.set_defaults(func=cmd_shop)
+
+    # Inventory (consumable 等の在庫表示)
+    p_inventory = _subparser(subparsers,
+        "inventory",  help="Show inventory (consumable by default)"
+    ,
+    description='Show consumable inventory.\nBy default only consumables are shown; --all includes every category and --raw prints JSON.',
+    epilog='examples:\n  hw-genie inventory -a Alice\n  hw-genie inventory -a Alice --all --min 1',
+    )
+    p_inventory.add_argument("--all", action="store_true", help="Show all inventory categories")
+    p_inventory.add_argument("--min", type=int, default=0, help="Only show items with at least N in stock")
+    _output_group(p_inventory).add_argument("--raw", action="store_true", help="Print the raw inventoryGet response as JSON")
+    _add_common_options(p_inventory)
+    p_inventory.set_defaults(func=cmd_inventory)
+
+    # Consumable
+    p_consumable = _subparser(subparsers, "consumable", help="Consumable operations", usage='hw-genie consumable [-h] <subcommand>', description='Consumable operations.\nChoose run; -a/--account and --debug may be placed before or after the subcommand.')
+    _add_common_options(p_consumable)
+    consumable_sub = p_consumable.add_subparsers(prog="hw-genie consumable", metavar="<subcommand>", 
+        dest="consumable_type", help="Consumable operation", required=True
+    )
+
+    # Consumable Run (登録済みアイテムの一括消費)
+    p_consumable_run = _subparser(consumable_sub,
+        "run",  help="Consume all registered consumables"
+    ,
+    description='Consume every registered consumable target.\n--dry-run shows the consumption plan without sending any element-use call.',
+    epilog='examples:\n  hw-genie consumable run -a Alice --dry-run',
+    )
+    p_consumable_run.add_argument(
+        "lib_ids", type=int, nargs="*", help="Target libIds (default: CONSUMABLE_USE_TARGETS)"
+    )
+    p_consumable_run.add_argument(
+        "--method", help="Override the RPC method (e.g. consumableUseLootBox)"
+    )
+    _execution_group(p_consumable_run).add_argument(
+        "--dry-run", action="store_true", help="Show the consumption plan without consuming anything"
+    )
+    _add_common_options(p_consumable_run)
+    p_consumable_run.set_defaults(func=cmd_consumable_run)
+
+    # Asgard Shop (Guild Raid merchant; Osh / Maestro weeks)
+    p_asgard_shop = _subparser(subparsers,
+        "asgard-shop",
+        help="Asgard Guild Raid shop operations (Osh / Maestro weeks)",
+    description='Buy Asgard (Guild Raid) shop buffs for the current Osh/Maestro week.\n--dry-run shows the purchase plan without buying; --gold/--no-gold control gold buff slots 1-5.',
+    epilog='examples:\n  hw-genie asgard-shop -a Alice --dry-run\n  hw-genie asgard-shop -a Alice --no-gold',
+    )
+    _execution_group(p_asgard_shop).add_argument(
+        "--dry-run", action="store_true", help="Show the purchase plan without buying anything"
+    )
+    _add_gold_options(p_asgard_shop)
+    _add_common_options(p_asgard_shop)
     p_asgard_shop.set_defaults(func=cmd_asgard_shop)
 
     # Asgard Raid (Guild Raid boss battles; save 5 teams per boss and run them)
-    p_asgard_raid = subparsers.add_parser(
+    p_asgard_raid = _subparser(subparsers,
         "asgard-raid",
-        parents=[parent_parser],
         help="Asgard Guild Raid boss battles (register 5 teams per boss and run them)",
+    usage='hw-genie asgard-raid [-h] <subcommand>',
+    description='Asgard Guild Raid boss battles.\nRegister up to five teams per boss with `team set`, then run the enabled teams with `run`.',
     )
-    asgard_raid_sub = p_asgard_raid.add_subparsers(
-        dest="asgard_raid_action", help="Asgard raid operation"
-    )
-
-    p_asgard_raid_team = asgard_raid_sub.add_parser(
-        "team", parents=[parent_parser], help="Manage boss-battle teams (slot 1-5)"
-    )
-    asgard_raid_team_sub = p_asgard_raid_team.add_subparsers(
-        dest="asgard_raid_team_action", help="Team operation"
+    _add_common_options(p_asgard_raid)
+    asgard_raid_sub = p_asgard_raid.add_subparsers(prog="hw-genie asgard-raid", metavar="<subcommand>", 
+        dest="asgard_raid_action", help="Asgard raid operation", required=True
     )
 
-    p_asgard_raid_team_set = asgard_raid_team_sub.add_parser(
-        "set", parents=[parent_parser], help="Create/update one team"
+    p_asgard_raid_team = _subparser(asgard_raid_sub,
+        "team",  help="Manage boss-battle teams (slot 1-5)"
+    ,
+    usage='hw-genie asgard-raid team [-h] <subcommand>',
+    description='Manage stored Asgard boss-battle teams (slots 1-5).\n-a/--account and --debug may be placed at this level or on a leaf subcommand.',
+    )
+    _add_common_options(p_asgard_raid_team)
+    asgard_raid_team_sub = p_asgard_raid_team.add_subparsers(prog="hw-genie asgard-raid team", metavar="<subcommand>", 
+        dest="asgard_raid_team_action", help="Team operation", required=True
+    )
+
+    p_asgard_raid_team_set = _subparser(asgard_raid_team_sub,
+        "set",  help="Create/update one team"
+    ,
+    description='Create or update one Asgard boss-battle team.\nExactly five hero IDs are required; the team is stored locally and no battle is sent.',
+    epilog='examples:\n  hw-genie asgard-raid team set 1 --boss osh --heroes 101 102 103 104 105 -a Alice',
     )
     p_asgard_raid_team_set.add_argument("slot", type=int, help="Team slot (1-5)")
     p_asgard_raid_team_set.add_argument(
@@ -3008,29 +3428,37 @@ def main():
         help="Store the team disabled (default: enabled)",
     )
     p_asgard_raid_team_set.add_argument("--memo", help="Free-form team memo")
+    _add_common_options(p_asgard_raid_team_set)
     p_asgard_raid_team_set.set_defaults(func=cmd_asgard_raid_team_set)
 
-    p_asgard_raid_team_list = asgard_raid_team_sub.add_parser(
-        "list", parents=[parent_parser], help="List stored teams"
+    p_asgard_raid_team_list = _subparser(asgard_raid_team_sub,
+        "list",  help="List stored teams"
+    ,
+    description='List stored Asgard boss-battle teams for the account.\nRead-only: no game or database writes.',
     )
     p_asgard_raid_team_list.add_argument(
         "--boss", choices=["osh", "maestro"], help="Only show this boss"
     )
+    _add_common_options(p_asgard_raid_team_list)
     p_asgard_raid_team_list.set_defaults(func=cmd_asgard_raid_team_list)
 
-    p_asgard_raid_team_remove = asgard_raid_team_sub.add_parser(
-        "remove", parents=[parent_parser], help="Delete one team"
+    p_asgard_raid_team_remove = _subparser(asgard_raid_team_sub,
+        "remove",  help="Delete one team"
+    ,
+    description='Delete one stored Asgard boss-battle team.\nLocal database write only; no battle is sent.',
     )
     p_asgard_raid_team_remove.add_argument("slot", type=int, help="Team slot (1-5)")
     p_asgard_raid_team_remove.add_argument(
         "--boss", choices=["osh", "maestro"], required=True, help="Boss key"
     )
+    _add_common_options(p_asgard_raid_team_remove)
     p_asgard_raid_team_remove.set_defaults(func=cmd_asgard_raid_team_remove)
 
-    p_asgard_raid_team_import = asgard_raid_team_sub.add_parser(
+    p_asgard_raid_team_import = _subparser(asgard_raid_team_sub,
         "import-log",
-        parents=[parent_parser],
         help="Rebuild teams from clanRaid_logBoss",
+    description='Rebuild Asgard boss-battle teams from clanRaid_logBoss history.\n--dry-run shows the reconstructed teams without writing; --overwrite replaces existing slots.',
+    epilog='examples:\n  hw-genie asgard-raid team import-log --boss osh -a Alice --dry-run',
     )
     p_asgard_raid_team_import.add_argument(
         "--boss", choices=["osh", "maestro"], required=True, help="Boss key"
@@ -3039,7 +3467,7 @@ def main():
         "--user-id",
         help="Game player ID to import (default: this account via userGetInfo)",
     )
-    p_asgard_raid_team_import.add_argument(
+    _execution_group(p_asgard_raid_team_import).add_argument(
         "--overwrite",
         action="store_true",
         help="Replace existing slots (enabled / memo are preserved)",
@@ -3049,31 +3477,37 @@ def main():
         action="store_true",
         help="With more than 5 battles, use the 5 most recent instead of erroring",
     )
-    p_asgard_raid_team_import.add_argument(
+    _execution_group(p_asgard_raid_team_import).add_argument(
         "--dry-run", action="store_true", help="Show the reconstructed teams without writing"
     )
+    _add_common_options(p_asgard_raid_team_import)
     p_asgard_raid_team_import.set_defaults(func=cmd_asgard_raid_team_import_log)
 
-    p_asgard_raid_run = asgard_raid_sub.add_parser(
-        "run", parents=[parent_parser], help="Run enabled teams for the current week"
+    p_asgard_raid_run = _subparser(asgard_raid_sub,
+        "run",  help="Run enabled teams for the current week"
+    ,
+    description='Run the enabled Asgard boss-battle teams for the current week.\n--dry-run shows the plan without starting battles or claiming rewards.',
+    epilog='examples:\n  hw-genie asgard-raid run -a Alice --dry-run\n  hw-genie asgard-raid run -a Alice',
     )
     p_asgard_raid_run.add_argument(
         "--boss",
         choices=["osh", "maestro"],
         help="Force the boss key (default: detect from clanRaid_getInfo)",
     )
-    p_asgard_raid_run.add_argument(
+    _execution_group(p_asgard_raid_run).add_argument(
         "--dry-run", action="store_true", help="Show the plan without starting battles"
     )
+    _add_common_options(p_asgard_raid_run)
     p_asgard_raid_run.set_defaults(func=cmd_asgard_raid_run)
 
     # Seer's Game (start -> play x4 -> finish until coins run out)
-    p_seers = subparsers.add_parser(
+    p_seers = _subparser(subparsers,
         "seers-game",
-        parents=[parent_parser],
         help="Play Seer's Game until coins run out",
+    description="Play Seer's Game repeatedly until Seer's Coins run out.\n--dry-run only shows state and coin balance.",
+    epilog='examples:\n  hw-genie seers-game -a Alice --dry-run\n  hw-genie seers-game -a Alice --pick 2 --max-games 3',
     )
-    p_seers.add_argument(
+    _execution_group(p_seers).add_argument(
         "--dry-run", action="store_true", help="Show state/coin balance without playing"
     )
     p_seers.add_argument(
@@ -3088,15 +3522,17 @@ def main():
         default=None,
         help="Max games to play (default: until coins run out)",
     )
+    _add_common_options(p_seers)
     p_seers.set_defaults(func=cmd_seers_game)
 
     # Power Tournament (Hero / Titan): group top + claimable rewards
-    p_pt = subparsers.add_parser(
+    p_pt = _subparser(subparsers,
         "power-tournament",
-        parents=[parent_parser],
         help="Show the Power Tournament group top and claim available rewards",
+    description='Show Power Tournament state and group ranking, and claim available rewards.\n--dry-run is read-only and claims nothing.',
+    epilog='examples:\n  hw-genie power-tournament -a Alice --dry-run\n  hw-genie power-tournament -a Alice --top 3',
     )
-    p_pt.add_argument(
+    _execution_group(p_pt).add_argument(
         "--dry-run",
         action="store_true",
         help="Show state/ranking/claimable rewards without claiming",
@@ -3111,39 +3547,47 @@ def main():
             f"max: {POWER_TOURNAMENT_MAX_TOP})"
         ),
     )
+    _add_common_options(p_pt)
     p_pt.set_defaults(func=cmd_power_tournament)
 
     # Arena (status / top / team presets / targeted attack)
-    # NOTE: do not put parents=[parent_parser] on the intermediate `arena` /
-    # `arena team` parsers. argparse would parse `-a` there and the leaf
-    # subparser's default (None) would overwrite it. Leaves inherit it instead.
-    p_arena = subparsers.add_parser(
+    p_arena = _subparser(subparsers,
         "arena",
         help=(
             "Arena operations "
             "(status/top/plan/auto/target-watch/find-enemies/snapshot/team/attack)"
         ),
+    usage='hw-genie arena [-h] <subcommand>',
+    description='Arena operations: status, ranking, team presets, targeted attacks, and battle-corpus planning.\n-a/--account and --debug may be placed before or after a subcommand.',
     )
-    arena_sub = p_arena.add_subparsers(dest="arena_type", required=True)
+    _add_common_options(p_arena)
+    arena_sub = p_arena.add_subparsers(prog="hw-genie arena", metavar="<subcommand>", dest="arena_type", required=True)
 
-    p_arena_status = arena_sub.add_parser(
-        "status", parents=[parent_parser], help="Show Arena rank, attempts and saved team"
+    p_arena_status = _subparser(arena_sub,
+        "status",  help="Show Arena rank, attempts and saved team"
+    ,
+    description='Show Arena rank, remaining attempts/cooldown, the saved Arena team, and the attack window.\nRead-only.',
     )
+    _add_common_options(p_arena_status)
     p_arena_status.set_defaults(func=cmd_arena_status)
 
-    p_arena_top = arena_sub.add_parser(
-        "top", parents=[parent_parser], help="Show the Arena top-50 ranking"
+    p_arena_top = _subparser(arena_sub,
+        "top",  help="Show the Arena top-50 ranking"
+    ,
+    description='Show the Arena top-50 ranking.\n--raw prints the raw topGet response as JSON.',
     )
     p_arena_top.add_argument(
         "--limit", type=_positive_int, default=None, help="Max rows to show (default: all returned)"
     )
-    p_arena_top.add_argument("--raw", action="store_true", help="Print the raw topGet response as JSON")
+    _output_group(p_arena_top).add_argument("--raw", action="store_true", help="Print the raw topGet response as JSON")
+    _add_common_options(p_arena_top)
     p_arena_top.set_defaults(func=cmd_arena_top)
 
-    p_arena_plan = arena_sub.add_parser(
+    p_arena_plan = _subparser(arena_sub,
         "plan",
-        parents=[parent_parser],
         help="Recommend attacker lineups from the imported battle corpus",
+    description='Recommend attacker lineups against a target rank or userId from the imported battle corpus.\nRequires battles imported by `battle import` (or `battle watch`) for this account. Read-only: nothing is sent.',
+    epilog='examples:\n  hw-genie arena plan --rank 12 -a Alice\n  hw-genie arena plan --user-id 12345678 --min-win-rate 0.8 --json',
     )
     plan_target = p_arena_plan.add_mutually_exclusive_group(required=True)
     plan_target.add_argument(
@@ -3179,22 +3623,24 @@ def main():
         default=None,
         help="Only use battles from this server version (default: all)",
     )
-    p_arena_plan.add_argument(
+    _output_group(p_arena_plan).add_argument(
         "--json", action="store_true", help="Print the plans as JSON"
     )
+    _add_common_options(p_arena_plan)
     p_arena_plan.set_defaults(func=cmd_arena_plan)
 
-    p_arena_auto = arena_sub.add_parser(
+    p_arena_auto = _subparser(arena_sub,
         "auto",
-        parents=[parent_parser],
         help="Pick the highest non-guild candidate and attack when the log gate passes",
+    description='Pick the highest non-guild Arena candidate and attack when the battle-log gate passes.\nDefault is dry-run (no attack sent); --execute sends arenaAttack and --dry-run overrides --execute.',
+    epilog='examples:\n  hw-genie arena auto -a Alice\n  hw-genie arena auto -a Alice --execute',
     )
-    p_arena_auto.add_argument(
+    _execution_group(p_arena_auto).add_argument(
         "--execute",
         action="store_true",
         help="Send arenaAttack (default: dry-run; no attack is sent)",
     )
-    p_arena_auto.add_argument(
+    _execution_group(p_arena_auto).add_argument(
         "--dry-run",
         action="store_true",
         help=(
@@ -3244,16 +3690,18 @@ def main():
         action="store_true",
         help="Continue to the next target after a loss (default: stop)",
     )
+    _add_common_options(p_arena_auto)
     p_arena_auto.set_defaults(func=cmd_arena_auto)
 
-    p_arena_target_watch = arena_sub.add_parser(
+    p_arena_target_watch = _subparser(arena_sub,
         "target-watch",
-        parents=[parent_parser],
         help=(
             "Watch candidates whose defense matches --target-heroes and attack "
             "one matching target (refreshes arenaFindEnemies each poll unless "
             "--from-snapshot; --once runs a single poll)"
         ),
+    description='Watch Arena candidates whose defense matches --target-heroes and attack one matching target.\nRefreshes arenaFindEnemies each poll unless --from-snapshot is given; --once runs a single poll. Default is dry-run; --execute sends arenaAttack.',
+    epilog='examples:\n  hw-genie arena target-watch --target-heroes 101 102 103 104 105 -a Alice\n  hw-genie arena target-watch --target-heroes 101 102 103 104 105 --execute -a Alice',
     )
     p_arena_target_watch.add_argument(
         "--team",
@@ -3326,12 +3774,12 @@ def main():
             "the top 50)."
         ),
     )
-    p_arena_target_watch.add_argument(
+    _execution_group(p_arena_target_watch).add_argument(
         "--execute",
         action="store_true",
         help="Send arenaAttack when a target matches (default: dry-run)",
     )
-    p_arena_target_watch.add_argument(
+    _execution_group(p_arena_target_watch).add_argument(
         "--dry-run",
         action="store_true",
         help=(
@@ -3339,35 +3787,45 @@ def main():
             "overrides --execute when both are given)"
         ),
     )
+    _add_common_options(p_arena_target_watch)
     p_arena_target_watch.set_defaults(func=cmd_arena_target_watch)
 
-    p_arena_find = arena_sub.add_parser(
+    p_arena_find = _subparser(arena_sub,
         "find-enemies",
-        parents=[parent_parser],
         help=(
             "Create saved candidates for `arena target-watch --from-snapshot` "
             "(calls arenaFindEnemies once)"
         ),
+    description='Call arenaFindEnemies once and save the candidate snapshot for `arena target-watch --from-snapshot` and `arena attack --from-snapshot`.\n--raw prints the saved snapshot as JSON.',
     )
-    p_arena_find.add_argument(
+    _output_group(p_arena_find).add_argument(
         "--raw", action="store_true", help="Print the saved snapshot as JSON"
     )
+    _add_common_options(p_arena_find)
     p_arena_find.set_defaults(func=cmd_arena_find_enemies)
 
-    p_arena_snapshot = arena_sub.add_parser(
+    p_arena_snapshot = _subparser(arena_sub,
         "snapshot",
-        parents=[parent_parser],
         help="Show the saved snapshot against current own/target ranks",
+    description='Show the saved find-enemies snapshot alongside current own and target ranks.\nRead-only.',
     )
+    _add_common_options(p_arena_snapshot)
     p_arena_snapshot.set_defaults(func=cmd_arena_snapshot)
 
-    p_arena_team = arena_sub.add_parser(
+    p_arena_team = _subparser(arena_sub,
         "team", help="Manage named Arena team presets"
+    ,
+    usage='hw-genie arena team [-h] <subcommand>',
+    description='Manage named Arena team presets.\n-a/--account and --debug may be placed before or after a leaf subcommand.',
     )
-    arena_team_sub = p_arena_team.add_subparsers(dest="arena_team_action", required=True)
+    _add_common_options(p_arena_team)
+    arena_team_sub = p_arena_team.add_subparsers(prog="hw-genie arena team", metavar="<subcommand>", dest="arena_team_action", required=True)
 
-    p_arena_team_set = arena_team_sub.add_parser(
-        "set", parents=[parent_parser], help="Create/update a team preset"
+    p_arena_team_set = _subparser(arena_team_sub,
+        "set",  help="Create/update a team preset"
+    ,
+    description='Create or update a named Arena team preset.\nSupply --from-saved or exactly five --heroes IDs; preset storage is local to the database.',
+    epilog='examples:\n  hw-genie arena team set atk1 --heroes 101 102 103 104 105 -a Alice\n  hw-genie arena team set atk1 --from-saved -a Alice',
     )
     p_arena_team_set.add_argument("name", help="Preset name (e.g. atk1)")
     team_source = p_arena_team_set.add_mutually_exclusive_group(required=True)
@@ -3387,23 +3845,33 @@ def main():
         action="store_true",
         help="Use this preset when --team is omitted",
     )
+    _add_common_options(p_arena_team_set)
     p_arena_team_set.set_defaults(func=cmd_arena_team_set)
 
-    p_arena_team_list = arena_team_sub.add_parser(
-        "list", parents=[parent_parser], help="List team presets"
+    p_arena_team_list = _subparser(arena_team_sub,
+        "list",  help="List team presets"
+    ,
+    description='List stored Arena team presets for the account.\nRead-only.',
     )
+    _add_common_options(p_arena_team_list)
     p_arena_team_list.set_defaults(func=cmd_arena_team_list)
 
-    p_arena_team_remove = arena_team_sub.add_parser(
-        "remove", parents=[parent_parser], help="Delete a team preset"
+    p_arena_team_remove = _subparser(arena_team_sub,
+        "remove",  help="Delete a team preset"
+    ,
+    description='Delete a stored Arena team preset.\nLocal database write only.',
     )
     p_arena_team_remove.add_argument("name", help="Preset name")
+    _add_common_options(p_arena_team_remove)
     p_arena_team_remove.set_defaults(func=cmd_arena_team_remove)
 
     from hw_genie.battle.engine import DEFAULT_CANDIDATE_RETRIES
 
-    p_arena_attack = arena_sub.add_parser(
-        "attack", parents=[parent_parser], help="Attack a player ranked above you"
+    p_arena_attack = _subparser(arena_sub,
+        "attack",  help="Attack a player ranked above you"
+    ,
+    description='Attack a player ranked above the current account (choose --rank or --user-id).\n--dry-run resolves the target and checks range without attacking; --force only applies with --from-snapshot.',
+    epilog='examples:\n  hw-genie arena attack --rank 12 -a Alice --dry-run\n  hw-genie arena attack --user-id 12345678 -a Alice',
     )
     target_group = p_arena_attack.add_mutually_exclusive_group(required=True)
     target_group.add_argument("--rank", type=_positive_int, help="Target rank (must be above yours)")
@@ -3419,7 +3887,7 @@ def main():
     p_arena_attack.add_argument(
         "--favor", action="append", metavar="HERO=PATRON", help="Override favor patron (repeatable)"
     )
-    p_arena_attack.add_argument(
+    _execution_group(p_arena_attack).add_argument(
         "--dry-run", action="store_true", help="Resolve target and check range without attacking"
     )
     p_arena_attack.add_argument(
@@ -3430,7 +3898,7 @@ def main():
             "arenaFindEnemies (experimental)"
         ),
     )
-    p_arena_attack.add_argument(
+    _execution_group(p_arena_attack).add_argument(
         "--force",
         action="store_true",
         help=(
@@ -3449,20 +3917,27 @@ def main():
             f"{DEFAULT_CANDIDATE_RETRIES}; not used with --from-snapshot)"
         ),
     )
+    _add_common_options(p_arena_attack)
     p_arena_attack.set_defaults(func=cmd_arena_attack)
 
     # Battle log corpus (import replays / aggregate win rates)
-    p_battle = subparsers.add_parser(
+    p_battle = _subparser(subparsers,
         "battle",
         help=(
             "Battle log corpus "
             "(import/import-hwa/stats/simulate/config-getters/watch/prune)"
         ),
+    usage='hw-genie battle [-h] <subcommand>',
+    description='Battle log corpus operations: import/import-hwa/stats/simulate/config-getters/watch/prune.\n-a/--account and --debug may be placed before or after a subcommand; the corpus is shared across accounts.',
     )
-    battle_sub = p_battle.add_subparsers(dest="battle_command", required=True)
+    _add_common_options(p_battle)
+    battle_sub = p_battle.add_subparsers(prog="hw-genie battle", metavar="<subcommand>", dest="battle_command", required=True)
 
-    p_battle_import = battle_sub.add_parser(
-        "import", parents=[parent_parser], help="Import battle replays from the game API"
+    p_battle_import = _subparser(battle_sub,
+        "import",  help="Import battle replays from the game API"
+    ,
+    description='Import battle replays from the game API into the local corpus.\n--dry-run parses and validates without writing. --no-sync defers the Turso replica sync to once at the end; run `hw-genie sync` first if the replica is behind SCHEMA_VERSION.',
+    epilog='examples:\n  hw-genie battle import -a Alice\n  hw-genie battle import --type grand --limit 20 -a Alice',
     )
     p_battle_import.add_argument(
         "--type",
@@ -3483,28 +3958,25 @@ def main():
         default=0,
         help="Pagination offset (default: 0)",
     )
-    p_battle_import.add_argument(
+    _execution_group(p_battle_import).add_argument(
         "--dry-run", action="store_true", help="Parse and validate without writing"
     )
-    p_battle_import.add_argument(
+    _execution_group(p_battle_import).add_argument(
         "--no-sync",
         action="store_true",
-        help=(
-            "Skip the per-connection Turso replica sync while writing and "
-            "sync once at the end (ignored with --dry-run). A replica that is "
-            "not at SCHEMA_VERSION fails closed at startup; run `hw-genie "
-            "sync` first"
-        ),
+        help="Skip the per-connection Turso sync while writing; sync once at the end (ignored with --dry-run)",
     )
-    p_battle_import.add_argument(
+    _output_group(p_battle_import).add_argument(
         "--json", action="store_true", help="Print the result as JSON"
     )
+    _add_common_options(p_battle_import)
     p_battle_import.set_defaults(func=cmd_battle_import)
 
-    p_battle_stats = battle_sub.add_parser(
+    p_battle_stats = _subparser(battle_sub,
         "stats",
-        parents=[parent_parser],
         help="Show win rates by defender or lineup matchup",
+    description='Show win rates from the imported battle corpus, grouped by defender or matchup.\nRead-only; --json prints JSON.',
+    epilog='examples:\n  hw-genie battle stats -a Alice --json',
     )
     p_battle_stats.add_argument(
         "--type",
@@ -3537,19 +4009,21 @@ def main():
     p_battle_stats.add_argument(
         "--limit", type=_positive_int, default=25, help="Max rows (default: 25)"
     )
-    p_battle_stats.add_argument(
+    _output_group(p_battle_stats).add_argument(
         "--json", action="store_true", help="Print the result as JSON"
     )
+    _add_common_options(p_battle_stats)
     p_battle_stats.set_defaults(func=cmd_battle_stats)
 
     from hw_genie.battle.engine import (
         SIMULATE_CONFIG_GETTERS as _SIMULATE_CONFIG_GETTERS,
     )
 
-    p_battle_simulate = battle_sub.add_parser(
+    p_battle_simulate = _subparser(battle_sub,
         "simulate",
-        parents=[parent_parser],
         help="Re-simulate fetched replays with the headless oracle and record parity",
+    description='Re-simulate fetched replays with the headless oracle and record parity results.\n--dry-run simulates without writing sim/comparison rows. --no-sync defers the Turso replica sync to once at the end; run `hw-genie sync` first if the replica is behind SCHEMA_VERSION.',
+    epilog='examples:\n  hw-genie battle simulate -a Alice --dry-run',
     )
     p_battle_simulate.add_argument(
         "--type",
@@ -3614,7 +4088,7 @@ def main():
             "The in-page simulation has its own 10s timeout."
         ),
     )
-    p_battle_simulate.add_argument(
+    _execution_group(p_battle_simulate).add_argument(
         "--dry-run",
         action="store_true",
         help="Simulate but do not write sim/comparison rows",
@@ -3627,25 +4101,21 @@ def main():
             "failure exits 1)"
         ),
     )
-    p_battle_simulate.add_argument(
+    _execution_group(p_battle_simulate).add_argument(
         "--no-sync",
         action="store_true",
-        help=(
-            "Skip the per-connection Turso replica sync while writing and "
-            "sync once at the end (ignored with --dry-run). A replica that is "
-            "not at SCHEMA_VERSION fails closed at startup; run `hw-genie "
-            "sync` first"
-        ),
+        help="Skip the per-connection Turso sync while writing; sync once at the end (ignored with --dry-run)",
     )
-    p_battle_simulate.add_argument(
+    _output_group(p_battle_simulate).add_argument(
         "--json", action="store_true", help="Print the parity results as JSON"
     )
+    _add_common_options(p_battle_simulate)
     p_battle_simulate.set_defaults(func=cmd_battle_simulate)
 
-    p_battle_getters = battle_sub.add_parser(
+    p_battle_getters = _subparser(battle_sub,
         "config-getters",
-        parents=[parent_parser],
         help="List BattleConfigStorage getters from the game page",
+    description='List BattleConfigStorage getters available from the game page.\nRead-only.',
     )
     p_battle_getters.add_argument(
         "--headed",
@@ -3658,15 +4128,17 @@ def main():
         default=None,
         help="Page load timeout in seconds (default: 30; 120 with --headed)",
     )
-    p_battle_getters.add_argument(
+    _output_group(p_battle_getters).add_argument(
         "--json", action="store_true", help="Print the getter list as JSON"
     )
+    _add_common_options(p_battle_getters)
     p_battle_getters.set_defaults(func=cmd_battle_config_getters)
 
-    p_battle_import_hwa = battle_sub.add_parser(
+    p_battle_import_hwa = _subparser(battle_sub,
         "import-hwa",
-        parents=[parent_parser],
         help="Import an HWAssistant *.json.gz snapshot (arena/GA)",
+    description='Import an HWAssistant *.json.gz snapshot (arena/GA sections) into the battle corpus.\n--dry-run parses and validates without writing. --no-sync defers the Turso replica sync to once at the end (recommended for large snapshots); run `hw-genie sync` first if the replica is behind SCHEMA_VERSION.',
+    epilog='examples:\n  hw-genie battle import-hwa --source hwa-db-2026.01.01.json.gz -a Alice --dry-run',
     )
     p_battle_import_hwa.add_argument(
         "--source", required=True, help="Path to hwa-db-*.json.gz"
@@ -3709,27 +4181,22 @@ def main():
         default=500,
         help="DB batch size (default: 500)",
     )
-    p_battle_import_hwa.add_argument(
+    _execution_group(p_battle_import_hwa).add_argument(
         "--dry-run", action="store_true", help="Parse and validate without writing"
     )
-    p_battle_import_hwa.add_argument(
+    _execution_group(p_battle_import_hwa).add_argument(
         "--no-sync",
         action="store_true",
-        help=(
-            "Skip the per-connection Turso replica sync during the import and "
-            "sync once at the end (recommended for large snapshots; ignored "
-            "with --dry-run). A replica that is not at SCHEMA_VERSION fails "
-            "closed at startup; run `hw-genie sync` first"
-        ),
+        help="Skip the per-connection Turso sync while writing; sync once at the end (ignored with --dry-run)",
     )
-    p_battle_import_hwa.add_argument(
+    _output_group(p_battle_import_hwa).add_argument(
         "--json", action="store_true", help="Print the result as JSON"
     )
+    _add_common_options(p_battle_import_hwa)
     p_battle_import_hwa.set_defaults(func=cmd_battle_import_hwa)
 
-    p_battle_watch = battle_sub.add_parser(
+    p_battle_watch = _subparser(battle_sub,
         "watch",
-        parents=[parent_parser],
         help="Poll arena/grand replays and import new battles",
         description=(
             "Poll arena/grand replays and import new battles. The battle "
@@ -3737,6 +4204,7 @@ def main():
             "which account is fetched, while --prune deletes old rows for "
             "all accounts."
         ),
+    epilog='examples:\n  hw-genie battle watch -a Alice --once\n  hw-genie battle watch -a Alice --prune --keep-days 90',
     )
     p_battle_watch.add_argument(
         "--types",
@@ -3764,7 +4232,7 @@ def main():
     p_battle_watch.add_argument(
         "--once", action="store_true", help="Run one pass and exit"
     )
-    p_battle_watch.add_argument(
+    _execution_group(p_battle_watch).add_argument(
         "--prune",
         action="store_true",
         help=(
@@ -3783,14 +4251,14 @@ def main():
             "(all accounts) regardless of -a/--account."
         ),
     )
-    p_battle_watch.add_argument(
+    _output_group(p_battle_watch).add_argument(
         "--json", action="store_true", help="One JSON object per pass"
     )
+    _add_common_options(p_battle_watch)
     p_battle_watch.set_defaults(func=cmd_battle_watch)
 
-    p_battle_prune = battle_sub.add_parser(
+    p_battle_prune = _subparser(battle_sub,
         "prune",
-        parents=[parent_parser],
         help=(
             "Report (default) or delete battle rows older than a cutoff "
             "(all accounts; -a/--account is rejected)"
@@ -3800,6 +4268,7 @@ def main():
             "battle corpus is shared by every account, so this command always "
             "operates corpus-wide; -a/--account is rejected with exit code 2."
         ),
+    epilog='examples:\n  hw-genie battle prune --days 90\n  hw-genie battle prune --days 90 --execute',
     )
     prune_cutoff = p_battle_prune.add_mutually_exclusive_group()
     prune_cutoff.add_argument(
@@ -3813,7 +4282,7 @@ def main():
         default=None,
         help="Cutoff date YYYY-MM-DD (UTC)",
     )
-    p_battle_prune.add_argument(
+    _execution_group(p_battle_prune).add_argument(
         "--dry-run",
         action="store_true",
         help=(
@@ -3821,21 +4290,25 @@ def main():
             "--execute when both are given)"
         ),
     )
-    p_battle_prune.add_argument(
+    _execution_group(p_battle_prune).add_argument(
         "--execute",
         action="store_true",
         help="Actually delete the matching rows (without it, nothing is deleted)",
     )
-    p_battle_prune.add_argument(
+    _output_group(p_battle_prune).add_argument(
         "--json", action="store_true", help="Print the result as JSON"
     )
+    _add_common_options(p_battle_prune)
     p_battle_prune.set_defaults(func=cmd_battle_prune)
 
     # Chat (guild / personal)
     from hw_genie.commands.chat import CHAT_TYPES as _CHAT_TYPES
 
-    p_chat = subparsers.add_parser(
-        "chat", parents=[parent_parser], help="Show chat history (chatGetAll)"
+    p_chat = _subparser(subparsers,
+        "chat",  help="Show chat history (chatGetAll)"
+    ,
+    description='Show guild, Area of Conquest, or personal chat history.\n--raw and --json are mutually exclusive output formats.',
+    epilog='examples:\n  hw-genie chat -a Alice --type clan\n  hw-genie chat -a Alice --type personal --json',
     )
     p_chat.add_argument(
         "--type",
@@ -3868,18 +4341,26 @@ def main():
     raw_json_group.add_argument(
         "--json", action="store_true", help="Print parsed messages/talks as JSON"
     )
+    _add_common_options(p_chat)
     p_chat.set_defaults(func=cmd_chat)
 
     # Friendly challenge (personal chat)
     from hw_genie.commands.challenge import CHALLENGE_TYPES as _CHALLENGE_TYPES
 
-    p_challenge = subparsers.add_parser(
+    p_challenge = _subparser(subparsers,
         "challenge", help="Friendly personal-chat challenge (send / accept / list / battle)"
+    ,
+    usage='hw-genie challenge [-h] <subcommand>',
+    description='Friendly personal-chat challenges (send/accept/list/config/battle).\n-a/--account and --debug may be placed before or after a subcommand.',
     )
-    challenge_sub = p_challenge.add_subparsers(dest="challenge_command", required=True)
+    _add_common_options(p_challenge)
+    challenge_sub = p_challenge.add_subparsers(prog="hw-genie challenge", metavar="<subcommand>", dest="challenge_command", required=True)
 
-    p_challenge_send = challenge_sub.add_parser(
-        "send", parents=[parent_parser], help="Send a challenge to a player (chatSendChallenge)"
+    p_challenge_send = _subparser(challenge_sub,
+        "send",  help="Send a challenge to a player (chatSendChallenge)"
+    ,
+    description='Send a friendly challenge to a player (chatSendChallenge).\n--dry-run resolves the team and prints the plan without sending.',
+    epilog='examples:\n  hw-genie challenge send --user-id 12345678 -a Alice --dry-run',
     )
     p_challenge_send.add_argument(
         "--user-id",
@@ -3898,15 +4379,17 @@ def main():
         nargs="+",
         help="Challenge target/defending team override (default: 1 unit from the saved challenge team)",
     )
-    p_challenge_send.add_argument(
+    _execution_group(p_challenge_send).add_argument(
         "--dry-run", action="store_true", help="Resolve the team and print the plan only"
     )
+    _add_common_options(p_challenge_send)
     p_challenge_send.set_defaults(func=cmd_challenge_send)
 
-    p_challenge_accept = challenge_sub.add_parser(
+    p_challenge_accept = _subparser(challenge_sub,
         "accept",
-        parents=[parent_parser],
         help="Battle the newest pending challenge (chatAcceptChallenge)",
+    description='Battle the newest pending received challenge, or a sent challenge with --sent (chatAcceptChallenge).\n--dry-run shows the discovered messageId and team only.',
+    epilog='examples:\n  hw-genie challenge accept -a Alice --dry-run',
     )
     p_challenge_accept.add_argument(
         "--user-id",
@@ -3936,13 +4419,16 @@ def main():
         default=200,
         help="Personal thread messages to scan for the challenge messageId (default: 200)",
     )
-    p_challenge_accept.add_argument(
+    _execution_group(p_challenge_accept).add_argument(
         "--dry-run", action="store_true", help="Show the discovered messageId and team only"
     )
+    _add_common_options(p_challenge_accept)
     p_challenge_accept.set_defaults(func=cmd_challenge_accept)
 
-    p_challenge_list = challenge_sub.add_parser(
-        "list", parents=[parent_parser], help="List challenge messages and messageIds in a thread"
+    p_challenge_list = _subparser(challenge_sub,
+        "list",  help="List challenge messages and messageIds in a thread"
+    ,
+    description='List challenge messages and messageIds in a personal thread.\nRead-only; --json prints parsed JSON.',
     )
     p_challenge_list.add_argument(
         "--user-id", default=None, help="Peer player id (default: challenge_defaults.user_id)"
@@ -3953,13 +4439,14 @@ def main():
         default=200,
         help="Personal thread messages to scan (default: 200)",
     )
-    p_challenge_list.add_argument("--json", action="store_true", help="Print parsed JSON")
+    _output_group(p_challenge_list).add_argument("--json", action="store_true", help="Print parsed JSON")
+    _add_common_options(p_challenge_list)
     p_challenge_list.set_defaults(func=cmd_challenge_list)
 
-    p_challenge_config = challenge_sub.add_parser(
+    p_challenge_config = _subparser(challenge_sub,
         "config",
-        parents=[parent_parser],
         help="Show/set the per-account challenge target (challenge_defaults)",
+    description='Show or set the per-account challenge defaults (target userId and challenge type).\n--clear removes all stored defaults.',
     )
     p_challenge_config.add_argument(
         "--user-id", default=None, help="Default target player id"
@@ -3973,12 +4460,14 @@ def main():
     p_challenge_config.add_argument(
         "--clear", action="store_true", help="Remove all stored challenge defaults"
     )
+    _add_common_options(p_challenge_config)
     p_challenge_config.set_defaults(func=cmd_challenge_config)
 
-    p_challenge_battle = challenge_sub.add_parser(
+    p_challenge_battle = _subparser(challenge_sub,
         "battle",
-        parents=[parent_parser],
         help="Send a challenge and battle it (same account, or --accept-account)",
+    description='Send a challenge and battle it in the same account, or with --accept-account another registered account.\n--dry-run resolves accounts and teams and prints the plan only.',
+    epilog='examples:\n  hw-genie challenge battle -a Alice --dry-run\n  hw-genie challenge battle --accept-account Bob -a Alice',
     )
     battle_target = p_challenge_battle.add_mutually_exclusive_group()
     battle_target.add_argument(
@@ -4018,15 +4507,17 @@ def main():
             "(default: 10; 0 = one immediate check only)"
         ),
     )
-    p_challenge_battle.add_argument(
+    _execution_group(p_challenge_battle).add_argument(
         "--dry-run", action="store_true", help="Resolve accounts/teams and print the plan only"
     )
+    _add_common_options(p_challenge_battle)
     p_challenge_battle.set_defaults(func=cmd_challenge_battle)
 
     # Titan Arena (ToE)
-    p_toe = subparsers.add_parser("toe", parents=[parent_parser], help="Titan Arena (ToE) operations")
-    toe_sub = p_toe.add_subparsers(dest="toe_type", help="ToE operation")
-    p_toe_attack = toe_sub.add_parser("attack", parents=[parent_parser], help="Start a Titan Arena battle with arbitrary titans")
+    p_toe = _subparser(subparsers, "toe",  help="Titan Arena (ToE) operations", usage='hw-genie toe [-h] <subcommand>', description='Titan Arena (ToE) operations.\n-a/--account and --debug may be placed before or after a subcommand.')
+    _add_common_options(p_toe)
+    toe_sub = p_toe.add_subparsers(prog="hw-genie toe", metavar="<subcommand>", dest="toe_type", help="ToE operation", required=True)
+    p_toe_attack = _subparser(toe_sub, "attack",  help="Start a Titan Arena battle with arbitrary titans", description='Start a Titan Arena battle with arbitrary titans.\n--dry-run verifies startBattle only; --estimate-only estimates without endBattle. --engine hybrid delegates to the userscript via the auth server, and playwright uses headless Chromium (no manual screen required).', epilog='examples:\n  hw-genie toe attack -a Alice --dry-run\n  hw-genie toe attack -a Alice --engine hybrid --titans 201 202 203 204 205')
     p_toe_attack.add_argument(
         "--rival",
         required=False,
@@ -4042,27 +4533,28 @@ def main():
         metavar="TITAN_ID",
         help="5 titan IDs (omitted → auto-resolve via teamGetAll.titan_arena)",
     )
-    p_toe_attack.add_argument("--dry-run", action="store_true", help="Verify startBattle only (no endBattle)")
+    _execution_group(p_toe_attack).add_argument("--dry-run", action="store_true", help="Verify startBattle only (no endBattle)")
     p_toe_attack.add_argument("--estimate-only", action="store_true", help="Estimate win/lose without calling endBattle")
     p_toe_attack.add_argument(
         "--engine",
         choices=["estimate", "hybrid", "playwright"],
         default="estimate",
-        help="Battle engine: 'estimate' (power-based, server rejects EndBattle), 'hybrid' (delegate to userscript via auth server), or 'playwright' (headless Chromium, no manual screen required)",
+        help="Battle engine: 'estimate' (planning only, default), 'hybrid' (userscript bridge), or 'playwright' (headless Chromium)",
     )
     p_toe_attack.add_argument(
         "--auth-server-url",
         default="http://127.0.0.1:8765",
         help="auth server base URL for the JS bridge (used with --engine hybrid)",
     )
-    p_toe_attack.add_argument(
+    _output_group(p_toe_attack).add_argument(
         "--progress",
         choices=["quiet", "line", "verbose"],
         default="line",
         help="Output compactness: 'quiet' (rival-decided + summary + errors), 'line' (one updating status line per account), or 'verbose' (full per-attempt output)",
     )
+    _add_common_options(p_toe_attack)
     p_toe_attack.set_defaults(func=cmd_toe_attack)
-    p_toe_run = toe_sub.add_parser("run", parents=[parent_parser], help="Drive a full ToE tier end-to-end (raid + rivals + CompleteTier)")
+    p_toe_run = _subparser(toe_sub, "run",  help="Drive a full ToE tier end-to-end (raid + rivals + CompleteTier)", description='Drive one Titan Arena (ToE) tier end-to-end: raid, then rivals, then CompleteTier.\nThe default --engine estimate only plans (sends no EndBattle). hybrid delegates sims to the userscript bridge (RAID tiers), playwright uses headless Chromium, and live runs real battles in the game tab (needs a visible tab and re-pinning after game updates). With --engine live, --max-attempts caps the teams tried per round and --seeds/--end-on-loss/--no-end-on-loss/--no-bank-best-loss/--stop-on-loss are ignored (attackScore is max-held).', epilog='examples:\n  hw-genie toe run -a Alice                            # estimate (plan only, default)\n  hw-genie toe run -a Alice --engine hybrid            # RAID tier, real sims')
     p_toe_run.add_argument(
         "--titans",
         nargs=5,
@@ -4072,74 +4564,25 @@ def main():
         metavar="TITAN_ID",
         help="5 titan IDs (omitted → auto-resolve via teamGetAll.titan_arena)",
     )
-    p_toe_run.add_argument(
-        "--engine",
-        choices=["estimate", "hybrid", "playwright", "live"],
-        default="estimate",
-        help="Battle engine: 'estimate' (tier planning only), 'hybrid' (offline instant sim via userscript; RAID tiers), 'live' (EXPERIMENTAL: real battles in the game tab for v302 solo/wall proof; needs a visible tab and re-pinning after game updates), or 'playwright' (headless Chromium)",
-    )
-    p_toe_run.add_argument(
-        "--auth-server-url",
-        default="http://127.0.0.1:8765",
-        help="auth server base URL for the JS bridge (used with --engine hybrid or live)",
-    )
-    p_toe_run.add_argument(
-        "--threshold",
-        type=int,
-        default=AUTO_RIVAL_SCORE_THRESHOLD,
-        help=f"attackScore threshold that defines 'rivals worth finishing' (default: {AUTO_RIVAL_SCORE_THRESHOLD} = cleared)",
+    _add_toe_tier_options(
+        p_toe_run,
+        engine_default="estimate",
+        engine_help="Battle engine (default: estimate; see description)",
     )
     p_toe_run.add_argument(
         "--stop-on-loss",
         action="store_true",
         help="Abort the tier after the first losing rival attempt (stops rotation retries; combine --no-end-on-loss and --no-bank-best-loss for no score banking)",
     )
-    p_toe_run.add_argument(
-        "--no-bank-best-loss",
-        action="store_true",
-        help="Disable improving-loss banking (--no-end-on-loss sweeps bank only a new best; the default banks every loss; there is no separate extra banking attempt)",
-    )
-    p_toe_run.add_argument(
-        "--seeds",
-        type=int,
-        default=10,
-        help="Seeds tried per team per rival (each seed = fresh StartBattle; loss banking follows --end-on-loss/--no-end-on-loss, default: bank every loss)",
-    )
-    toe_loss_group = p_toe_run.add_mutually_exclusive_group()
-    toe_loss_group.add_argument(
-        "--end-on-loss",
-        action="store_true",
-        help="Bank EndBattle on every losing sim (default; a no-win pass keeps sweeping while banked scores rise). --no-end-on-loss banks only a new best for faster sweeps",
-    )
-    toe_loss_group.add_argument(
-        "--no-end-on-loss",
-        action="store_true",
-        help="Abandon losing sims except a new best (fastest sweep; combine with --no-bank-best-loss to never bank a loss)",
-    )
-    p_toe_run.add_argument(
-        "--max-attempts",
-        type=int,
-        default=None,
-        help="Cap StartBattle attempts per rival per round (default: full pass = teams x seeds; estimate-engine runs should pass an explicit cap). With --engine live this is the number of teams tried per round; --seeds / --end-on-loss / --no-end-on-loss / --no-bank-best-loss / --stop-on-loss are ignored (each battle is a real client battle and attackScore is max-held)",
-    )
-    p_toe_run.add_argument(
-        "--rounds",
-        type=int,
-        default=1,
-        help="Live engine: repeat the full team rotation up to this many rounds while a rival is still below the threshold (default: 1). attackScore is max-held, so extra rounds are harmless and re-roll the seed.",
-    )
-    p_toe_run.add_argument(
-        "--progress",
-        choices=["quiet", "line", "verbose"],
-        default="line",
-        help="Output compactness: 'quiet' (rival-decided + summary + errors), 'line' (one updating status line per account), or 'verbose' (full per-attempt output). The live engine prints per-battle progress unconditionally and ignores this flag",
-    )
+
+    _add_common_options(p_toe_run)
     p_toe_run.set_defaults(func=cmd_toe_run)
-    p_toe_status = toe_sub.add_parser("status", parents=[parent_parser], help="Show Titan Arena status (tier, rivals)")
+    p_toe_status = _subparser(toe_sub, "status",  help="Show Titan Arena status (tier, rivals)", description='Show Titan Arena status (tier and rivals) as JSON.\nRead-only.')
+    _add_common_options(p_toe_status)
     p_toe_status.set_defaults(func=cmd_toe_status)
 
     # Daily
-    p_daily = subparsers.add_parser("daily", parents=[parent_parser], help="Daily routine")
+    p_daily = _subparser(subparsers, "daily",  help="Daily routine", description='Run the daily routine (item raid plus shopping).\nThe item raid repeats until stamina runs out unless --iterations caps it.', epilog='examples:\n  hw-genie daily -a Alice\n  hw-genie daily -a Alice --iterations 5')
     p_daily.add_argument("--curl", "-c", help="Curl command to extract item raid payload")
     p_daily.add_argument(
         "--iterations",
@@ -4147,349 +4590,469 @@ def main():
         default=9999,
         help="Item raid iteration count (each request raids 10 times). Default: until stamina runs out.",
     )
+    _add_common_options(p_daily)
     p_daily.set_defaults(func=cmd_daily)
 
     # Quests
-    p_quests = subparsers.add_parser("quests", parents=[parent_parser], help="Quest status (daily quests)")
+    p_quests = _subparser(subparsers, "quests",  help="Quest status (daily quests)", description='Show quest status, or execute quest operations to complete quests.\n--execute runs operations (destructive unless --dry-run); --yes skips per-step confirmation. The --set-default/--init-defaults/--edit-defaults options manage account quest configuration in the database.', epilog='examples:\n  hw-genie quests -a Alice --dry-run --execute\n  hw-genie quests -a Alice --execute --yes')
     p_quests.add_argument("--show-all", action="store_true", help="Show completed quests too (default: uncompleted only)")
-    p_quests.add_argument("--raw", action="store_true", help="Print the raw questGetAll response as JSON")
+    _output_group(p_quests).add_argument("--raw", action="store_true", help="Print the raw questGetAll response as JSON")
     p_quests.add_argument("--category", choices=["daily", "weekly", "guild", "main", "event", "battlepass", "one_time", "unknown"], help="Filter by quest category")
-    p_quests.add_argument("--execute", action="store_true", help="Execute operations to complete uncompleted daily quests (destructive; asks confirmation per step unless --yes)")
-    p_quests.add_argument("--dry-run", action="store_true", help="Show the quest execution plan without running anything")
-    p_quests.add_argument("--yes", action="store_true", help="Skip per-step confirmation (only valid with --execute)")
+    _execution_group(p_quests).add_argument("--execute", action="store_true", help="Execute operations to complete uncompleted daily quests (destructive; asks confirmation per step unless --yes)")
+    _execution_group(p_quests).add_argument("--dry-run", action="store_true", help="Show the quest execution plan without running anything")
+    _execution_group(p_quests).add_argument("--yes", action="store_true", help="Skip per-step confirmation (only valid with --execute)")
     p_quests.add_argument("--set-default", nargs=3, metavar=("QUEST_ID", "KEY", "VALUE"), help="Register an account-specific operation arg override (e.g. --set-default 10024 heroId 999, --set-default guild enabled true, or --set-default glyph heroId 46)")
     p_quests.add_argument("--init-defaults", action="store_true", help="Initialize quest_defaults, quest_guild_defaults and guild_glyph_defaults for the account (seed as enabled=false)")
     p_quests.add_argument("--edit-defaults", action="store_true", help="Edit quest_defaults interactively (numbered selection wizard)")
+    _add_common_options(p_quests)
     p_quests.set_defaults(func=cmd_quests)
 
     # Gift (element gift: heroTitanGiftLevelUp / heroTitanGiftDrop)
-    p_gift = subparsers.add_parser(
+    p_gift = _subparser(subparsers,
         "gift",
-        parents=[parent_parser],
         help="Element gift batch operations (status / up / reset)",
+    usage='hw-genie gift [-h] <subcommand>',
+    description='Element gift batch operations: status, up, and reset.\n-a/--account and --debug may be placed before or after a subcommand.',
     )
-    gift_sub = p_gift.add_subparsers(dest="action", required=True)
-    p_gift_status = gift_sub.add_parser(
-        "status", parents=[parent_parser], help="Show gift levels, coin balance and what up/reset would do"
+    _add_common_options(p_gift)
+    gift_sub = p_gift.add_subparsers(prog="hw-genie gift", metavar="<subcommand>", dest="action", required=True)
+    p_gift_status = _subparser(gift_sub,
+        "status",  help="Show gift levels, coin balance and what up/reset would do"
+    ,
+    description='Show element gift levels and coin balance, and what up/reset would do.\n--raw prints the parsed gift state as JSON; read-only.',
     )
-    p_gift_status.add_argument("--raw", action="store_true", help="Print the parsed gift state as JSON")
+    _output_group(p_gift_status).add_argument("--raw", action="store_true", help="Print the parsed gift state as JSON")
+    _add_common_options(p_gift_status)
     p_gift_status.set_defaults(func=cmd_gift)
-    p_gift_up = gift_sub.add_parser(
+    p_gift_up = _subparser(gift_sub,
         "up",
-        parents=[parent_parser],
         help="Max the gift for all heroes, strongest first, as far as the coins allow",
+    description='Max the element gift for heroes, strongest first, as far as gift coins allow.\n--dry-run shows the plan without sending any gift operation; --yes skips the confirmation prompt.',
+    epilog='examples:\n  hw-genie gift up -a Alice --dry-run\n  hw-genie gift up -a Alice --yes',
     )
     p_gift_up.add_argument("--limit", type=int, help="Upgrade at most N heroes in this run")
-    p_gift_up.add_argument("--dry-run", action="store_true", help="Show the plan without sending any gift operation")
-    p_gift_up.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
+    _execution_group(p_gift_up).add_argument("--dry-run", action="store_true", help="Show the plan without sending any gift operation")
+    _execution_group(p_gift_up).add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
+    _add_common_options(p_gift_up)
     p_gift_up.set_defaults(func=cmd_gift)
-    p_gift_reset = gift_sub.add_parser(
+    p_gift_reset = _subparser(gift_sub,
         "reset",
-        parents=[parent_parser],
         help="Drop the gift of low-power heroes to recover the coins (gift coins are refunded in full)",
+    description='Drop the element gift of low-power heroes to recover gift coins in full.\n--dry-run shows the plan without sending any gift operation; --yes skips the confirmation prompt.',
+    epilog='examples:\n  hw-genie gift reset -a Alice --dry-run\n  hw-genie gift reset -a Alice --max-power 50000 --yes',
     )
     p_gift_reset.add_argument(
         "--max-power", type=int, help="Drop heroes whose current power is at or below this value (default: 100000)"
     )
     p_gift_reset.add_argument("--limit", type=int, help="Drop at most N heroes in this run")
-    p_gift_reset.add_argument("--dry-run", action="store_true", help="Show the plan without sending any gift operation")
-    p_gift_reset.add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
+    _execution_group(p_gift_reset).add_argument("--dry-run", action="store_true", help="Show the plan without sending any gift operation")
+    _execution_group(p_gift_reset).add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
+    _add_common_options(p_gift_reset)
     p_gift_reset.set_defaults(func=cmd_gift)
 
     # Sync
-    p_sync = subparsers.add_parser("sync", parents=[parent_parser], help="Sync local Turso replica with cloud")
+    p_sync = _subparser(subparsers, "sync",  help="Sync local Turso replica with cloud", description='Sync the local Turso replica with the cloud database.\nRun this when the replica is behind the client SCHEMA_VERSION.')
+    _add_common_options(p_sync, account=False)
     p_sync.set_defaults(func=cmd_sync)
 
     # DB check (detect broken config JSON rows)
-    p_db_check = subparsers.add_parser(
+    p_db_check = _subparser(subparsers,
         "db-check",
-        parents=[parent_parser],
         help="Scan account_configs for broken config JSON rows (exit 1 if any)",
+    description='Scan account_configs for broken config JSON rows.\nExits 1 when any broken row is found; read-only.',
     )
+    _add_common_options(p_db_check, account=False)
     p_db_check.set_defaults(func=cmd_db_check)
 
-    # Multi (single-process parallel across accounts)
-    # NOTE: do NOT inherit parent_parser — the ``--account`` flag is meaningless
-    # here because ``multi`` orchestrates accounts internally, and exposing it
-    # would be a dead, confusing option.
-    p_multi = subparsers.add_parser(
+    # Multi (single-process parallel across accounts; one subparser per mode)
+    # accounts / --parallel / --debug are defined on the body and on every
+    # mode leaf (via _add_multi_common), so --parallel/--debug work before
+    # and after the mode name. Mode-specific options exist only on their
+    # mode leaf and are rejected by argparse on any other mode.
+    p_multi = _subparser(
+        subparsers,
         "multi",
         help="Run a routine for all accounts inside one process (parallel)",
+        description=(
+            "Run one routine against every registered account (or the listed accounts) "
+            "in a single process, with accounts executed in parallel.\n"
+            "Choose a mode; accounts are positional arguments of the mode leaf. "
+            "--parallel/--debug may be placed before or after the mode name."
+        ),
+        usage="hw-genie multi [-h] <mode> [options]",
+        epilog="examples:\n  hw-genie multi daily Alice\n  hw-genie multi toe --engine live --parallel 1 Alice Bob\n  hw-genie multi --parallel 2 battle --prune --keep-days 90",
     )
-    p_multi.add_argument("--debug", action="store_true", help="Enable debug logging")
-    p_multi.add_argument(
-        "mode",
-        choices=[
-            "daily",
-            "full",
-            "quests",
-            "asgard-shop",
-            "asgard-raid",
-            "consumable",
-            "toe",
-            "seers-game",
-            "power-tournament",
-            "gift-up",
-            "gift-reset",
-            "challenge",
-            "battle",
-            "arena-watch",
-        ],
-        nargs="?",
-        default="daily",
-        help="Routine to run: 'daily' (default), 'full' (raid+shop+daily), 'quests' (daily quest auto-completion), 'asgard-shop' (Osh/Maestro Guild Raid merchant auto-buy), 'asgard-raid' (run the registered Asgard boss teams, requires --yes), 'consumable' (consume all registered consumables), 'toe' (Titan Arena tier clear), 'seers-game' (play Seer's Game until coins run out), 'power-tournament' (show the group top and claim available rewards), 'gift-up' (max every hero's element gift, requires --yes), 'gift-reset' (drop low-power heroes' gifts to refund the coins, requires --yes), 'challenge' (send + self-battle one challenge per account, requires --yes), 'battle' (import arena/grand replays; add --prune to also delete battles older than --keep-days, corpus-wide) or 'arena-watch' (watch each account's saved arena candidates and attack only when a target moves out-of-band; default dry-run, --execute requires --yes and a prior `arena find-enemies -a <acct>`, or --capture to fetch and save them once at start)",
+    _add_multi_common(p_multi, include_accounts=False)
+    multi_sub = p_multi.add_subparsers(prog="hw-genie multi", dest="mode", metavar="<mode>", help="Mode", required=True)
+
+    p_multi_daily = _subparser(
+        multi_sub,
+        "daily",
+        help="Daily routine for each account",
+        description="Run the daily routine (item raid plus shopping) for each selected account.\n--dry-run is not supported in this mode.",
+        epilog="examples:\n  hw-genie multi daily\n  hw-genie multi daily Alice --iterations 5",
     )
-    p_multi.add_argument(
-        "--engine",
-        choices=["estimate", "hybrid", "playwright", "live"],
-        default="hybrid",
-        help="Battle engine for the 'toe' mode (default: hybrid; 'live' is EXPERIMENTAL: v302 solo/wall real battles in each visible game tab; re-pin after game updates)",
-    )
-    p_multi.add_argument(
-        "--seeds",
+    p_multi_daily.add_argument(
+        "--iterations",
         type=int,
-        default=10,
-        help="Seeds tried per team per rival for the 'toe' mode (default: 10)",
+        default=9999,
+        help="Item raid iteration count (each request raids 10 times). Default: until stamina runs out.",
     )
-    p_multi.add_argument(
-        "--threshold",
+    _add_multi_common(p_multi_daily)
+    p_multi_daily.set_defaults(func=cmd_multi)
+
+    p_multi_full = _subparser(
+        multi_sub,
+        "full",
+        help="Full routine (hero raid + shop + daily) for each account",
+        description="Run the full routine (hero raid, shopping, then daily) for each selected account.\n--dry-run is not supported in this mode.",
+        epilog="examples:\n  hw-genie multi full\n  hw-genie multi full Alice Bob --iterations 5",
+    )
+    p_multi_full.add_argument(
+        "--iterations",
         type=int,
-        default=250,
-        help="attackScore threshold for the 'toe' mode (default: 250 = cleared)",
+        default=9999,
+        help="Item raid iteration count (each request raids 10 times). Default: until stamina runs out.",
     )
-    p_multi.add_argument(
-        "--auth-server-url",
-        default="http://127.0.0.1:8765",
-        help="auth server base URL for the 'toe' mode JS bridge (default: http://127.0.0.1:8765)",
+    _add_multi_common(p_multi_full)
+    p_multi_full.set_defaults(func=cmd_multi)
+
+    p_multi_quests = _subparser(
+        multi_sub,
+        "quests",
+        help="Daily quest auto-completion for each account",
+        description="Run quest auto-completion for each selected account.\n--dry-run shows the execution plan without running anything.",
+        epilog="examples:\n  hw-genie multi quests\n  hw-genie multi quests Alice --dry-run",
     )
-    p_multi.add_argument(
-        "--max-attempts",
-        type=int,
-        default=None,
-        help="Cap StartBattle attempts per rival per round for the 'toe' mode (default: full pass; estimate-engine runs should pass an explicit cap). With --engine live this is the number of teams tried per round; --seeds / --end-on-loss / --no-end-on-loss / --no-bank-best-loss are ignored (each battle is real and attackScore is max-held)",
-    )
-    p_multi.add_argument(
-        "--rounds",
-        type=int,
-        default=1,
-        help="Live engine for the 'toe' mode: repeat the full team rotation up to this many rounds while a rival is below the threshold (default: 1)",
-    )
-    p_multi.add_argument(
-        "--no-bank-best-loss",
+    _execution_group(p_multi_quests).add_argument(
+        "--dry-run",
         action="store_true",
-        help="Disable improving-loss banking in the 'toe' mode (--no-end-on-loss sweeps bank only a new best; the default banks every loss; there is no separate extra banking attempt)",
+        help="Show the execution plan without running anything",
     )
-    multi_loss_group = p_multi.add_mutually_exclusive_group()
-    multi_loss_group.add_argument(
-        "--end-on-loss",
+    _add_multi_common(p_multi_quests)
+    p_multi_quests.set_defaults(func=cmd_multi)
+
+    p_multi_asgard_shop = _subparser(
+        multi_sub,
+        "asgard-shop",
+        help="Asgard shop auto-buy for each account (Osh/Maestro weeks)",
+        description="Buy Asgard shop buffs for each selected account, auto-detecting the Osh/Maestro week.\n--dry-run is not supported in this mode; use --gold/--no-gold to force gold buff purchases.",
+        epilog="examples:\n  hw-genie multi asgard-shop\n  hw-genie multi asgard-shop Alice --no-gold",
+    )
+    _add_gold_options(p_multi_asgard_shop)
+    _add_multi_common(p_multi_asgard_shop)
+    p_multi_asgard_shop.set_defaults(func=cmd_multi)
+
+    p_multi_asgard_raid = _subparser(
+        multi_sub,
+        "asgard-raid",
+        help="Run registered Asgard boss teams for each account",
+        description="Run the enabled Asgard boss-battle teams for each selected account.\nEach account spends boss attempts, so a real run requires --yes; --dry-run shows the plan only.",
+        epilog="examples:\n  hw-genie multi asgard-raid --dry-run\n  hw-genie multi asgard-raid --yes",
+    )
+    _execution_group(p_multi_asgard_raid).add_argument(
+        "--yes",
         action="store_true",
-        help="Bank EndBattle on every losing sim in the 'toe' mode (default; a no-win pass keeps sweeping while banked scores rise)",
+        help="Required to spend boss attempts on every selected account",
     )
-    multi_loss_group.add_argument(
-        "--no-end-on-loss",
+    _execution_group(p_multi_asgard_raid).add_argument(
+        "--dry-run",
         action="store_true",
-        help="Abandon losing sims except a new best in the 'toe' mode (fastest sweep; combine with --no-bank-best-loss to never bank)",
+        help="Show the plan without starting battles",
     )
-    gold_group = p_multi.add_mutually_exclusive_group()
-    gold_group.add_argument(
-        "--gold",
-        dest="gold_buffs",
-        action="store_true",
-        default=None,
-        help="Buy gold buffs (slot 1-5) in the 'asgard-shop' mode (default: Osh week buff 63/64 only, Maestro week all)",
+    _add_multi_common(p_multi_asgard_raid)
+    p_multi_asgard_raid.set_defaults(func=cmd_multi)
+
+    p_multi_consumable = _subparser(
+        multi_sub,
+        "consumable",
+        help="Consume registered consumables for each account",
+        description="Consume every registered consumable target for each selected account.\n--dry-run shows the consumption plan without consuming anything.",
+        epilog="examples:\n  hw-genie multi consumable --dry-run\n  hw-genie multi consumable Alice --lib 1001",
     )
-    gold_group.add_argument(
-        "--no-gold",
-        dest="gold_buffs",
-        action="store_false",
-        help="Skip gold buff purchases (slot 1-5) in the 'asgard-shop' mode",
-    )
-    p_multi.add_argument(
-        "--battle-types",
-        default="arena,grand",
-        help="Replay types imported by the 'battle' mode (default: arena,grand)",
-    )
-    p_multi.add_argument(
-        "--battle-limit",
-        type=_positive_int,
-        default=20,
-        help="Replays fetched per type per account in the 'battle' mode (default: 20, the API maximum)",
-    )
-    p_multi.add_argument(
-        "--prune",
-        action="store_true",
-        help="Delete battles older than --keep-days after the 'battle' mode run (opt-in; the prune is corpus-wide, not per account)",
-    )
-    p_multi.add_argument(
-        "--keep-days",
-        type=_non_negative_int,
-        default=90,
-        help="Battle retention in days for the 'battle' mode --prune (default: 90; 0 = keep all). Only used when --prune is given; the prune is corpus-wide (all accounts share one corpus), so it deletes battles of every account, not just the ones imported in this run.",
-    )
-    p_multi.add_argument(
+    p_multi_consumable.add_argument(
         "--lib",
         type=int,
         action="append",
-        help="Target consumable libId for the 'consumable' mode (repeatable; default: registered targets)",
+        help="Target consumable libId (repeatable; default: registered targets)",
     )
-    p_multi.add_argument(
+    p_multi_consumable.add_argument(
         "--method",
-        help="Override the RPC method for the 'consumable' mode (e.g. consumableUseLootBox)",
+        help="Override the RPC method (e.g. consumableUseLootBox)",
     )
-    p_multi.add_argument(
+    _execution_group(p_multi_consumable).add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show the consumption plan without consuming anything",
+    )
+    _add_multi_common(p_multi_consumable)
+    p_multi_consumable.set_defaults(func=cmd_multi)
+
+    p_multi_toe = _subparser(
+        multi_sub,
+        "toe",
+        help="Titan Arena tier clear for each account",
+        description=(
+            "Drive one Titan Arena tier end-to-end for each selected account: raid, then rivals, then CompleteTier.\n"
+            "The default --engine here is hybrid (unlike single `toe run`, whose default --engine is estimate); "
+            "live runs real battles in each visible game tab (EXPERIMENTAL: re-pin after game updates). "
+            "With --engine live, --max-attempts caps the teams tried per round and --seeds/--end-on-loss/"
+            "--no-end-on-loss/--no-bank-best-loss are ignored (attackScore is max-held). "
+            "--dry-run is not supported in this mode, so preview a single account with `toe attack --dry-run` first."
+        ),
+        epilog="examples:\n  hw-genie multi toe Alice Bob\n  hw-genie multi toe --engine live --parallel 1 Alice",
+    )
+    _add_toe_tier_options(
+        p_multi_toe,
+        engine_default="hybrid",
+        engine_help="Battle engine (default: hybrid; see description)",
+    )
+    _add_multi_common(p_multi_toe)
+    p_multi_toe.set_defaults(func=cmd_multi)
+
+    p_multi_seers_game = _subparser(
+        multi_sub,
+        "seers-game",
+        help="Play Seer's Game for each account until coins run out",
+        description="Play Seer's Game for each selected account until its coins run out.\n--dry-run only shows state and coin balance.",
+        epilog="examples:\n  hw-genie multi seers-game --dry-run\n  hw-genie multi seers-game Alice --pick 2 --max-games 3",
+    )
+    p_multi_seers_game.add_argument(
+        "--pick",
+        type=int,
+        default=2,
+        help="Card to pick each round (default: 2; validated against live event.size)",
+    )
+    p_multi_seers_game.add_argument(
+        "--max-games",
+        type=int,
+        default=None,
+        help="Max games to play (default: until coins run out)",
+    )
+    _execution_group(p_multi_seers_game).add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show state/coin balance without playing",
+    )
+    _add_multi_common(p_multi_seers_game)
+    p_multi_seers_game.set_defaults(func=cmd_multi)
+
+    p_multi_power_tournament = _subparser(
+        multi_sub,
+        "power-tournament",
+        help="Power Tournament status and claimable rewards for each account",
+        description="Show Power Tournament state and group ranking for each selected account, and claim available rewards.\n--dry-run is read-only and claims nothing.",
+        epilog="examples:\n  hw-genie multi power-tournament --dry-run\n  hw-genie multi power-tournament Alice --top 3",
+    )
+    p_multi_power_tournament.add_argument(
+        "--top",
+        type=int,
+        default=POWER_TOURNAMENT_DEFAULT_TOP,
+        help=f"Group ranking rows to show (default: {POWER_TOURNAMENT_DEFAULT_TOP}, max: {POWER_TOURNAMENT_MAX_TOP})",
+    )
+    _execution_group(p_multi_power_tournament).add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show state/ranking/claimable rewards without claiming",
+    )
+    _add_multi_common(p_multi_power_tournament)
+    p_multi_power_tournament.set_defaults(func=cmd_multi)
+
+    p_multi_gift_up = _subparser(
+        multi_sub,
+        "gift-up",
+        help="Max element gifts for each account (requires --yes)",
+        description="Max the element gift for heroes of each selected account, strongest first, as far as gift coins allow.\nWrites to every account without prompting, so a real run requires --yes; --dry-run shows the plan only.",
+        epilog="examples:\n  hw-genie multi gift-up --dry-run\n  hw-genie multi gift-up Alice --yes --limit 5",
+    )
+    p_multi_gift_up.add_argument(
         "--limit",
         type=int,
-        help=(
-            "Max heroes per account for the 'gift-up' / 'gift-reset' modes "
-            "(gift-up default: every hero the coins allow, strongest first; "
-            "gift-reset default: every hero at or below --max-power, power desc)"
-        ),
+        help="Max heroes per account (default: every hero the coins allow, strongest first)",
     )
-    p_multi.add_argument(
-        "--max-power",
-        type=int,
-        help="Power ceiling for the 'gift-reset' mode: drop gifts of heroes at or below this power (default: 100000; rejected with 'gift-up', which has no power threshold)",
-    )
-    p_multi.add_argument(
+    _execution_group(p_multi_gift_up).add_argument(
         "--yes",
         action="store_true",
-        help="Required to actually run the non-interactive 'gift-up' / 'gift-reset' / 'challenge' / 'asgard-raid' modes and 'arena-watch --execute'",
+        help="Required to run without confirmation on every selected account",
     )
-    p_multi.add_argument(
+    _execution_group(p_multi_gift_up).add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show the plan without sending any gift operation",
+    )
+    _add_multi_common(p_multi_gift_up)
+    p_multi_gift_up.set_defaults(func=cmd_multi)
+
+    p_multi_gift_reset = _subparser(
+        multi_sub,
+        "gift-reset",
+        help="Drop low-power element gifts for each account (requires --yes)",
+        description="Drop the element gift of low-power heroes for each selected account to recover gift coins in full.\nWrites to every account without prompting, so a real run requires --yes; --dry-run shows the plan only.",
+        epilog="examples:\n  hw-genie multi gift-reset --dry-run\n  hw-genie multi gift-reset Alice --yes --max-power 50000",
+    )
+    p_multi_gift_reset.add_argument(
+        "--limit",
+        type=int,
+        help="Max heroes per account (default: every hero at or below --max-power, power desc)",
+    )
+    p_multi_gift_reset.add_argument(
+        "--max-power",
+        type=int,
+        help="Power ceiling: drop gifts of heroes at or below this power (default: 100000)",
+    )
+    _execution_group(p_multi_gift_reset).add_argument(
+        "--yes",
+        action="store_true",
+        help="Required to run without confirmation on every selected account",
+    )
+    _execution_group(p_multi_gift_reset).add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show the plan without sending any gift operation",
+    )
+    _add_multi_common(p_multi_gift_reset)
+    p_multi_gift_reset.set_defaults(func=cmd_multi)
+
+    p_multi_challenge = _subparser(
+        multi_sub,
+        "challenge",
+        help="Send one friendly challenge per account (requires --yes)",
+        description="Send a friendly challenge from each selected account to its configured target and battle it there.\nEach account sends a real message, so a real run requires --yes; --dry-run is read-only.",
+        epilog="examples:\n  hw-genie multi challenge --dry-run\n  hw-genie multi challenge --user-id 12345678 --yes",
+    )
+    p_multi_challenge.add_argument(
         "--user-id",
         dest="challenge_user_id",
         default=None,
-        help="Target player id for the 'challenge' mode (default: each account's challenge_defaults.user_id)",
+        help="Target player id (default: each account's challenge_defaults.user_id)",
     )
-    p_multi.add_argument(
+    p_multi_challenge.add_argument(
         "--type",
         dest="challenge_type",
         choices=list(_CHALLENGE_TYPES),
         default=None,
-        help="Challenge type for the 'challenge' mode (default: challenge_defaults.type or titan)",
+        help="Challenge type (default: challenge_defaults.type or titan)",
     )
-    p_multi.add_argument(
+    p_multi_challenge.add_argument(
         "--wait",
         dest="challenge_wait",
         type=_non_negative_int,
         default=10,
-        help="Seconds to wait for the challenge message in the 'challenge' mode (default: 10; 0 = one immediate check)",
+        help="Seconds to wait for the challenge message (default: 10; 0 = one immediate check)",
     )
-    p_multi.add_argument(
-        "--pick",
-        type=int,
-        default=2,
-        help="Card to pick each round for the 'seers-game' mode (default: 2; validated against live event.size)",
+    _execution_group(p_multi_challenge).add_argument(
+        "--yes",
+        action="store_true",
+        help="Required to send a challenge from every selected account",
     )
-    p_multi.add_argument(
-        "--max-games",
-        type=int,
-        default=None,
-        help="Max games to play for the 'seers-game' mode (default: until coins run out)",
+    _execution_group(p_multi_challenge).add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Resolve teams and print the plan only",
     )
-    p_multi.add_argument(
-        "--top",
-        type=int,
-        default=POWER_TOURNAMENT_DEFAULT_TOP,
-        help=(
-            f"Group ranking rows for the 'power-tournament' mode "
-            f"(default: {POWER_TOURNAMENT_DEFAULT_TOP}, "
-            f"max: {POWER_TOURNAMENT_MAX_TOP})"
-        ),
+    _add_multi_common(p_multi_challenge)
+    p_multi_challenge.set_defaults(func=cmd_multi)
+
+    p_multi_battle = _subparser(
+        multi_sub,
+        "battle",
+        help="Import battle replays for each account (optional corpus-wide prune)",
+        description="Import arena/grand battle replays for each selected account into the shared corpus.\n--prune additionally deletes battles older than --keep-days once, corpus-wide for all accounts; --dry-run is not supported in this mode.",
+        epilog="examples:\n  hw-genie multi battle\n  hw-genie multi battle --parallel 2 --prune --keep-days 90",
     )
-    p_multi.add_argument(
+    p_multi_battle.add_argument(
+        "--battle-types",
+        default="arena,grand",
+        help="Replay types to import (default: arena,grand)",
+    )
+    p_multi_battle.add_argument(
+        "--battle-limit",
+        type=_positive_int,
+        default=20,
+        help="Replays fetched per type per account (default: 20, the API maximum)",
+    )
+    p_multi_battle.add_argument(
+        "--keep-days",
+        type=_non_negative_int,
+        default=90,
+        help="Battle retention in days for --prune (default: 90; 0 = keep all)",
+    )
+    _execution_group(p_multi_battle).add_argument(
+        "--prune",
+        action="store_true",
+        help="Delete battles older than --keep-days after the run (corpus-wide, not per account)",
+    )
+    _add_multi_common(p_multi_battle)
+    p_multi_battle.set_defaults(func=cmd_multi)
+
+    p_multi_arena_watch = _subparser(
+        multi_sub,
+        "arena-watch",
+        help="Watch saved Arena candidates for each account (default dry-run)",
+        description="Watch each account's saved Arena candidates and attack only when a target moves out-of-band.\nDefault is dry-run; --execute sends arenaAttack on every account and requires --yes. Run `arena find-enemies` per account first, or pass --capture.",
+        epilog="examples:\n  hw-genie multi arena-watch\n  hw-genie multi arena-watch Alice --execute --yes\n  hw-genie multi arena-watch --capture --target-heroes 101 102 103 104 105 --once",
+    )
+    p_multi_arena_watch.add_argument(
         "--team",
         default=None,
-        help=(
-            "Arena team preset for the 'arena-watch' mode (default: each "
-            "account's arena_defaults.team, else its only preset; create one "
-            "with `arena team set --default`)"
-        ),
+        help="Arena team preset (default: each account's arena_defaults.team, else its only preset)",
     )
-    p_multi.add_argument(
+    p_multi_arena_watch.add_argument(
         "--target-heroes",
         nargs=5,
         type=_positive_int,
         default=None,
         metavar=("H1", "H2", "H3", "H4", "H5"),
-        help=(
-            "Defense hero IDs to watch for the 'arena-watch' mode (optional; "
-            "without it each account watches its highest saved find-enemies candidate)"
-        ),
+        help="Defense hero IDs to watch (optional; without it each account watches its highest saved candidate)",
     )
-    p_multi.add_argument(
+    p_multi_arena_watch.add_argument(
         "--interval",
         type=_positive_int,
         default=60,
-        help="Seconds between polls for the 'arena-watch' mode (default: 60)",
+        help="Seconds between polls (default: 60)",
     )
-    p_multi.add_argument(
+    p_multi_arena_watch.add_argument(
         "--max-polls",
         type=_positive_int,
         default=None,
-        help=(
-            "Stop after N polls for the 'arena-watch' mode (default: unlimited "
-            "until a target reaches out-of-band)"
-        ),
+        help="Stop after N polls (default: unlimited until a match/attack)",
     )
-    p_multi.add_argument(
+    p_multi_arena_watch.add_argument(
         "--once",
         action="store_true",
-        help="Run one poll and exit for the 'arena-watch' mode",
+        help="Run one poll and exit",
     )
-    p_multi.add_argument(
+    p_multi_arena_watch.add_argument(
         "--capture",
         action="store_true",
-        help=(
-            "Capture and save each account's candidates once before the "
-            "'arena-watch' mode starts (one find-enemies plus a save; the "
-            "watch does not re-fetch while polling)"
-        ),
+        help="Capture and save each account's candidates once before watching (the watch does not re-fetch while polling)",
     )
-    p_multi.add_argument(
+    _execution_group(p_multi_arena_watch).add_argument(
         "--execute",
         action="store_true",
-        help=(
-            "Send arenaAttack when a watched target moves out-of-band in the "
-            "'arena-watch' mode (default: dry-run; requires --yes)"
-        ),
+        help="Send arenaAttack when a watched target moves out-of-band (default: dry-run; requires --yes)",
     )
-    p_multi.add_argument(
-        "accounts",
-        nargs="*",
-        help="Optional account aliases to limit the run (default: all)",
+    _execution_group(p_multi_arena_watch).add_argument(
+        "--yes",
+        action="store_true",
+        help="Required with --execute on every selected account",
     )
-    p_multi.add_argument(
-        "--parallel",
-        "-p",
-        type=int,
-        default=None,
-        help="Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)",
-    )
-    p_multi.add_argument(
+    _execution_group(p_multi_arena_watch).add_argument(
         "--dry-run",
         action="store_true",
-        help="Show the execution plan without running anything (quests/consumable/seers-game/power-tournament/gift-up/gift-reset/challenge/asgard-raid/arena-watch modes only)",
+        help="Watch and report without sending arenaAttack (overrides --execute)",
     )
-    p_multi.add_argument(
-        "--iterations",
-        type=int,
-        default=9999,
-        help="Item raid iteration count for 'daily'/'full' modes (each request raids 10 times). Default: until stamina runs out.",
-    )
-    p_multi.add_argument(
-        "--progress",
-        choices=["quiet", "line", "verbose"],
-        default="line",
-        help="Output compactness for the 'toe' mode: 'quiet' (rival-decided + summary + errors), 'line' (one updating status line per account), or 'verbose' (full per-attempt output). The live engine prints per-battle progress unconditionally and ignores this flag",
-    )
-    p_multi.set_defaults(func=cmd_multi)
+    _add_multi_common(p_multi_arena_watch)
+    p_multi_arena_watch.set_defaults(func=cmd_multi)
 
-    p_log = subparsers.add_parser(
+    p_log = _subparser(subparsers,
         "log", help="Show execution run logs (stored in the database)"
+    ,
+    usage='hw-genie log [-h] <subcommand>',
+    description='Show execution run logs stored in the database.\nChoose ls or show.',
     )
-    log_sub = p_log.add_subparsers(dest="log_command", required=True)
-    p_log_ls = log_sub.add_parser("ls", help="List recent run logs (newest first)")
+    log_sub = p_log.add_subparsers(prog="hw-genie log", metavar="<subcommand>", dest="log_command", required=True)
+    p_log_ls = _subparser(log_sub, "ls", help="List recent run logs (newest first)", description='List recent multi run logs, newest first.\nRead-only.')
     p_log_ls.add_argument(
         "--limit",
         "-n",
@@ -4497,13 +5060,21 @@ def main():
         default=10,
         help="Max rows to show (default: 10)",
     )
+    _add_common_options(p_log_ls, account=False)
     p_log_ls.set_defaults(func=cmd_log_ls)
-    p_log_show = log_sub.add_parser("show", help="Show one run log in full")
+    p_log_show = _subparser(log_sub, "show", help="Show one run log in full", description='Show one run log in full (metadata, per-account results, and captured output).\nRead-only.')
     p_log_show.add_argument("run_id", type=int, help="Run log ID from `log ls`")
+    _add_common_options(p_log_show, account=False)
     p_log_show.set_defaults(func=cmd_log_show)
+    _order_parser_option_groups(parser)
+    return parser
 
-    args = parser.parse_args()
-    if not args.command:
+
+def main(argv=None):
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    _normalize_parsed_args(args)
+    if not getattr(args, "command", None):
         parser.print_help()
         sys.exit(0)
 
