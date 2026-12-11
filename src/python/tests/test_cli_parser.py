@@ -507,6 +507,51 @@ def test_multi_unknown_option_intermixed_rejected(parser, argv):
     assert exc.value.code == 2
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["multi", "arena-watch", "Alice", "--team"],
+        ["multi", "consumable", "Alice", "--method"],
+        ["multi", "toe", "Alice", "--auth-server-url"],
+        ["multi", "battle", "Alice", "--battle-types"],
+        ["multi", "challenge", "Alice", "--user-id"],
+        ["multi", "arena-watch", "Alice", "Bob", "Carol", "Dave", "Eve", "--target-heroes", "1", "2"],
+        ["multi", "toe", "Alice", "--seeds"],
+        ["multi", "toe", "Alice", "--parallel"],
+        ["multi", "toe", "Alice", "-p"],
+    ],
+)
+def test_multi_missing_option_value_rejected(parser, argv):
+    # The reorder scan must bail out instead of consuming an account as
+    # the missing value, so argparse reports the error (exit 2) and no
+    # namespace is returned.
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(argv)
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["raid", "--debug", "hero", "101"],
+        ["consumable", "--debug", "run"],
+        ["asgard-raid", "--debug", "run"],
+        ["asgard-raid", "team", "--debug", "list"],
+        ["arena", "--debug", "status"],
+        ["arena", "team", "--debug", "list"],
+        ["battle", "--debug", "import"],
+        ["challenge", "--debug", "list"],
+        ["toe", "--debug", "status"],
+        ["gift", "--debug", "status"],
+        ["log", "--debug", "ls"],
+        ["log", "--debug", "show", "3"],
+        ["multi", "--debug", "daily"],
+    ],
+)
+def test_debug_accepted_at_intermediate_level(parser, argv):
+    assert _parse(parser, argv).debug is True
+
+
 # --- existing documented / scripted forms still parse ---
 
 
