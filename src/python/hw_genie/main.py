@@ -2884,8 +2884,7 @@ _MULTI_MODES = (
     "arena-watch",
 )
 
-# argparse の非公開属性（_actions/_action_groups/_width/_fill_text）は、
-# CI で使う Python 3.13 で利用できるものに依存する。
+# argparse の非公開属性に依存する（対象は CI で使う Python 3.13 で検証済み）。
 
 
 class _ClampedHelpFormatter(argparse.HelpFormatter):
