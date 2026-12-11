@@ -27,7 +27,6 @@ bin/
 copy.envrc
 Dockerfile
 docker-compose.yml
-LICENSE
 Makefile
 flake.lock
 flake.nix

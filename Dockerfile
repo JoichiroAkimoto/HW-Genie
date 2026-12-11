@@ -28,6 +28,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # 3. Now copy the source code
 COPY src/python/hw_genie ./hw_genie
+COPY src/python/LICENSE ./src/python/
 
 # 4. Install the project (this will be fast since deps are already installed)
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -48,6 +49,7 @@ COPY --from=builder /usr/local/bin /usr/local/bin
 
 # Copy necessary runtime files
 COPY src/python/hw_genie ./hw_genie
+COPY LICENSE ./LICENSE
 
 # Set environment variables
 ENV PYTHONUNBUFFERED=1
