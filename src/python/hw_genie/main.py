@@ -2905,7 +2905,10 @@ class _ClampedHelpFormatter(argparse.HelpFormatter):
         """Wrap description/epilog text line by line.
 
         Authored line breaks (for example the ``examples:`` block) are
-        kept, while each line is wrapped to the clamped width.
+        kept, while each line is wrapped to the clamped width. Lines
+        that fit within the width are kept verbatim (including their
+        internal spacing); lines exceeding the width are rewrapped
+        with internal whitespace collapsed.
         """
         lines = []
         paragraph = []
@@ -3023,8 +3026,10 @@ def _reorder_multi_accounts(argv, parser):
             n = action.nargs
             if n == 0:
                 return 0
-            if n is None or n == "?":
+            if n is None:
                 return 1 if rest else 0
+            if n == "?":
+                return 1 if rest and not option_like(rest[0]) else 0
             if isinstance(n, int):
                 return min(n, len(rest))
             count = 0
@@ -3302,6 +3307,12 @@ def _add_toe_tier_options(parser, *, engine_default, engine_help) -> None:
 
 
 def _build_parser() -> argparse.ArgumentParser:
+    """Build the hw-genie argument parser.
+
+    Normalization of SUPPRESS-defaulted common options and multi
+    account reordering are guaranteed only through ``parse_args``;
+    ``parse_known_args`` does not apply them.
+    """
     parser = _ArgumentParser(
         prog="hw-genie",
         description="Hero Wars Genie CLI",
@@ -5079,7 +5090,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "log",
         help="Show execution run logs (stored in the database)",
         usage='hw-genie log [-h] <subcommand>',
-        description='Show execution run logs stored in the database.\nChoose ls or show.',
+        description='Show execution run logs stored in the database.\nChoose ls or show. --debug may be placed before or after `ls`/`show`.',
     )
     _add_common_options(p_log, account=False)
     log_sub = p_log.add_subparsers(prog="hw-genie log", metavar="<subcommand>", dest="log_command", required=True)

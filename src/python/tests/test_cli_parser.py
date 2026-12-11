@@ -4,11 +4,14 @@ These tests only build and parse with ``_build_parser()``; they never touch
 the database or the network.
 """
 
+import argparse
+
 import pytest
 
 from hw_genie.main import (
     _MULTI_MODES,
     _build_parser,
+    _reorder_multi_accounts,
     _subparser_choices,
     cmd_multi,
     main,
@@ -141,6 +144,25 @@ def test_main_accepts_argv_and_normalizes_before_dispatch(monkeypatch):
     main(["arena", "-a", "Alice", "status"])
     assert seen["args"].account == "Alice"
     assert seen["args"].debug is False
+
+
+def test_main_without_func_default_exits_2_to_stderr(monkeypatch, capsys):
+    import hw_genie.main as main_mod
+
+    fresh = _build_parser()
+    for sub in [fresh, *_walk(fresh)]:
+        sub._defaults.pop("func", None)
+    monkeypatch.setattr(main_mod, "_build_parser", lambda: fresh)
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False: None)
+    monkeypatch.setattr("hw_genie.core.database.init_db", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "hw_genie.core.database.install_token_masking_filter", lambda: None
+    )
+    with pytest.raises(SystemExit) as exc:
+        main(["arena", "-a", "Alice", "status"])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "Error: Command arena not implemented yet." in err
 
 
 # --- sync / db-check / log / auth-server option surface ---
@@ -530,6 +552,72 @@ def test_multi_missing_option_value_rejected(parser, argv):
     assert exc.value.code == 2
 
 
+def _synthetic_multi_parser(nargs):
+    """Minimal multi/toe tree whose leaf ``--opt`` has the given nargs."""
+    top = argparse.ArgumentParser(prog="hw-genie")
+    subs = top.add_subparsers(dest="command")
+    multi = subs.add_parser("multi")
+    modes = multi.add_subparsers(dest="mode")
+    leaf = modes.add_parser("toe")
+    if nargs == 0:
+        leaf.add_argument("--opt", action="store_true")
+    else:
+        leaf.add_argument("--opt", nargs=nargs, default=None)
+    leaf.add_argument("--flag", action="store_true")
+    leaf.add_argument("accounts", nargs="*", default=argparse.SUPPRESS)
+    return top
+
+
+@pytest.mark.parametrize(
+    "nargs,argv,expected",
+    [
+        # "?" consumes one plain value, but never an option-like token.
+        ("?", ["multi", "toe", "Alice", "--opt", "val", "Bob"],
+         ["multi", "toe", "--opt", "val", "Alice", "Bob"]),
+        ("?", ["multi", "toe", "Alice", "--opt", "--flag", "Bob"],
+         ["multi", "toe", "--opt", "--flag", "Alice", "Bob"]),
+        ("?", ["multi", "toe", "Alice", "--opt"],
+         ["multi", "toe", "--opt", "Alice"]),
+        # "*" consumes plain values up to the next option-like token.
+        ("*", ["multi", "toe", "Alice", "--opt", "v1", "v2", "--flag", "Bob"],
+         ["multi", "toe", "--opt", "v1", "v2", "--flag", "Alice", "Bob"]),
+        ("*", ["multi", "toe", "Alice", "--opt", "--flag"],
+         ["multi", "toe", "--opt", "--flag", "Alice"]),
+        ("*", ["multi", "toe", "Alice", "--opt"],
+         ["multi", "toe", "--opt", "Alice"]),
+        # "+" behaves like "*" once at least one value is present.
+        ("+", ["multi", "toe", "Alice", "--opt", "v1", "v2", "--flag", "Bob"],
+         ["multi", "toe", "--opt", "v1", "v2", "--flag", "Alice", "Bob"]),
+        # Fixed nargs=2: satisfied values reorder, shortfalls bail out.
+        (2, ["multi", "toe", "Alice", "--opt", "v1", "v2", "Bob"],
+         ["multi", "toe", "--opt", "v1", "v2", "Alice", "Bob"]),
+        (2, ["multi", "toe", "Alice", "--opt", "only"],
+         ["multi", "toe", "Alice", "--opt", "only"]),
+        # store_true (nargs=0) never consumes a value.
+        (0, ["multi", "toe", "Alice", "--opt", "Bob"],
+         ["multi", "toe", "--opt", "Alice", "Bob"]),
+    ],
+)
+def test_reorder_synthetic_nargs_boundaries(nargs, argv, expected):
+    synthetic = _synthetic_multi_parser(nargs)
+    assert _reorder_multi_accounts(list(argv), synthetic) == expected
+
+
+@pytest.mark.parametrize("nargs", ["+", 2, None])
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["multi", "toe", "Alice", "--opt"],
+        ["multi", "toe", "Alice", "--opt", "--flag", "Bob"],
+    ],
+)
+def test_reorder_synthetic_missing_values_bail_out(nargs, argv):
+    # No plain value before an option-like token or the end: argv is
+    # returned unchanged so argparse reports the missing value.
+    synthetic = _synthetic_multi_parser(nargs)
+    assert _reorder_multi_accounts(list(argv), synthetic) == argv
+
+
 @pytest.mark.parametrize(
     "argv",
     [
@@ -648,6 +736,26 @@ def test_help_lines_respect_clamped_width_at_200_columns(monkeypatch):
     assert max(len(line) for line in fresh.format_help().splitlines()) <= 100
 
 
+def _strip_trailing_comment(line):
+    """Remove a trailing `` #...`` comment outside quotes."""
+    in_single = False
+    in_double = False
+    for i, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif (
+            ch == "#"
+            and not in_single
+            and not in_double
+            and i > 0
+            and line[i - 1] in " \t"
+        ):
+            return line[:i].rstrip()
+    return line
+
+
 def test_epilog_examples_parse(parser):
     import shlex
 
@@ -660,10 +768,10 @@ def test_epilog_examples_parse(parser):
             stripped = line.strip()
             if not stripped.startswith("hw-genie"):
                 continue
-            tokens = shlex.split(stripped, comments=True)
+            tokens = shlex.split(_strip_trailing_comment(stripped))
             assert tokens and tokens[0] == "hw-genie"
             examples.append((sub.prog, tokens[1:]))
-    assert len(examples) >= 20
+    assert len(examples) == 88
     failures = []
     for prog, argv in examples:
         try:

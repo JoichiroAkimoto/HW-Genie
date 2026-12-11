@@ -379,7 +379,7 @@ bin/hwsa
 - `multi toe`: 全アカウントの Titan Arena Tier 自動攻略のみ（`--engine`（`hybrid` は RAID、`live` は個別/壁の実戦）/ `--seeds`（既定 10） / `--threshold` / `--max-attempts` / `--rounds`（live で rival が閾値未満の間チームローテーションを周回）/ `--end-on-loss` / `--no-end-on-loss` / `--no-bank-best-loss` 対応、他モード同様 `--parallel`・`HW_MAX_PARALLEL` で同時実行数制御（`live` は各アカウントのゲームタブが描画されている必要があり、別ウィンドウで同時表示できない場合は `--parallel 1`）、Ctrl+C で中断した場合は実行中アカウントの部分サマリー（Won/Tier/Left）を保持して表示、2回目で強制終了）
 - `multi gift-up` / `multi gift-reset`: 全アカウントのエレメントギフト一括 MAX 化／低 power ヒーローのギフト drop（コイン全額回収）のみ（未 MAX は power 降順に 1 体ずつレベル 30 まで。`--limit` は両モード対応で既定は gift-up=コインが続く限り／gift-reset=閾値以下の全対象、`--max-power`（既定 100,000）は `gift-reset` のみ対応で `gift-up` に指定すると worker 起動前に exit 2、他モード同様 `--parallel`・`HW_MAX_PARALLEL` で同時実行数制御、`--dry-run` で予行確認可（アカウント別サマリ表 `Account | ✅ Done | 💰 Coins | 🪙 Left | ⏭️ Blocked | ❌ Failed | ℹ️ Note` に計画体数・計画コインが載り、`Failed` は計数専用・理由は `Note` 列）。書き込みは非対話で全アカウントに及ぶため **`--yes` 必須**（無いと worker を起動せず exit 2）、dry-run は読み取りのみなので `--yes` 不要で逐次実行に強制、実行中の失敗は失敗計上なので exit 1（3 分類の打ち切り契約は **`gift-up` のみ**: コイン枯れ `NotEnough` ＝打ち切り／既知のヒーロー個別業務エラー `NotAvailable` ＝その体だけ失敗で継続／未知エラー名・transport 失敗＝打ち切り＝安全側。`gift-reset` は drop が資源を消費しないため、非認証の失敗（`NotEnough` を含む）はその体を失敗計上して次へ継続し、失敗が残れば exit 1、認証切れだけは即中断））
 - `multi <mode> --dry-run`: 対応は `quests` / `consumable` / `seers-game` / `power-tournament` / `gift-up` / `gift-reset` / `challenge` / `asgard-raid` / `arena-watch` のみ。`daily` / `full` / `asgard-shop` / `toe` / `battle` では exit 2。
-- 呼び出し形式: `hw-genie multi <mode> [accounts...] [mode-options] [--parallel N] [--debug]`（例: `hw-genie multi toe --engine live --parallel 1 Alice`、`hw-genie multi daily Alice --iterations 5`）。`<mode>` は必須で14モードのいずれか、モード固有オプションはモードより後ろに置きます。`--parallel` / `--debug` はモードの前後どちらに置いても構いません（正規形はモード後）。モード省略（裸の `multi`）、モード固有オプションの前置（例: `multi --engine live toe`）、および他のモードのオプション（例: `multi daily --pick 3`）は起動前にエラー（exit 2）になります。
+- 呼び出し形式: `hw-genie multi <mode> [accounts...] [mode-options] [--parallel N] [--debug]`（例: `hw-genie multi toe --engine live --parallel 1 Alice`、`hw-genie multi daily Alice --iterations 5`）。`<mode>` は必須で14モードのいずれか、モード固有オプションはモードより後ろに置きます。`--parallel` / `--debug` はモードの前後どちらに置いても構いません（正規形はモード後）。ロングオプションは完全な綴りで記述します（省略形は受け付けません。例: `multi toe --eng hybrid` はエラーになります。他の単体コマンドとは異なる点です）。モード省略（裸の `multi`）、モード固有オプションの前置（例: `multi --engine live toe`）、および他のモードのオプション（例: `multi daily --pick 3`）は起動前にエラー（exit 2）になります。
 - 同時実行数は環境変数 `HW_MAX_PARALLEL` で制限（0 / 未設定 = アカウント数 = 事実上無制限）
 
 ### libSQL (Turso) の利用
@@ -621,7 +621,7 @@ HW-Genie の開発を継続・改善するために、[GitHub Sponsors](https://
 <details>
 <summary><strong>Q. アカウントはどうやって指定しますか</strong></summary>
 
-`-a` / `--account` オプションでプレイヤー名を指定します。`-a` / `--account` と `--debug` は最初のサブコマンド以降の任意の階層に置けます（正規形は葉の直前。例: `hw-genie arena status -a Alice`、`hw-genie arena -a Alice status` のどちらも可）。同じオプションを複数階層に書いた場合は最後の指定が勝ちます。登録アカウントが 1 件のみの場合は自動選択されます。複数アカウントを扱う場合は `hw-genie multi <mode>` を使います。
+`-a` / `--account` オプションでプレイヤー名を指定します。`-a` / `--account` と `--debug` は最初のサブコマンド以降の任意の階層に置けます（正規形は葉の直前。例: `hw-genie arena status -a Alice`、`hw-genie arena -a Alice status` のどちらも可）。同じオプションを複数階層に書いた場合は最後の指定が勝ちます。アカウントを受け付けない `log` / `auth-server` / `multi`（`multi` は位置引数 accounts で指定）は `-a/--account` を受け付けません。登録アカウントが 1 件のみの場合は自動選択されます。複数アカウントを扱う場合は `hw-genie multi <mode>` を使います。
 
 </details>
 
