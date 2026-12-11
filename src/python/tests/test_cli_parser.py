@@ -7,8 +7,8 @@ the database or the network.
 import pytest
 
 from hw_genie.main import (
+    _MULTI_MODES,
     _build_parser,
-    _normalize_parsed_args,
     _subparser_choices,
     cmd_multi,
     main,
@@ -21,9 +21,8 @@ def parser():
 
 
 def _parse(parser, argv):
-    args = parser.parse_args(argv)
-    _normalize_parsed_args(args)
-    return args
+    # Raw parse_args result: common attributes are filled by the parser.
+    return parser.parse_args(argv)
 
 
 def _help(parser, argv):
@@ -219,15 +218,57 @@ def test_multi_mode_defaults(parser):
     assert toe.seeds == 10
     assert toe.threshold == 250
     assert toe.progress == "line"
+    assert toe.rounds == 1
+    assert toe.max_attempts is None
+    assert toe.auth_server_url == "http://127.0.0.1:8765"
+    assert toe.no_bank_best_loss is False
+    assert toe.end_on_loss is False
+    assert toe.no_end_on_loss is False
     battle = _parse(parser, ["multi", "battle"])
     assert battle.battle_types == "arena,grand"
     assert battle.battle_limit == 20
     assert battle.keep_days == 90
     assert battle.prune is False
-    assert _parse(parser, ["multi", "challenge"]).challenge_wait == 10
-    assert _parse(parser, ["multi", "seers-game"]).pick == 2
-    assert _parse(parser, ["multi", "arena-watch"]).interval == 60
+    challenge = _parse(parser, ["multi", "challenge"])
+    assert challenge.challenge_wait == 10
+    assert challenge.challenge_user_id is None
+    assert challenge.challenge_type is None
+    assert challenge.yes is False
+    assert challenge.dry_run is False
+    seers = _parse(parser, ["multi", "seers-game"])
+    assert seers.pick == 2
+    assert seers.max_games is None
+    assert seers.dry_run is False
+    watch = _parse(parser, ["multi", "arena-watch"])
+    assert watch.interval == 60
+    assert watch.team is None
+    assert watch.target_heroes is None
+    assert watch.max_polls is None
+    assert watch.once is False
+    assert watch.capture is False
+    assert watch.execute is False
+    assert watch.yes is False
+    assert watch.dry_run is False
     assert _parse(parser, ["multi", "asgard-shop"]).gold_buffs is None
+    consumable = _parse(parser, ["multi", "consumable"])
+    assert consumable.lib is None
+    assert consumable.method is None
+    assert consumable.dry_run is False
+    gift_up = _parse(parser, ["multi", "gift-up"])
+    assert gift_up.limit is None
+    assert gift_up.yes is False
+    assert gift_up.dry_run is False
+    gift_reset = _parse(parser, ["multi", "gift-reset"])
+    assert gift_reset.limit is None
+    assert gift_reset.max_power is None
+    assert gift_reset.yes is False
+    assert gift_reset.dry_run is False
+    asgard_raid = _parse(parser, ["multi", "asgard-raid"])
+    assert asgard_raid.yes is False
+    assert asgard_raid.dry_run is False
+    assert _parse(parser, ["multi", "quests"]).dry_run is False
+    assert _parse(parser, ["multi", "power-tournament"]).top == 3
+    assert _parse(parser, ["multi", "power-tournament"]).dry_run is False
 
 
 def test_toe_run_default_engine_differs_from_multi_toe(parser):
@@ -329,6 +370,143 @@ def test_multi_end_on_loss_exclusive_group(parser):
     assert exc.value.code == 2
 
 
+# --- raw parse_args namespace completeness ---
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["arena", "status"],
+        ["log", "ls"],
+        ["sync"],
+        ["db-check"],
+        ["auth-server"],
+        ["daily"],
+        ["toe", "run"],
+    ],
+)
+def test_raw_parse_fills_common_attributes(parser, argv):
+    args = parser.parse_args(argv)
+    assert args.account is None
+    assert args.debug is False
+    assert not hasattr(args, "parallel")
+
+
+@pytest.mark.parametrize("mode", MULTI_MODES)
+def test_raw_parse_fills_multi_common_attributes(parser, mode):
+    args = parser.parse_args(["multi", mode])
+    assert args.account is None
+    assert args.debug is False
+    assert args.parallel is None
+    assert args.accounts == []
+
+
+def test_multi_mode_list_matches_parser_choices(parser):
+    multi_parser = _subparser_choices(parser)["multi"]
+    assert list(_subparser_choices(multi_parser)) == list(_MULTI_MODES)
+    assert list(_MULTI_MODES) == MULTI_MODES
+
+
+# --- multi reordering: full option spellings, -- tail, intermixed values ---
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["multi", "toe", "--eng", "hybrid"],
+        ["multi", "toe", "Alice", "--eng", "hybrid", "Bob"],
+        ["multi", "--par", "2", "toe"],
+        ["multi", "toe", "--thr", "100"],
+        ["multi", "daily", "--iter", "5"],
+    ],
+)
+def test_multi_rejects_abbreviated_long_options(parser, argv):
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(argv)
+    assert exc.value.code == 2
+
+
+def test_single_command_still_accepts_abbreviated_long_option(parser):
+    args = _parse(parser, ["toe", "run", "--eng", "hybrid"])
+    assert args.engine == "hybrid"
+
+
+def test_multi_double_dash_tail_is_positional_verbatim(parser):
+    args = _parse(parser, ["multi", "toe", "Alice", "--", "Bob", "--seeds", "3"])
+    assert args.accounts == ["Alice", "Bob", "--seeds", "3"]
+    assert args.seeds == 10
+
+    args = _parse(parser, ["multi", "daily", "Alice", "--", "-Bob"])
+    assert args.accounts == ["Alice", "-Bob"]
+
+    args = _parse(parser, ["multi", "toe", "--engine", "live", "Alice", "--", "Bob"])
+    assert args.accounts == ["Alice", "Bob"]
+    assert args.engine == "live"
+
+
+def test_multi_equals_form_intermixed(parser):
+    args = _parse(parser, ["multi", "toe", "Alice", "--engine=live", "Bob"])
+    assert args.accounts == ["Alice", "Bob"]
+    assert args.engine == "live"
+
+    args = _parse(parser, ["multi", "--parallel=2", "toe", "Alice"])
+    assert args.parallel == 2
+    assert args.accounts == ["Alice"]
+
+
+def test_multi_attached_short_parallel_intermixed(parser):
+    args = _parse(parser, ["multi", "toe", "Alice", "-p2", "Bob"])
+    assert args.parallel == 2
+    assert args.accounts == ["Alice", "Bob"]
+
+    args = _parse(parser, ["multi", "-p2", "toe", "Alice"])
+    assert args.parallel == 2
+    assert args.accounts == ["Alice"]
+
+
+def test_multi_repeated_lib_intermixed(parser):
+    args = _parse(
+        parser,
+        ["multi", "consumable", "Alice", "--lib", "1001", "Bob", "--lib", "1002", "--dry-run", "Carol"],
+    )
+    assert args.lib == [1001, 1002]
+    assert args.accounts == ["Alice", "Bob", "Carol"]
+    assert args.dry_run is True
+
+
+def test_multi_target_heroes_intermixed(parser):
+    args = _parse(
+        parser,
+        [
+            "multi", "arena-watch", "Alice",
+            "--target-heroes", "101", "102", "103", "104", "105",
+            "Bob", "--interval", "30", "Carol",
+        ],
+    )
+    assert args.target_heroes == [101, 102, 103, 104, 105]
+    assert args.accounts == ["Alice", "Bob", "Carol"]
+    assert args.interval == 30
+
+
+def test_multi_negative_option_value_intermixed(parser):
+    args = _parse(parser, ["multi", "toe", "Alice", "--threshold", "-5", "Bob"])
+    assert args.threshold == -5
+    assert args.accounts == ["Alice", "Bob"]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["multi", "toe", "Alice", "--bogus", "1", "Bob"],
+        ["multi", "toe", "Alice", "--bogus", "Bob"],
+    ],
+)
+def test_multi_unknown_option_intermixed_rejected(parser, argv):
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(argv)
+    assert exc.value.code == 2
+
+
 # --- existing documented / scripted forms still parse ---
 
 
@@ -423,3 +601,28 @@ def test_help_lines_respect_clamped_width_at_200_columns(monkeypatch):
     plan = _subparser_choices(_subparser_choices(fresh)["arena"])["plan"]
     assert max(len(line) for line in plan.format_help().splitlines()) <= 100
     assert max(len(line) for line in fresh.format_help().splitlines()) <= 100
+
+
+def test_epilog_examples_parse(parser):
+    import shlex
+
+    examples = []
+    for sub in _walk(parser):
+        epilog = getattr(sub, "epilog", None)
+        if not epilog:
+            continue
+        for line in epilog.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("hw-genie"):
+                continue
+            tokens = shlex.split(stripped, comments=True)
+            assert tokens and tokens[0] == "hw-genie"
+            examples.append((sub.prog, tokens[1:]))
+    assert len(examples) >= 20
+    failures = []
+    for prog, argv in examples:
+        try:
+            parser.parse_args(argv)
+        except SystemExit as exc:
+            failures.append((prog, argv, exc.code))
+    assert failures == []

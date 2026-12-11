@@ -2884,6 +2884,9 @@ _MULTI_MODES = (
     "arena-watch",
 )
 
+# argparse の非公開属性（_actions/_action_groups/_width/_fill_text）は、
+# CI で使う Python 3.13 で利用できるものに依存する。
+
 
 class _ClampedHelpFormatter(argparse.HelpFormatter):
     """Help formatter whose width is clamped to 60-100 columns."""
@@ -2930,6 +2933,11 @@ class _ClampedHelpFormatter(argparse.HelpFormatter):
             content = " ".join(raw.split())
             if author_indent:
                 flush_paragraph()
+                authored = indent + raw.rstrip()
+                if len(authored) <= max(width + len(indent), 11):
+                    # Keep the line verbatim (including comment alignment).
+                    lines.append(authored)
+                    continue
                 lines.extend(
                     textwrap.wrap(
                         content,
@@ -2960,8 +2968,9 @@ def _reorder_multi_accounts(argv, parser):
 
     argparse cannot intermix a ``nargs="*"`` positional with options, so
     ``multi toe Alice --engine live Bob`` is rewritten to
-    ``multi toe --engine live Alice Bob`` before parsing. Other argv
-    shapes are returned unchanged.
+    ``multi toe --engine live Alice Bob`` before parsing. Tokens after
+    the first ``--`` are appended verbatim behind ``--`` and are never
+    reinterpreted as options. Other argv shapes are returned unchanged.
     """
     try:
         if not argv or argv[0] != "multi":
@@ -3025,19 +3034,15 @@ def _reorder_multi_accounts(argv, parser):
 
         options = []
         accounts = []
-        end_of_options = False
+        tail = None
         rest = argv[mode_idx + 1 :]
         j = 0
         while j < len(rest):
             tok = rest[j]
-            if end_of_options:
-                accounts.append(tok)
-                j += 1
-                continue
             if tok == "--":
-                end_of_options = True
-                j += 1
-                continue
+                # Everything after the first "--" is positional verbatim.
+                tail = list(rest[j + 1 :])
+                break
             if tok.startswith("--"):
                 name, eq, _val = tok.partition("=")
                 action = opt_map.get(name)
@@ -3060,10 +3065,9 @@ def _reorder_multi_accounts(argv, parser):
                 continue
             accounts.append(tok)
             j += 1
-        rebuilt = list(argv[: mode_idx + 1]) + options
-        if end_of_options and accounts and accounts[0].startswith("-"):
-            rebuilt.append("--")
-        rebuilt.extend(accounts)
+        rebuilt = list(argv[: mode_idx + 1]) + options + accounts
+        if tail is not None:
+            rebuilt += ["--"] + tail
         return rebuilt
     except Exception:  # noqa: BLE001 - fall back to plain argparse handling
         return argv
@@ -3075,7 +3079,9 @@ class _ArgumentParser(argparse.ArgumentParser):
     def parse_args(self, args=None, namespace=None):
         argv = list(sys.argv[1:]) if args is None else list(args)
         argv = _reorder_multi_accounts(argv, self)
-        return super().parse_args(argv, namespace)
+        parsed = super().parse_args(argv, namespace)
+        _normalize_parsed_args(parsed)
+        return parsed
 
 
 def _subparser(subparsers, name, **kwargs):
@@ -3229,7 +3235,7 @@ def _add_toe_tier_options(parser, *, engine_default, engine_help) -> None:
     parser.add_argument(
         "--no-bank-best-loss",
         action="store_true",
-        help="Disable improving-loss banking (with --no-end-on-loss, sweeps bank only a new best; the default banks every loss)",
+        help="Disable improving-loss banking (with --no-end-on-loss, sweeps bank only a new best; the default banks every loss; there is no separate extra banking attempt)",
     )
     parser.add_argument(
         "--seeds",
@@ -3241,7 +3247,7 @@ def _add_toe_tier_options(parser, *, engine_default, engine_help) -> None:
     toe_loss_group.add_argument(
         "--end-on-loss",
         action="store_true",
-        help="Bank EndBattle on every losing sim (default; a no-win pass keeps sweeping while banked scores rise)",
+        help="Bank EndBattle on every losing sim (default; a no-win pass keeps sweeping while banked scores rise). --no-end-on-loss banks only a new best for faster sweeps",
     )
     toe_loss_group.add_argument(
         "--no-end-on-loss",
@@ -3258,13 +3264,13 @@ def _add_toe_tier_options(parser, *, engine_default, engine_help) -> None:
         "--rounds",
         type=int,
         default=1,
-        help="Live engine: repeat the full team rotation up to this many rounds while a rival is still below the threshold (default: 1)",
+        help="Live engine: repeat the full team rotation up to this many rounds while a rival is still below the threshold (default: 1). attackScore is max-held, so extra rounds are harmless and re-roll the seed",
     )
     _output_group(parser).add_argument(
         "--progress",
         choices=["quiet", "line", "verbose"],
         default="line",
-        help="Output compactness: 'quiet' (rival-decided + summary + errors), 'line' (one updating status line per account), or 'verbose' (full per-attempt output)",
+        help="Output compactness: 'quiet' (rival-decided + summary + errors), 'line' (one updating status line per account), or 'verbose' (full per-attempt output). The live engine prints per-battle progress unconditionally and ignores this flag",
     )
 
 
@@ -4517,7 +4523,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_toe = _subparser(subparsers, "toe",  help="Titan Arena (ToE) operations", usage='hw-genie toe [-h] <subcommand>', description='Titan Arena (ToE) operations.\n-a/--account and --debug may be placed before or after a subcommand.')
     _add_common_options(p_toe)
     toe_sub = p_toe.add_subparsers(prog="hw-genie toe", metavar="<subcommand>", dest="toe_type", help="ToE operation", required=True)
-    p_toe_attack = _subparser(toe_sub, "attack",  help="Start a Titan Arena battle with arbitrary titans", description='Start a Titan Arena battle with arbitrary titans.\n--dry-run verifies startBattle only; --estimate-only estimates without endBattle. --engine hybrid delegates to the userscript via the auth server, and playwright uses headless Chromium (no manual screen required).', epilog='examples:\n  hw-genie toe attack -a Alice --dry-run\n  hw-genie toe attack -a Alice --engine hybrid --titans 201 202 203 204 205')
+    p_toe_attack = _subparser(toe_sub, "attack",  help="Start a Titan Arena battle with arbitrary titans", description='Start a Titan Arena battle with arbitrary titans.\n--dry-run verifies startBattle only; --estimate-only estimates without endBattle. The estimate engine is power-based and the server rejects its EndBattle, so it only plans. --engine hybrid delegates to the userscript via the auth server, and playwright uses headless Chromium (no manual screen required).', epilog='examples:\n  hw-genie toe attack -a Alice --dry-run\n  hw-genie toe attack -a Alice --engine hybrid --titans 201 202 203 204 205')
     p_toe_attack.add_argument(
         "--rival",
         required=False,
@@ -4554,7 +4560,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_common_options(p_toe_attack)
     p_toe_attack.set_defaults(func=cmd_toe_attack)
-    p_toe_run = _subparser(toe_sub, "run",  help="Drive a full ToE tier end-to-end (raid + rivals + CompleteTier)", description='Drive one Titan Arena (ToE) tier end-to-end: raid, then rivals, then CompleteTier.\nThe default --engine estimate only plans (sends no EndBattle). hybrid delegates sims to the userscript bridge (RAID tiers), playwright uses headless Chromium, and live runs real battles in the game tab (needs a visible tab and re-pinning after game updates). With --engine live, --max-attempts caps the teams tried per round and --seeds/--end-on-loss/--no-end-on-loss/--no-bank-best-loss/--stop-on-loss are ignored (attackScore is max-held).', epilog='examples:\n  hw-genie toe run -a Alice                            # estimate (plan only, default)\n  hw-genie toe run -a Alice --engine hybrid            # RAID tier, real sims')
+    p_toe_run = _subparser(toe_sub, "run",  help="Drive a full ToE tier end-to-end (raid + rivals + CompleteTier)", description='Drive one Titan Arena (ToE) tier end-to-end: raid, then rivals, then CompleteTier.\nThe default --engine estimate only plans (sends no EndBattle). hybrid delegates sims to the userscript bridge (RAID tiers), playwright uses headless Chromium, and live (EXPERIMENTAL: real battles in the game tab for v302 solo/wall proof) runs in the visible tab and needs re-pinning after game updates. With --engine live, --max-attempts caps the teams tried per round and --seeds/--end-on-loss/--no-end-on-loss/--no-bank-best-loss/--stop-on-loss are ignored (attackScore is max-held).', epilog='examples:\n  hw-genie toe run -a Alice                     # estimate (plan only, default)\n  hw-genie toe run -a Alice --engine hybrid     # RAID tier, real sims')
     p_toe_run.add_argument(
         "--titans",
         nargs=5,
@@ -4668,10 +4674,12 @@ def _build_parser() -> argparse.ArgumentParser:
     # accounts / --parallel / --debug are defined on the body and on every
     # mode leaf (via _add_multi_common), so --parallel/--debug work before
     # and after the mode name. Mode-specific options exist only on their
-    # mode leaf and are rejected by argparse on any other mode.
+    # mode leaf and are rejected by argparse on any other mode. Long
+    # options on multi must be spelled in full (allow_abbrev=False).
     p_multi = _subparser(
         subparsers,
         "multi",
+        allow_abbrev=False,
         help="Run a routine for all accounts inside one process (parallel)",
         description=(
             "Run one routine against every registered account (or the listed accounts) "
@@ -4688,6 +4696,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_daily = _subparser(
         multi_sub,
         "daily",
+        allow_abbrev=False,
         help="Daily routine for each account",
         description="Run the daily routine (item raid plus shopping) for each selected account.\n--dry-run is not supported in this mode.",
         epilog="examples:\n  hw-genie multi daily\n  hw-genie multi daily Alice --iterations 5",
@@ -4704,6 +4713,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_full = _subparser(
         multi_sub,
         "full",
+        allow_abbrev=False,
         help="Full routine (hero raid + shop + daily) for each account",
         description="Run the full routine (hero raid, shopping, then daily) for each selected account.\n--dry-run is not supported in this mode.",
         epilog="examples:\n  hw-genie multi full\n  hw-genie multi full Alice Bob --iterations 5",
@@ -4720,6 +4730,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_quests = _subparser(
         multi_sub,
         "quests",
+        allow_abbrev=False,
         help="Daily quest auto-completion for each account",
         description="Run quest auto-completion for each selected account.\n--dry-run shows the execution plan without running anything.",
         epilog="examples:\n  hw-genie multi quests\n  hw-genie multi quests Alice --dry-run",
@@ -4735,6 +4746,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_asgard_shop = _subparser(
         multi_sub,
         "asgard-shop",
+        allow_abbrev=False,
         help="Asgard shop auto-buy for each account (Osh/Maestro weeks)",
         description="Buy Asgard shop buffs for each selected account, auto-detecting the Osh/Maestro week.\n--dry-run is not supported in this mode; use --gold/--no-gold to force gold buff purchases.",
         epilog="examples:\n  hw-genie multi asgard-shop\n  hw-genie multi asgard-shop Alice --no-gold",
@@ -4746,6 +4758,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_asgard_raid = _subparser(
         multi_sub,
         "asgard-raid",
+        allow_abbrev=False,
         help="Run registered Asgard boss teams for each account",
         description="Run the enabled Asgard boss-battle teams for each selected account.\nEach account spends boss attempts, so a real run requires --yes; --dry-run shows the plan only.",
         epilog="examples:\n  hw-genie multi asgard-raid --dry-run\n  hw-genie multi asgard-raid --yes",
@@ -4766,6 +4779,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_consumable = _subparser(
         multi_sub,
         "consumable",
+        allow_abbrev=False,
         help="Consume registered consumables for each account",
         description="Consume every registered consumable target for each selected account.\n--dry-run shows the consumption plan without consuming anything.",
         epilog="examples:\n  hw-genie multi consumable --dry-run\n  hw-genie multi consumable Alice --lib 1001",
@@ -4791,11 +4805,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_toe = _subparser(
         multi_sub,
         "toe",
+        allow_abbrev=False,
         help="Titan Arena tier clear for each account",
         description=(
             "Drive one Titan Arena tier end-to-end for each selected account: raid, then rivals, then CompleteTier.\n"
             "The default --engine here is hybrid (unlike single `toe run`, whose default --engine is estimate); "
-            "live runs real battles in each visible game tab (EXPERIMENTAL: re-pin after game updates). "
+            "live runs v302 solo/wall real battles in each visible game tab (EXPERIMENTAL: re-pin after game updates). "
             "With --engine live, --max-attempts caps the teams tried per round and --seeds/--end-on-loss/"
             "--no-end-on-loss/--no-bank-best-loss are ignored (attackScore is max-held). "
             "--dry-run is not supported in this mode, so preview a single account with `toe attack --dry-run` first."
@@ -4813,6 +4828,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_seers_game = _subparser(
         multi_sub,
         "seers-game",
+        allow_abbrev=False,
         help="Play Seer's Game for each account until coins run out",
         description="Play Seer's Game for each selected account until its coins run out.\n--dry-run only shows state and coin balance.",
         epilog="examples:\n  hw-genie multi seers-game --dry-run\n  hw-genie multi seers-game Alice --pick 2 --max-games 3",
@@ -4840,6 +4856,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_power_tournament = _subparser(
         multi_sub,
         "power-tournament",
+        allow_abbrev=False,
         help="Power Tournament status and claimable rewards for each account",
         description="Show Power Tournament state and group ranking for each selected account, and claim available rewards.\n--dry-run is read-only and claims nothing.",
         epilog="examples:\n  hw-genie multi power-tournament --dry-run\n  hw-genie multi power-tournament Alice --top 3",
@@ -4861,6 +4878,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_gift_up = _subparser(
         multi_sub,
         "gift-up",
+        allow_abbrev=False,
         help="Max element gifts for each account (requires --yes)",
         description="Max the element gift for heroes of each selected account, strongest first, as far as gift coins allow.\nWrites to every account without prompting, so a real run requires --yes; --dry-run shows the plan only.",
         epilog="examples:\n  hw-genie multi gift-up --dry-run\n  hw-genie multi gift-up Alice --yes --limit 5",
@@ -4886,6 +4904,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_gift_reset = _subparser(
         multi_sub,
         "gift-reset",
+        allow_abbrev=False,
         help="Drop low-power element gifts for each account (requires --yes)",
         description="Drop the element gift of low-power heroes for each selected account to recover gift coins in full.\nWrites to every account without prompting, so a real run requires --yes; --dry-run shows the plan only.",
         epilog="examples:\n  hw-genie multi gift-reset --dry-run\n  hw-genie multi gift-reset Alice --yes --max-power 50000",
@@ -4916,6 +4935,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_challenge = _subparser(
         multi_sub,
         "challenge",
+        allow_abbrev=False,
         help="Send one friendly challenge per account (requires --yes)",
         description="Send a friendly challenge from each selected account to its configured target and battle it there.\nEach account sends a real message, so a real run requires --yes; --dry-run is read-only.",
         epilog="examples:\n  hw-genie multi challenge --dry-run\n  hw-genie multi challenge --user-id 12345678 --yes",
@@ -4956,6 +4976,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_battle = _subparser(
         multi_sub,
         "battle",
+        allow_abbrev=False,
         help="Import battle replays for each account (optional corpus-wide prune)",
         description="Import arena/grand battle replays for each selected account into the shared corpus.\n--prune additionally deletes battles older than --keep-days once, corpus-wide for all accounts; --dry-run is not supported in this mode.",
         epilog="examples:\n  hw-genie multi battle\n  hw-genie multi battle --parallel 2 --prune --keep-days 90",
@@ -4988,6 +5009,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_arena_watch = _subparser(
         multi_sub,
         "arena-watch",
+        allow_abbrev=False,
         help="Watch saved Arena candidates for each account (default dry-run)",
         description="Watch each account's saved Arena candidates and attack only when a target moves out-of-band.\nDefault is dry-run; --execute sends arenaAttack on every account and requires --yes. Run `arena find-enemies` per account first, or pass --capture.",
         epilog="examples:\n  hw-genie multi arena-watch\n  hw-genie multi arena-watch Alice --execute --yes\n  hw-genie multi arena-watch --capture --target-heroes 101 102 103 104 105 --once",
@@ -4995,7 +5017,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_arena_watch.add_argument(
         "--team",
         default=None,
-        help="Arena team preset (default: each account's arena_defaults.team, else its only preset)",
+        help="Arena team preset (default: each account's arena_defaults.team, else its only preset; create one with `arena team set --default`)",
     )
     p_multi_arena_watch.add_argument(
         "--target-heroes",
@@ -5109,7 +5131,8 @@ def main(argv=None):
         if hasattr(args, "func"):
             args.func(args)
         else:
-            print(f"Command {args.command} not implemented yet.")
+            print(f"Error: Command {args.command} not implemented yet.", file=sys.stderr)
+            sys.exit(2)
     except HWAuthError as e:
         print(f"\n{Emojis.ERROR}Authentication Error: {e}", file=sys.stderr)
         sys.exit(1)
