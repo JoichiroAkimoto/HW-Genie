@@ -45,8 +45,9 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 - **Arena (targeted attack)**: 自分より上位の指定プレイヤーをチーム指定で攻撃（`hw-genie arena status` / `top` / `plan` / `auto` / `target-watch` / `find-enemies` / `snapshot` / `team` / `attack`。`--rank` または `--user-id`、`--team` プリセット / `--heroes`・`--pet`・`--banner`・`--favor` の直接指定、`--dry-run` で攻撃なしの候補確認、`--candidate-retries` で候補リスト更新回数を指定。`topGet` はトップ50のみ。戦闘ログから攻撃編成を提案する `plan`、自アカウント/ギルドを除外して自動選択する `auto`、指定防衛を監視して1回攻撃する `target-watch` も利用可能。通常攻撃は「最新の `arenaFindEnemies` 候補」かつ「`arenaCheckTargetRange` が true」の両方を満たす相手のみ。範囲チェックのウィンドウは順位/リーグ依存（22位/34位では ±21、GA 51位では5〜50位）。`find-enemies` は候補を1回取得して保存し（`target-watch --from-snapshot` の入力）、`snapshot` は保存候補と現在順位を表示するだけ（`arenaFindEnemies` は呼ばず `--force` もない）、`attack --from-snapshot`（実験用）は保存候補へ攻撃する（上位のみは現在の `topGet` で強制、range false は `--force` 指定時のみ送信）。詳細は `.agents/skills/arena/SKILL.md` / `docs/api/ARENA_API.md`）。
 - **Battle Log Corpus**: `battleGetByType` から Arena / Grand Arena / ToE の戦闘リプレイ（攻撃・防衛の編成/ステータス、seed、結果）を取り込み、編成単位の勝率を集計（`hw-genie battle import` / `battle stats`。`battle import` は `--type` / `--limit` / `--offset` / `--dry-run` / `--no-sync` / `--json`、`battle stats` は `--type` / `--defender-id` / `--by defender|matchup` / `--min-samples` / `--game-version` / `--limit` / `--json`）。複数の防衛編成を含むリプレイは先頭チームのみ保存し、`completeness=partial` になります。
 - **Multi Account**: 複数アカウントのレイド・ショッピング・デイリークエスト・consumable 消費を単一プロセス内で並列実行（`hw-genie multi <mode>`）。
-- **DB Sync**: `hw-genie sync` でローカル Turso レプリカをクラウドと明示的に同期（`-a/--account` は受け付けない。指定できるのは `--debug` のみ）。
-- **DB Check**: `hw-genie db-check` で全アカウントの `account_configs` を走査し、壊れた config JSON（手動編集ミス等）を検出・一覧表示（壊れがあれば exit 1。`-a/--account` は受け付けない。指定できるのは `--debug` のみ）。壊れた行は読み取り時に警告付きでスキップされるため日常操作は続行可能。
+- **Version / Help / Completion**: `hw-genie --version` でバージョン表示、`hw-genie help [command...]` で各階層のヘルプ表示（例: `hw-genie help arena plan`）、`hw-genie completion bash|zsh` でパーサ木から生成したシェル補完スクリプトを表示します（`-a/--account` の値と `multi` のアカウント位置は `hw-genie auth --list-names` で動的補完）。
+- **DB Sync**: `hw-genie sync` でローカル Turso レプリカをクラウドと明示的に同期（`-a/--account` は受け付けない。指定できる共通オプションは `--debug` / `--quiet` のみ）。
+- **DB Check**: `hw-genie db-check` で全アカウントの `account_configs` を走査し、壊れた config JSON（手動編集ミス等）を検出・一覧表示（壊れがあれば exit 1。`-a/--account` は受け付けない。指定できる共通オプションは `--debug` / `--quiet` のみ）。壊れた行は読み取り時に警告付きでスキップされるため日常操作は続行可能。
 - **Run Log**: `multi` 実行（hwda / hwsa / Docker / 別ホストの CLI 直実行）の結果サマリーと出力全文を DB（`run_logs` テーブル）に保存し、Turso 同期経由で全環境から閲覧可能（`hw-genie log ls` / `log show <id>`。実行環境識別子 `ユーザー名@ホスト名` を自動記録。保持日数は `HW_LOG_KEEP_DAYS`、デフォルト 7 日）。
 - **Auth & Session Sync**: `curl` コマンドを利用したセッション情報の管理・更新。ユーザースクリプトを使用した自動同期機能に対応。
 
@@ -64,8 +65,11 @@ uv sync
 
 # 2. 実行 (ルートディレクトリから直接可能)
 uv run hw-genie --help
+uv run hw-genie --version
+uv run hw-genie help arena plan
+uv run hw-genie completion bash > _hwgenie
 
-# デバッグログを表示する場合 (--debug は最初のサブコマンド以降の任意の階層に配置可能、正規形は葉の直前)
+# デバッグログを表示する場合 (--debug はトップレベル先頭を含む任意の階層に配置可能、正規形は葉の直前)
 uv run hw-genie auth --list --debug
 ```
 
@@ -379,7 +383,10 @@ bin/hwsa
 - `multi toe`: 全アカウントの Titan Arena Tier 自動攻略のみ（`--engine`（`hybrid` は RAID、`live` は個別/壁の実戦）/ `--seeds`（既定 10） / `--threshold` / `--max-attempts` / `--rounds`（live で rival が閾値未満の間チームローテーションを周回）/ `--end-on-loss` / `--no-end-on-loss` / `--no-bank-best-loss` 対応、他モード同様 `--parallel`・`HW_MAX_PARALLEL` で同時実行数制御（`live` は各アカウントのゲームタブが描画されている必要があり、別ウィンドウで同時表示できない場合は `--parallel 1`）、Ctrl+C で中断した場合は実行中アカウントの部分サマリー（Won/Tier/Left）を保持して表示、2回目で強制終了）
 - `multi gift-up` / `multi gift-reset`: 全アカウントのエレメントギフト一括 MAX 化／低 power ヒーローのギフト drop（コイン全額回収）のみ（未 MAX は power 降順に 1 体ずつレベル 30 まで。`--limit` は両モード対応で既定は gift-up=コインが続く限り／gift-reset=閾値以下の全対象、`--max-power`（既定 100,000）は `gift-reset` のみ対応で `gift-up` に指定すると worker 起動前に exit 2、他モード同様 `--parallel`・`HW_MAX_PARALLEL` で同時実行数制御、`--dry-run` で予行確認可（アカウント別サマリ表 `Account | ✅ Done | 💰 Coins | 🪙 Left | ⏭️ Blocked | ❌ Failed | ℹ️ Note` に計画体数・計画コインが載り、`Failed` は計数専用・理由は `Note` 列）。書き込みは非対話で全アカウントに及ぶため **`--yes` 必須**（無いと worker を起動せず exit 2）、dry-run は読み取りのみなので `--yes` 不要で逐次実行に強制、実行中の失敗は失敗計上なので exit 1（3 分類の打ち切り契約は **`gift-up` のみ**: コイン枯れ `NotEnough` ＝打ち切り／既知のヒーロー個別業務エラー `NotAvailable` ＝その体だけ失敗で継続／未知エラー名・transport 失敗＝打ち切り＝安全側。`gift-reset` は drop が資源を消費しないため、非認証の失敗（`NotEnough` を含む）はその体を失敗計上して次へ継続し、失敗が残れば exit 1、認証切れだけは即中断））
 - `multi <mode> --dry-run`: 対応は `quests` / `consumable` / `seers-game` / `power-tournament` / `gift-up` / `gift-reset` / `challenge` / `asgard-raid` / `arena-watch` のみ。`daily` / `full` / `asgard-shop` / `toe` / `battle` では exit 2。
-- 呼び出し形式: `hw-genie multi <mode> [accounts...] [mode-options] [--parallel N] [--debug]`（例: `hw-genie multi toe --engine live --parallel 1 Alice`、`hw-genie multi daily Alice --iterations 5`）。`<mode>` は必須で14モードのいずれか、モード固有オプションはモードより後ろに置きます。`--parallel` / `--debug` はモードの前後どちらに置いても構いません（正規形はモード後）。ロングオプションは完全な綴りで記述します（省略形は受け付けません。例: `multi toe --eng hybrid` はエラーになります。他の単体コマンドとは異なる点です）。モード省略（裸の `multi`）、モード固有オプションの前置（例: `multi --engine live toe`）、および他のモードのオプション（例: `multi daily --pick 3`）は起動前にエラー（exit 2）になります。
+- 呼び出し形式: `hw-genie multi <mode> [accounts...] [mode-options] [--parallel N] [--debug]`（例: `hw-genie multi toe --engine live --parallel 1 Alice`、`hw-genie multi daily Alice --iterations 5`）。`<mode>` は必須で14モードのいずれか、モード固有オプションはモードより後ろに置きます。`--parallel` / `--debug` はモードの前後どちらに置いても構いません（正規形はモード後）。ロングオプションは完全な綴りで記述します（省略形は受け付けません。全コマンド共通で、例: `multi toe --eng hybrid` や `toe run --eng hybrid` はエラーになります）。モード省略（裸の `multi`）、モード固有オプションの前置（例: `multi --engine live toe`）、および他のモードのオプション（例: `multi daily --pick 3`）は起動前にエラー（exit 2）になります。
+- `--quiet`: 進捗・ステップログを抑止します（結果サマリーとエラーは表示します。`--debug` と同時指定時は `--debug` が優先され、INFO ログと runner の進捗表示が抑止されます）。抑止されるのは runner の進捗表示と INFO レベルのログのみで、各ルーチン内部のステップ表示や単体コマンドの結果表示は抑止しません。
+- `--json` 対応（単体コマンドのみ。`multi` 配下は並列出力が混ざるため対応しません）: `auth --list` / `--list-names`、`log ls` / `log show`、`db-check`、`arena status` / `arena top`、`quests`、`chat`、`power-tournament`、`gift status`、`inventory`。`arena top`・`gift status`・`inventory` では従来の `--raw` の別名として `--json` を使えます（出力は従来の `--raw` と同じ）。`quests --json` は表示用の構造化一覧で、`--raw` の生レスポンス JSON とは別物です。
+- 失敗時の再実行: 失敗アカウントがある場合、サマリー後に失敗アカウント一覧と再実行コマンド（元のコマンドからアカウントだけを取り除き、失敗アカウントを末尾に付けた形）を表示します。
 - 同時実行数は環境変数 `HW_MAX_PARALLEL` で制限（0 / 未設定 = アカウント数 = 事実上無制限）
 
 ### libSQL (Turso) の利用
@@ -621,7 +628,7 @@ HW-Genie の開発を継続・改善するために、[GitHub Sponsors](https://
 <details>
 <summary><strong>Q. アカウントはどうやって指定しますか</strong></summary>
 
-`-a` / `--account` オプションでプレイヤー名を指定します。`-a` / `--account` と `--debug` は最初のサブコマンド以降の任意の階層に置けます（正規形は葉の直前。例: `hw-genie arena status -a Alice`、`hw-genie arena -a Alice status` のどちらも可）。同じオプションを複数階層に書いた場合は最後の指定が勝ちます。アカウントを受け付けない `log` / `auth-server` / `multi`（`multi` は位置引数 accounts で指定）は `-a/--account` を受け付けません。登録アカウントが 1 件のみの場合は自動選択されます。複数アカウントを扱う場合は `hw-genie multi <mode>` を使います。
+`-a` / `--account` オプションでプレイヤー名を指定します。`-a` / `--account` と `--debug`・`--quiet` はトップレベル先頭を含む任意の階層に置けます（正規形は葉の直前。例: `hw-genie arena status -a Alice`、`hw-genie arena -a Alice status`、`hw-genie -a Alice arena status` のいずれも可）。同じオプションを複数階層に書いた場合は最後の指定が勝ちます。アカウントを受け付けない `log` / `auth-server` / `multi`（`multi` は位置引数 accounts で指定）は `-a/--account` を受け付けません。登録アカウントが 1 件のみの場合は自動選択されます。複数アカウントを扱う場合は `hw-genie multi <mode>` を使います。
 
 </details>
 

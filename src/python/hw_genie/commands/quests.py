@@ -11,7 +11,7 @@ import json
 import logging
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
 
@@ -540,6 +540,7 @@ def run_quest_status(
     show_all: bool = False,
     raw: bool = False,
     category: str | None = None,
+    as_json: bool = False,
 ) -> list[Quest]:
     """クエスト一覧を取得し、未完了（state!=3）のクエストを中心に表示する。
 
@@ -550,18 +551,38 @@ def run_quest_status(
         取得・パース済みの全 :class:`Quest` リスト。
     """
     account = resolve_account(account_alias)
+
+    def _emit_empty():
+        if as_json:
+            print(
+                json.dumps(
+                    {"account": account, "total": 0, "quests": []},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+
     res = client.quest_get_all()
     if res.status != ResponseStatus.SUCCESS:
-        print(f"❌ Failed to fetch quests: {res.status.value} ({res.error_name or '-'})")
+        if not as_json:
+            print(f"❌ Failed to fetch quests: {res.status.value} ({res.error_name or '-'})")
+        else:
+            _emit_empty()
         return []
 
     raw_data = res.detail.get("response") if isinstance(res.detail, dict) else None
     if raw_data is None:
-        print("❌ Unexpected questGetAll response format.")
+        if not as_json:
+            print("❌ Unexpected questGetAll response format.")
+        else:
+            _emit_empty()
         return []
     quests = parse_quests(raw_data)
     if not quests:
-        print("ℹ️  No quests found.")
+        if not as_json:
+            print("ℹ️  No quests found.")
+        else:
+            _emit_empty()
         return []
 
     if raw:
@@ -572,11 +593,30 @@ def run_quest_status(
     if category:
         quests = [q for q in quests if q.category == category]
         if not quests:
-            print(f"ℹ️  No quests in category '{category}'.")
+            if not as_json:
+                print(f"ℹ️  No quests in category '{category}'.")
+            else:
+                _emit_empty()
             return []
 
     # state==3（受領済み）は questGetAll に通常現れないが、保険で除外
     visible = quests if show_all else [q for q in quests if not q.is_done]
+
+    if as_json:
+        items = [
+            asdict(q)
+            for cat in CATEGORIES
+            for q in visible
+            if q.category == cat
+        ]
+        print(
+            json.dumps(
+                {"account": account, "total": len(quests), "quests": items},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return quests
 
     if show_all:
         done = sum(1 for q in quests if q.is_done)

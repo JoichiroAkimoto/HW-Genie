@@ -191,6 +191,19 @@ def test_run_quest_status_raw(capsys):
     assert payload[0]["id"] == 10004
 
 
+def test_run_quest_status_json(capsys):
+    client = _make_client()
+    quests = run_quest_status(client, account_alias="Alice", as_json=True)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["account"] == "Alice"
+    assert payload["total"] == 15
+    ids = [q["id"] for q in payload["quests"]]
+    assert 10004 in ids
+    # state=3（受領済み）は既定で除外される
+    assert 20010002 not in ids
+    assert len(quests) == 15
+
+
 def test_run_quest_status_failure(capsys):
     client = HWClient(headers={"x-auth-token": "test"})
     res = MagicMock()

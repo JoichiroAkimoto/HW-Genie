@@ -32,8 +32,8 @@ uv run hw-genie db-check
 ```
 
 - アカウントは実名（プレイヤー名）。`-a` 省略時は登録1件なら自動、複数なら指定が必要。`multi` は未指定で全アカウント。
-- 破壊的・資源消費操作はまず `--dry-run`。`-a/--account`・`--debug` は最初のサブコマンド以降の任意の階層に置ける（正規形は葉の直前。例: `hw-genie arena status -a Alice --debug`、`hw-genie arena -a Alice status` も可）。複数階層に書いた場合は最後の指定が勝つ。アカウントを受け付けない `log` / `auth-server` / `multi`（`multi` は位置引数 accounts で指定）は `-a/--account` を受け付けません。
-- `sync` / `db-check` はアカウントを指定しません（`-a/--account` は受け付けず、`--debug` のみ）。
+- 破壊的・資源消費操作はまず `--dry-run`。`-a/--account`・`--debug`・`--quiet` はトップレベル先頭を含む任意の階層に置ける（正規形は葉の直前。例: `hw-genie arena status -a Alice --debug`、`hw-genie arena -a Alice status`、`hw-genie -a Alice arena status` も可）。複数階層に書いた場合は最後の指定が勝つ。アカウントを受け付けない `log` / `auth-server` / `multi`（`multi` は位置引数 accounts で指定）は `-a/--account` を受け付けません。
+- `sync` / `db-check` はアカウントを指定しません（`-a/--account` は受け付けず、共通オプションは `--debug` / `--quiet` のみ）。
 - `multi <mode> --dry-run` の対応モードは README の multi 節を参照（`arena-watch` は対応。`daily` / `full` / `asgard-shop` / `toe` / `battle` は非対応）。
 - コマンドの引数・挙動は README と各スキルに書く（このファイルには重複して書かない）。
 

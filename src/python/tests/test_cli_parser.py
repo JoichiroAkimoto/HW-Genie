@@ -136,7 +136,7 @@ def test_main_accepts_argv_and_normalizes_before_dispatch(monkeypatch):
 
     seen = {}
     monkeypatch.setattr(main_mod, "cmd_arena_status", lambda args: seen.setdefault("args", args))
-    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False: None)
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False, quiet=False: None)
     monkeypatch.setattr("hw_genie.core.database.init_db", lambda **kwargs: None)
     monkeypatch.setattr(
         "hw_genie.core.database.install_token_masking_filter", lambda: None
@@ -153,7 +153,7 @@ def test_main_without_func_default_exits_2_to_stderr(monkeypatch, capsys):
     for sub in [fresh, *_walk(fresh)]:
         sub._defaults.pop("func", None)
     monkeypatch.setattr(main_mod, "_build_parser", lambda: fresh)
-    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False: None)
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False, quiet=False: None)
     monkeypatch.setattr("hw_genie.core.database.init_db", lambda **kwargs: None)
     monkeypatch.setattr(
         "hw_genie.core.database.install_token_masking_filter", lambda: None
@@ -411,6 +411,7 @@ def test_raw_parse_fills_common_attributes(parser, argv):
     args = parser.parse_args(argv)
     assert args.account is None
     assert args.debug is False
+    assert args.quiet is False
     assert not hasattr(args, "parallel")
 
 
@@ -419,6 +420,7 @@ def test_raw_parse_fills_multi_common_attributes(parser, mode):
     args = parser.parse_args(["multi", mode])
     assert args.account is None
     assert args.debug is False
+    assert args.quiet is False
     assert args.parallel is None
     assert args.accounts == []
 
@@ -448,9 +450,10 @@ def test_multi_rejects_abbreviated_long_options(parser, argv):
     assert exc.value.code == 2
 
 
-def test_single_command_still_accepts_abbreviated_long_option(parser):
-    args = _parse(parser, ["toe", "run", "--eng", "hybrid"])
-    assert args.engine == "hybrid"
+def test_single_command_rejects_abbreviated_long_option(parser):
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["toe", "run", "--eng", "hybrid"])
+    assert exc.value.code == 2
 
 
 def test_multi_double_dash_tail_is_positional_verbatim(parser):
@@ -779,3 +782,379 @@ def test_epilog_examples_parse(parser):
         except SystemExit as exc:
             failures.append((prog, argv, exc.code))
     assert failures == []
+
+
+# --- --version / help subcommand / top-level common options ---
+
+
+def test_version_action(parser, capsys):
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["--version"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().out.strip().startswith("hw-genie ")
+
+
+def test_help_subcommand(parser, capsys):
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["help"])
+    assert exc.value.code == 0
+    assert "completion" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["help", "arena", "plan"])
+    assert exc.value.code == 0
+    assert "Recommend attacker lineups" in capsys.readouterr().out
+
+
+def test_help_subcommand_invalid_path_exits_2(parser):
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["help", "arena", "bogus"])
+    assert exc.value.code == 2
+
+
+def test_multi_account_named_help_is_not_a_help_subcommand(parser):
+    args = _parse(parser, ["multi", "daily", "help"])
+    assert args.mode == "daily"
+    assert args.accounts == ["help"]
+
+
+def test_top_level_common_options(parser):
+    assert _parse(parser, ["-a", "Alice", "daily"]).account == "Alice"
+    assert _parse(parser, ["--debug", "arena", "status"]).debug is True
+    assert _parse(parser, ["--quiet", "arena", "status"]).quiet is True
+    assert _parse(parser, ["arena", "status", "--quiet"]).quiet is True
+    # Leaf occurrence wins over the top-level occurrence.
+    args = _parse(parser, ["-a", "Alice", "arena", "status", "-a", "Bob"])
+    assert args.account == "Bob"
+    args = _parse(parser, ["--debug", "auth-server"])
+    assert args.debug is True
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["-a", "Alice", "multi", "daily"],
+        ["-a", "Alice", "log", "ls"],
+        ["-a", "Alice", "auth-server"],
+        ["-a", "Alice", "sync"],
+        ["-a", "Alice", "db-check"],
+        ["-a", "Alice", "completion", "bash"],
+    ],
+)
+def test_top_level_account_rejected_for_account_less_commands(monkeypatch, capsys, argv):
+    import hw_genie.main as main_mod
+
+    init_calls = []
+    monkeypatch.setattr(
+        "hw_genie.core.database.init_db", lambda **kwargs: init_calls.append(kwargs)
+    )
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False, quiet=False: None)
+    with pytest.raises(SystemExit) as exc:
+        main(argv)
+    assert exc.value.code == 2
+    assert init_calls == []
+    assert "--account is not supported" in capsys.readouterr().err
+
+
+# --- error display: deepest usage and did-you-mean ---
+
+
+def test_error_shows_deepest_usage(parser, capsys):
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["toe", "run", "--bogus"])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert err.startswith("usage: hw-genie toe run")
+    assert "error:" in err
+
+
+def test_error_did_you_mean_invalid_choice(parser, capsys):
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["arena", "statsu"])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "invalid choice: 'statsu'" in err
+    assert "Did you mean 'status'?" in err
+
+
+def test_error_did_you_mean_unknown_long_option(parser, capsys):
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["toe", "run", "--eng", "hybrid"])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "unrecognized arguments: --eng" in err
+    assert "Did you mean '--engine'?" in err
+
+
+def test_error_deepest_parser_with_account_named_like_subcommand(parser, capsys):
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["arena", "-a", "status", "status", "--bogus"])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert err.startswith("usage: hw-genie arena status")
+
+
+# --- completion generation ---
+
+
+def test_completion_scripts_contain_commands_and_options(parser):
+    from hw_genie.main import _generate_bash_completion, _generate_zsh_completion
+
+    bash = _generate_bash_completion(parser)
+    for needle in ("arena", "multi", "--account", "-a", "auth --list-names", "complete -F _hwgenie"):
+        assert needle in bash
+    zsh = _generate_zsh_completion(parser)
+    for needle in ("arena", "multi", "--account", "auth --list-names", "#compdef hw-genie"):
+        assert needle in zsh
+
+
+def test_completion_bash_syntax(parser, tmp_path):
+    import shutil
+    import subprocess
+
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash not available")
+    from hw_genie.main import _generate_bash_completion
+
+    script = tmp_path / "hwgenie.bash"
+    script.write_text(_generate_bash_completion(parser))
+    result = subprocess.run([bash, "-n", str(script)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_completion_zsh_syntax(parser, tmp_path):
+    import shutil
+    import subprocess
+
+    zsh = shutil.which("zsh")
+    if zsh is None:
+        pytest.skip("zsh not available")
+    from hw_genie.main import _generate_zsh_completion
+
+    script = tmp_path / "hwgenie.zsh"
+    script.write_text(_generate_zsh_completion(parser))
+    result = subprocess.run([zsh, "-n", str(script)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_completion_command_parse_and_output(parser, capsys):
+    args = _parse(parser, ["completion", "bash"])
+    assert args.completion_shell == "bash"
+    args.func(args)
+    out = capsys.readouterr().out
+    assert out.startswith("# hw-genie bash completion")
+
+    args = _parse(parser, ["completion", "zsh"])
+    assert args.completion_shell == "zsh"
+    args.func(args)
+    assert capsys.readouterr().out.startswith("#compdef hw-genie")
+
+
+# --- --quiet: logging priority and runner suppression ---
+
+
+def test_setup_logging_debug_takes_precedence_over_quiet():
+    import logging
+
+    from hw_genie.main import setup_logging
+
+    previous = logging.getLogger().level
+    try:
+        setup_logging(debug=True, quiet=True)
+        assert logging.getLogger().level == logging.DEBUG
+        setup_logging(debug=False, quiet=True)
+        assert logging.getLogger().level == logging.WARNING
+        setup_logging(debug=False, quiet=False)
+        assert logging.getLogger().level == logging.INFO
+    finally:
+        logging.getLogger().setLevel(previous)
+
+
+def test_runner_quiet_suppresses_progress_dashboard(capsys):
+    from hw_genie.runner import ToeProgressDashboard, set_quiet
+
+    try:
+        set_quiet(True)
+        ToeProgressDashboard().update("Alice", "working", force=True)
+        assert capsys.readouterr().out == ""
+        set_quiet(False)
+        ToeProgressDashboard().update("Alice", "working", force=True)
+        assert "working" in capsys.readouterr().out
+    finally:
+        set_quiet(False)
+
+
+# --- --json parser surface ---
+
+
+@pytest.mark.parametrize(
+    "argv,attr",
+    [
+        (["auth", "--list", "--json"], "json"),
+        (["log", "ls", "--json"], "json"),
+        (["log", "show", "3", "--json"], "json"),
+        (["db-check", "--json"], "json"),
+        (["arena", "status", "--json"], "json"),
+        (["quests", "--json"], "json"),
+        (["chat", "--json"], "json"),
+        (["power-tournament", "--json"], "json"),
+        (["gift", "status", "--json"], "raw"),
+        (["inventory", "--json"], "raw"),
+        (["arena", "top", "--json"], "raw"),
+    ],
+)
+def test_json_options_parse(parser, argv, attr):
+    assert getattr(_parse(parser, argv), attr) is True
+
+
+def test_multi_has_no_json_option(parser):
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["multi", "daily", "--json"])
+    assert exc.value.code == 2
+
+
+# --- --json handler output is pure JSON ---
+
+
+def test_auth_list_json_handler(monkeypatch, capsys):
+    import json as _json
+    from types import SimpleNamespace
+
+    import hw_genie.main as main_mod
+    from hw_genie.core.session_manager import SessionManager
+
+    monkeypatch.setattr(SessionManager, "list_accounts", classmethod(lambda cls: ["Alice"]))
+    monkeypatch.setattr(
+        SessionManager,
+        "load",
+        classmethod(
+            lambda cls, alias: {
+                "player": {
+                    "name": "Alice",
+                    "arena_rank": 12,
+                    "grand_rank": 34,
+                    "gold": 1000,
+                    "gems": 50,
+                    "level": 130,
+                    "energy": 100,
+                },
+                "memo": "hi",
+                "last_updated": "2026-01-01T00:00:00+00:00",
+                "last_item_raid_mission_id": 101,
+            }
+        ),
+    )
+    args = SimpleNamespace(
+        list=True, list_names=False, fresh=False, json=True, account=None
+    )
+    main_mod.cmd_auth(args)
+    rows = _json.loads(capsys.readouterr().out)
+    assert rows[0]["name"] == "Alice"
+    assert rows[0]["memo"] == "hi"
+    assert rows[0]["arena"] == "12"
+
+
+def test_log_json_handlers(monkeypatch, capsys):
+    import json as _json
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    import hw_genie.main as main_mod
+
+    ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    row = SimpleNamespace(
+        id=7,
+        started_at=ts,
+        finished_at=ts,
+        mode="daily",
+        status="failed",
+        accounts=[{"account": "Alice", "ok": False, "error": "boom"}],
+        exit_code=1,
+        hostname="host",
+        log_file=None,
+        error_summary="1 account(s) failed: Alice (boom)",
+        log_text="output",
+    )
+    monkeypatch.setattr("hw_genie.core.run_log.list_run_logs", lambda limit=10: [row])
+    main_mod.cmd_log_ls(SimpleNamespace(limit=10, json=True))
+    listed = _json.loads(capsys.readouterr().out)
+    assert listed == [
+        {
+            "id": 7,
+            "started_at": "2026-01-01T00:00:00+00:00",
+            "mode": "daily",
+            "status": "failed",
+            "ok": 0,
+            "total": 1,
+            "exit_code": 1,
+            "hostname": "host",
+        }
+    ]
+
+    monkeypatch.setattr("hw_genie.core.run_log.get_run_log", lambda run_id: row)
+    main_mod.cmd_log_show(SimpleNamespace(run_id=7, json=True))
+    shown = _json.loads(capsys.readouterr().out)
+    assert shown["id"] == 7
+    assert shown["log_text"] == "output"
+    assert shown["accounts"][0]["account"] == "Alice"
+
+
+def test_arena_status_json_handler(monkeypatch, capsys):
+    import json as _json
+    from types import SimpleNamespace
+
+    import hw_genie.main as main_mod
+    from hw_genie.commands.arena import ArenaStatus, ArenaTeam
+
+    monkeypatch.setattr(main_mod, "_ensure_session", lambda args, account=None: {"x-auth-token": "t"})
+    monkeypatch.setattr(main_mod, "HWClient", lambda headers: object())
+    monkeypatch.setattr(main_mod, "resolve_account", lambda account=None: "Alice")
+    status = ArenaStatus(
+        place=12,
+        grand_place=34,
+        user_id=123,
+        name="Alice",
+        attempts=5,
+        cooldown=0,
+        saved_team=ArenaTeam(heroes=[1, 2, 3, 4, 5]),
+        defense_team=None,
+    )
+    monkeypatch.setattr("hw_genie.commands.arena.fetch_arena_status", lambda client: status)
+    main_mod.cmd_arena_status(SimpleNamespace(account="Alice", json=True))
+    data = _json.loads(capsys.readouterr().out)
+    assert data["place"] == 12
+    assert data["saved_team"]["heroes"] == [1, 2, 3, 4, 5]
+
+
+def test_power_tournament_json_handler(monkeypatch, capsys):
+    import json as _json
+    from types import SimpleNamespace
+
+    import hw_genie.main as main_mod
+    from hw_genie.commands.power_tournament import (
+        PowerTournamentResult,
+        TournamentClaimResult,
+        TournamentRankEntry,
+    )
+    from hw_genie.core.client import ResponseStatus
+
+    monkeypatch.setattr(main_mod, "_ensure_session", lambda args, account=None: {"x-auth-token": "t"})
+    monkeypatch.setattr(main_mod, "HWClient", lambda headers: object())
+    monkeypatch.setattr(main_mod, "resolve_account", lambda account=None: "Alice")
+    result = PowerTournamentResult(
+        account="Alice",
+        dry_run=True,
+        ranking=[TournamentRankEntry(place=1, user_id="123", name="Alice", points=100)],
+        claims=[TournamentClaimResult(reward_id=1, status=ResponseStatus.SUCCESS)],
+    )
+    monkeypatch.setattr(
+        "hw_genie.commands.power_tournament.run_power_tournament", lambda *a, **k: result
+    )
+    main_mod.cmd_power_tournament(
+        SimpleNamespace(account="Alice", top=3, dry_run=True, json=True)
+    )
+    data = _json.loads(capsys.readouterr().out)
+    assert data["account"] == "Alice"
+    assert data["ranking"][0]["points"] == 100
+    assert data["claims"][0]["status"] == "success"
