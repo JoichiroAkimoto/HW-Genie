@@ -203,7 +203,7 @@ uv run hw-genie --help
 
 #### 実行ログの確認
 
-`multi` 実行（hwda / hwsa / CLI 直実行 / Docker）は、終了時に結果サマリーと出力全文を DB の `run_logs` テーブルへ保存します（best-effort: DB 書き込みが失敗しても実行自体は中断されません）。Turso 同期を利用している場合、別ホストからも同じログを確認できます。フルログのファイル（`data/logs/`）は従来どおり `bin/hwda` / `bin/hwsa` が保存します。
+`multi` 実行（hwda / hwsa / CLI 直実行 / Docker）は、終了時に結果サマリーと出力全文を DB の `run_logs` テーブルへ保存します（best-effort: DB 書き込みが失敗しても実行自体は中断されません）。Turso 同期を利用している場合、別ホストからも同じログを確認できます。フルログのファイル（`data/logs/`）は `bin/hwda` / `bin/hwsa` が保存します。
 
 ```bash
 uv run hw-genie log ls          # 直近の実行一覧（--limit N で件数指定）
@@ -218,7 +218,7 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 
 - `TURSO_SYNC_INTERVAL` は設定しないこと: 設定すると libSQL が接続オープン直後にバックグラウンド sync を走らせ、複数接続を並列に使うコマンド（`auth --list --fresh` 等）で WAL 競合を毎回招きます（新鮮さは接続時 sync が担保します）。長時間稼働の hwda/hwsa コンテナ用にのみ docker-compose.yml で個別指定しています。
 - 接続時同期 (`TURSO_SYNC_ON_CONNECT=true`、既定) では、レプリカ接続のたびに `conn.sync()` をブロック実行し、必ず最新状態を読み込みます。バックグラウンド同期 (`sync_interval`) はプロセスが生存している間しか動きません。
-- 書き込みはリモート直接 (`TURSO_WRITE_REMOTE=true`): `SessionRepository` の書き込み系メソッド（`update_config` 等）はローカルレプリカではなくリモートプライマリへ直接書き込みます。読み取りは引き続きローカルレプリカ（`TURSO_SYNC_ON_CONNECT` で最新化）を使用するため、端末間で一貫性が保たれます。未設定時は読み書きとも従来のレプリカ経由で動作します。
+- 書き込みはリモート直接 (`TURSO_WRITE_REMOTE=true`): `SessionRepository` の書き込み系メソッド（`update_config` 等）はローカルレプリカではなくリモートプライマリへ直接書き込みます。読み取りは引き続きローカルレプリカ（`TURSO_SYNC_ON_CONNECT` で最新化）を使用するため、端末間で一貫性が保たれます。未設定時は読み書きともレプリカ経由で動作します。
 - WAL 競合の自動リトライ: 同一プロセス内では接続時 `sync()` と書き込みトランザクションが共有ロック（RLock）で直列化され、プロセス間の競合のみ指数バックオフ付きで自動リトライされます（非競合エラーは即時失敗）。頻発する場合は `TURSO_READ_REMOTE=true` と `TURSO_WRITE_REMOTE=true` を併用した完全リモート構成（ローカルファイル不使用）に切り替えることで構造的に回避できます。
 - パス解決: `DATABASE_URL` のローカルファイルパスは、`sqlite+libsql:///./data/hw_genie.db`（`./` 付き相対・推奨）が `PKG_ROOT/data/hw_genie.db`、`sqlite+libsql:////abs/path.db`（4スラッシュ）がそのまま絶対パス、`sqlite+libsql:///data/hw_genie.db`（3スラッシュ、`./` なし）がリテラル絶対パス `/data/...` として解決されます。`./` 付き相対パスはコンテナ(/app/data)とホスト(リポジトリの data/)で同じ .env が使えます。
 - 実装メモ: `sqlalchemy-libsql` 0.2.0 の標準ダイアレクトはローカルファイル時に `sync_url` 等を破棄してしまうため、`hw_genie/core/database.py` の `TursoReplicaDialect` がこれらを `libsql_experimental.connect` へ転送します。`sqlite+libsql://` スキームをそのまま利用できます。

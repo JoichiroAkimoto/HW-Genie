@@ -90,6 +90,14 @@ turso db shell hw-genie-db "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE
 
 `SchemaVersionError` が出た場合はメッセージとヒントに従ってください。保存値が新しすぎる場合は HW-Genie を更新します（`hw-genie sync` では復旧しません）。共有スキーマを確認できない／ローカルが古い場合は、ネットワークを確認して `uv run hw-genie sync` を実行してから再起動します。`schema_meta` に `value` 列が無い、`key` が PRIMARY KEY でない、`key` がテキスト系（TEXT / CLOB / CHAR / VARCHAR）でも無型でもない（`INTEGER PRIMARY KEY` は rowid 別名で `datatype mismatch`）、または `value` が数値として読めない型（BLOB 等）の場合は、**共有 DB（レプリカ構成）なら `turso db shell hw-genie-db` で `schema_meta` を直してから各端末で `hw-genie sync`**、**プレーンなローカル DB ならリストアまたは再作成**を行います（[docs/db/schema.md](../../../docs/db/schema.md#スキーマバージョン)）。
 
+### 4. 壊れた config JSON の確認（db-check）
+
+`account_configs` の壊れた JSON 行は、読み取り時に警告付きでスキップされるため、日常操作は続行できます。壊れた行の有無と箇所は次で確認します（壊れた行が1件でもあれば exit 1）:
+
+```bash
+uv run hw-genie db-check
+```
+
 ## AI エージェント向け
 
 機能開発時の DB 確認は以下の手順で行ってください。
