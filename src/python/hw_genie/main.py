@@ -36,7 +36,7 @@ from hw_genie.runner import (
     multi_headers_ready as _runner_headers_ready,
     preflight_multi_accounts as _runner_preflight,
 )
-from hw_genie.runner import run_all_accounts, summarize, resolve_max_parallel
+from hw_genie.runner import run_all_accounts, set_quiet, summarize, resolve_max_parallel
 
 
 _SENSITIVE_HEADER_PREFIXES = ("x-auth-", "authorization", "cookie")
@@ -2181,7 +2181,6 @@ def cmd_multi(args):
         request_cancel,
         reset_cancel,
         seers_game_routine,
-        set_quiet,
         summarize_arena_watch,
         summarize_asgard_raid,
         summarize_asgard_shop,
@@ -2195,8 +2194,6 @@ def cmd_multi(args):
         summarize_toe,
         toe_routine,
     )
-
-    set_quiet(bool(getattr(args, "quiet", False)) and not bool(getattr(args, "debug", False)))
 
     mode = args.mode
     accounts = args.accounts
@@ -5824,6 +5821,9 @@ def main(argv=None):
     from hw_genie.core.database import SchemaVersionError, init_db
 
     setup_logging(getattr(args, "debug", False), quiet=getattr(args, "quiet", False))
+    set_quiet(
+        bool(getattr(args, "quiet", False)) and not bool(getattr(args, "debug", False))
+    )
 
     # Mask Turso auth tokens that may appear in logged DB connection URLs.
     from hw_genie.core.database import install_token_masking_filter

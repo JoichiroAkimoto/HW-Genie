@@ -752,7 +752,7 @@ def test_cmd_multi_rerun_line_keeps_option_value_named_like_account(monkeypatch,
 
 
 @pytest.mark.usefixtures("bypass_multi_preflight")
-def test_cmd_multi_quiet_suppressed_unless_debug(monkeypatch, capsys):
+def test_main_quiet_suppressed_unless_debug(monkeypatch, capsys):
     """quiet は runner 進捗を抑止するが、--debug 同時指定時は無効になる。"""
     from hw_genie import main
     from hw_genie.core.client import PlayerStatus
@@ -763,28 +763,19 @@ def test_cmd_multi_quiet_suppressed_unless_debug(monkeypatch, capsys):
         return {"Alice": (PlayerStatus(name="Alice", level=130), None)}
 
     monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
-    monkeypatch.setattr("hw_genie.runner.summarize", lambda items: 0)
+    monkeypatch.setattr("hw_genie.main.summarize", lambda items: 0)
     monkeypatch.setattr("hw_genie.core.run_log.record_run_log", lambda **kwargs: 1)
-
-    def _args(quiet, debug):
-        return type(
-            "A",
-            (),
-            {
-                "mode": "daily",
-                "accounts": ["Alice"],
-                "parallel": 1,
-                "debug": debug,
-                "quiet": quiet,
-                "iterations": 9999,
-            },
-        )()
+    monkeypatch.setattr("hw_genie.core.database.init_db", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "hw_genie.core.database.install_token_masking_filter", lambda: None
+    )
+    monkeypatch.setattr(main, "setup_logging", lambda debug=False, quiet=False: None)
 
     try:
-        main.cmd_multi(_args(quiet=True, debug=False))
+        main.main(["multi", "daily", "Alice", "--quiet"])
         assert "dashboard-marker" not in capsys.readouterr().out
 
-        main.cmd_multi(_args(quiet=True, debug=True))
+        main.main(["multi", "daily", "Alice", "--debug", "--quiet"])
         assert "dashboard-marker" in capsys.readouterr().out
     finally:
         set_quiet(False)

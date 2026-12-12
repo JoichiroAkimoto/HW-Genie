@@ -552,15 +552,12 @@ def run_quest_status(
     """
     account = resolve_account(account_alias)
 
-    def _emit_empty(error):
+    def _emit_empty(error=None):
         if as_json:
-            print(
-                json.dumps(
-                    {"account": account, "total": 0, "quests": [], "error": error},
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
+            payload = {"account": account, "total": 0, "quests": []}
+            if error is not None:
+                payload["error"] = error
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
 
     res = client.quest_get_all()
     if res.status != ResponseStatus.SUCCESS:
@@ -583,7 +580,7 @@ def run_quest_status(
         if not as_json:
             print("ℹ️  No quests found.")
         else:
-            _emit_empty("No quests found.")
+            _emit_empty()
         return []
 
     if raw:
@@ -597,7 +594,7 @@ def run_quest_status(
             if not as_json:
                 print(f"ℹ️  No quests in category '{category}'.")
             else:
-                _emit_empty(f"No quests in category '{category}'.")
+                _emit_empty()
             return []
 
     # state==3（受領済み）は questGetAll に通常現れないが、保険で除外

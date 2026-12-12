@@ -218,6 +218,26 @@ def test_run_quest_status_json_failure_includes_error(capsys):
     assert "Failed to fetch quests" in payload["error"]
 
 
+def test_run_quest_status_json_empty_success_has_no_error_key(capsys):
+    client = _make_client([])
+    quests = run_quest_status(client, account_alias="Alice", as_json=True)
+    payload = json.loads(capsys.readouterr().out)
+    assert quests == []
+    assert payload == {"account": "Alice", "total": 0, "quests": []}
+    assert "error" not in payload
+
+
+def test_run_quest_status_json_empty_category_has_no_error_key(capsys):
+    client = _make_client([MOCK_QUESTS[0]])
+    quests = run_quest_status(
+        client, account_alias="Alice", category="event", as_json=True
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert quests == []
+    assert payload == {"account": "Alice", "total": 0, "quests": []}
+    assert "error" not in payload
+
+
 def test_run_quest_status_failure(capsys):
     client = HWClient(headers={"x-auth-token": "test"})
     res = MagicMock()

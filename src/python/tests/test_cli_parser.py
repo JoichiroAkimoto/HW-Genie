@@ -1175,6 +1175,28 @@ def test_power_tournament_json_handler(monkeypatch, capsys):
     assert data["claims"][0]["status"] == "success"
 
 
+def test_main_sets_runner_quiet_flag_before_dispatch(monkeypatch):
+    import hw_genie.main as main_mod
+    from hw_genie import runner
+
+    seen = []
+    monkeypatch.setattr(
+        main_mod, "cmd_daily", lambda args: seen.append(runner.is_quiet())
+    )
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False, quiet=False: None)
+    monkeypatch.setattr("hw_genie.core.database.init_db", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "hw_genie.core.database.install_token_masking_filter", lambda: None
+    )
+    try:
+        main(["daily", "--quiet"])
+        main(["daily", "--debug", "--quiet"])
+        main(["daily"])
+    finally:
+        runner.set_quiet(False)
+    assert seen == [True, False, False]
+
+
 def test_completion_skips_db_init(monkeypatch, capsys):
     import hw_genie.main as main_mod
 
