@@ -1333,6 +1333,120 @@ def test_upgrade_failure_keeps_the_hwa_row(monkeypatch, tmp_path):
         assert row.completeness == "partial"
 
 
+def _truncated_snapshot(tmp_path):
+    """A snapshot cut in the middle of ``arena_replays``.
+
+    The gzip container stays valid so the failure comes from the JSON stream
+    itself: the reader yields the entries that did parse and only then raises,
+    which is the mid-stream path the rollback tests must exercise.
+    """
+    path = tmp_path / "truncated.json.gz"
+    _write_hwa(path, arena=[_hwa_battle(f"cut-{index}") for index in range(20)])
+    with gzip.open(path, "rt", encoding="utf-8") as handle:
+        text = handle.read()
+    cutoff = text.index('"cut-10":')
+    path.write_bytes(gzip.compress(text[:cutoff].encode()))
+    return path
+
+
+def test_truncated_hwa_snapshot_raises_battle_log_error(tmp_path):
+    """A map-shaped section cut short must not look like an empty/short file."""
+    path = _truncated_snapshot(tmp_path)
+
+    seen = 0
+    with pytest.raises(BattleLogError):
+        for _battle in iter_hwa_battles(path, types=("arena",)):
+            seen += 1
+    # The truncation must hit mid-stream: a parser that rejected the file before
+    # yielding anything would never exercise the rollback path below.
+    assert seen > 0
+
+
+def test_truncated_hwa_snapshot_aborts_import_without_partial_rows(tmp_path):
+    """The rows streamed before the damage must not be committed silently."""
+    _create_account("Alice", "111")
+    path = _truncated_snapshot(tmp_path)
+
+    with pytest.raises(BattleLogError):
+        import_hwa_file("Alice", path)
+
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 0
+
+
+def test_non_gzip_hwa_snapshot_raises_battle_log_error(tmp_path):
+    path = tmp_path / "not-gzip.json.gz"
+    path.write_bytes(b'{"arena_replays": {}}')
+
+    with pytest.raises(BattleLogError):
+        list(iter_hwa_battles(path, types=("arena",)))
+
+
+def test_upgrade_keeps_hwa_values_the_api_omits(tmp_path):
+    """``win`` / ``stars`` / version / end time survive a sparse API replay."""
+    _create_account("Alice", "111")
+    path = tmp_path / "hwa.json.gz"
+    _write_hwa(path, arena=[_hwa_battle("preserve-1")])
+    assert import_hwa_file("Alice", path).inserted == 1
+
+    api = _api_replay("preserve-1")
+    api.pop("endTime")
+    for key in ("win", "stars", "serverVersion"):
+        api["result"].pop(key)
+    battle = parse_battle_get_response(
+        {"response": {"replays": [api]}}, battle_type="arena"
+    )[0]
+    assert battle.completeness == "full"
+
+    stats = import_battles("Alice", [battle])
+
+    assert stats.upgraded == 1
+    with get_session_local()() as db:
+        row = (
+            db.query(BattleRecord)
+            .filter(BattleRecord.source_record_id == "preserve-1")
+            .one()
+        )
+        assert row.source == "api_import"
+        assert row.win is True
+        assert row.stars == 3
+        assert row.game_version == "298"
+        assert row.ended_at == datetime(2026, 10, 27, 4, 28, 42)
+        assert row.occurred_at == datetime(2026, 10, 27, 4, 28, 41)
+
+
+def test_upgrade_overwrites_values_the_api_carries(tmp_path):
+    _create_account("Alice", "111")
+    path = tmp_path / "hwa.json.gz"
+    _write_hwa(path, arena=[_hwa_battle("overwrite-1")])
+    assert import_hwa_file("Alice", path).inserted == 1
+
+    api = _api_replay("overwrite-1", win=False)
+    api["result"]["stars"] = 1
+    api["result"]["serverVersion"] = 299
+    api["endTime"] = "1793080000"
+    battle = parse_battle_get_response(
+        {"response": {"replays": [api]}}, battle_type="arena"
+    )[0]
+
+    stats = import_battles("Alice", [battle])
+
+    assert stats.upgraded == 1
+    with get_session_local()() as db:
+        row = (
+            db.query(BattleRecord)
+            .filter(BattleRecord.source_record_id == "overwrite-1")
+            .one()
+        )
+        assert row.source == "api_import"
+        assert row.win is False
+        assert row.stars == 1
+        assert row.game_version == "299"
+        assert row.ended_at == datetime.fromtimestamp(
+            1793080000, tz=timezone.utc
+        ).replace(tzinfo=None)
+
+
 def test_upgrade_defender_failure_rolls_back_attacker_config(monkeypatch, tmp_path):
     """A defender failure must also undo the attacker config already inserted."""
     from hw_genie.core import battle_log

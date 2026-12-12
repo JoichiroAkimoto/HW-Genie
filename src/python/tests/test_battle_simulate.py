@@ -1058,6 +1058,25 @@ def test_cmd_battle_prune_days_zero_warns(capsys):
     assert report["deleted"] == 1
 
 
+def test_cmd_battle_prune_rejects_account_scope(capsys):
+    """``-a/--account`` cannot scope a corpus-wide prune: reject with exit 2."""
+    from hw_genie import main as cli
+
+    _seed_battle_for_prune()
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as exc:
+        cli.cmd_battle_prune(_prune_args(account="Alice"))
+
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert "corpus-wide" in captured.err
+    # Nothing was deleted (and no dry-run report was printed either).
+    assert captured.out == ""
+    with get_session_local()() as db:
+        assert db.query(BattleRecord).count() == 1
+
+
 def test_cmd_battle_prune_defaults_to_90_day_window_and_dry_run(capsys, monkeypatch):
     """``--execute`` / ``--dry-run`` / ``--days`` are read with ``getattr``.
 

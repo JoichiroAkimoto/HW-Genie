@@ -29,6 +29,7 @@ from hw_genie.core.battle_log import (
 )
 from hw_genie.core.client import ApiAction, HWClient
 from hw_genie.core.database import (
+    Account,
     BattleComparison,
     BattleRecord,
     TeamConfig,
@@ -1020,3 +1021,92 @@ def test_delete_stale_sim_seeds_deletes_linked_comparisons():
         assert remaining == {"9001", "9001#seed=2"}
         # Both comparisons touched the deleted sim row, so neither may survive.
         assert db.query(BattleComparison).count() == 0
+
+
+def test_delete_stale_sim_seeds_matches_prefix_case_sensitively():
+    """``substr`` compares bytes, so ``900a`` must not sweep ``900A`` rows."""
+    _create_account()
+    parsed = parse_battle_get_response({"response": {"replays": [_replay()]}})
+    observed = parsed[0]
+    import_battles("Alice", parsed)
+    for record_id in ("900a#seed=1", "900A#seed=1"):
+        upsert_simulation(
+            "Alice",
+            replace(
+                observed,
+                source_record_id=record_id,
+                seed=1,
+                win=True,
+                stars=3,
+            ),
+            engine="fake-oracle",
+        )
+
+    assert delete_stale_sim_seeds("900a", set()) == 1
+
+    with get_session_local()() as db:
+        remaining = {
+            row.source_record_id
+            for row in db.query(BattleRecord).filter(BattleRecord.source == "sim")
+        }
+    assert remaining == {"900A#seed=1"}
+
+
+def _insert_battle_record(
+    *, account_id: int, source: str, source_record_id: str
+) -> None:
+    """INSERT straight into ``battle_records`` to exercise the DB constraints."""
+    with get_session_local()() as db:
+        db.add(
+            BattleRecord(
+                account_id=account_id,
+                battle_type="arena",
+                source=source,
+                source_record_id=source_record_id,
+                occurred_at=datetime(2026, 10, 27, 4, 28, 41),
+                attacker_lineup_key="lineup-attacker",
+                defender_lineup_key="lineup-defender",
+                matchup_key="matchup",
+                authoritative=source != "sim",
+                engine="hwa" if source == "hwa_import" else "game-server",
+                completeness="partial" if source == "hwa_import" else "full",
+            )
+        )
+        db.commit()
+
+
+def _account_id(alias: str = "Alice") -> int:
+    with get_session_local()() as db:
+        return int(db.query(Account).filter(Account.alias == alias).one().id)
+
+
+def test_observation_uniqueness_is_enforced_across_sources():
+    """``uq_battle_records_observation_source_record_id`` ignores ``source``."""
+    _create_account("Alice", "111")
+    account_id = _account_id()
+    _insert_battle_record(
+        account_id=account_id, source="api_import", source_record_id="shared-900"
+    )
+
+    with pytest.raises(IntegrityError):
+        _insert_battle_record(
+            account_id=account_id,
+            source="hwa_import",
+            source_record_id="shared-900",
+        )
+
+
+def test_observation_uniqueness_excludes_sim_rows():
+    """``source='sim'`` is outside the partial index and may share the id."""
+    _create_account("Alice", "111")
+    account_id = _account_id()
+    _insert_battle_record(
+        account_id=account_id, source="api_import", source_record_id="shared-900"
+    )
+    _insert_battle_record(
+        account_id=account_id, source="sim", source_record_id="shared-900"
+    )
+
+    with get_session_local()() as db:
+        sources = sorted(row.source for row in db.query(BattleRecord).all())
+    assert sources == ["api_import", "sim"]
