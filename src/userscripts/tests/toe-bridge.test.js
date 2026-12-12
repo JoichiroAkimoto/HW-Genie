@@ -1007,6 +1007,13 @@ test("battleConfigFor expands the Python battle-type aliases", () => {
   // Unknown types still fall back to the ToE getter, never to get_pvp.
   assert.strictEqual(battleConfigFor("ga_wall"), "get_titanPvpManual");
 });
+
+test("battleConfigFor ignores Object.prototype members", () => {
+  // An object-literal alias table would resolve these to functions and throw
+  // on ``value.includes``; the Map keeps them ordinary unknown types.
+  assert.strictEqual(battleConfigFor("toString"), "get_titanPvpManual");
+  assert.strictEqual(battleConfigFor("constructor"), "get_titanPvpManual");
+});
 test("formatLiveDiag reports visibility, controller capture and Auto state", () => {
   const diag = formatLiveDiag({
     visibility: "hidden",

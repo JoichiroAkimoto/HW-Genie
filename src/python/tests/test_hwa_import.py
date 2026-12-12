@@ -1334,11 +1334,18 @@ def test_upgrade_failure_keeps_the_hwa_row(monkeypatch, tmp_path):
 
 
 def _truncated_snapshot(tmp_path):
-    """A gzip snapshot cut in half, so its section map cannot be completed."""
+    """A snapshot cut in the middle of ``arena_replays``.
+
+    The gzip container stays valid so the failure comes from the JSON stream
+    itself: the reader yields the entries that did parse and only then raises,
+    which is the mid-stream path the rollback tests must exercise.
+    """
     path = tmp_path / "truncated.json.gz"
     _write_hwa(path, arena=[_hwa_battle(f"cut-{index}") for index in range(20)])
-    data = path.read_bytes()
-    path.write_bytes(data[: len(data) // 2])
+    with gzip.open(path, "rt", encoding="utf-8") as handle:
+        text = handle.read()
+    cutoff = text.index('"cut-10":')
+    path.write_bytes(gzip.compress(text[:cutoff].encode()))
     return path
 
 
@@ -1346,8 +1353,13 @@ def test_truncated_hwa_snapshot_raises_battle_log_error(tmp_path):
     """A map-shaped section cut short must not look like an empty/short file."""
     path = _truncated_snapshot(tmp_path)
 
+    seen = 0
     with pytest.raises(BattleLogError):
-        list(iter_hwa_battles(path, types=("arena",)))
+        for _battle in iter_hwa_battles(path, types=("arena",)):
+            seen += 1
+    # The truncation must hit mid-stream: a parser that rejected the file before
+    # yielding anything would never exercise the rollback path below.
+    assert seen > 0
 
 
 def test_truncated_hwa_snapshot_aborts_import_without_partial_rows(tmp_path):

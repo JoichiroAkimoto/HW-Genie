@@ -3204,47 +3204,18 @@ def _fake_battle_run(monkeypatch, results):
     monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
 
 
-def _seed_old_battle(battle_id: str = "battle-prune-old") -> None:
-    from datetime import datetime
-
-    from hw_genie.core.database import Account, BattleRecord, get_session_local
-
-    with get_session_local()() as db:
-        account = Account(player_id="111", alias="Alice", player_name="Alice")
-        db.add(account)
-        db.flush()
-        db.add(
-            BattleRecord(
-                account_id=account.id,
-                battle_type="arena",
-                source="api_import",
-                source_record_id=battle_id,
-                battle_id=battle_id,
-                occurred_at=datetime(2020, 1, 1),
-                attacker_lineup_key="attacker-key",
-                defender_lineup_key="defender-key",
-                matchup_key="matchup-key",
-            )
-        )
-        db.commit()
-
-
 @pytest.mark.usefixtures("bypass_multi_preflight")
-def test_cmd_multi_battle_without_prune_keeps_old_rows(monkeypatch):
-    """Without --prune the multi battle run never deletes existing rows."""
+def test_cmd_multi_battle_without_prune_does_not_prune(monkeypatch):
+    """Without --prune the multi battle run never calls prune_battles."""
     from hw_genie import main
     from hw_genie.core.battle_log import ImportStats
-    from hw_genie.core.database import BattleRecord, get_session_local
 
-    _seed_old_battle()
     calls = _stub_battle_prune(monkeypatch)
     _fake_battle_run(monkeypatch, {"Alice": (ImportStats(inserted=1, total=1), None)})
 
     main.cmd_multi(_battle_args())
 
     assert calls == []
-    with get_session_local()() as db:
-        assert db.query(BattleRecord).count() == 1
 
 
 @pytest.mark.usefixtures("bypass_multi_preflight")

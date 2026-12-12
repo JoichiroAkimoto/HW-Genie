@@ -10,8 +10,8 @@ import pytest
 from hw_genie.commands import arena as arena_mod
 from hw_genie.commands.arena import (
     ArenaAttackRejected,
-    ArenaAttackUncertain,
     ArenaAttackResult,
+    ArenaAttackUncertain,
     ArenaError,
     ArenaSnapshot,
     ArenaStatus,
@@ -1837,14 +1837,18 @@ def test_live_watch_passes_a_callable_excluded_loader_that_rereads(monkeypatch):
     """The last gate must be the loader, not the set read before the poll."""
     user_id = 111
     reads = {"registered": 0, "clan": 0}
+    # Off during setup (so the target is eligible), on once the loader is
+    # called: this is the "guild invite / registration landed mid-poll" state
+    # the loader must see.
+    armed = {"on": False}
 
     def registered():
         reads["registered"] += 1
-        return set()
+        return {222} if armed["on"] else set()
 
     def clan(*_args, **_kwargs):
         reads["clan"] += 1
-        return set()
+        return {333} if armed["on"] else set()
 
     _patch_watch(
         monkeypatch,
@@ -1876,11 +1880,12 @@ def test_live_watch_passes_a_callable_excluded_loader_that_rereads(monkeypatch):
     loader = captured["excluded_loader"]
     assert callable(loader)
     before = dict(reads)
+    armed["on"] = True
     fresh = loader()
     # Calling the loader re-reads both sources (registered accounts + clan) and
     # still includes our own id, so a guild invite between poll and send is seen.
     assert isinstance(fresh, set)
-    assert user_id in fresh
+    assert {user_id, 222, 333} <= fresh
     assert reads == {
         "registered": before["registered"] + 1,
         "clan": before["clan"] + 1,
@@ -1890,14 +1895,15 @@ def test_live_watch_passes_a_callable_excluded_loader_that_rereads(monkeypatch):
 def test_snapshot_watch_passes_a_callable_excluded_loader_that_rereads(monkeypatch):
     user_id = 111
     reads = {"registered": 0, "clan": 0}
+    armed = {"on": False}
 
     def registered():
         reads["registered"] += 1
-        return set()
+        return {222} if armed["on"] else set()
 
     def clan(*_args, **_kwargs):
         reads["clan"] += 1
-        return set()
+        return {333} if armed["on"] else set()
 
     def winning_attack(client, status, target, team, **kwargs):
         return ArenaAttackResult(
@@ -1927,9 +1933,10 @@ def test_snapshot_watch_passes_a_callable_excluded_loader_that_rereads(monkeypat
     loader = calls[0]["excluded_loader"]
     assert callable(loader)
     before = dict(reads)
+    armed["on"] = True
     fresh = loader()
     assert isinstance(fresh, set)
-    assert user_id in fresh
+    assert {user_id, 222, 333} <= fresh
     assert reads == {
         "registered": before["registered"] + 1,
         "clan": before["clan"] + 1,

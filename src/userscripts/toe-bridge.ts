@@ -647,10 +647,12 @@ export function resolveSignalKey(
  * offline sim must use the same config as the client.
  */
 // Same aliases as Python's ``BATTLE_TYPE_ALIASES`` in ``battle.engine``.
-const BATTLE_TYPE_ALIASES: Record<string, string> = {
-  toe: "titan_arena",
-  ga: "grand",
-};
+// A Map (not an object literal) so a type like ``constructor`` or
+// ``toString`` cannot resolve to an ``Object.prototype`` member.
+const BATTLE_TYPE_ALIASES = new Map<string, string>([
+  ["toe", "titan_arena"],
+  ["ga", "grand"],
+]);
 
 export function battleConfigFor(battleType: unknown): string {
   // Mirror Python's config_getter_for: trim, lowercase and expand aliases
@@ -658,7 +660,7 @@ export function battleConfigFor(battleType: unknown): string {
   // both paths.
   const raw =
     typeof battleType === "string" ? battleType.trim().toLowerCase() : "";
-  const value = BATTLE_TYPE_ALIASES[raw] ?? raw;
+  const value = BATTLE_TYPE_ALIASES.get(raw) ?? raw;
   if (value.includes("titan")) return "get_titanClanPvp";
   if (value === "pvp_manual" || value === "challenge") return "get_pvpManual";
   if (
