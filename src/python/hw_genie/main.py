@@ -3572,7 +3572,12 @@ def _did_you_mean(message, parser):
     if m:
         choose = re.search(r"\(choose from ([^)]+)\)", message)
         if choose:
-            candidates = re.findall(r"'([^']+)'", choose.group(1))
+            raw = choose.group(1)
+            # argparse quotes choices on older Pythons and lists them bare on
+            # newer ones, so accept both spellings.
+            candidates = re.findall(r"'([^']+)'", raw) or [
+                item.strip() for item in raw.split(",")
+            ]
         else:
             candidates = list(_subparser_choices(parser))
         close = difflib.get_close_matches(m.group(1), candidates, n=1, cutoff=0.6)
