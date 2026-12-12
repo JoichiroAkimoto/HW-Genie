@@ -148,7 +148,7 @@ uv run hw-genie battle prune --days 90
 - `arena plan` は対象の現在編成を `topGet` から優先取得し、編成が5体揃わない場合は `arenaFindEnemies`（候補）にフォールバックします（`--json` を汚さないよう候補更新の進捗表示は抑制）。どちらにも編成が無い場合のみエラーになります。
 - コーパスが空の場合は `battle import` を先に実行してください。
 - `battle stats` の `-a/--account` は取り込み元ではなく関与ベース（攻撃側/防衛側のどちらかにそのアカウントがいる行）で集計し、勝率は常に攻撃側視点です。`battleGetByType` の `limit` は最大20で、重複は replay id で自動スキップします。複数の防衛編成を含むリプレイは先頭チームのみ保存し、`completeness=partial` になります。
-- `battle import` / `battle import-hwa` / `battle simulate` の `--no-sync` は、書き込み中の Turso 同期を抑止し最後に1回だけ同期します。`battle import-hwa` はストリーミング取り込みで、HWA の partial 行は後の完全な API 取り込みで同一行へ upgrade します。
+- `battle import` / `battle import-hwa` / `battle simulate` の `--no-sync` は、書き込み中の Turso 同期を抑止し最後に1回だけ同期します。`battle import-hwa` の `--source <path>` は必須で、`--types`（既定 `arena,grand`）は対象セクションをカンマ区切りで指定します。期間は `--days N`（既定90日、`0` は全期間）と `--since YYYY-MM-DD`（UTC、その日以降）で排他です。`--offset N`（既定0）は cutoff 適用後にスキップする件数、`--limit N`（既定なし）は cutoff と offset の適用後に処理する最大件数、`--batch-size N`（既定500）は DB 書き込みのバッチサイズです。`battle import-hwa` はストリーミング取り込みで、HWA の partial 行は後の完全な API 取り込みで同一行へ upgrade します。
 - `battle watch` は既定で削除しません。`--prune` 指定時だけ各パス後に `--keep-days`（既定90日）より古い行を削除し、cutoff より古いリプレイは取り込み前にスキップします（`--keep-days 0` は全保持）。認証切れ（`HWAuthError`）でも exit 1 で終了します（回り続けません）。
 - `multi battle` は `--battle-types` / `--battle-limit`（最大20）/ `--prune` / `--keep-days`（`--prune` 時のみ有効）に対応します（`--keep-days 0` は全保持、`--no-prune` はありません＝既定が削除なし）。`--prune` 時の条件と部分失敗の扱いは手順1dのとおりです。
 - battle type の別名は `toe` → `titan_arena`、`ga` → `grand` です。`--type` は `arena` / `grand` / `titan_arena` / `toe` を、`--types` / `--battle-types` は `arena` / `grand`（`ga` 可）だけを受け付け、`titan_arena` / `toe` は拒否します。

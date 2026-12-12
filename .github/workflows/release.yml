@@ -79,12 +79,17 @@ jobs:
         with:
           ref: ${{ steps.init.outputs.target_tag }}
 
-      - name: Ensure release-metadata.sh is present for past tags
+      - name: Ensure release-metadata.sh and .bun-version are present for past tags
         run: |
-          if [[ ! -f src/userscripts/release-metadata.sh ]]; then
-            echo "release-metadata.sh not found in target tag, retrieving from origin/main..."
+          if [[ ! -f src/userscripts/release-metadata.sh || ! -f .bun-version ]]; then
+            echo "Missing file(s) in target tag, retrieving from origin/main..."
             git fetch origin main --depth=1
+          fi
+          if [[ ! -f src/userscripts/release-metadata.sh ]]; then
             git checkout origin/main -- src/userscripts/release-metadata.sh
+          fi
+          if [[ ! -f .bun-version ]]; then
+            git checkout origin/main -- .bun-version
           fi
 
       - name: Preflight validation
