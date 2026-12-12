@@ -3573,10 +3573,10 @@ def _did_you_mean(message, parser):
         choose = re.search(r"\(choose from ([^)]+)\)", message)
         if choose:
             raw = choose.group(1)
-            # argparse quotes choices on older Pythons and lists them bare on
-            # newer ones, so accept both spellings.
+            # argparse renders choices quoted in some versions and bare in
+            # others, so accept both.
             candidates = re.findall(r"'([^']+)'", raw) or [
-                item.strip() for item in raw.split(",")
+                item.strip() for item in raw.split(",") if item.strip()
             ]
         else:
             candidates = list(_subparser_choices(parser))
