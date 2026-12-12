@@ -19,7 +19,7 @@ description: HW-Genie を使用して所持している consumable（消費ア�
    uv run hw-genie consumable run -a <アカウント名>
    # 特定アイテムのみ（レジストリ未登録は --method 必須）
    uv run hw-genie consumable run <libId> --method <method> -a <アカウント名>
-   # 複数アカウント一括
+   # 複数アカウント一括（--lib / --method で対象・メソッドを上書き可能）
    uv run hw-genie multi consumable <アカウント1> <アカウント2>
    # プラン確認のみ
    uv run hw-genie consumable run --dry-run -a <アカウント名>
