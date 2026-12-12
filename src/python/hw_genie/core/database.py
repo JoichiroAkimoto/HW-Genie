@@ -1045,7 +1045,7 @@ _init_lock = threading.RLock()
 
 def get_engine():
     """Return the SQLAlchemy engine, creating it on first access (lazy init)."""
-    global _engine, engine
+    global _engine
     if _engine is None:
         with _init_lock:
             if _engine is None:
@@ -1057,7 +1057,6 @@ def get_engine():
                 _engine = create_engine(
                     db_url, connect_args=connect_args, pool_pre_ping=True
                 )
-                engine = _engine
     return _engine
 
 
@@ -1116,22 +1115,6 @@ def get_write_session_local():
                     bind=get_write_engine(), expire_on_commit=False
                 )
     return _WriteSessionLocal
-
-
-# Backwards-compatible module-level aliases. These are lazy proxies so that
-# existing ``from hw_genie.core.database import SessionLocal`` imports and
-# ``patch("hw_genie.core.database.engine", ...)`` style monkeypatching keep
-# working, while the heavy engine object is still only built on first use.
-class _LazySessionLocal:
-    def __call__(self, *args, **kwargs):
-        return get_session_local()(*args, **kwargs)
-
-    def __getattr__(self, name):
-        return getattr(get_session_local(), name)
-
-
-engine = None  # replaced lazily; accessible for introspection / patching
-SessionLocal = _LazySessionLocal()
 
 
 class SchemaVersionError(RuntimeError):
