@@ -204,6 +204,20 @@ def test_run_quest_status_json(capsys):
     assert len(quests) == 15
 
 
+def test_run_quest_status_json_failure_includes_error(capsys):
+    client = HWClient(headers={"x-auth-token": "test"})
+    res = MagicMock()
+    res.status = ResponseStatus.ERROR
+    res.error_name = "InvalidSession"
+    client.quest_get_all = MagicMock(return_value=res)
+    quests = run_quest_status(client, account_alias="Alice", as_json=True)
+    payload = json.loads(capsys.readouterr().out)
+    assert quests == []
+    assert payload["quests"] == []
+    assert "error" in payload
+    assert "Failed to fetch quests" in payload["error"]
+
+
 def test_run_quest_status_failure(capsys):
     client = HWClient(headers={"x-auth-token": "test"})
     res = MagicMock()

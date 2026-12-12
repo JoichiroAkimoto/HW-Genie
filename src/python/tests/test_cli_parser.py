@@ -11,7 +11,9 @@ import pytest
 from hw_genie.main import (
     _MULTI_MODES,
     _build_parser,
+    _cli_version,
     _reorder_multi_accounts,
+    _strip_multi_accounts,
     _subparser_choices,
     cmd_multi,
     main,
@@ -791,7 +793,20 @@ def test_version_action(parser, capsys):
     with pytest.raises(SystemExit) as exc:
         parser.parse_args(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip().startswith("hw-genie ")
+    parts = capsys.readouterr().out.strip().split()
+    assert parts[0] == "hw-genie"
+    assert len(parts) == 2
+    assert parts[1]
+
+
+def test_cli_version_fallback(monkeypatch):
+    import importlib.metadata
+
+    def _raise(name):
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", _raise)
+    assert _cli_version() == "hw-genie unknown"
 
 
 def test_help_subcommand(parser, capsys):
@@ -1158,3 +1173,78 @@ def test_power_tournament_json_handler(monkeypatch, capsys):
     assert data["account"] == "Alice"
     assert data["ranking"][0]["points"] == 100
     assert data["claims"][0]["status"] == "success"
+
+
+def test_completion_skips_db_init(monkeypatch, capsys):
+    import hw_genie.main as main_mod
+
+    init_calls = []
+    monkeypatch.setattr(
+        "hw_genie.core.database.init_db", lambda **kwargs: init_calls.append(kwargs)
+    )
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False, quiet=False: None)
+    monkeypatch.setattr(
+        "hw_genie.core.database.install_token_masking_filter", lambda: None
+    )
+    main(["completion", "bash"])
+    assert init_calls == []
+    assert capsys.readouterr().out.startswith("# hw-genie bash completion")
+
+
+def test_parse_known_args_error_uses_latest_argv(parser, capsys):
+    parser.parse_args(["arena", "status"])
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_known_args(["toe", "bogus"])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert err.startswith("usage: hw-genie toe")
+    assert "arena status" not in err
+
+
+def test_quests_raw_json_mutually_exclusive(parser):
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["quests", "--raw", "--json"])
+    assert exc.value.code == 2
+
+
+def test_strip_multi_accounts_with_top_level_options():
+    assert _strip_multi_accounts(
+        ["--parallel", "2", "multi", "daily", "Alice"], "daily"
+    ) == ["--parallel", "2", "multi", "daily"]
+    assert _strip_multi_accounts(
+        ["-a", "daily", "multi", "daily", "Bob"], "daily"
+    ) == ["-a", "daily", "multi", "daily"]
+    assert _strip_multi_accounts(
+        ["--debug", "multi", "toe", "Alice", "--engine", "live", "Bob"], "toe"
+    ) == ["--debug", "multi", "toe", "--engine", "live"]
+
+
+def test_bash_completion_multi_context_behavior(parser, tmp_path):
+    import shutil
+    import subprocess
+
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash not available")
+    from hw_genie.main import _generate_bash_completion
+
+    script = tmp_path / "hwgenie.bash"
+    script.write_text(_generate_bash_completion(parser))
+
+    def complete(words):
+        lines = [
+            "hw-genie() { printf '%s\\n' Alice Bob; }",
+            f"source {script}",
+            f"COMP_WORDS=({' '.join(words)})",
+            f"COMP_CWORD={len(words) - 1}",
+            f"COMP_LINE=\"{' '.join(words)}\"",
+            "_hwgenie",
+            "printf '%s\\n' \"${COMPREPLY[@]}\"",
+        ]
+        result = subprocess.run([bash, "-c", "\n".join(lines)], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.splitlines()
+
+    assert "--parallel" in complete(["hw-genie", "multi", "daily", "--par"])
+    assert "--engine" in complete(["hw-genie", "multi", "toe", "--eng"])
+    assert "Alice" in complete(["hw-genie", "multi", "daily", "Al"])

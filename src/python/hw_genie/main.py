@@ -2067,10 +2067,28 @@ def _strip_multi_accounts(argv, mode):
     mode leaf parser cannot be located.
     """
     try:
-        if not argv or argv[0] != "multi":
+        if not argv:
             return None
+        i = 0
+        while i < len(argv) and argv[i] != "multi":
+            tok = argv[i]
+            if tok in ("-a", "--account", "--parallel", "-p"):
+                i += 2
+                continue
+            if (
+                tok in ("--debug", "--quiet", "-h", "--help", "--version")
+                or tok.startswith("--account=")
+                or tok.startswith("--parallel=")
+                or (tok.startswith("-a") and len(tok) > 2)
+                or (tok.startswith("-p") and len(tok) > 2)
+            ):
+                i += 1
+                continue
+            return None
+        if i >= len(argv):
+            return None
+        i += 1
         mode_idx = None
-        i = 1
         while i < len(argv):
             tok = argv[i]
             if tok == mode:
@@ -2178,7 +2196,7 @@ def cmd_multi(args):
         toe_routine,
     )
 
-    set_quiet(bool(getattr(args, "quiet", False)))
+    set_quiet(bool(getattr(args, "quiet", False)) and not bool(getattr(args, "debug", False)))
 
     mode = args.mode
     accounts = args.accounts
@@ -3128,7 +3146,7 @@ def _generate_bash_completion(parser) -> str:
         "    esac",
         '    case "$_path" in',
         r"        multi\ *)",
-        '            case "$prev" in',
+        '            case "$cur" in',
         "                -*) ;;",
         "                *)",
         '                    COMPREPLY=( $(compgen -W "$(hw-genie auth --list-names 2>/dev/null)" -- "$cur") )',
@@ -3178,7 +3196,7 @@ def _generate_zsh_completion(parser) -> str:
             lines.append(f'        "{" ".join(path)}") compadd -- {" ".join(subs)} ;;')
     lines += [
         "      esac",
-        "      if [[ ${words[2]} == multi && $CURRENT -gt 3 && ${words[CURRENT-1]} != -* ]]; then",
+        "      if [[ ${words[2]} == multi && $CURRENT -gt 3 && ${words[CURRENT]} != -* ]]; then",
         "        compadd -- $_accounts",
         "        return",
         "      fi",
@@ -3344,13 +3362,9 @@ def _reorder_multi_accounts(argv, parser):
         leaf = _subparser_choices(multi_parser).get(mode)
         if leaf is None:
             return argv
-        opt_map = {}
-        for action in getattr(leaf, "_actions", []):
-            for opt in getattr(action, "option_strings", []):
-                opt_map[opt] = action
-        for action in getattr(multi_parser, "_actions", []):
-            for opt in getattr(action, "option_strings", []):
-                opt_map.setdefault(opt, action)
+        opt_map = _option_map(leaf)
+        for opt, action in _option_map(multi_parser).items():
+            opt_map.setdefault(opt, action)
 
         def option_like(tok):
             return (
@@ -3575,6 +3589,11 @@ class _ArgumentParser(argparse.ArgumentParser):
         _normalize_parsed_args(parsed)
         return parsed
 
+    def parse_known_args(self, args=None, namespace=None):
+        argv = list(sys.argv[1:]) if args is None else list(args)
+        _set_argv_tree(self, argv, self)
+        return super().parse_known_args(argv, namespace)
+
     def error(self, message):
         root = getattr(self, "_hwgenie_root", self)
         argv = getattr(self, "_hwgenie_argv", [])
@@ -3642,7 +3661,7 @@ def _add_common_options(parser, *, account=True):
         help=(
             "Suppress progress/step logs (result summaries and errors are "
             "still shown; step logs printed inside routines are not "
-            "suppressed; --debug takes precedence when both are given)"
+            "suppressed; has no effect when --debug is also given)"
         ),
     )
     return group
@@ -3713,7 +3732,7 @@ def _add_multi_common(parser, *, include_accounts=True):
         help=(
             "Suppress progress/step logs (result summaries and errors are "
             "still shown; step logs printed inside routines are not "
-            "suppressed; --debug takes precedence when both are given)"
+            "suppressed; has no effect when --debug is also given)"
         ),
     )
     return group
@@ -3816,9 +3835,10 @@ def _cli_version() -> str:
 def _build_parser() -> argparse.ArgumentParser:
     """Build the hw-genie argument parser.
 
-    Normalization of SUPPRESS-defaulted common options and multi
-    account reordering are guaranteed only through ``parse_args``;
-    ``parse_known_args`` does not apply them.
+    Normalization of SUPPRESS-defaulted common options, multi account
+    reordering and ``help`` expansion are guaranteed only through
+    ``parse_args``. ``parse_known_args`` applies none of them, but it
+    does record argv so error usage names the deepest parser.
     """
     parser = _ArgumentParser(
         prog="hw-genie",
@@ -5250,8 +5270,9 @@ def _build_parser() -> argparse.ArgumentParser:
         epilog='examples:\n  hw-genie quests -a Alice --dry-run --execute\n  hw-genie quests -a Alice --execute --yes',
     )
     p_quests.add_argument("--show-all", action="store_true", help="Show completed quests too (default: uncompleted only)")
-    _output_group(p_quests).add_argument("--raw", action="store_true", help="Print the raw questGetAll response as JSON")
-    _output_group(p_quests).add_argument("--json", action="store_true", help="Print the structured quest list as JSON (the data behind the formatted display; --raw prints the raw response)")
+    quests_raw_json_group = p_quests.add_mutually_exclusive_group()
+    quests_raw_json_group.add_argument("--raw", action="store_true", help="Print the raw questGetAll response as JSON")
+    quests_raw_json_group.add_argument("--json", action="store_true", help="Print the structured quest list as JSON (the data behind the formatted display; --raw prints the raw response)")
     p_quests.add_argument("--category", choices=["daily", "weekly", "guild", "main", "event", "battlepass", "one_time", "unknown"], help="Filter by quest category")
     _execution_group(p_quests).add_argument("--execute", action="store_true", help="Execute operations to complete uncompleted daily quests (destructive; asks confirmation per step unless --yes)")
     _execution_group(p_quests).add_argument("--dry-run", action="store_true", help="Show the quest execution plan without running anything")
@@ -5335,11 +5356,10 @@ def _build_parser() -> argparse.ArgumentParser:
     # mode leaf (via _add_multi_common), so --parallel/--debug work before
     # and after the mode name. Mode-specific options exist only on their
     # mode leaf and are rejected by argparse on any other mode. Long
-    # options on multi must be spelled in full (allow_abbrev=False).
+    # options on multi must be spelled in full.
     p_multi = _subparser(
         subparsers,
         "multi",
-        allow_abbrev=False,
         help="Run a routine for all accounts inside one process (parallel)",
         description="Run one routine against every registered account (or the listed accounts) "
             "in a single process, with accounts executed in parallel.\n"
@@ -5354,7 +5374,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_daily = _subparser(
         multi_sub,
         "daily",
-        allow_abbrev=False,
         help="Daily routine for each account",
         description="Run the daily routine (item raid plus shopping) for each selected account.\n--dry-run is not supported in this mode.",
         epilog="examples:\n  hw-genie multi daily\n  hw-genie multi daily Alice --iterations 5",
@@ -5371,7 +5390,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_full = _subparser(
         multi_sub,
         "full",
-        allow_abbrev=False,
         help="Full routine (hero raid + shop + daily) for each account",
         description="Run the full routine (hero raid, shopping, then daily) for each selected account.\n--dry-run is not supported in this mode.",
         epilog="examples:\n  hw-genie multi full\n  hw-genie multi full Alice Bob --iterations 5",
@@ -5388,7 +5406,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_quests = _subparser(
         multi_sub,
         "quests",
-        allow_abbrev=False,
         help="Daily quest auto-completion for each account",
         description="Run quest auto-completion for each selected account.\n--dry-run shows the execution plan without running anything.",
         epilog="examples:\n  hw-genie multi quests\n  hw-genie multi quests Alice --dry-run",
@@ -5404,7 +5421,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_asgard_shop = _subparser(
         multi_sub,
         "asgard-shop",
-        allow_abbrev=False,
         help="Asgard shop auto-buy for each account (Osh/Maestro weeks)",
         description="Buy Asgard shop buffs for each selected account, auto-detecting the Osh/Maestro week.\n--dry-run is not supported in this mode; use --gold/--no-gold to force gold buff purchases.",
         epilog="examples:\n  hw-genie multi asgard-shop\n  hw-genie multi asgard-shop Alice --no-gold",
@@ -5416,7 +5432,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_asgard_raid = _subparser(
         multi_sub,
         "asgard-raid",
-        allow_abbrev=False,
         help="Run registered Asgard boss teams for each account",
         description="Run the enabled Asgard boss-battle teams for each selected account.\nEach account spends boss attempts, so a real run requires --yes; --dry-run shows the plan only.",
         epilog="examples:\n  hw-genie multi asgard-raid --dry-run\n  hw-genie multi asgard-raid --yes",
@@ -5437,7 +5452,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_consumable = _subparser(
         multi_sub,
         "consumable",
-        allow_abbrev=False,
         help="Consume registered consumables for each account",
         description="Consume every registered consumable target for each selected account.\n--dry-run shows the consumption plan without consuming anything.",
         epilog="examples:\n  hw-genie multi consumable --dry-run\n  hw-genie multi consumable Alice --lib 1001",
@@ -5463,7 +5477,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_toe = _subparser(
         multi_sub,
         "toe",
-        allow_abbrev=False,
         help="Titan Arena tier clear for each account",
         description="Drive one Titan Arena tier end-to-end for each selected account: raid, then rivals, then CompleteTier.\n"
             "The default --engine here is hybrid (unlike single `toe run`, whose default --engine is estimate); "
@@ -5484,7 +5497,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_seers_game = _subparser(
         multi_sub,
         "seers-game",
-        allow_abbrev=False,
         help="Play Seer's Game for each account until coins run out",
         description="Play Seer's Game for each selected account until its coins run out.\n--dry-run only shows state and coin balance.",
         epilog="examples:\n  hw-genie multi seers-game --dry-run\n  hw-genie multi seers-game Alice --pick 2 --max-games 3",
@@ -5512,7 +5524,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_power_tournament = _subparser(
         multi_sub,
         "power-tournament",
-        allow_abbrev=False,
         help="Power Tournament status and claimable rewards for each account",
         description="Show Power Tournament state and group ranking for each selected account, and claim available rewards.\n--dry-run is read-only and claims nothing.",
         epilog="examples:\n  hw-genie multi power-tournament --dry-run\n  hw-genie multi power-tournament Alice --top 3",
@@ -5534,7 +5545,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_gift_up = _subparser(
         multi_sub,
         "gift-up",
-        allow_abbrev=False,
         help="Max element gifts for each account (requires --yes)",
         description="Max the element gift for heroes of each selected account, strongest first, as far as gift coins allow.\nWrites to every account without prompting, so a real run requires --yes; --dry-run shows the plan only.",
         epilog="examples:\n  hw-genie multi gift-up --dry-run\n  hw-genie multi gift-up Alice --yes --limit 5",
@@ -5560,7 +5570,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_gift_reset = _subparser(
         multi_sub,
         "gift-reset",
-        allow_abbrev=False,
         help="Drop low-power element gifts for each account (requires --yes)",
         description="Drop the element gift of low-power heroes for each selected account to recover gift coins in full.\nWrites to every account without prompting, so a real run requires --yes; --dry-run shows the plan only.",
         epilog="examples:\n  hw-genie multi gift-reset --dry-run\n  hw-genie multi gift-reset Alice --yes --max-power 50000",
@@ -5591,7 +5600,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_challenge = _subparser(
         multi_sub,
         "challenge",
-        allow_abbrev=False,
         help="Send one friendly challenge per account (requires --yes)",
         description="Send a friendly challenge from each selected account to its configured target and battle it there.\nEach account sends a real message, so a real run requires --yes; --dry-run is read-only.",
         epilog="examples:\n  hw-genie multi challenge --dry-run\n  hw-genie multi challenge --user-id 12345678 --yes",
@@ -5632,7 +5640,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_battle = _subparser(
         multi_sub,
         "battle",
-        allow_abbrev=False,
         help="Import battle replays for each account (optional corpus-wide prune)",
         description="Import arena/grand battle replays for each selected account into the shared corpus.\n--prune additionally deletes battles older than --keep-days once, corpus-wide for all accounts; --dry-run is not supported in this mode.",
         epilog="examples:\n  hw-genie multi battle\n  hw-genie multi battle --parallel 2 --prune --keep-days 90",
@@ -5665,7 +5672,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_arena_watch = _subparser(
         multi_sub,
         "arena-watch",
-        allow_abbrev=False,
         help="Watch saved Arena candidates for each account (default dry-run)",
         description="Watch each account's saved Arena candidates and attack only when a target moves out-of-band.\nDefault is dry-run; --execute sends arenaAttack on every account and requires --yes. Run `arena find-enemies` per account first, or pass --capture.",
         epilog="examples:\n  hw-genie multi arena-watch\n  hw-genie multi arena-watch Alice --execute --yes\n  hw-genie multi arena-watch --capture --target-heroes 101 102 103 104 105 --once",
@@ -5764,7 +5770,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "completion",
         help="Print shell completion script",
         usage='hw-genie completion [-h] <subcommand>',
-        description='Print a bash or zsh completion script generated from the parser tree.\nAccount names for -a/--account and multi accounts are completed from `hw-genie auth --list-names` at completion time.',
+        description='Print a bash or zsh completion script generated from the parser tree.\nAccount names for -a/--account and multi accounts are completed from `hw-genie auth --list-names` at completion time. In bash, account names containing spaces are not offered (word splitting); in zsh they are kept as single line-based candidates.',
     )
     _add_common_options(p_completion, account=False)
     completion_sub = p_completion.add_subparsers(prog="hw-genie completion", metavar="<subcommand>", dest="completion_shell", required=True)
@@ -5830,6 +5836,9 @@ def main(argv=None):
         # refreshes the replica. Every other command enforces it.
         if args.command == "sync":
             init_db(enforce_version=False)
+        elif args.command == "completion":
+            # The completion script comes from the parser tree only.
+            pass
         else:
             init_db()
 

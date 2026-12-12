@@ -752,6 +752,45 @@ def test_cmd_multi_rerun_line_keeps_option_value_named_like_account(monkeypatch,
 
 
 @pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_quiet_suppressed_unless_debug(monkeypatch, capsys):
+    """quiet は runner 進捗を抑止するが、--debug 同時指定時は無効になる。"""
+    from hw_genie import main
+    from hw_genie.core.client import PlayerStatus
+    from hw_genie.runner import ToeProgressDashboard, set_quiet
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        ToeProgressDashboard().update("Alice", "dashboard-marker", force=True)
+        return {"Alice": (PlayerStatus(name="Alice", level=130), None)}
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.runner.summarize", lambda items: 0)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", lambda **kwargs: 1)
+
+    def _args(quiet, debug):
+        return type(
+            "A",
+            (),
+            {
+                "mode": "daily",
+                "accounts": ["Alice"],
+                "parallel": 1,
+                "debug": debug,
+                "quiet": quiet,
+                "iterations": 9999,
+            },
+        )()
+
+    try:
+        main.cmd_multi(_args(quiet=True, debug=False))
+        assert "dashboard-marker" not in capsys.readouterr().out
+
+        main.cmd_multi(_args(quiet=True, debug=True))
+        assert "dashboard-marker" in capsys.readouterr().out
+    finally:
+        set_quiet(False)
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
 def test_cmd_multi_records_run_log_on_exception(monkeypatch):
     """run_all_accounts が例外を投げたら failed で記録し、例外は再送出される。"""
     from hw_genie import main

@@ -552,11 +552,11 @@ def run_quest_status(
     """
     account = resolve_account(account_alias)
 
-    def _emit_empty():
+    def _emit_empty(error):
         if as_json:
             print(
                 json.dumps(
-                    {"account": account, "total": 0, "quests": []},
+                    {"account": account, "total": 0, "quests": [], "error": error},
                     ensure_ascii=False,
                     indent=2,
                 )
@@ -564,10 +564,11 @@ def run_quest_status(
 
     res = client.quest_get_all()
     if res.status != ResponseStatus.SUCCESS:
+        error = f"Failed to fetch quests: {res.status.value} ({res.error_name or '-'})"
         if not as_json:
-            print(f"❌ Failed to fetch quests: {res.status.value} ({res.error_name or '-'})")
+            print(f"❌ {error}")
         else:
-            _emit_empty()
+            _emit_empty(error)
         return []
 
     raw_data = res.detail.get("response") if isinstance(res.detail, dict) else None
@@ -575,14 +576,14 @@ def run_quest_status(
         if not as_json:
             print("❌ Unexpected questGetAll response format.")
         else:
-            _emit_empty()
+            _emit_empty("Unexpected questGetAll response format.")
         return []
     quests = parse_quests(raw_data)
     if not quests:
         if not as_json:
             print("ℹ️  No quests found.")
         else:
-            _emit_empty()
+            _emit_empty("No quests found.")
         return []
 
     if raw:
@@ -596,7 +597,7 @@ def run_quest_status(
             if not as_json:
                 print(f"ℹ️  No quests in category '{category}'.")
             else:
-                _emit_empty()
+                _emit_empty(f"No quests in category '{category}'.")
             return []
 
     # state==3（受領済み）は questGetAll に通常現れないが、保険で除外
