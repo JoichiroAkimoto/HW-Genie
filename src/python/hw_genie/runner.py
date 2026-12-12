@@ -63,6 +63,26 @@ def reset_cancel() -> None:
     _cancel_event.clear()
 
 
+_quiet_event = threading.Event()
+
+
+def set_quiet(quiet: bool) -> None:
+    """Set whether progress/step display from this module is suppressed.
+
+    Result summaries and errors/warnings are not affected. Step logs
+    printed inside routines (single-command output) are not suppressed.
+    """
+    if quiet:
+        _quiet_event.set()
+    else:
+        _quiet_event.clear()
+
+
+def is_quiet() -> bool:
+    """True when progress/step display is suppressed."""
+    return _quiet_event.is_set()
+
+
 def wait_for_cancel(timeout: float) -> bool:
     """Wait up to ``timeout`` seconds for a cancellation request.
 
@@ -198,6 +218,8 @@ class ToeProgressDashboard:
 
     def update(self, account: str, message: str, force: bool = False) -> None:
         """Render ``message`` as ``account``'s status line (thread-safe)."""
+        if is_quiet():
+            return
         import sys
         import time as _time
 
@@ -456,11 +478,12 @@ def run_all_accounts(
                 )
                 continue
             if not waiting_printed:
-                print(
-                    "waiting for running account(s) to stop "
-                    "after the current attempt...",
-                    flush=True,
-                )
+                if not is_quiet():
+                    print(
+                        "waiting for running account(s) to stop "
+                        "after the current attempt...",
+                        flush=True,
+                    )
                 waiting_printed = True
             _record_future_result(fut, acc, results, pool)
         try:
@@ -2267,6 +2290,8 @@ __all__ = [
     "run_all_accounts",
     "request_cancel",
     "is_cancelled",
+    "set_quiet",
+    "is_quiet",
     "wait_for_cancel",
     "reset_cancel",
     "ToeProgressDashboard",

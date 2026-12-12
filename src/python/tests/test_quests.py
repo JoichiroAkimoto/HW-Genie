@@ -191,6 +191,53 @@ def test_run_quest_status_raw(capsys):
     assert payload[0]["id"] == 10004
 
 
+def test_run_quest_status_json(capsys):
+    client = _make_client()
+    quests = run_quest_status(client, account_alias="Alice", as_json=True)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["account"] == "Alice"
+    assert payload["total"] == 15
+    ids = [q["id"] for q in payload["quests"]]
+    assert 10004 in ids
+    # state=3（受領済み）は既定で除外される
+    assert 20010002 not in ids
+    assert len(quests) == 15
+
+
+def test_run_quest_status_json_failure_includes_error(capsys):
+    client = HWClient(headers={"x-auth-token": "test"})
+    res = MagicMock()
+    res.status = ResponseStatus.ERROR
+    res.error_name = "InvalidSession"
+    client.quest_get_all = MagicMock(return_value=res)
+    quests = run_quest_status(client, account_alias="Alice", as_json=True)
+    payload = json.loads(capsys.readouterr().out)
+    assert quests == []
+    assert payload["quests"] == []
+    assert "error" in payload
+    assert "Failed to fetch quests" in payload["error"]
+
+
+def test_run_quest_status_json_empty_success_has_no_error_key(capsys):
+    client = _make_client([])
+    quests = run_quest_status(client, account_alias="Alice", as_json=True)
+    payload = json.loads(capsys.readouterr().out)
+    assert quests == []
+    assert payload == {"account": "Alice", "total": 0, "quests": []}
+    assert "error" not in payload
+
+
+def test_run_quest_status_json_empty_category_has_no_error_key(capsys):
+    client = _make_client([MOCK_QUESTS[0]])
+    quests = run_quest_status(
+        client, account_alias="Alice", category="event", as_json=True
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert quests == []
+    assert payload == {"account": "Alice", "total": 0, "quests": []}
+    assert "error" not in payload
+
+
 def test_run_quest_status_failure(capsys):
     client = HWClient(headers={"x-auth-token": "test"})
     res = MagicMock()

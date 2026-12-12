@@ -1920,8 +1920,6 @@ def test_multi_help_lists_power_tournament(monkeypatch, capsys):
 
     import hw_genie.main as main_mod
 
-    # A wide terminal keeps argparse from breaking the long mode list mid-word,
-    # so the assertion below can pin the exact sentence.
     monkeypatch.setenv("COLUMNS", "200")
     monkeypatch.setattr(sys, "argv", ["hw-genie", "multi", "--help"])
     with pytest.raises(SystemExit) as excinfo:
@@ -1929,15 +1927,18 @@ def test_multi_help_lists_power_tournament(monkeypatch, capsys):
     assert excinfo.value.code == 0
     out = capsys.readouterr().out
     assert "power-tournament" in out
+    # Mode-specific options live on the mode leaf: --top (default 3) and
+    # --dry-run are documented by `multi power-tournament --help`, and the
+    # body help advertises neither option for other modes.
+    assert "--top" not in out
+    monkeypatch.setattr(sys, "argv", ["hw-genie", "multi", "power-tournament", "--help"])
+    with pytest.raises(SystemExit) as excinfo:
+        main_mod.main()
+    assert excinfo.value.code == 0
+    out = capsys.readouterr().out
+    assert "--top" in out
     assert "default: 3" in out
-    # The --dry-run help must list every mode the gate accepts, so the help and
-    # the gate stay in sync.
-    flat = " ".join(out.split())
-    assert (
-        "dry-run Show the execution plan without running anything "
-        "(quests/consumable/seers-game/power-tournament/gift-up/gift-reset/"
-        "challenge/asgard-raid/arena-watch modes only)" in flat
-    )
+    assert "--dry-run" in out
 
 
 def test_run_log_account_failure_power_tournament():

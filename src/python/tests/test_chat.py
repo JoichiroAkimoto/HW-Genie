@@ -652,7 +652,7 @@ def test_chat_parser_accepts_clan_domination(monkeypatch):
     monkeypatch.setattr(main_mod, "cmd_chat", lambda args: captured.update(vars(args)))
     monkeypatch.setattr("hw_genie.core.database.init_db", lambda: None)
     monkeypatch.setattr("hw_genie.core.database.install_token_masking_filter", lambda: None)
-    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False: None)
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False, quiet=False: None)
     main_mod.main()
     assert captured["type"] == "clanDomination"
     assert captured["count"] == 20
@@ -672,7 +672,7 @@ def test_chat_parser_accepts_personal_user_id(monkeypatch):
     monkeypatch.setattr(main_mod, "cmd_chat", lambda args: captured.update(vars(args)))
     monkeypatch.setattr("hw_genie.core.database.init_db", lambda: None)
     monkeypatch.setattr("hw_genie.core.database.install_token_masking_filter", lambda: None)
-    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False: None)
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False, quiet=False: None)
     main_mod.main()
     assert captured["type"] == "personal"
     assert captured["user_id"] == "30520858"

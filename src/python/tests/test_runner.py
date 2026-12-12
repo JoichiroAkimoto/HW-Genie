@@ -664,6 +664,124 @@ def test_cmd_multi_records_run_log_business_failure(monkeypatch):
 
 
 @pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_rerun_line_for_failed_account(monkeypatch, capsys):
+    """失敗時は失敗アカウントと再実行コマンド（元オプション保持）を出す。"""
+    from hw_genie import main
+    from hw_genie.core.client import PlayerStatus
+
+    monkeypatch.setattr(
+        "hw_genie.main.run_all_accounts",
+        lambda routine, accounts=None, max_parallel=None, cooperative_wait=False: {
+            "Alice": (PlayerStatus(name="Alice", level=130), None),
+            "Bob": (None, RuntimeError("boom")),
+        },
+    )
+    monkeypatch.setattr("hw_genie.runner.summarize", lambda items: 1)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", lambda **kwargs: 1)
+
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "daily",
+            "accounts": ["Alice", "Bob"],
+            "parallel": 1,
+            "debug": False,
+            "iterations": 5,
+            "_cli_argv": ["multi", "daily", "--iterations", "5", "Alice", "Bob"],
+        },
+    )()
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+    assert exc.value.code == 1
+
+    out = capsys.readouterr().out
+    assert "Failed account(s): Bob" in out
+    rerun_lines = [line for line in out.splitlines() if "Rerun failed" in line]
+    assert len(rerun_lines) == 1
+    rerun = rerun_lines[0]
+    assert "hw-genie multi daily --iterations 5 Bob" in rerun
+    assert "Alice" not in rerun
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_rerun_line_keeps_option_value_named_like_account(monkeypatch, capsys):
+    """--team の値と同名アカウントがあっても値だけが残りアカウントは除去される。"""
+    from hw_genie import main
+
+    monkeypatch.setattr(
+        "hw_genie.main.run_all_accounts",
+        lambda routine, accounts=None, max_parallel=None, cooperative_wait=False: {
+            "Alice": ({"error": None}, None),
+            "Bob": (None, RuntimeError("boom")),
+        },
+    )
+    monkeypatch.setattr("hw_genie.runner.summarize_arena_watch", lambda items, dry_run=False: 1)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", lambda **kwargs: 1)
+
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "arena-watch",
+            "accounts": ["Alice", "Bob"],
+            "parallel": 1,
+            "debug": False,
+            "team": "Alice",
+            "target_heroes": None,
+            "interval": 60,
+            "max_polls": None,
+            "once": False,
+            "capture": False,
+            "execute": False,
+            "yes": True,
+            "dry_run": False,
+            "_cli_argv": [
+                "multi", "arena-watch", "--team", "Alice", "Alice", "--once", "Bob",
+            ],
+        },
+    )()
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+    assert exc.value.code == 1
+
+    rerun = [line for line in capsys.readouterr().out.splitlines() if "Rerun failed" in line][0]
+    assert "--team Alice" in rerun
+    assert rerun.count("Alice") == 1
+    assert rerun.rstrip().endswith("Bob")
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_main_quiet_suppressed_unless_debug(monkeypatch, capsys):
+    """quiet は runner 進捗を抑止するが、--debug 同時指定時は無効になる。"""
+    from hw_genie import main
+    from hw_genie.core.client import PlayerStatus
+    from hw_genie.runner import ToeProgressDashboard, set_quiet
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        ToeProgressDashboard().update("Alice", "dashboard-marker", force=True)
+        return {"Alice": (PlayerStatus(name="Alice", level=130), None)}
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.main.summarize", lambda items: 0)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", lambda **kwargs: 1)
+    monkeypatch.setattr("hw_genie.core.database.init_db", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "hw_genie.core.database.install_token_masking_filter", lambda: None
+    )
+    monkeypatch.setattr(main, "setup_logging", lambda debug=False, quiet=False: None)
+
+    try:
+        main.main(["multi", "daily", "Alice", "--quiet"])
+        assert "dashboard-marker" not in capsys.readouterr().out
+
+        main.main(["multi", "daily", "Alice", "--debug", "--quiet"])
+        assert "dashboard-marker" in capsys.readouterr().out
+    finally:
+        set_quiet(False)
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
 def test_cmd_multi_records_run_log_on_exception(monkeypatch):
     """run_all_accounts が例外を投げたら failed で記録し、例外は再送出される。"""
     from hw_genie import main

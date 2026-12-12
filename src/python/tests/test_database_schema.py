@@ -1301,7 +1301,7 @@ def test_main_reports_schema_version_error_and_exits(
     monkeypatch.setattr(db_module, "init_db", boom)
     # main() のログ設定・トークンマスクは他のテストの logging 状態を変えるため
     # no-op にして、例外ハンドラだけを検証する。
-    monkeypatch.setattr(main_module, "setup_logging", lambda debug=False: None)
+    monkeypatch.setattr(main_module, "setup_logging", lambda debug=False, quiet=False: None)
     monkeypatch.setattr(db_module, "install_token_masking_filter", lambda: None)
     monkeypatch.setattr(sys, "argv", ["hw-genie", "auth", "--list"])
 
@@ -1344,7 +1344,7 @@ def test_main_sync_recovers_from_fail_closed_schema_version(
     monkeypatch.setattr(db_module, "get_write_engine", lambda: engine)
     monkeypatch.setattr(db_module, "_is_embedded_replica", lambda eng: True)
     monkeypatch.setenv("TURSO_SYNC_URL", "libsql://example.turso.io")
-    monkeypatch.setattr(main_module, "setup_logging", lambda debug=False: None)
+    monkeypatch.setattr(main_module, "setup_logging", lambda debug=False, quiet=False: None)
     monkeypatch.setattr(db_module, "install_token_masking_filter", lambda: None)
     monkeypatch.setattr(sys, "argv", ["hw-genie", "sync"])
 

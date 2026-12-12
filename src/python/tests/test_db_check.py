@@ -202,6 +202,28 @@ def test_db_check_exit_one_when_broken():
     assert exc_info.value.code == 1
 
 
+def test_db_check_json_output_and_exit_one(capsys):
+    """--json でも壊れた行があれば exit 1 になり、出力は JSON のみになる。"""
+    import json as _json
+
+    from hw_genie.main import cmd_db_check
+
+    _register("Alice")
+    _inject_config("Alice", "quest_defaults", "{broken json!!")
+
+    class _Args:
+        account = None
+        json = True
+
+    with pytest.raises(SystemExit) as exc_info:
+        cmd_db_check(_Args())
+
+    assert exc_info.value.code == 1
+    payload = _json.loads(capsys.readouterr().out)
+    assert payload["broken"][0]["account"] == "Alice"
+    assert payload["broken"][0]["key"] == "quest_defaults"
+
+
 def test_get_quest_defaults_survives_broken_row(caplog):
     """quests コマンドの quest_defaults 読み込みも壊れた行で落ちない。"""
     from hw_genie.commands.quests import get_quest_defaults

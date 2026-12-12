@@ -2036,25 +2036,32 @@ def test_arena_parser_keeps_account_when_after_leaf(monkeypatch):
     )
     monkeypatch.setattr("hw_genie.core.database.init_db", lambda: None)
     monkeypatch.setattr("hw_genie.core.database.install_token_masking_filter", lambda: None)
-    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False: None)
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False, quiet=False: None)
     main_mod.main()
     assert captured["account"] == "Alice"
     assert captured["rank"] == 1
 
 
-def test_arena_parser_rejects_account_before_leaf(monkeypatch):
+def test_arena_parser_accepts_account_before_leaf(monkeypatch):
     import sys
 
     import hw_genie.main as main_mod
 
+    captured: dict = {}
     monkeypatch.setattr(
         sys,
         "argv",
         ["hw-genie", "arena", "-a", "Alice", "attack", "--rank", "1"],
     )
-    with pytest.raises(SystemExit) as exc:
-        main_mod.main()
-    assert exc.value.code == 2
+    monkeypatch.setattr(
+        main_mod, "cmd_arena_attack", lambda args: captured.update(vars(args))
+    )
+    monkeypatch.setattr("hw_genie.core.database.init_db", lambda: None)
+    monkeypatch.setattr("hw_genie.core.database.install_token_masking_filter", lambda: None)
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False, quiet=False: None)
+    main_mod.main()
+    assert captured["account"] == "Alice"
+    assert captured["rank"] == 1
 
 
 def test_cmd_arena_team_set_direct_heroes_needs_no_session(monkeypatch):
@@ -2277,7 +2284,7 @@ def _parse_arena_args(monkeypatch, argv: list[str], handler: str) -> dict:
     monkeypatch.setattr(
         "hw_genie.core.database.install_token_masking_filter", lambda: None
     )
-    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False: None)
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False, quiet=False: None)
     main_mod.main()
     return captured
 
