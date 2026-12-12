@@ -13,6 +13,7 @@ Hero Wars API 自動化ツールキット。**このファイルは入口とハ�
 |---|---|
 | ゲームの RPC 仕様・レスポンス例（外部仕様） | [docs/api/INDEX.md](docs/api/INDEX.md) |
 | モジュール責務・依存方向（どこに何を置くか） | [docs/architecture.md](docs/architecture.md) |
+| CLI リファレンス（コマンド・引数、argparse から自動生成） | [docs/cli.md](docs/cli.md)（再生成: `.github/scripts/generate_cli_reference.py`） |
 | HW-Genie の CLI・機能・運用（プロダクト仕様） | [README.md](README.md), `.agents/skills/*/SKILL.md` |
 | DB スキーマ | [docs/db/schema.md](docs/db/schema.md) |
 | リリース手順 | [RELEASE_PROCESS.md](RELEASE_PROCESS.md) |
