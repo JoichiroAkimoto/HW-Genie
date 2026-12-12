@@ -24,3 +24,10 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
+
+  # 3. Nix flake dependency check
+  # CI に Nix 環境の検証が無いため自動マージ対象外とし、手動で flake.lock を確認してマージします。
+  - package-ecosystem: "nix"
+    directory: "/"
+    schedule:
+      interval: "monthly"
