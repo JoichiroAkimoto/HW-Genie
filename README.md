@@ -214,7 +214,7 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 
 #### Turso Embedded Replicas (Syncs) の利用
 
-`TURSO_SYNC_URL` を設定すると、ローカルの SQLite ファイルをリモート DB の **Embedded Replica (同期レプリカ)** として動作させられます。ローカルファイルへの読み書きは高速で、バックグラウンドでリモートと自動同期されます。設定例（`DATABASE_URL` / `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` / `TURSO_SYNC_ON_CONNECT` / `TURSO_WRITE_REMOTE` 等と各項目の説明）は [.env.example](.env.example) を参照してください。`.env.example` に無い運用上の注意点は次のとおりです:
+`TURSO_SYNC_URL` を設定すると、ローカルの SQLite ファイルをリモート DB の **Embedded Replica (同期レプリカ)** として動作させられます。ローカルファイルへの読み書きは高速で、バックグラウンドでリモートと自動同期されます。設定例（`DATABASE_URL` / `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` / `TURSO_SYNC_ON_CONNECT` / `TURSO_WRITE_REMOTE` 等と各項目の説明）は [.env.example](.env.example) を参照してください。設定例の補足として、運用上の注意点は次のとおりです:
 
 - `TURSO_SYNC_INTERVAL` は設定しないこと: 設定すると libSQL が接続オープン直後にバックグラウンド sync を走らせ、複数接続を並列に使うコマンド（`auth --list --fresh` 等）で WAL 競合を毎回招きます（新鮮さは接続時 sync が担保します）。長時間稼働の hwda/hwsa コンテナ用にのみ docker-compose.yml で個別指定しています。
 - 接続時同期 (`TURSO_SYNC_ON_CONNECT=true`、既定) では、レプリカ接続のたびに `conn.sync()` をブロック実行し、必ず最新状態を読み込みます。バックグラウンド同期 (`sync_interval`) はプロセスが生存している間しか動きません。
