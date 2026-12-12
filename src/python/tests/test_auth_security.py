@@ -9,7 +9,7 @@ from hw_genie.core.auth import extract_headers_from_curl
 def test_db_connection_error_handling():
     """DB接続エラーが発生した場合の挙動を確認する"""
     with patch("hw_genie.core.repository.get_session_local") as mock_get_session_local:
-        # SessionLocal() が呼ばれたときに例外を投げるように設定
+        # get_session_local()() が呼ばれたときに例外を投げるように設定
         mock_get_session_local.return_value.return_value.__enter__.side_effect = SQLAlchemyError(
             "DB connection failed"
         )

@@ -234,7 +234,6 @@ def test_get_engine_uses_pool_pre_ping(monkeypatch):
     monkeypatch.setattr(database, "create_engine", fake_create_engine)
     monkeypatch.setattr(database, "_engine", None)
     monkeypatch.setattr(database, "_SessionLocal", None)
-    monkeypatch.setattr(database, "engine", None)
     monkeypatch.setattr(database, "get_engine", _real_get_engine)
 
     assert database.get_engine() is mock_engine

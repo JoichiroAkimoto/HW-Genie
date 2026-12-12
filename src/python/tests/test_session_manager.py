@@ -17,7 +17,7 @@ def test_save_and_load():
 
 def test_prevent_account_duplication():
     """同じ player_id を持つアカウントを異なる alias で保存したとき、重複せず更新されることを検証"""
-    from hw_genie.core.database import SessionLocal, Account
+    from hw_genie.core.database import get_session_local, Account
 
     # 1回目の保存: alias="user1", player_id="id_123"
     data1 = {"player": {"id": "id_123", "name": "User One"}}
@@ -28,7 +28,7 @@ def test_prevent_account_duplication():
     SessionManager.save("user1_alt", data2)
 
     # DBを確認してレコードが1つであることを検証
-    with SessionLocal() as db:
+    with get_session_local()() as db:
         count = db.query(Account).filter(Account.player_id == "id_123").count()
         assert count == 1
         rec = db.query(Account).filter(Account.player_id == "id_123").first()
@@ -183,8 +183,8 @@ def test_memo_persistence():
     assert loaded.get("memo") == memo_text
     
     # データベースのモデルを直接確認
-    from hw_genie.core.database import SessionLocal, Account
-    with SessionLocal() as db:
+    from hw_genie.core.database import get_session_local, Account
+    with get_session_local()() as db:
         rec = db.query(Account).filter(Account.alias == account).first()
         assert rec is not None
         assert rec.memo == memo_text
@@ -192,10 +192,10 @@ def test_memo_persistence():
 
 def test_save_strips_alias_whitespace():
     """保存時にエイリアスの前後空白が除去されることを検証"""
-    from hw_genie.core.database import SessionLocal, Account
+    from hw_genie.core.database import get_session_local, Account
 
     SessionManager.save("  spaced_user  ", {"player": {"id": "sp_id", "name": "Spaced"}})
-    with SessionLocal() as db:
+    with get_session_local()() as db:
         rec = db.query(Account).filter(Account.player_id == "sp_id").first()
         assert rec.alias == "spaced_user"
     # トリム済みエイリアスでロードできる
@@ -204,16 +204,16 @@ def test_save_strips_alias_whitespace():
 
 def test_save_normalizes_trailing_space_existing_alias():
     """既存レコードの alias に末尾スペースがあっても、トリム済みで上書きされる"""
-    from hw_genie.core.database import SessionLocal, Account
+    from hw_genie.core.database import get_session_local, Account
 
     # 意図的に末尾スペース付きで作成（DB 層を直接操作して再現）
-    with SessionLocal() as db:
+    with get_session_local()() as db:
         db.add(Account(player_id="tr_id", alias="Trailing ", player_name="Trailing"))
         db.commit()
 
     # トリム済みエイリアスで保存 → 既存レコードを正規化して上書き
     SessionManager.save("Trailing", {"player": {"id": "tr_id", "name": "Trailing Fixed"}})
-    with SessionLocal() as db:
+    with get_session_local()() as db:
         recs = db.query(Account).filter(Account.player_id == "tr_id").all()
         assert len(recs) == 1
         assert recs[0].alias == "Trailing"
