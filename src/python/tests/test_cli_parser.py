@@ -12,6 +12,7 @@ from hw_genie.main import (
     _MULTI_MODES,
     _build_parser,
     _cli_version,
+    _multi_rerun_line,
     _reorder_multi_accounts,
     _strip_multi_accounts,
     _subparser_choices,
@@ -1270,3 +1271,89 @@ def test_bash_completion_multi_context_behavior(parser, tmp_path):
     assert "--parallel" in complete(["hw-genie", "multi", "daily", "--par"])
     assert "--engine" in complete(["hw-genie", "multi", "toe", "--eng"])
     assert "Alice" in complete(["hw-genie", "multi", "daily", "Al"])
+
+
+def test_multi_intermixed_with_top_level_and_body_prefix_options(parser):
+    args = _parse(parser, ["--debug", "multi", "toe", "Alice", "--engine", "live", "Bob"])
+    assert args.accounts == ["Alice", "Bob"]
+    assert args.engine == "live"
+    assert args.debug is True
+
+    args = _parse(parser, ["multi", "--quiet", "toe", "Alice", "--engine", "live", "Bob"])
+    assert args.accounts == ["Alice", "Bob"]
+    assert args.quiet is True
+
+    args = _parse(parser, ["--quiet", "multi", "toe", "Alice", "--engine", "live", "Bob"])
+    assert args.accounts == ["Alice", "Bob"]
+    assert args.quiet is True
+
+    args = _parse(parser, ["multi", "--parallel", "2", "daily", "Alice", "--iterations", "3", "Bob"])
+    assert args.accounts == ["Alice", "Bob"]
+    assert args.parallel == 2
+    assert args.iterations == 3
+
+    # An account value that matches a mode name is consumed as the value.
+    args = _parse(parser, ["-a", "daily", "multi", "daily", "Bob"])
+    assert args.account == "daily"
+    assert args.accounts == ["Bob"]
+
+
+def test_zsh_completion_lazy_accounts_and_hierarchy(parser):
+    from hw_genie.main import _generate_zsh_completion
+
+    zsh = _generate_zsh_completion(parser)
+    assert "_all_options" not in zsh
+    # Account fetching happens only inside the conditional branches.
+    assert zsh.count("hw-genie auth --list-names") == 2
+    assert zsh.index("_accounts=(") > zsh.index("words[CURRENT-1]")
+    # Options are offered per command path.
+    arena_plan_line = zsh.split('"arena plan")')[1].splitlines()[0]
+    assert "--rank" in arena_plan_line
+
+
+def test_multi_rerun_line_dash_separator_for_dash_accounts():
+    assert (
+        _multi_rerun_line(["multi", "daily", "Alice", "--", "-Bob"], "daily", ["-Bob"])
+        == "hw-genie multi daily -- -Bob"
+    )
+    assert (
+        _multi_rerun_line(["multi", "daily", "Alice"], "daily", ["Bob"])
+        == "hw-genie multi daily Bob"
+    )
+
+
+def test_log_ls_json_tolerates_malformed_accounts(monkeypatch, capsys):
+    import json as _json
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    import hw_genie.main as main_mod
+
+    ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def _row(row_id, accounts):
+        return SimpleNamespace(
+            id=row_id,
+            started_at=ts,
+            mode="daily",
+            status="ok",
+            accounts=accounts,
+            exit_code=0,
+            hostname="host",
+        )
+
+    monkeypatch.setattr(
+        "hw_genie.core.run_log.list_run_logs",
+        lambda limit=10: [_row(1, None), _row(2, [None, {"ok": True}, "x"])],
+    )
+    main_mod.cmd_log_ls(SimpleNamespace(limit=10, json=True))
+    listed = _json.loads(capsys.readouterr().out)
+    assert listed[0]["ok"] == 0
+    assert listed[0]["total"] == 0
+    assert listed[1]["ok"] == 1
+    assert listed[1]["total"] == 3
+
+    # The plain display path tolerates the same malformed accounts.
+    main_mod.cmd_log_ls(SimpleNamespace(limit=10, json=False))
+    out = capsys.readouterr().out
+    assert "1/3 ok" in out

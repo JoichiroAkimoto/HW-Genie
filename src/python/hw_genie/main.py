@@ -2060,6 +2060,50 @@ def _is_interrupted_account(mode: str, result: object | None, err: BaseException
     return False
 
 
+def _find_multi_mode_index(argv, mode=None):
+    """Return the index of the multi mode token in ``argv``, or ``None``.
+
+    Top-level options before ``multi`` and multi-body options before
+    the mode are skipped. With ``mode=None`` any known mode matches.
+    """
+    targets = (mode,) if mode is not None else _MULTI_MODES
+    i = 0
+    while i < len(argv) and argv[i] != "multi":
+        tok = argv[i]
+        if tok in ("-a", "--account", "--parallel", "-p"):
+            i += 2
+            continue
+        if (
+            tok in ("--debug", "--quiet", "-h", "--help", "--version")
+            or tok.startswith("--account=")
+            or tok.startswith("--parallel=")
+            or (tok.startswith("-a") and len(tok) > 2)
+            or (tok.startswith("-p") and len(tok) > 2)
+        ):
+            i += 1
+            continue
+        return None
+    if i >= len(argv):
+        return None
+    i += 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok in targets:
+            return i
+        if tok in ("--parallel", "-p"):
+            i += 2
+            continue
+        if (
+            tok in ("--debug", "--quiet", "-h", "--help")
+            or tok.startswith("--parallel=")
+            or (tok.startswith("-p") and len(tok) > 2)
+        ):
+            i += 1
+            continue
+        return None
+    return None
+
+
 def _strip_multi_accounts(argv, mode):
     """Return ``argv`` without account tokens after the multi mode.
 
@@ -2067,44 +2111,7 @@ def _strip_multi_accounts(argv, mode):
     mode leaf parser cannot be located.
     """
     try:
-        if not argv:
-            return None
-        i = 0
-        while i < len(argv) and argv[i] != "multi":
-            tok = argv[i]
-            if tok in ("-a", "--account", "--parallel", "-p"):
-                i += 2
-                continue
-            if (
-                tok in ("--debug", "--quiet", "-h", "--help", "--version")
-                or tok.startswith("--account=")
-                or tok.startswith("--parallel=")
-                or (tok.startswith("-a") and len(tok) > 2)
-                or (tok.startswith("-p") and len(tok) > 2)
-            ):
-                i += 1
-                continue
-            return None
-        if i >= len(argv):
-            return None
-        i += 1
-        mode_idx = None
-        while i < len(argv):
-            tok = argv[i]
-            if tok == mode:
-                mode_idx = i
-                break
-            if tok in ("--parallel", "-p"):
-                i += 2
-                continue
-            if (
-                tok in ("--debug", "--quiet", "-h", "--help")
-                or tok.startswith("--parallel=")
-                or (tok.startswith("-p") and len(tok) > 2)
-            ):
-                i += 1
-                continue
-            return None
+        mode_idx = _find_multi_mode_index(argv, mode)
         if mode_idx is None:
             return None
         multi_parser = _subparser_choices(_build_parser()).get("multi")
@@ -2153,7 +2160,12 @@ def _multi_rerun_line(argv, mode, failed_accounts):
     stripped = _strip_multi_accounts(argv, mode) if argv else None
     if stripped is None:
         return None
-    return shlex.join(["hw-genie", *stripped, *failed_accounts])
+    separator = (
+        ["--"]
+        if any(a.startswith("-") and a != "-" for a in failed_accounts)
+        else []
+    )
+    return shlex.join(["hw-genie", *stripped, *separator, *failed_accounts])
 
 
 def cmd_multi(args):
@@ -2972,6 +2984,11 @@ def cmd_log_ls(args):
     from hw_genie.core.run_log import list_run_logs
     from hw_genie.core.utils import format_timestamp_for_display
 
+    def _account_counts(row):
+        accounts = row.accounts or []
+        ok = sum(1 for a in accounts if isinstance(a, dict) and a.get("ok"))
+        return ok, len(accounts)
+
     rows = list_run_logs(limit=args.limit)
     if getattr(args, "json", False):
         print(
@@ -2982,8 +2999,8 @@ def cmd_log_ls(args):
                         "started_at": row.started_at.isoformat(),
                         "mode": row.mode,
                         "status": row.status,
-                        "ok": sum(1 for a in row.accounts if a.get("ok")),
-                        "total": len(row.accounts),
+                        "ok": _account_counts(row)[0],
+                        "total": _account_counts(row)[1],
                         "exit_code": row.exit_code,
                         "hostname": row.hostname,
                     }
@@ -2998,8 +3015,7 @@ def cmd_log_ls(args):
         print("No run logs recorded yet.")
         return
     for row in rows:
-        ok = sum(1 for a in row.accounts if a.get("ok"))
-        total = len(row.accounts)
+        ok, total = _account_counts(row)
         started = format_timestamp_for_display(row.started_at.isoformat())
         host = row.hostname or "-"
         print(
@@ -3159,45 +3175,52 @@ def _generate_bash_completion(parser) -> str:
 
 
 def _generate_zsh_completion(parser) -> str:
-    """Generate a zsh completion script from the parser tree."""
+    """Generate a zsh completion script from the parser tree.
+
+    Account names are fetched from ``hw-genie auth --list-names`` only
+    when the current word is an account value or a multi account
+    position. Options are offered per command path.
+    """
     nodes, _value_opts = _completion_tree(parser)
     root_subs = nodes[0][1] if nodes else []
     root_opts = nodes[0][2] if nodes else []
-    all_opts = []
-    for _path, _subs, opts in nodes:
-        for opt in opts:
-            if opt not in all_opts:
-                all_opts.append(opt)
+    accounts_line = '  _accounts=(${(f)"$(hw-genie auth --list-names 2>/dev/null)"})'
     lines = [
         "#compdef hw-genie",
         "_hwgenie() {",
         f"  local -a _top_commands=({' '.join(root_subs)})",
         f"  local -a _top_options=({' '.join(root_opts)})",
-        f"  local -a _all_options=({' '.join(all_opts)})",
         "  local -a _accounts",
-        '  _accounts=(${(f)"$(hw-genie auth --list-names 2>/dev/null)"})',
+        "  local -a _opts",
         "  case $CURRENT in",
         "    2)",
         "      compadd -- $_top_commands $_top_options",
         "      ;;",
         "    *)",
         "      if [[ ${words[CURRENT-1]} == -a || ${words[CURRENT-1]} == --account ]]; then",
+        accounts_line,
+        "        compadd -- $_accounts",
+        "        return",
+        "      fi",
+        "      if [[ ${words[2]} == multi && $CURRENT -gt 3 && ${words[CURRENT]} != -* ]]; then",
+        accounts_line,
         "        compadd -- $_accounts",
         "        return",
         "      fi",
         '      local _path="${words[2,CURRENT-1]}"',
         '      case "$_path" in',
     ]
-    for path, subs, _opts in nodes:
-        if path and subs:
-            lines.append(f'        "{" ".join(path)}") compadd -- {" ".join(subs)} ;;')
+    for path, subs, opts in nodes:
+        key = " ".join(path)
+        body = ""
+        if subs:
+            body += f"compadd -- {' '.join(subs)}; "
+        body += f"_opts=({' '.join(opts)});;"
+        lines.append(f'        "{key}") {body}')
     lines += [
+        "        *) _opts=($_top_options) ;;",
         "      esac",
-        "      if [[ ${words[2]} == multi && $CURRENT -gt 3 && ${words[CURRENT]} != -* ]]; then",
-        "        compadd -- $_accounts",
-        "        return",
-        "      fi",
-        "      compadd -- $_all_options",
+        "      compadd -- $_opts",
         "      ;;",
         "  esac",
         "}",
@@ -3330,29 +3353,10 @@ def _reorder_multi_accounts(argv, parser):
     the error. Other argv shapes are returned unchanged.
     """
     try:
-        if not argv or argv[0] != "multi":
+        mode_idx = _find_multi_mode_index(argv)
+        if mode_idx is None:
             return argv
-        mode = None
-        mode_idx = None
-        i = 1
-        while i < len(argv):
-            tok = argv[i]
-            if tok in _MULTI_MODES:
-                mode = tok
-                mode_idx = i
-                break
-            if tok in ("--parallel", "-p"):
-                i += 2
-                continue
-            if tok.startswith("--parallel=") or tok in ("--debug", "-h", "--help"):
-                i += 1
-                continue
-            if tok.startswith("-p") and len(tok) > 2:
-                i += 1
-                continue
-            return argv
-        if mode is None or mode_idx is None:
-            return argv
+        mode = argv[mode_idx]
         multi_parser = _subparser_choices(parser).get("multi")
         if multi_parser is None:
             return argv
