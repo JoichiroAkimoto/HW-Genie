@@ -1357,3 +1357,63 @@ def test_log_ls_json_tolerates_malformed_accounts(monkeypatch, capsys):
     main_mod.cmd_log_ls(SimpleNamespace(limit=10, json=False))
     out = capsys.readouterr().out
     assert "1/3 ok" in out
+
+
+def test_multi_intermixed_with_double_dash_prefixes(parser):
+    args = _parse(parser, ["--", "multi", "toe", "Alice", "--engine", "live", "Bob"])
+    assert args.accounts == ["Alice", "Bob"]
+    assert args.engine == "live"
+
+    args = _parse(parser, ["multi", "--", "toe", "Alice", "--engine", "live", "Bob"])
+    assert args.accounts == ["Alice", "Bob"]
+    assert args.engine == "live"
+
+
+def test_multi_rerun_line_with_double_dash_prefixes():
+    assert (
+        _multi_rerun_line(["--", "multi", "daily", "Alice"], "daily", ["Bob"])
+        == "hw-genie -- multi daily Bob"
+    )
+    assert (
+        _multi_rerun_line(["multi", "--", "daily", "Alice"], "daily", ["Bob"])
+        == "hw-genie multi -- daily Bob"
+    )
+
+
+def test_zsh_completion_skips_option_values_for_path(parser, tmp_path):
+    import shutil
+    import subprocess
+
+    from hw_genie.main import _generate_zsh_completion
+
+    generated = _generate_zsh_completion(parser)
+    assert "_value_opts" in generated
+    assert "for (( _i=2; _i<CURRENT; _i++ ))" in generated
+
+    zsh = shutil.which("zsh")
+    if zsh is None:
+        pytest.skip("zsh not available")
+    script = tmp_path / "hwgenie.zsh"
+    body = "\n".join(
+        line for line in generated.splitlines() if line.strip() != '_hwgenie "$@"'
+    )
+    script.write_text(body)
+    result = subprocess.run(
+        [
+            zsh,
+            "-c",
+            "\n".join(
+                [
+                    f"source {script}",
+                    "compadd() { printf '%s\\n' \"$@\"; }",
+                    'words=(hw-genie -a Alice arena "")',
+                    "CURRENT=5",
+                    "_hwgenie",
+                ]
+            ),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "status" in result.stdout.splitlines()

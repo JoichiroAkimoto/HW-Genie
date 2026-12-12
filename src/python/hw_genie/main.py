@@ -2070,6 +2070,9 @@ def _find_multi_mode_index(argv, mode=None):
     i = 0
     while i < len(argv) and argv[i] != "multi":
         tok = argv[i]
+        if tok == "--":
+            i += 1
+            continue
         if tok in ("-a", "--account", "--parallel", "-p"):
             i += 2
             continue
@@ -2090,6 +2093,9 @@ def _find_multi_mode_index(argv, mode=None):
         tok = argv[i]
         if tok in targets:
             return i
+        if tok == "--":
+            i += 1
+            continue
         if tok in ("--parallel", "-p"):
             i += 2
             continue
@@ -3181,17 +3187,22 @@ def _generate_zsh_completion(parser) -> str:
     when the current word is an account value or a multi account
     position. Options are offered per command path.
     """
-    nodes, _value_opts = _completion_tree(parser)
+    nodes, value_opts = _completion_tree(parser)
     root_subs = nodes[0][1] if nodes else []
     root_opts = nodes[0][2] if nodes else []
+    paths = " ".join(" ".join(path) for path, _subs, _opts in nodes if path)
     accounts_line = '  _accounts=(${(f)"$(hw-genie auth --list-names 2>/dev/null)"})'
     lines = [
         "#compdef hw-genie",
         "_hwgenie() {",
         f"  local -a _top_commands=({' '.join(root_subs)})",
         f"  local -a _top_options=({' '.join(root_opts)})",
+        f"  local -a _value_opts=({' '.join(value_opts)})",
+        f'  local _paths=" {paths} "',
         "  local -a _accounts",
         "  local -a _opts",
+        '  local _path="" _w="" _candidate="" _skip=""',
+        "  local _i=0",
         "  case $CURRENT in",
         "    2)",
         "      compadd -- $_top_commands $_top_options",
@@ -3207,7 +3218,20 @@ def _generate_zsh_completion(parser) -> str:
         "        compadd -- $_accounts",
         "        return",
         "      fi",
-        '      local _path="${words[2,CURRENT-1]}"',
+        "      for (( _i=2; _i<CURRENT; _i++ )); do",
+        '        _w="${words[_i]}"',
+        '        if [[ -n "$_skip" ]]; then',
+        '          _skip=""',
+        "          continue",
+        "        fi",
+        '        case "$_w" in',
+        '          -*) case " ${_value_opts[*]} " in *" $_w "*) _skip=1 ;; esac ;;',
+        "          *)",
+        '            if [[ -z "$_path" ]]; then _candidate="$_w"; else _candidate="$_path $_w"; fi',
+        '            case "$_paths" in *" $_candidate "*) _path="$_candidate" ;; esac',
+        "            ;;",
+        "        esac",
+        "      done",
         '      case "$_path" in',
     ]
     for path, subs, opts in nodes:
