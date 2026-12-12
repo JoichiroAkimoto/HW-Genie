@@ -17,6 +17,7 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 | :--- | :--- |
 | [API ドキュメント](./api/INDEX.html) | Hero Wars RPC API のメソッド一覧と仕様 |
 | [DB スキーマ](./db/schema.html) | データベース構成と各テーブルの説明 |
+| [アーキテクチャ](./architecture.html) | モジュール責務と依存方向（CLI → runner → commands → API） |
 | [README](https://github.com/{{ site.github_username }}/{{ site.title }}) | インストール・セットアップ・使い方の完全版 |
 
 ## 免責事項

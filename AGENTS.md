@@ -7,10 +7,12 @@ Hero Wars API 自動化ツールキット。**このファイルは入口とハ�
 - `docs/api/` は **ゲーム側（Hero Wars）の RPC 仕様**。このツールの CLI 仕様ではない。
 - **HW-Genie のプロダクト仕様**（コマンド・引数・挙動・運用手順）は [README.md](README.md) と `.agents/skills/*/SKILL.md`。
 - **HW-Genie の DB** は [docs/db/schema.md](docs/db/schema.md)。
+- **モジュール責務と依存方向**（どこに何を置くか）は [docs/architecture.md](docs/architecture.md)。
 
 | 知りたいこと | 参照 |
 |---|---|
 | ゲームの RPC 仕様・レスポンス例（外部仕様） | [docs/api/INDEX.md](docs/api/INDEX.md) |
+| モジュール責務・依存方向（どこに何を置くか） | [docs/architecture.md](docs/architecture.md) |
 | HW-Genie の CLI・機能・運用（プロダクト仕様） | [README.md](README.md), `.agents/skills/*/SKILL.md` |
 | DB スキーマ | [docs/db/schema.md](docs/db/schema.md) |
 | リリース手順 | [RELEASE_PROCESS.md](RELEASE_PROCESS.md) |
