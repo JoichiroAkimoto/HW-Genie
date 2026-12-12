@@ -3302,7 +3302,13 @@ def test_cmd_multi_battle_prune_failure_keeps_summary(monkeypatch, capsys):
     from hw_genie import main
     from hw_genie.core.battle_log import ImportStats
 
-    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", lambda **_k: 1)
+    log_calls = []
+
+    def fake_record(**kwargs):
+        log_calls.append(kwargs)
+        return 1
+
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", fake_record)
 
     def boom(before):
         raise RuntimeError("db locked")
@@ -3315,6 +3321,9 @@ def test_cmd_multi_battle_prune_failure_keeps_summary(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "battle prune failed (db locked)" in captured.err
     assert "Multi battle import summary" in captured.out
+    assert len(log_calls) == 1
+    assert log_calls[0]["status"] == "ok"
+    assert log_calls[0]["exit_code"] == 0
 
 
 def test_wait_for_cancel_reports_a_pending_request():
