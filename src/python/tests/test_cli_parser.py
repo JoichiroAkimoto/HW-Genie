@@ -12,6 +12,7 @@ from hw_genie.main import (
     _MULTI_MODES,
     _build_parser,
     _cli_version,
+    _did_you_mean,
     _multi_rerun_line,
     _reorder_multi_accounts,
     _strip_multi_accounts,
@@ -891,6 +892,19 @@ def test_error_did_you_mean_invalid_choice(parser, capsys):
     err = capsys.readouterr().err
     assert "invalid choice: 'statsu'" in err
     assert "Did you mean 'status'?" in err
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "argument sub: invalid choice: 'statsu' (choose from status, cancel)",
+        "argument sub: invalid choice: 'statsu' (choose from 'status', 'cancel')",
+        "argument sub: invalid choice: 'statsu' (choose from status)",
+        "argument sub: invalid choice: 'statsu' (choose from 'status')",
+    ],
+)
+def test_did_you_mean_invalid_choice_choose_from_spellings(message):
+    assert _did_you_mean(message, None) == "'status'"
 
 
 def test_error_did_you_mean_unknown_long_option(parser, capsys):
