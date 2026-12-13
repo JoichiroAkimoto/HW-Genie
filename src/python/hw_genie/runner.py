@@ -20,8 +20,8 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import TYPE_CHECKING, Callable, Iterable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
 from hw_genie.core.client import (
     Emojis,
@@ -275,7 +275,7 @@ def run_for_account(
     other accounts running.
     """
     headers = load_session_headers(account)
-    if not multi_headers_ready(headers):
+    if not multi_headers_ready(headers) or headers is None:
         err = RuntimeError(f"Session not found for account '{account}'.")
         logger.error("%s: %s", account, err)
         return account, None, err
@@ -356,10 +356,10 @@ def run_for_account(
 
 
 def _record_future_result(
-    fut,
+    fut: Future[tuple[str, object | None, BaseException | None]],
     account: str,
     results: dict[str, tuple[object | None, BaseException | None]],
-    pool=None,
+    pool: ThreadPoolExecutor | None = None,
 ) -> None:
     """Store one future's ``(result, error)`` under ``account``.
 
@@ -1179,7 +1179,9 @@ _pad = pad
 def _energy_over_max(cell: str) -> bool:
     """True when an ``E / MAX`` energy cell shows energy above the cap."""
     m = re.match(r"(\d+)\s*/\s*(\d+)", cell)
-    return bool(m) and int(m.group(1)) > int(m.group(2))
+    if m is None:
+        return False
+    return int(m.group(1)) > int(m.group(2))
 
 
 def _cell_int(cell: str) -> int | None:
@@ -2078,8 +2080,8 @@ def summarize_arena_watch(
     rows: list[list[str]] = []
     for account, (res, err) in results:
         if err is not None:
-            message = str(err).strip().splitlines()
-            note = message[0] if message else type(err).__name__
+            message_lines = str(err).strip().splitlines()
+            note = message_lines[0] if message_lines else type(err).__name__
             rows.append([account, "error", "-", "-", f"error: {note}"])
             failed.append(account)
             continue
@@ -2154,7 +2156,7 @@ def _is_toe_interrupt_entry(entry: object) -> bool:
         return False
 
 
-def _toe_real_errors(errors: object) -> list:
+def _toe_real_errors(errors: Iterable[Any] | None) -> list[Any]:
     """Return ``errors`` without the cooperative-interrupt marker entries."""
     if not isinstance(errors, list):
         return list(errors) if errors else []

@@ -283,7 +283,8 @@ def parse_challenge_messages(response: Any) -> list[ChallengeMessage]:
     for item in chat:
         if not isinstance(item, dict) or item.get("messageType") != "replay":
             continue
-        data = item.get("data") if isinstance(item.get("data"), dict) else {}
+        data_raw = item.get("data")
+        data = data_raw if isinstance(data_raw, dict) else {}
         challenge_id = _to_message_id(data.get("challengeId"))
         if challenge_id is not None:
             consumed.add(challenge_id)
@@ -299,7 +300,8 @@ def parse_challenge_messages(response: Any) -> list[ChallengeMessage]:
         if not sender_id:
             # Never surface a challenge without a sender (cannot pick a direction).
             continue
-        data = item.get("data") if isinstance(item.get("data"), dict) else {}
+        data_raw = item.get("data")
+        data = data_raw if isinstance(data_raw, dict) else {}
         challenges.append(
             ChallengeMessage(
                 message_id=message_id,
@@ -389,13 +391,15 @@ def parse_accept_result(detail: Any) -> ChallengeBattleResult:
     battle = response.get("battle") if isinstance(response, dict) else None
     if not isinstance(battle, dict):
         raise ChallengeError("Unexpected chatAcceptChallenge response format (no battle).")
-    result = battle.get("result") if isinstance(battle.get("result"), dict) else {}
+    result_raw = battle.get("result")
+    result = result_raw if isinstance(result_raw, dict) else {}
+    reward_raw = battle.get("reward")
     return ChallengeBattleResult(
         win=bool(result.get("win")),
         stars=_safe_int(result.get("stars")),
         battle_id=str(battle.get("id") or ""),
         battle_type=str(battle.get("type") or ""),
-        reward=battle.get("reward") if isinstance(battle.get("reward"), list) else [],
+        reward=reward_raw if isinstance(reward_raw, list) else [],
     )
 
 

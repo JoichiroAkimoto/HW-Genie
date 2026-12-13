@@ -10,11 +10,13 @@ import math
 import random
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import perf_counter
+from typing import Any
 
 from rich import box
 from rich.console import Console
@@ -22,6 +24,7 @@ from rich.table import Table
 from sqlalchemy.exc import SQLAlchemyError
 
 from hw_genie.battle.engine import (
+    BattleEngine,
     BattleEstimate,
     BridgeError,
     OracleStartupError,
@@ -52,6 +55,7 @@ from hw_genie.core.client import (
     Emojis,
     HWAuthError,
     HWClient,
+    HWResponse,
     ResponseStatus,
 )
 from hw_genie.core.hwa_log import HwaImportStats, import_hwa_file
@@ -65,7 +69,7 @@ def _format_dt(value: datetime | None) -> str:
     return value.strftime("%Y-%m-%d %H:%M")
 
 
-def _payload(res) -> dict:
+def _payload(res: HWResponse) -> dict[str, Any]:
     if not res.is_success:
         status = (
             res.status.value
@@ -122,7 +126,7 @@ def _sync_replica_once() -> bool:
 
 
 @contextmanager
-def _suppress_remote_sync(enabled: bool):
+def _suppress_remote_sync(enabled: bool) -> Iterator[None]:
     """Skip the per-connection Turso sync and sync once when the block ends."""
     if not enabled:
         yield
@@ -387,7 +391,7 @@ def _seed_values(base_seed: int, seeds: int) -> list[int]:
 
 
 def _simulate_payloads(
-    engine, payload: dict, seed_values: list[int]
+    engine: BattleEngine, payload: dict[str, Any], seed_values: list[int]
 ) -> list[tuple[int, BattleEstimate, float]]:
     estimates: list[tuple[int, BattleEstimate, float]] = []
     for seed_value in seed_values:
@@ -456,8 +460,8 @@ def _persist_simulation(
 
 
 def _simulate_pair(
-    engine,
-    raw: dict,
+    engine: BattleEngine,
+    raw: dict[str, Any],
     parsed: ParsedBattle,
     *,
     account_alias: str,
@@ -505,9 +509,9 @@ def _simulate_pair(
 
 
 def _run_simulations(
-    engine,
+    engine: BattleEngine,
     engine_name: str,
-    pairs: list[tuple[dict, ParsedBattle]],
+    pairs: list[tuple[dict[str, Any], ParsedBattle]],
     *,
     account_alias: str,
     battle_type: str,
@@ -678,7 +682,7 @@ def run_battle_simulate(
     seeds: int = 1,
     headless: bool = True,
     timeout: float = 30.0,
-    oracle=None,
+    oracle: BattleEngine | None = None,
     allow_partial: bool = False,
     no_sync: bool = False,
 ) -> list[SimulationComparison]:

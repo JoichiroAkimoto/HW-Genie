@@ -4,6 +4,8 @@ from typing import Any
 from hw_genie.core.client import (
     Emojis,
     ErrorName,
+    ExchangeInfo,
+    HWClient,
     ResponseStatus,
 )
 from hw_genie.core.utils import print_player_status
@@ -97,7 +99,12 @@ def is_limit_reached_error(error_name: str | None, detail: Any) -> bool:
     return False
 
 
-def run_hero_raid(client_or_headers, mission_ids: list[int] | int | None = None, times: int = 3, allow_recovery: bool = True):
+def run_hero_raid(
+    client_or_headers: HWClient | dict[str, str],
+    mission_ids: list[int] | int | None = None,
+    times: int = 3,
+    allow_recovery: bool = True,
+) -> tuple[list[MissionResult], int, ExchangeInfo | None]:
     if isinstance(client_or_headers, dict):
         from hw_genie.core.client import HWClient
 

@@ -345,8 +345,8 @@ def remove_asgard_raid_team(account: str, boss: str, slot: int) -> None:
 
 def _team_from_row(row: dict[str, Any]) -> AsgardTeam:
     return AsgardTeam(
-        boss=str(row.get("boss")),
-        slot=int(row.get("slot")),
+        boss=str(row["boss"]),
+        slot=int(row["slot"]),
         heroes=tuple(int(hero) for hero in row.get("heroes") or []),
         pet=int(row["pet"]) if row.get("pet") is not None else None,
         favor={int(hero): int(patron) for hero, patron in (row.get("favor") or {}).items()},
@@ -498,10 +498,9 @@ def _source_buff_ids(source: dict[str, Any]) -> set[int]:
     ids: set[int] = set()
     for key, value in source.items():
         raw = value.get("buffId", value.get("id", key)) if isinstance(value, dict) else key
-        try:
-            ids.add(int(raw))
-        except (TypeError, ValueError):
-            continue
+        parsed = _optional_int(raw)
+        if parsed is not None:
+            ids.add(parsed)
     return ids
 
 
@@ -606,11 +605,8 @@ def detect_pending_rewards(response: dict[str, Any]) -> AsgardPendingRewards:
             "clanRaid_getInfo userStats.bossReward is present but stats.bossKilled "
             "is missing; boss victory reward state is unknown"
         )
-    user_stats = (
-        response.get("userStats")
-        if isinstance(response.get("userStats"), dict)
-        else {}
-    )
+    user_stats_raw = response.get("userStats")
+    user_stats = user_stats_raw if isinstance(user_stats_raw, dict) else {}
     damage_raw = user_stats.get("damage")
     damage_present = "damage" in user_stats
     damage_reward_present = _field_present(response, "userStats", "damageReward")
@@ -751,7 +747,8 @@ def parse_end_detail(detail: Any) -> tuple[int, bool, int, str | None, bool]:
     response = detail.get("response") if isinstance(detail, dict) else {}
     if not isinstance(response, dict):
         response = {}
-    result = response.get("result") if isinstance(response.get("result"), dict) else {}
+    result_raw = response.get("result")
+    result = result_raw if isinstance(result_raw, dict) else {}
     damage_map = result.get("damage")
     if not isinstance(damage_map, dict):
         damage_map = response.get("damage")
@@ -832,8 +829,10 @@ def parse_logged_teams(
             )
             continue
 
-        result = entry.get("result") if isinstance(entry.get("result"), dict) else {}
-        damage_map = result.get("damage") if isinstance(result.get("damage"), dict) else {}
+        result_raw = entry.get("result")
+        result = result_raw if isinstance(result_raw, dict) else {}
+        damage_raw = result.get("damage")
+        damage_map = damage_raw if isinstance(damage_raw, dict) else {}
         damage = sum(_safe_int(value) for value in damage_map.values())
         start_time = _optional_int(entry.get("startTime"))
         battle_id = str(entry.get("id") or key)

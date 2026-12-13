@@ -223,17 +223,17 @@ def validate_auth_headers(headers: dict[str, str]) -> bool:
 class AuthServer:
     """Manages nonce generation and validation for auth requests."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.current_nonce: str | None = None
         self._generate_nonce()
 
-    def _generate_nonce(self) -> None:
+    def _generate_nonce(self) -> str:
         self.current_nonce = secrets.token_hex(16)
+        return self.current_nonce
 
     def generate_nonce(self) -> str:
         """Generate and return a new nonce."""
-        self._generate_nonce()
-        return self.current_nonce
+        return self._generate_nonce()
 
     def validate_nonce(self, nonce: str) -> bool:
         """Validate and consume a nonce. Returns True if valid."""
@@ -263,16 +263,16 @@ def create_app() -> FastAPI:
     )
 
     @app.get("/health")
-    def health():
+    def health() -> dict[str, str]:
         return {"status": "ok"}
 
     @app.get("/nonce")
-    def get_nonce():
+    def get_nonce() -> NonceResponse:
         nonce = _auth_server.generate_nonce()
         return NonceResponse(nonce=nonce, allowed_origins=ALLOWED_ORIGINS)
 
     @app.post("/auth", response_model=AuthSuccessResponse)
-    def post_auth(request: AuthRequest):
+    def post_auth(request: AuthRequest) -> AuthSuccessResponse:
         # Validate nonce
         if not _auth_server.validate_nonce(request.nonce):
             raise HTTPException(status_code=401, detail="Invalid or expired nonce")
@@ -286,10 +286,9 @@ def create_app() -> FastAPI:
         result = update_session_with_headers(request.headers, account)
 
         if result["status"] == "success":
-            player_data = result["player"]
-            reload_schedule = build_reload_schedule(player_data)
-            if hasattr(player_data, "to_dict"):
-                player_data = player_data.to_dict()
+            player_obj = result["player"]
+            reload_schedule = build_reload_schedule(player_obj)
+            player_data = player_obj.to_dict()
             return AuthSuccessResponse(
                 status="success",
                 player=player_data,
@@ -315,7 +314,7 @@ def create_app() -> FastAPI:
     # type aliases for downstream clients.
 
     @app.post("/toe/job")
-    def post_toe_job(job_request: dict[str, Any] = Body(...)):
+    def post_toe_job(job_request: dict[str, Any] = Body(...)) -> dict[str, str]:
         _toe_jobs.cleanup()
         account = str(job_request.get("account", ""))
         kind = str(job_request.get("kind") or "sim")
@@ -340,7 +339,7 @@ def create_app() -> FastAPI:
         return {"id": job_id, "status": "pending"}
 
     @app.get("/toe/next")
-    def get_toe_next(account: str = ""):
+    def get_toe_next(account: str = "") -> dict[str, Any]:
         """Return the oldest pending job for ``account`` (or 204 if none)."""
         job = _toe_jobs.claim(account or "")
         if not job:
@@ -348,14 +347,14 @@ def create_app() -> FastAPI:
         return job
 
     @app.get("/toe/job/{job_id}")
-    def get_toe_job(job_id: str, account: str):
+    def get_toe_job(job_id: str, account: str) -> dict[str, Any]:
         job = _toe_jobs.get(job_id, account)
         if not job:
             raise HTTPException(status_code=404, detail="job not found")
         return job
 
     @app.post("/toe/job/{job_id}/result")
-    def post_toe_result(job_id: str, submit_request: dict[str, Any] = Body(...)):
+    def post_toe_result(job_id: str, submit_request: dict[str, Any] = Body(...)) -> dict[str, str]:
         account = str(submit_request.get("account", ""))
         result = submit_request.get("result")
         if not isinstance(result, dict):

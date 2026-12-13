@@ -6,6 +6,7 @@ from hw_genie.core.client import (
     ApiAction,
     Emojis,
     ErrorName,
+    HWClient,
     ResponseStatus,
 )
 from hw_genie.core.shop import ShopNotFoundError, ShopReadError, fetch_shops, get_shop_slots, is_bought
@@ -80,12 +81,12 @@ def format_reward_desc(reward_dict: dict[str, Any]) -> str:
     return ", ".join(descriptions)
 
 def run_hero_shopping(
-    client_or_headers,
+    client_or_headers: HWClient | dict[str, str],
     buy_soul_shop_items: bool = True,
     hero_shop_ids: list[ShopId] | None = None,
     buy_pet_potions: bool = False,
     buy_town_shop_items: bool = True,
-):
+) -> tuple[list[ShopResult], None]:
     """
     ヒーローソウルおよび特定アイテムをショップで購入する。
 

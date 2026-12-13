@@ -127,9 +127,12 @@ def parse_chat_response(response: dict[str, Any]) -> list[ChatMessage]:
         user_id = str(item.get("userId") or "")
         ctime = _safe_int(item.get("ctime"), 0)
         message_type = str(item.get("messageType") or "text")
-        data = item.get("data") if isinstance(item.get("data"), dict) else {}
-        text = data.get("text") if isinstance(data.get("text"), str) else None
-        sticker_id = _safe_int(data.get("stickerId")) if data.get("stickerId") is not None else None
+        data_raw = item.get("data")
+        data = data_raw if isinstance(data_raw, dict) else {}
+        text_raw = data.get("text")
+        text = text_raw if isinstance(text_raw, str) else None
+        sticker_raw = data.get("stickerId")
+        sticker_id = _safe_int(sticker_raw) if sticker_raw is not None else None
         user_info = users.get(user_id) if isinstance(users, dict) else None
         if isinstance(user_info, dict):
             name = str(user_info.get("name", user_id))
@@ -302,7 +305,7 @@ def summarize_chat(messages: list[ChatMessage]) -> dict[str, Any]:
             tz = ZoneInfo(tz_env)
         except Exception:
             tz = None
-    hour_counter = Counter()
+    hour_counter: Counter[int] = Counter()
     for m in messages:
         if not m.ctime:
             continue

@@ -31,6 +31,7 @@ from hw_genie.battle.engine import (
     PlaywrightBattleEngine,
     PythonBattleEngine,
 )
+from hw_genie.core.battle_log import as_int
 from hw_genie.core.client import ApiAction, Emojis, HWClient, ResponseStatus, get_header
 
 logger = logging.getLogger(__name__)
@@ -280,7 +281,7 @@ def _engine_calc_batch(
                 if _normalize_progress(progress) == "verbose"
                 else None
             )
-            outcomes = list(batch(battles, on_progress=on_progress))
+            outcomes: list[BattleEstimate | Exception] = list(batch(battles, on_progress=on_progress))
         else:
             outcomes = list(batch(battles))
         if len(outcomes) != len(battles):
@@ -289,7 +290,7 @@ def _engine_calc_batch(
                 f"engine returned {len(outcomes)} results for {len(battles)} battles"
             )
         return outcomes
-    outcomes: list[BattleEstimate | Exception] = []
+    outcomes = []
     consecutive_errors = 0
     for battle in battles:
         if _cancel_requested():
@@ -587,11 +588,7 @@ def _has_attack_score(value: Any) -> bool:
     """
     if not isinstance(value, dict) or "attackScore" not in value:
         return False
-    try:
-        int(value.get("attackScore"))
-    except (TypeError, ValueError):
-        return False
-    return True
+    return as_int(value.get("attackScore")) is not None
 
 
 STATIC_TEAM_ROTATION: list[list[int]] = [
@@ -731,7 +728,7 @@ def _suggest_rival_fix(rival_id_str: str, rivals: dict[str, Any]) -> str | None:
 
 
 def run_titan_arena(
-    client_or_headers,
+    client_or_headers: HWClient | dict[str, str],
     rival_id: str | int | None = None,
     titans: list[int] | None = None,
     *,
@@ -1031,7 +1028,7 @@ def _end_battle(
 
 
 def run_titan_arena_tier(
-    client_or_headers,
+    client_or_headers: HWClient | dict[str, str],
     titans: list[int] | None = None,
     *,
     engine: BattleEngine | None = None,
@@ -1602,9 +1599,9 @@ def _extract_titan_team(value: Any) -> dict[str, Any] | None:
         return None
     for key in _TITAN_TEAM_CONTAINER_KEYS:
         if key in value:
-            team = _extract_titan_team(value.get(key))
-            if team is not None:
-                return team
+            nested_team = _extract_titan_team(value.get(key))
+            if nested_team is not None:
+                return nested_team
     if _is_titan_team(value):
         return _strip_hero_state(value)
     return None
@@ -1869,6 +1866,8 @@ def _run_raid(
             # any dummy is counted, so the streak needs no reset here.
             _vprint(progress, f"  - raid rival {rid}: skipped (missing {'/'.join(missing)})")
             continue
+        if defender_team is None or seed is None:
+            raise RuntimeError("raid rival is missing its defender team or seed")
         pending.append(
             (
                 rid,

@@ -5,7 +5,7 @@ import random
 from dataclasses import dataclass, asdict
 from enum import Enum
 from collections.abc import Mapping
-from typing import Any, ClassVar
+from typing import Any, ClassVar, overload
 
 import requests
 from requests.exceptions import Timeout, ConnectionError, HTTPError
@@ -25,7 +25,23 @@ from hw_genie.core.utils import max_energy_for_level
 BATTLE_GET_MAX_LIMIT = 20
 
 
-def _safe_int(value: Any, default: int = 0) -> int:
+@overload
+def _safe_int(value: Any) -> int: ...
+
+
+@overload
+def _safe_int(value: Any, default: int) -> int: ...
+
+
+@overload
+def _safe_int(value: Any, default: None) -> int | None: ...
+
+
+@overload
+def _safe_int(value: Any, default: int | None) -> int | None: ...
+
+
+def _safe_int(value: Any, default: int | None = 0) -> int | None:
     """Convert value to int safely, returning default on failure."""
     if isinstance(value, bool) or value is None:
         return default
