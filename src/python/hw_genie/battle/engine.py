@@ -635,19 +635,25 @@ class _BrowserLike(Protocol):
 
 
 class _ChromiumLike(Protocol):
-    def launch(self, headless: bool = ...) -> _BrowserLike: ...
+    def launch(self, *, headless: bool = ...) -> _BrowserLike: ...
 
 
 class _PlaywrightLike(Protocol):
-    chromium: _ChromiumLike
+    """起動済み Playwright の使用面。"""
 
-    def start(self) -> _PlaywrightLike: ...
+    chromium: _ChromiumLike
 
     def stop(self) -> None: ...
 
+
+class _SyncPlaywrightLike(Protocol):
+    """``sync_playwright()`` の戻り値（起動前マネージャ）。"""
+
+    def start(self) -> _PlaywrightLike: ...
+
     def __enter__(self) -> _PlaywrightLike: ...
 
-    def __exit__(self, *args: Any) -> None: ...
+    def __exit__(self, *args: Any) -> bool | None: ...
 
 
 class PlaywrightBattleEngine:
@@ -687,7 +693,7 @@ class PlaywrightBattleEngine:
         import json
 
         try:
-            playwright: _PlaywrightLike = sync_playwright()
+            playwright: _SyncPlaywrightLike = sync_playwright()
             with playwright as p:
                 browser = p.chromium.launch(headless=self.headless)
                 try:

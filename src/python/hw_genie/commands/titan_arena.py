@@ -273,25 +273,30 @@ def _engine_calc_batch(
     """
     if not battles:
         return []
-    batch = getattr(engine, "calc_batch", None)
-    if callable(batch):
-        batch = cast(Callable[..., list[BattleEstimate | Exception]], batch)
-        if isinstance(engine, JsBridgeBattleEngine):
-            on_progress = (
-                (lambda msg: print(msg, flush=True))
-                if _normalize_progress(progress) == "verbose"
-                else None
+    batch_outcomes: list[BattleEstimate | Exception] | None = None
+    if isinstance(engine, JsBridgeBattleEngine):
+        on_progress = (
+            (lambda msg: print(msg, flush=True))
+            if _normalize_progress(progress) == "verbose"
+            else None
+        )
+        batch_outcomes = list(engine.calc_batch(battles, on_progress=on_progress))
+    else:
+        batch = getattr(engine, "calc_batch", None)
+        if callable(batch):
+            batch_fn = cast(
+                Callable[[list[dict[str, Any]]], list[BattleEstimate | Exception]],
+                batch,
             )
-            outcomes: list[BattleEstimate | Exception] = list(batch(battles, on_progress=on_progress))
-        else:
-            outcomes = list(batch(battles))
-        if len(outcomes) != len(battles):
+            batch_outcomes = list(batch_fn(battles))
+    if batch_outcomes is not None:
+        if len(batch_outcomes) != len(battles):
             # A short/long batch would silently drop rivals from EndRaid.
             raise BridgeError(
-                f"engine returned {len(outcomes)} results for {len(battles)} battles"
+                f"engine returned {len(batch_outcomes)} results for {len(battles)} battles"
             )
-        return outcomes
-    outcomes = []
+        return batch_outcomes
+    outcomes: list[BattleEstimate | Exception] = []
     consecutive_errors = 0
     for battle in battles:
         if _cancel_requested():
