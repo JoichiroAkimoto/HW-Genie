@@ -1939,6 +1939,8 @@ def test_import_main_has_no_env_side_effects():
     code = (
         "import os; before = dict(os.environ); "
         "import hw_genie.main; "
+        "import hw_genie.core.database as db; "
+        "assert not db._env_loaded, 'env loaded at import'; "
         "changed = sorted(k for k in set(before) | set(os.environ) "
         "if before.get(k) != os.environ.get(k)); "
         "print(','.join(changed))"
