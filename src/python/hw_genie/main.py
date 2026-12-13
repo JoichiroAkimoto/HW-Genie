@@ -18,8 +18,10 @@ from hw_genie.core.client import (
     HWClient,
     PlayerStatus,
     AccountNotFoundError,
-    AccountResolutionError,
+    CurlExtractionError,
+    HWCliError,
     SessionNotFoundError,
+    SessionUpdateError,
     Emojis,
     get_header,
     resolve_account,
@@ -404,8 +406,10 @@ def cmd_auth(args: argparse.Namespace) -> None:
         resolved_account = resolve_account(account_alias)
         session_data = SessionManager.load(resolved_account)
         if not session_data:
-            print(f"Error: Account '{resolved_account}' not found in database. Please register the account first using --curl.")
-            sys.exit(1)
+            raise AccountNotFoundError(
+                f"Account '{resolved_account}' not found in database. "
+                "Please register the account first using --curl."
+            )
         
         session_data["memo"] = args.memo
         SessionManager.save(resolved_account, session_data)
@@ -416,32 +420,32 @@ def cmd_auth(args: argparse.Namespace) -> None:
     if args.curl:
         headers = extract_headers_from_curl(args.curl)
         if not headers:
-            print("Error: Could not extract x-auth-* headers from the provided curl command.")
-            sys.exit(1)
+            raise CurlExtractionError(
+                "Could not extract x-auth-* headers from the provided curl command."
+            )
 
         info = update_session_with_headers(headers, account_alias)
         if info["status"] == "success":
             print(f"Successfully updated session for {info['player'].name}")
             print(json.dumps(_prepare_info_for_json(info), indent=2))
         else:
-            print(f"Error updating session: {info.get('message')}")
-            sys.exit(1)
+            raise SessionUpdateError(f"Error updating session: {info.get('message')}")
         return
 
     # curl等からヘッダーJSONが渡された場合
     if args.update:
         try:
             headers = json.loads(args.update)
-            info = update_session_with_headers(headers, account_alias)
-            if info["status"] == "success":
-                print(f"Successfully updated session for {info['player'].name}")
-                print(json.dumps(_prepare_info_for_json(info), indent=2))
-            else:
-                print(f"Error updating session: {info.get('message')}")
-                sys.exit(1)
         except Exception as e:
-            print(f"Error parsing headers: {e}")
-            sys.exit(1)
+            raise CurlExtractionError(f"Failed to parse headers: {e}") from e
+        if not isinstance(headers, dict):
+            raise CurlExtractionError("Failed to parse headers: expected a JSON object")
+        info = update_session_with_headers(headers, account_alias)
+        if info["status"] == "success":
+            print(f"Successfully updated session for {info['player'].name}")
+            print(json.dumps(_prepare_info_for_json(info), indent=2))
+        else:
+            raise SessionUpdateError(f"Error updating session: {info.get('message')}")
         return
 
     # 単に情報を表示する場合
@@ -449,8 +453,10 @@ def cmd_auth(args: argparse.Namespace) -> None:
     resolved_account = resolve_account(account_alias)
     loaded_session = load_session(resolved_account)
     if not loaded_session:
-        print(f"Error: Session not found for account '{resolved_account}'")
-        sys.exit(1)
+        raise SessionNotFoundError(
+            f"Session not found for account '{resolved_account}'. "
+            "Please provide a valid curl with --curl."
+        )
 
     if args.info:
         # 現在のヘッダーを使って最新情報を取得し直す
@@ -769,7 +775,7 @@ def cmd_seers_game(args: argparse.Namespace) -> None:
         )
     except (SeersGameReadError, ValueError) as e:
         # 読み取り失敗・pick 範囲外はトレースバックなしで exit 1。
-        # HWAuthError / AccountResolutionError は main() の共通ハンドラに任せる。
+        # HWAuthError / HWCliError は main() の共通ハンドラに任せる。
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
     # exit-code 判定（cmd_asgard_shop の `if result.error: sys.exit(1)` に対応）。
@@ -1630,15 +1636,10 @@ def cmd_battle_prune(args: argparse.Namespace) -> None:
 def cmd_chat(args: argparse.Namespace) -> None:
     """チャット履歴（chatGetAll）または個人チャットの会話一覧（chatGetTalks）の取得・表示"""
     from hw_genie.commands.chat import run_chat
-    from hw_genie.core.session_manager import SessionManager
 
     # account は一度だけ resolve し、headers 取得と run_chat へ同じ値を渡す（二重呼び出し解消）
     account = resolve_account(args.account or None)
-    data = SessionManager.load(account)
-    headers = data.get("headers") if data else None
-    if not headers:
-        print(f"Error: Session not found for account '{account}'. Please provide a valid curl with --curl.")
-        sys.exit(1)
+    headers = _ensure_session(args, account)
     client = HWClient(headers)
 
     result = run_chat(
@@ -1834,8 +1835,10 @@ def cmd_quests(args: argparse.Namespace) -> None:
         from hw_genie.core.session_manager import SessionManager
 
         if not SessionManager.load(account):
-            print(f"Error: Session not found for account '{account}'. Please provide a valid curl with --curl.")
-            sys.exit(1)
+            raise SessionNotFoundError(
+                f"Session not found for account '{account}'. "
+                "Please provide a valid curl with --curl."
+            )
         edit_quest_defaults_interactive(account)
         return
 
@@ -5914,7 +5917,7 @@ def main(argv: Iterable[str] | None = None) -> None:
     except HWAuthError as e:
         print(f"\n{Emojis.ERROR}Authentication Error: {e}", file=sys.stderr)
         sys.exit(1)
-    except AccountResolutionError as e:
+    except HWCliError as e:
         print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
         sys.exit(1)
     except SchemaVersionError as e:

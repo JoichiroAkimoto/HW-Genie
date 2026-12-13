@@ -1918,12 +1918,13 @@ def test_cmd_quests_execute_success_exits_zero():
         assert main_mod.cmd_quests(_Args()) is None
 
 
-def test_cmd_quests_edit_defaults_requires_registered_account(capsys):
-    """--edit-defaults は未登録アカウントでは他オプション同様の文言で exit 1。"""
+def test_cmd_quests_edit_defaults_requires_registered_account():
+    """--edit-defaults は未登録アカウントでは SessionNotFoundError を送出する。"""
     import pytest
 
     import hw_genie.main as main_mod
     from hw_genie.commands import quests as quests_mod
+    from hw_genie.core.client import SessionNotFoundError
 
     class _Args:
         account = "NoSuchAlias"
@@ -1935,10 +1936,8 @@ def test_cmd_quests_edit_defaults_requires_registered_account(capsys):
             "edit_quest_defaults_interactive",
             lambda acct: (_ for _ in ()).throw(AssertionError("must not be called")),
         )
-        with pytest.raises(SystemExit) as exc_info:
+        with pytest.raises(SessionNotFoundError, match="Session not found for account 'NoSuchAlias'"):
             main_mod.cmd_quests(_Args())
-    assert exc_info.value.code == 1
-    assert "Session not found for account 'NoSuchAlias'" in capsys.readouterr().out
 
 
 def test_cmd_quests_edit_defaults_skips_session():

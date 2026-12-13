@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from hw_genie.core import auth as auth_module
+from hw_genie.core.client import CurlExtractionError, SessionUpdateError
 from hw_genie.core.session_manager import SessionManager
 from hw_genie.main import cmd_auth
 
@@ -741,3 +742,48 @@ def test_cmd_auth_list_energy_not_red_below_cap(capsys, monkeypatch):
     out = capsys.readouterr().out
     assert "\033[31m" not in out
     assert "\033[32m" in out  # Arena 2位 = 緑 は付く
+
+
+def test_cmd_auth_curl_without_headers_raises_curl_extraction():
+    """x-auth-* を含まない curl では CurlExtractionError を送出する。"""
+    args = SimpleNamespace(
+        fresh=False, list=False, list_names=False, account=None,
+        memo=None, curl="curl https://example.invalid/", update=None,
+    )
+    with pytest.raises(CurlExtractionError, match="Could not extract x-auth-"):
+        cmd_auth(args)
+
+
+def test_cmd_auth_update_unparsable_json_raises_curl_extraction():
+    """不正な JSON の --update では CurlExtractionError を送出する。"""
+    args = SimpleNamespace(
+        fresh=False, list=False, list_names=False, account=None,
+        memo=None, curl=None, update="{not json",
+    )
+    with pytest.raises(CurlExtractionError, match="Failed to parse headers"):
+        cmd_auth(args)
+
+
+@pytest.mark.parametrize("payload", ["123", "[]", "null"])
+def test_cmd_auth_update_nonobject_json_raises_curl_extraction(payload):
+    """JSON オブジェクトでない --update では CurlExtractionError を送出する。"""
+    args = SimpleNamespace(
+        fresh=False, list=False, list_names=False, account=None,
+        memo=None, curl=None, update=payload,
+    )
+    with pytest.raises(CurlExtractionError, match="expected a JSON object"):
+        cmd_auth(args)
+
+
+def test_cmd_auth_update_failure_raises_session_update(monkeypatch):
+    """セッション更新が失敗ステータスを返した場合は SessionUpdateError を送出する。"""
+    monkeypatch.setattr(
+        "hw_genie.main.update_session_with_headers",
+        lambda headers, account: {"status": "error", "message": "boom-api-error"},
+    )
+    args = SimpleNamespace(
+        fresh=False, list=False, list_names=False, account=None,
+        memo=None, curl=None, update='{"x-auth-token": "t"}',
+    )
+    with pytest.raises(SessionUpdateError, match="Error updating session: boom-api-error"):
+        cmd_auth(args)
