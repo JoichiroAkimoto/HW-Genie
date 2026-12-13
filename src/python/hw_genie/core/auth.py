@@ -2,7 +2,7 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
-from typing import TypedDict, Optional
+from typing import Any, Optional, TypedDict, cast
 import requests
 from hw_genie.core.client import (
     AUTH_ERROR_NAMES,
@@ -10,6 +10,7 @@ from hw_genie.core.client import (
     _safe_int,
     load_session_headers,
 )
+from hw_genie.core.repository import AccountData
 from hw_genie.core.session_manager import SessionManager
 from hw_genie.core.signing import (
     SIGNATURE_HEADER,
@@ -32,7 +33,7 @@ class SessionData(TypedDict, total=False):
     message: str
 
 
-def extract_headers_from_curl(curl_command):
+def extract_headers_from_curl(curl_command: str) -> dict[str, str]:
     """curlコマンドから x-auth-* ヘッダーを抽出する"""
     headers = {}
     matches = re.findall(r"-H\s+['\"]([^'\"]+)['\"]", curl_command)
@@ -48,7 +49,7 @@ def extract_headers_from_curl(curl_command):
     return headers
 
 
-def extract_payload_from_curl(curl_command):
+def extract_payload_from_curl(curl_command: str) -> dict[str, Any] | None:
     """curlコマンドから JSON ペイロードを抽出し、stashClient などの不要な命令のみを除去する"""
     payload_str = None
     match = re.search(r"--data(?:-raw)?\s+'({.*})'", curl_command, re.DOTALL)
@@ -77,7 +78,7 @@ def extract_payload_from_curl(curl_command):
 AUTH_EXPIRED_MESSAGE = "Session expired or invalid signature. Please update your curl or run auth-server."
 
 
-def _unexpected_response_message(response) -> str:
+def _unexpected_response_message(response: requests.Response) -> str:
     """JSON でない API レスポンスからユーザー向けエラーメッセージを組み立てる。"""
     text = (response.text or "").strip()
     if is_invalid_signature_response(text):
@@ -170,18 +171,22 @@ def get_user_info(headers: dict[str, str]) -> SessionData:
 
 
 def save_session(data: SessionData, account: str = "default") -> None:
-    SessionManager.save(account, data)
+    payload: dict[str, Any] = cast(dict[str, Any], data)
+    player = payload.get("player")
+    if player is not None and hasattr(player, "to_dict"):
+        payload = {**payload, "player": player.to_dict()}
+    SessionManager.save(account, cast(AccountData, payload))
 
 
 def load_session(account: str = "default") -> Optional[SessionData]:
-    data = SessionManager.load(account)
-    if not data:
+    loaded: dict[str, Any] = cast(dict[str, Any], SessionManager.load(account))
+    if not loaded:
         return None
 
     # PlayerStatus オブジェクトへの変換
-    if "player" in data and isinstance(data["player"], dict):
-        data["player"] = PlayerStatus.from_dict(data["player"])
-    return data
+    if "player" in loaded and isinstance(loaded["player"], dict):
+        loaded["player"] = PlayerStatus.from_dict(loaded["player"])
+    return cast(SessionData, loaded)
 
 
 def update_session_with_headers(headers: dict[str, str], account_alias: str | None = None) -> SessionData:

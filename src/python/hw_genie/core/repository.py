@@ -1,8 +1,10 @@
 import copy
 import json
 import logging
-from typing import Any, Callable, List, TypedDict
-from sqlalchemy import text
+from collections.abc import Callable
+from typing import Any, TypedDict, cast
+from sqlalchemy import Engine, text
+from sqlalchemy.orm import Session
 from .database import (
     Account,
     AsgardRaidTeam,
@@ -17,21 +19,14 @@ from .database import (
 )
 
 
-class HeadersConfig(TypedDict, total=False):
-    """``config_key = "headers"`` — request headers stored per account.
-
-    The stored dict is NOT limited to ``x-auth-*`` keys: ``Content-Type``
-    (added by :func:`hw_genie.core.signing.ensure_json_content_type`) and
-    other request headers may be persisted alongside them, and keys keep
-    their original casing. ``x-auth-signature`` is deliberately never
-    stored (it is recomputed per request); legacy values are dropped at
-    both the read and write boundaries by :class:`SessionManager`.
-    """
-    x_auth_session_id: str
-    x_auth_token: str
-    x_auth_user_id: str
-    x_request_id: str
-    content_type: str
+# ``config_key = "headers"`` — request headers stored per account.
+# The stored dict is NOT limited to ``x-auth-*`` keys: ``Content-Type``
+# (added by :func:`hw_genie.core.signing.ensure_json_content_type`) and
+# other request headers may be persisted alongside them, and keys keep
+# their original casing. ``x-auth-signature`` is deliberately never
+# stored (it is recomputed per request); legacy values are dropped at
+# both the read and write boundaries by :class:`SessionManager`.
+HeadersConfig = dict[str, str]
 
 
 class PlayerInfo(TypedDict, total=False):
@@ -73,7 +68,7 @@ class AccountData(TypedDict, total=False):
 logger = logging.getLogger(__name__)
 
 
-def _find_account_by_alias(db, alias: str):
+def _find_account_by_alias(db: Session, alias: str) -> Account | None:
     """Find an Account row by alias with canonical fallback.
 
     Exact (stripped) match is tried first. If not found, a
@@ -120,7 +115,7 @@ def _deserialize_config_value(raw_value: Any) -> Any:
 
 
 class SessionRepository:
-    def _read_with_retry(self, fn):
+    def _read_with_retry(self, fn: Callable[[], Any]) -> Any:
         """Run a read ``fn``, retrying transient DB errors (Hrana stream death).
 
         In remote-direct mode (``TURSO_READ_REMOTE=true``, used by the
@@ -130,7 +125,7 @@ class SessionRepository:
         validation errors do not dispose (connections stay healthy).
         """
 
-        def _attempt():
+        def _attempt() -> Any:
             try:
                 return fn()
             except Exception as exc:
@@ -145,7 +140,7 @@ class SessionRepository:
 
         return retry_on_transient_db_error(_attempt, logger=logger)
 
-    def _dispose_pool(self, engine_getter, label: str) -> None:
+    def _dispose_pool(self, engine_getter: Callable[[], Engine], label: str) -> None:
         """Discard pooled connections so the next checkout is fresh.
 
         A Turso Hrana stream that died while idle cannot be revived in place;
@@ -254,11 +249,11 @@ class SessionRepository:
                 if player_info:
                     data["player"] = player_info
 
-                return data
+                return cast(AccountData, data)
 
         return self._read_with_retry(_read)
 
-    def check_configs(self) -> List[dict]:
+    def check_configs(self) -> list[dict[str, Any]]:
         """全アカウントの account_configs を走査し、壊れた JSON 行を列挙する。
 
         ``get_data`` は壊れた行を黙ってスキップするため、手動編集等で破損が
@@ -270,7 +265,7 @@ class SessionRepository:
             各 dict は ``{"account": alias, "key": config_key, "error": str}``。
         """
 
-        def _read() -> List[dict]:
+        def _read() -> list[dict[str, Any]]:
             broken = []
             with get_session_local()() as db:
                 rows = db.execute(
@@ -296,7 +291,7 @@ class SessionRepository:
 
         return self._read_with_retry(_read)
 
-    def list_accounts(self) -> List[str]:
+    def list_accounts(self) -> list[str]:
         """Returns all account aliases in registration order (by ``id``).
 
         ``id`` is the rowid alias of the accounts table, so ordering by it is
@@ -304,7 +299,7 @@ class SessionRepository:
         consumers (``auth --list``, ``multi``, hwda/hwsa) rely on this order.
         """
 
-        def _read() -> List[str]:
+        def _read() -> list[str]:
             with get_session_local()() as db:
                 records = db.query(Account.alias).order_by(Account.id).all()
                 return [r.alias for r in records]
@@ -473,10 +468,10 @@ class SessionRepository:
                     if k == "player":
                         continue
                     if k == "memo":
-                        account_rec.memo = v
+                        account_rec.memo = cast(str, v)
                     elif k == "last_item_raid_mission_id":
                         try:
-                            account_rec.last_mission_id = int(v)
+                            account_rec.last_mission_id = int(cast(Any, v))
                         except (ValueError, TypeError):
                             pass
                     else:
@@ -487,7 +482,7 @@ class SessionRepository:
                 db.rollback()
                 raise
 
-    def _upsert_config(self, db, account_id: int, key: str, value: Any) -> None:
+    def _upsert_config(self, db: Session, account_id: int, key: str, value: Any) -> None:
         """
         Helper to insert or update a config entry.
 
@@ -633,7 +628,7 @@ class SessionRepository:
 
 
 def _asgard_team_to_dict(row: AsgardRaidTeam) -> dict[str, Any]:
-    heroes_raw = row.heroes if isinstance(row.heroes, list) else []
+    heroes_raw: list[Any] = row.heroes if isinstance(row.heroes, list) else []
     heroes: list[int] = []
     for value in heroes_raw:
         try:

@@ -297,16 +297,11 @@ Indexes: `(account_id)`, `(predicted_battle_id)`（`ix_battle_comparisons_predic
 
 ## 型定義
 
-コード上では以下の TypedDict でデータ構造を型付けしています（`repository.py`）。
+コード上では以下の型でデータ構造を型付けしています（`repository.py`）。
 
 ```python
-class HeadersConfig(TypedDict, total=False):
-    x_auth_session_id: str
-    x_auth_token: str
-    x_auth_user_id: str
-    x_request_id: str
-    content_type: str  # Content-Type 等、x-auth-* 以外のヘッダーも保存され得る
-    # x-auth-signature は保存しない（送信のたびに再計算する使い捨ての値）
+HeadersConfig = dict[str, str]  # Content-Type 等、x-auth-* 以外のヘッダーも保存され得る
+# x-auth-signature は保存しない（送信のたびに再計算する使い捨ての値）
 
 
 class PlayerInfo(TypedDict, total=False):

@@ -4,6 +4,7 @@ import time
 import random
 from dataclasses import dataclass, asdict
 from enum import Enum
+from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import requests
@@ -170,7 +171,7 @@ class PlayerStatus:
         return f"{self.energy} / {self.max_energy}"
 
     @classmethod
-    def from_dict(cls, data: dict):
+    def from_dict(cls, data: Mapping[str, Any]) -> "PlayerStatus":
         """辞書データからインスタンスを生成"""
         # 既存データのキーに合わせてマッピング
         gems_raw = data.get("gems")
@@ -189,7 +190,7 @@ class PlayerStatus:
             next_day_ts=_safe_int(data.get("next_day_ts", data.get("nextDayTs"))),
         )
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         """JSON保存用に辞書形式へ変換"""
         return asdict(self)
 
@@ -865,8 +866,8 @@ class HWClient:
         }
         res = self.call(payload)
 
-        user_data = {}
-        arena_data = {}
+        user_data: dict[str, Any] = {}
+        arena_data: dict[str, Any] = {}
 
         if res.is_success and isinstance(res.detail, dict):
             # ident による結果の抽出

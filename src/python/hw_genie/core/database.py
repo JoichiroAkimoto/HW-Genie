@@ -8,13 +8,16 @@ import threading
 import time
 import weakref
 from contextlib import contextmanager
+from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import NotRequired, TypedDict
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Any, NotRequired, TypedDict, cast
 import urllib.parse
 from sqlalchemy import create_engine
 from sqlalchemy import util
-from sqlalchemy.orm import sessionmaker, declarative_base
+from sqlalchemy.engine import Connection, Dialect, Engine, URL
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -37,7 +40,8 @@ from sqlalchemy.sql import func
 from sqlalchemy.dialects import registry
 from sqlalchemy_libsql.libsql import SQLiteDialect_libsql
 
-Base = declarative_base()
+class Base(DeclarativeBase):
+    pass
 
 # `TURSO_SYNC_URL` 設定時に Turso と同期される key-value メタデータ。
 # `key='version'` 行にスキーマバージョンを保存する。
@@ -134,7 +138,7 @@ def is_wal_contention(exc: BaseException) -> bool:
 
 
 @contextmanager
-def defer_sigint():
+def defer_sigint() -> Iterator[None]:
     """Defer SIGINT delivery across blocking native (Rust) DB calls.
 
     CPython runs signal handlers on the main thread only, so a SIGINT that
@@ -177,12 +181,12 @@ def defer_sigint():
 
 
 def retry_on_wal_contention(
-    fn,
+    fn: Callable[[], Any],
     *,
     attempts: int = 5,
     base_delay: float = 0.2,
     logger: logging.Logger | None = None,
-):
+) -> Any:
     """Call ``fn`` (no args), retrying transient DB errors with backoff.
 
     NOTE: the name is historical — this helper no longer retries only WAL
@@ -263,12 +267,12 @@ class TursoReplicaDialect(SQLiteDialect_libsql):
     supports_statement_cache = True
 
     @classmethod
-    def import_dbapi(cls):
+    def import_dbapi(cls) -> Any:
         import libsql_experimental as libsql
 
         return libsql
 
-    def on_connect(self):
+    def on_connect(self) -> Callable[[Any], None]:
         """Force a blocking ``sync()`` on every replica connection.
 
         libSQL's background sync (``sync_interval``) only runs while the
@@ -284,7 +288,7 @@ class TursoReplicaDialect(SQLiteDialect_libsql):
         super_on_connect = super().on_connect()
         libsql = self.import_dbapi()
 
-        def connect(conn):
+        def connect(conn: Any) -> None:
             if super_on_connect is not None:
                 super_on_connect(conn)
             # Only sync a real Turso replica connection that was opened with a
@@ -301,7 +305,7 @@ class TursoReplicaDialect(SQLiteDialect_libsql):
                         # attempt with the shared lock, then retry the remaining
                         # cross-process races a few times. The lock is taken per
                         # attempt so backoff sleeps don't block other threads.
-                        def _sync(conn=conn):
+                        def _sync(conn: Any = conn) -> None:
                             with _wal_io_lock:
                                 conn.sync()
 
@@ -317,7 +321,7 @@ class TursoReplicaDialect(SQLiteDialect_libsql):
 
         return connect
 
-    def connect(self, *cargs, **cparams):
+    def connect(self, *cargs: Any, **cparams: Any) -> Any:
         """Open a DBAPI connection (the pool's default creator).
 
         Opening a replica file performs an internal blocking sync that writes
@@ -327,7 +331,7 @@ class TursoReplicaDialect(SQLiteDialect_libsql):
         """
         if getattr(self, "_replica_mode", False):
 
-            def _open(cargs=cargs, cparams=cparams):
+            def _open(cargs: Any = cargs, cparams: Any = cparams) -> Any:
                 with _wal_io_lock:
                     return super(TursoReplicaDialect, self).connect(*cargs, **cparams)
 
@@ -342,7 +346,7 @@ class TursoReplicaDialect(SQLiteDialect_libsql):
             )
         return super().connect(*cargs, **cparams)
 
-    def create_connect_args(self, url):
+    def create_connect_args(self, url: URL) -> tuple[list[Any], dict[str, Any]]:
         pysqlite_args = (
             ("uri", bool),
             ("timeout", float),
@@ -393,7 +397,7 @@ class TursoReplicaDialect(SQLiteDialect_libsql):
             sync_interval = opts.get("sync_interval")
             if sync_interval:
                 try:
-                    connect_args["sync_interval"] = float(sync_interval)
+                    connect_args["sync_interval"] = float(cast(Any, sync_interval))
                 except (ValueError, TypeError):
                     logger.warning(
                         "Invalid sync_interval=%r ignored; using libSQL default.",
@@ -459,21 +463,21 @@ def install_token_masking_filter(logger: logging.Logger | None = None) -> None:
 
 class Account(Base):
     __tablename__ = "accounts"
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    player_id = Column(String, unique=True, nullable=False)
-    alias = Column(String)
-    player_name = Column(String)
-    level = Column(Integer, default=0)
-    gold = Column(Integer, default=0)
-    gems = Column(Integer, default=0)
-    energy = Column(Integer, default=0)
-    arena_rank = Column(Integer, default=0)
-    grand_rank = Column(Integer, default=0)
-    last_mission_id = Column(Integer, default=None)
-    memo = Column(String, nullable=True)
-    last_updated = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    player_id: Mapped[str] = mapped_column(String, unique=True, nullable=False)
+    alias: Mapped[str | None] = mapped_column(String)
+    player_name: Mapped[str | None] = mapped_column(String)
+    level: Mapped[int | None] = mapped_column(Integer, default=0)
+    gold: Mapped[int | None] = mapped_column(Integer, default=0)
+    gems: Mapped[int | None] = mapped_column(Integer, default=0)
+    energy: Mapped[int | None] = mapped_column(Integer, default=0)
+    arena_rank: Mapped[int | None] = mapped_column(Integer, default=0)
+    grand_rank: Mapped[int | None] = mapped_column(Integer, default=0)
+    last_mission_id: Mapped[int | None] = mapped_column(Integer, default=None)
+    memo: Mapped[str | None] = mapped_column(String, nullable=True)
+    last_updated: Mapped[datetime | None] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
-    def update_from_dict(self, player_data: dict):
+    def update_from_dict(self, player_data: Mapping[str, Any]) -> None:
         """
         Updates account status fields from a dictionary, with type conversion.
         
@@ -521,19 +525,17 @@ class AsgardRaidTeam(Base):
     """
 
     __tablename__ = "asgard_raid_teams"
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    account_id = Column(
-        Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
-    )
-    boss = Column(String, nullable=False)
-    slot = Column(Integer, nullable=False)
-    heroes = Column(JSON, nullable=False)
-    pet = Column(Integer, nullable=True)
-    favor = Column(JSON, nullable=True)
-    enabled = Column(Boolean, nullable=False, default=True)
-    memo = Column(String, nullable=True)
-    created_at = Column(DateTime, server_default=func.now())
-    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False)
+    boss: Mapped[str] = mapped_column(String, nullable=False)
+    slot: Mapped[int] = mapped_column(Integer, nullable=False)
+    heroes: Mapped[Any] = mapped_column(JSON, nullable=False)
+    pet: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    favor: Mapped[Any] = mapped_column(JSON, nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    memo: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
     __table_args__ = (
         UniqueConstraint("account_id", "boss", "slot", name="_asgard_raid_team_uc"),
     )
@@ -808,7 +810,7 @@ class DatabaseConfig(TypedDict):
     timeout: NotRequired[int]
 
 
-def build_database_config(env: dict[str, str] | None = None) -> tuple[str, DatabaseConfig]:
+def build_database_config(env: Mapping[str, str] | None = None) -> tuple[str, DatabaseConfig]:
     """
     Build the database connection URL and SQLAlchemy connect_args.
 
@@ -830,7 +832,7 @@ def build_database_config(env: dict[str, str] | None = None) -> tuple[str, Datab
     db_url = env.get("DATABASE_URL", DEFAULT_DB_URL)
 
     # 接続時の引数
-    connect_args: DatabaseConfig = {}
+    connect_args: dict[str, Any] = {}
 
     turso_sync_url = env.get("TURSO_SYNC_URL")
     turso_auth_token = env.get("TURSO_AUTH_TOKEN")
@@ -969,11 +971,11 @@ def build_database_config(env: dict[str, str] | None = None) -> tuple[str, Datab
     connect_args.setdefault("check_same_thread", False)
 
 
-    return db_url, connect_args
+    return db_url, cast(DatabaseConfig, connect_args)
 
 
 def _build_remote_libsql_url(
-    env: dict[str, str],
+    env: Mapping[str, str],
 ) -> tuple[str, DatabaseConfig]:
     """Build a direct remote libSQL connection URL from ``TURSO_SYNC_URL``.
 
@@ -988,6 +990,8 @@ def _build_remote_libsql_url(
     """
     turso_sync_url = env.get("TURSO_SYNC_URL")
     turso_auth_token = env.get("TURSO_AUTH_TOKEN")
+    if turso_sync_url is None:
+        raise ValueError("TURSO_SYNC_URL is required")
     parsed = urllib.parse.urlparse(turso_sync_url)
     netloc = parsed.netloc or turso_sync_url
     # urlparse on a non-standard scheme (libsql://) may leave the scheme in
@@ -1002,7 +1006,7 @@ def _build_remote_libsql_url(
     return remote_url, connect_args
 
 
-def build_write_database_config(env: dict[str, str] | None = None) -> tuple[str, DatabaseConfig]:
+def build_write_database_config(env: Mapping[str, str] | None = None) -> tuple[str, DatabaseConfig]:
     """Build the DB config used for WRITE operations.
 
     When ``TURSO_WRITE_REMOTE=true`` (and ``TURSO_SYNC_URL`` is configured),
@@ -1036,14 +1040,14 @@ def build_write_database_config(env: dict[str, str] | None = None) -> tuple[str,
 # from multiple threads once ``hw-genie multi`` runs every account's routine in
 # a thread pool (see hw_genie.runner). Without the lock two threads could race
 # to build competing singletons (e.g. two session factories) on first use.
-_engine = None
-_SessionLocal = None
-_write_engine = None
-_WriteSessionLocal = None
+_engine: Engine | None = None
+_SessionLocal: sessionmaker[Session] | None = None
+_write_engine: Engine | None = None
+_WriteSessionLocal: sessionmaker[Session] | None = None
 _init_lock = threading.RLock()
 
 
-def get_engine():
+def get_engine() -> Engine:
     """Return the SQLAlchemy engine, creating it on first access (lazy init)."""
     global _engine
     if _engine is None:
@@ -1060,7 +1064,7 @@ def get_engine():
     return _engine
 
 
-def get_session_local():
+def get_session_local() -> sessionmaker[Session]:
     """Return the scoped session factory, creating it on first access."""
     global _SessionLocal
     if _SessionLocal is None:
@@ -1070,7 +1074,7 @@ def get_session_local():
     return _SessionLocal
 
 
-def get_write_engine():
+def get_write_engine() -> Engine:
     """Return the engine used for WRITE operations (see build_write_database_config).
 
     When remote writes are disabled (``TURSO_WRITE_REMOTE`` unset/false) the
@@ -1095,7 +1099,7 @@ def get_write_engine():
     return _write_engine
 
 
-def get_write_session_local():
+def get_write_session_local() -> sessionmaker[Session]:
     """Return the session factory used for WRITE operations.
 
     When remote writes are disabled the write session is the read session,
@@ -1169,7 +1173,7 @@ _OBSOLETE_INDEXES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _model_index_statements(dialect) -> list[tuple[str, Index]]:
+def _model_index_statements(dialect: Dialect) -> list[tuple[str, Index]]:
     """``CREATE INDEX IF NOT EXISTS`` 文をモデルの ``Index`` から導出する。
 
     索引定義をモデルとマイグレーションで二重管理しないための仕組み。
@@ -1194,7 +1198,7 @@ def _normalize_sql_fragment(fragment: str) -> str:
     return text_value.replace(" ", "")
 
 
-def _index_predicate(conn, index_name: str) -> str | None:
+def _index_predicate(conn: Connection, index_name: str) -> str | None:
     """Return the normalized ``WHERE`` predicate of an index, if it is partial."""
     sql = conn.exec_driver_sql(
         "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
@@ -1209,7 +1213,7 @@ def _index_predicate(conn, index_name: str) -> str | None:
     return _normalize_sql_fragment(sql[position + len(" where ") :])
 
 
-def _model_index_predicate(conn, index: Index) -> str | None:
+def _model_index_predicate(conn: Connection, index: Index) -> str | None:
     """Return the normalized ``WHERE`` predicate the model declares, if any."""
     where = index.dialect_options["sqlite"]["where"]
     if where is None:
@@ -1221,7 +1225,7 @@ def _model_index_predicate(conn, index: Index) -> str | None:
 
 
 def _index_definition(
-    conn, table_name: str, index_name: str
+    conn: Connection, table_name: str, index_name: str
 ) -> tuple[bool, tuple[str, ...], bool, str | None] | None:
     """Return ``(unique, columns, partial, predicate)`` or ``None`` if absent."""
     rows = conn.exec_driver_sql(f"PRAGMA index_list({table_name})").all()
@@ -1241,7 +1245,7 @@ def _index_definition(
     return None
 
 
-def _index_matches_definition(conn, index: Index) -> bool | None:
+def _index_matches_definition(conn: Connection, index: Index) -> bool | None:
     """True/False when the index exists (matching or not), ``None`` if absent.
 
     ``CREATE INDEX IF NOT EXISTS`` only compares names, so an index that was
@@ -1252,7 +1256,7 @@ def _index_matches_definition(conn, index: Index) -> bool | None:
     UNIQUE index left over the same name would reject ``sim`` rows whose
     ``source_record_id`` collides with an observation.
     """
-    existing = _index_definition(conn, index.table.name, index.name)
+    existing = _index_definition(conn, cast(Table, index.table).name, cast(str, index.name))
     if existing is None:
         return None
     unique, columns, partial, predicate = existing
@@ -1266,7 +1270,7 @@ def _index_matches_definition(conn, index: Index) -> bool | None:
     )
 
 
-def _index_targets_exist(conn, index: Index) -> bool:
+def _index_targets_exist(conn: Connection, index: Index) -> bool:
     """True when the index's table and every indexed column are present.
 
     ``_apply_light_migrations`` also runs against reduced or legacy schemas
@@ -1276,7 +1280,7 @@ def _index_targets_exist(conn, index: Index) -> bool:
     during inspection is treated the same way (not verifiable == not ours to
     enforce).
     """
-    table_name = index.table.name
+    table_name = cast(Table, index.table).name
     try:
         if not inspect(conn).has_table(table_name):
             return False
@@ -1288,7 +1292,7 @@ def _index_targets_exist(conn, index: Index) -> bool:
     return all(column.name in existing for column in index.columns)
 
 
-def _index_has_duplicate_keys(conn, index: Index) -> bool | None:
+def _index_has_duplicate_keys(conn: Connection, index: Index) -> bool | None:
     """True when the existing rows already violate ``index``'s UNIQUE key.
 
     SQLite treats NULLs as distinct in UNIQUE indexes: two rows that share a
@@ -1320,7 +1324,7 @@ def _index_has_duplicate_keys(conn, index: Index) -> bool | None:
         # a real duplicate.
         if column.nullable is not False:
             conditions.append(f"{column.name} IS NOT NULL")
-    statement = f"SELECT 1 FROM {index.table.name}"
+    statement = f"SELECT 1 FROM {cast(Table, index.table).name}"
     if conditions:
         statement += " WHERE " + " AND ".join(conditions)
     statement += f" GROUP BY {columns} HAVING COUNT(*) > 1 LIMIT 1"
@@ -1330,7 +1334,7 @@ def _index_has_duplicate_keys(conn, index: Index) -> bool | None:
         return None
 
 
-def _ensure_ddl_transaction(conn) -> None:
+def _ensure_ddl_transaction(conn: Connection) -> None:
     """Force a driver-level ``BEGIN`` before running index DDL.
 
     pysqlite's legacy isolation mode defers the real ``BEGIN`` until the first
@@ -1345,7 +1349,7 @@ def _ensure_ddl_transaction(conn) -> None:
         conn.exec_driver_sql("BEGIN")
 
 
-def _local_db_file_path(engine) -> str | None:
+def _local_db_file_path(engine: Engine) -> str | None:
     """Return the absolute path of the engine's local DB file.
 
     ``None`` for remote (host-bearing) libSQL connections, in-memory
@@ -1366,7 +1370,7 @@ def _local_db_file_path(engine) -> str | None:
     return os.path.abspath(database)
 
 
-def _is_memory_engine(engine) -> bool:
+def _is_memory_engine(engine: Engine) -> bool:
     """True for an in-memory database (no persisted schema or version).
 
     The check is made on the URL's database component, so a file whose path
@@ -1387,7 +1391,7 @@ def _is_memory_engine(engine) -> bool:
     return "mode=memory" in database or url.query.get("mode") == "memory"
 
 
-def _ensure_local_db_directory(engine) -> None:
+def _ensure_local_db_directory(engine: Engine) -> None:
     """Create the parent directory of a local file database.
 
     ``init_db`` must do this before the first read: SQLite cannot open a file
@@ -1403,7 +1407,7 @@ def _ensure_local_db_directory(engine) -> None:
         os.makedirs(db_dir, exist_ok=True)
 
 
-def _describe_engine(engine) -> str:
+def _describe_engine(engine: Engine) -> str:
     """Return a safe identifier for ``engine`` for error messages.
 
     Local file databases are identified by their path; remote engines by
@@ -1493,7 +1497,7 @@ def _schema_meta_shape_error(
     )
 
 
-def _validate_schema_meta_rows(rows, source: str, *, shared: bool = False) -> None:
+def _validate_schema_meta_rows(rows: Iterable[Sequence[Any]], source: str, *, shared: bool = False) -> None:
     """Reject a ``schema_meta`` shape that cannot store or read a version.
 
     ``rows`` are ``PRAGMA table_info(schema_meta)`` rows from the same
@@ -1608,7 +1612,7 @@ def _is_schema_meta_missing_value_column(exc: BaseException) -> bool:
     )
 
 
-def _read_version_via(read, *, source: str, shared: bool = False) -> int | None:
+def _read_version_via(read: Callable[[], Any], *, source: str, shared: bool = False) -> int | None:
     """Run a version read with transient retries and missing-table handling.
 
     ``read`` is a zero-arg callable that acquires its own connection and
@@ -1658,7 +1662,7 @@ _validated_schema_meta_engines: "weakref.WeakSet" = weakref.WeakSet()
 _schema_meta_shape_lock = threading.Lock()
 
 
-def _schema_meta_shape_is_cached(engine) -> bool:
+def _schema_meta_shape_is_cached(engine: Engine) -> bool:
     """True when this engine's ``schema_meta`` shape was already validated."""
     try:
         with _schema_meta_shape_lock:
@@ -1667,7 +1671,7 @@ def _schema_meta_shape_is_cached(engine) -> bool:
         return False
 
 
-def _cache_schema_meta_shape(engine) -> None:
+def _cache_schema_meta_shape(engine: Engine) -> None:
     """Remember that ``engine`` has a usable ``schema_meta`` shape."""
     try:
         with _schema_meta_shape_lock:
@@ -1681,7 +1685,7 @@ def _version_triggers_migration(value: int | None) -> bool:
     return value is None or value == 0 or value < SCHEMA_VERSION
 
 
-def _ensure_schema_meta_shape(fetch_rows, engine, source: str) -> None:
+def _ensure_schema_meta_shape(fetch_rows: Callable[[], Iterable[Sequence[Any]]], engine: Engine, source: str) -> None:
     """Validate ``engine``'s ``schema_meta`` shape once, unless already cached."""
     if _schema_meta_shape_is_cached(engine):
         return
@@ -1692,7 +1696,7 @@ def _ensure_schema_meta_shape(fetch_rows, engine, source: str) -> None:
 
 
 def _read_version_with_shape_check(
-    read_version, fetch_rows, engine, source: str
+    read_version: Callable[[], int | None], fetch_rows: Callable[[], Iterable[Sequence[Any]]], engine: Engine, source: str
 ) -> int | None:
     """Read a version, validating the shape whenever migration may follow.
 
@@ -1713,7 +1717,7 @@ def _read_version_with_shape_check(
     return value
 
 
-def _read_schema_version(engine) -> int | None:
+def _read_schema_version(engine: Engine) -> int | None:
     """Read the stored schema version for ``engine``'s database.
 
     Local file engines (including a Turso embedded replica) read the row
@@ -1775,10 +1779,10 @@ def _read_schema_version(engine) -> int | None:
             finally:
                 conn.close()
             return raw
-        with engine.connect() as conn:
+        with engine.connect() as live_conn:
             return _read_version_with_shape_check(
-                lambda: conn.exec_driver_sql(_SCHEMA_VERSION_SELECT).scalar(),
-                lambda: conn.exec_driver_sql(
+                lambda: live_conn.exec_driver_sql(_SCHEMA_VERSION_SELECT).scalar(),
+                lambda: live_conn.exec_driver_sql(
                     "PRAGMA table_info(schema_meta)"
                 ).all(),
                 engine,
@@ -1793,7 +1797,7 @@ def _sync_on_connect_enabled() -> bool:
     return os.environ.get("TURSO_SYNC_ON_CONNECT", "true").lower() != "false"
 
 
-def _is_embedded_replica(engine) -> bool:
+def _is_embedded_replica(engine: Engine) -> bool:
     """True for a local libSQL embedded replica (``sync_url`` and no host)."""
     url = getattr(engine, "url", None)
     if url is None:
@@ -1801,7 +1805,7 @@ def _is_embedded_replica(engine) -> bool:
     return not url.host and bool(url.query.get("sync_url"))
 
 
-def _engine_uses_shared_database(engine) -> bool:
+def _engine_uses_shared_database(engine: Engine) -> bool:
     """True when ``engine``'s schema is owned by a shared/replica database.
 
     A remote engine and an embedded replica both mirror a shared Turso
@@ -1819,7 +1823,7 @@ _on_connect_sync_suspended_previous: str | None = None
 
 
 @contextmanager
-def _suspend_on_connect_sync():
+def _suspend_on_connect_sync() -> Iterator[None]:
     """Disable the dialect's on-connect sync for the duration of an explicit sync.
 
     An explicit ``sync()`` already pulls the snapshot once; keeping the
@@ -1855,7 +1859,7 @@ def _suspend_on_connect_sync():
 
 
 def sync_engine_once(
-    engine, *, raise_errors: bool = False, attempts: int = 3
+    engine: Engine, *, raise_errors: bool = False, attempts: int = 3
 ) -> bool:
     """Sync ``engine``'s embedded replica once and report whether it succeeded.
 
@@ -1903,7 +1907,7 @@ def sync_engine_once(
     return True
 
 
-def _sync_replica_for_version_check(engine) -> bool:
+def _sync_replica_for_version_check(engine: Engine) -> bool:
     """Sync an embedded replica before the authoritative version is read.
 
     A replica's local snapshot can lag behind the primary, and the local
@@ -1934,7 +1938,7 @@ def _sync_replica_for_version_check(engine) -> bool:
     return synced
 
 
-def _read_schema_version_via_engine(engine) -> int | None:
+def _read_schema_version_via_engine(engine: Engine) -> int | None:
     """Read ``engine``'s stored schema version through a live connection.
 
     ``_read_schema_version`` reads a local file directly for the startup fast
@@ -1952,10 +1956,10 @@ def _read_schema_version_via_engine(engine) -> int | None:
     source = _describe_engine(engine)
 
     def _read() -> int | None:
-        with engine.connect() as conn:
+        with engine.connect() as live_conn:
             return _read_version_with_shape_check(
-                lambda: conn.exec_driver_sql(_SCHEMA_VERSION_SELECT).scalar(),
-                lambda: conn.exec_driver_sql(
+                lambda: live_conn.exec_driver_sql(_SCHEMA_VERSION_SELECT).scalar(),
+                lambda: live_conn.exec_driver_sql(
                     "PRAGMA table_info(schema_meta)"
                 ).all(),
                 engine,
@@ -1967,7 +1971,7 @@ def _read_schema_version_via_engine(engine) -> int | None:
     )
 
 
-def _write_schema_version(engine, version: int) -> bool:
+def _write_schema_version(engine: Engine, version: int) -> bool:
     """Persist ``version`` monotonically to ``schema_meta``; return success.
 
     The row is written with a plain DML upsert, so an embedded replica forwards
@@ -2013,7 +2017,7 @@ _MIGRATION_DDL_ATTEMPTS = 3
 _MIGRATION_DDL_BASE_DELAY = 0.2
 
 
-def _run_migration_ddl(operation):
+def _run_migration_ddl(operation: Callable[[], Any]) -> Any:
     """Run one migration DDL step, retrying transient DB errors.
 
     ``operation`` is a zero-arg callable that opens its own transaction and is
@@ -2036,7 +2040,7 @@ def _run_migration_ddl(operation):
             time.sleep(_MIGRATION_DDL_BASE_DELAY * (2 ** (attempt - 1)))
 
 
-def _apply_light_migrations(engine) -> None:
+def _apply_light_migrations(engine: Engine) -> None:
     """Add columns/indexes introduced after table creation (idempotent, best-effort).
 
     ``Base.metadata.create_all`` only creates missing tables, so columns added
@@ -2093,8 +2097,8 @@ def _apply_light_migrations(engine) -> None:
             # 存在確認と ALTER の間に競合窓がある（別プロセスが同時に ALTER する
             # 可能性）が、失敗時は warning で握りつぶされるだけなので冪等性は保たれる。
             def _add_column(
-                table_name=table_name, column=column, col_type=col_type
-            ):
+                table_name: str = table_name, column: str = column, col_type: str = col_type
+            ) -> None:
                 with engine.begin() as conn:
                     conn.exec_driver_sql(
                         f"ALTER TABLE {table_name} ADD COLUMN {column} {col_type}"
@@ -2111,7 +2115,7 @@ def _apply_light_migrations(engine) -> None:
     index_statements = _model_index_statements(engine.dialect)
     for table_name, names in _OBSOLETE_INDEXES.items():
         for name in names:
-            def _drop_obsolete(table_name=table_name, name=name):
+            def _drop_obsolete(table_name: str = table_name, name: str = name) -> bool:
                 with engine.begin() as conn:
                     _ensure_ddl_transaction(conn)
                     if _index_definition(conn, table_name, name) is None:
@@ -2132,7 +2136,7 @@ def _apply_light_migrations(engine) -> None:
                     exc,
                 )
     for statement, index in index_statements:
-        def _apply_index(statement=statement, index=index):
+        def _apply_index(statement: str = statement, index: Index = index) -> None:
             with engine.begin() as conn:
                 # DROP と CREATE を同じ明示トランザクションに入れ、CREATE が
                 # 失敗したら古い定義へロールバックする（索引を失ったまま進めない）。
@@ -2143,7 +2147,7 @@ def _apply_light_migrations(engine) -> None:
                     logger.debug(
                         "Skipping index %s on %s: table or columns missing",
                         index.name,
-                        index.table.name,
+                        cast(Table, index.table).name,
                     )
                     return
                 # 定義一致の判定は PRAGMA の読み取りだけで済む。`init_db` は
@@ -2165,7 +2169,7 @@ def _apply_light_migrations(engine) -> None:
                             "Skipping UNIQUE index %s on %s: duplicate check "
                             "could not run",
                             index.name,
-                            index.table.name,
+                            cast(Table, index.table).name,
                         )
                         return
                 if matches is False:
@@ -2179,14 +2183,14 @@ def _apply_light_migrations(engine) -> None:
                             "definition cannot be enforced. Resolve the "
                             "duplicates and restart.",
                             index.name,
-                            index.table.name,
+                            cast(Table, index.table).name,
                         )
                         return
                     logger.warning(
                         "Recreating index %s on %s: the existing definition "
                         "does not match the model.",
                         index.name,
-                        index.table.name,
+                        cast(Table, index.table).name,
                     )
                     conn.exec_driver_sql(f"DROP INDEX IF EXISTS {index.name}")
                 if duplicates:
@@ -2194,7 +2198,7 @@ def _apply_light_migrations(engine) -> None:
                         "Skipping UNIQUE index %s on %s: existing rows contain "
                         "duplicate keys; resolve them and restart to enforce it.",
                         index.name,
-                        index.table.name,
+                        cast(Table, index.table).name,
                     )
                     return
                 conn.exec_driver_sql(statement)
@@ -2207,12 +2211,12 @@ def _apply_light_migrations(engine) -> None:
                 # しまうため、ここは握りつぶさず起動を失敗させる。
                 raise RuntimeError(
                     f"Failed to enforce UNIQUE index {index.name} on "
-                    f"{index.table.name}: {exc}"
+                    f"{cast(Table, index.table).name}: {exc}"
                 ) from exc
             logger.warning("Failed to apply index migration (%s): %s", statement, exc)
 
 
-def _raise_if_newer(engine, version) -> None:
+def _raise_if_newer(engine: Engine, version: int | None) -> None:
     """Stop when ``version`` is newer than this client's ``SCHEMA_VERSION``."""
     if version is not None and version > SCHEMA_VERSION:
         raise SchemaVersionError(
@@ -2225,13 +2229,13 @@ def _raise_if_newer(engine, version) -> None:
         )
 
 
-def _run_locked(operation) -> None:
+def _run_locked(operation: Callable[[], Any]) -> None:
     """Run ``operation`` while holding the shared WAL writer lock."""
     with _wal_io_lock:
         operation()
 
 
-def _migrate_engine(engine) -> None:
+def _migrate_engine(engine: Engine) -> None:
     """Run ``create_all`` and light migrations for one engine with retries.
 
     ``create_all`` writes to the local WAL too, so the operation is serialised
@@ -2271,7 +2275,7 @@ def _shared_schema_unverified(
     )
 
 
-def init_db(enforce_version: bool = True):
+def init_db(enforce_version: bool = True) -> None:
     # Ensure the schema exists on the read engine (a local snapshot or a remote
     # connection) and on the write engine when ``TURSO_WRITE_REMOTE=true``
     # connects to the primary directly. In-memory databases always receive the
@@ -2468,7 +2472,7 @@ def init_db(enforce_version: bool = True):
     # Two engines can point at the same local file (e.g. read and write engines
     # built from one URL). Migrating it twice would run the same DDL twice, so
     # keep only the first engine per local path.
-    deduped_engines: list[object] = []
+    deduped_engines: list[Engine] = []
     seen_local_paths: set[str] = set()
     for eng in migrate_engines:
         path = _local_db_file_path(eng)

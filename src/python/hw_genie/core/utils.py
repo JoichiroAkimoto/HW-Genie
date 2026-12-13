@@ -5,7 +5,11 @@ import unicodedata
 
 from datetime import datetime, timezone
 
+from typing import TYPE_CHECKING, Any, TextIO, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+if TYPE_CHECKING:
+    from hw_genie.core.client import PlayerStatus
 
 # ANSI SGR 基本色（旧端末でも安全な 8 色のみ使用）
 _FG_CODES = {
@@ -16,7 +20,7 @@ _FG_CODES = {
 }
 
 
-def supports_color(stream=None) -> bool:
+def supports_color(stream: TextIO | None = None) -> bool:
     """Whether ANSI color codes should be emitted for ``stream`` (default stdout).
 
     Disabled when the stream is not a TTY (e.g. piped into hwda logs), when
@@ -70,7 +74,7 @@ def rank_color(rank: int | None) -> str | None:
     return None
 
 
-def max_energy_for_level(level) -> int:
+def max_energy_for_level(level: int) -> int:
     """Auto-regen energy cap (``level + 60``) — the single source of truth.
 
     ``PlayerStatus.max_energy`` (client.py) and ``energy_over_cap`` both
@@ -79,18 +83,18 @@ def max_energy_for_level(level) -> int:
     return int(level) + 60
 
 
-def energy_over_cap(level, energy) -> bool:
+def energy_over_cap(level: int | str | None, energy: int | str | None) -> bool:
     """True when ``energy`` exceeds the auto-regen cap (``max_energy_for_level``).
 
     Auto-recovery stops once energy is above the cap, so this is a "stuck"
     state worth highlighting red. Unknown/non-numeric level or energy → False.
     """
     try:
-        level = int(level)
-        energy = int(energy)
+        level_int = int(cast(Any, level))
+        energy_int = int(cast(Any, energy))
     except (TypeError, ValueError):
         return False
-    return energy > max_energy_for_level(level)
+    return energy_int > max_energy_for_level(level_int)
 
 
 def format_number_with_suffix(num: int) -> str:
@@ -274,7 +278,7 @@ def terminal_columns(fallback: int = 100) -> int:
         return fallback
     return cols if cols > 0 else fallback
 
-def print_player_status(status):
+def print_player_status(status: "PlayerStatus") -> None:
     """
     プレイヤー情報を標準出力に表示する。
     Args:
