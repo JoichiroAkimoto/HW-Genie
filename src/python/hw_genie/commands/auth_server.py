@@ -7,6 +7,7 @@ Routes: ``POST /toe/job``, ``GET /toe/next``, ``GET /toe/job/{id}``,
 """
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import secrets
@@ -15,13 +16,19 @@ import time
 import uuid
 from typing import Any, Optional
 
-from fastapi import Body, FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request as StarletteRequest
+from starlette.responses import Response
 
 from hw_genie.core.auth import update_session_with_headers
-from hw_genie.core.database import ensure_env_loaded, init_db
+from hw_genie.core.database import RunLog, ensure_env_loaded, init_db, mask_sensitive
 from hw_genie.core.reload_schedule import build_reload_schedule
+from hw_genie.core.run_log import get_run_log, list_run_logs
+from hw_genie.core.session_manager import SessionManager
 
 logger = logging.getLogger(__name__)
 
@@ -249,6 +256,150 @@ _auth_server = AuthServer()
 _toe_jobs = ToeJobStore()
 
 
+def _is_loopback_host(host: str) -> bool:
+    if host in ("testclient", "localhost"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
+def _request_hostname(request: Request) -> str:
+    raw = request.headers.get("host", "")
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end].lower() if end != -1 else raw.lower()
+    host = raw.rsplit(":", 1)[0] if raw.count(":") == 1 else raw
+    return host.lower()
+
+
+def _require_loopback(request: Request) -> None:
+    """Restrict the management UI to loopback clients (no auth on this server).
+
+    Both the socket peer and the Host header must be loopback, so a
+    DNS-rebinding page cannot reach the UI through a loopback-bound server.
+    """
+    client_host = request.client.host if request.client else ""
+    if not _is_loopback_host(client_host) or _request_hostname(request) not in (
+        "127.0.0.1",
+        "localhost",
+        "::1",
+        "testclient",
+        "testserver",
+    ):
+        raise HTTPException(
+            status_code=403, detail="Management UI is available from loopback only"
+        )
+
+
+class _SuppressUiCorsMiddleware(BaseHTTPMiddleware):
+    """Drop the game-origin CORS header from management UI responses."""
+
+    async def dispatch(self, request: StarletteRequest, call_next: Any) -> Response:
+        response = await call_next(request)
+        if request.url.path.startswith("/api/ui/") and "access-control-allow-origin" in response.headers:
+            del response.headers["access-control-allow-origin"]
+        return response
+
+
+def _player_summary(data: Any) -> dict[str, Any] | None:
+    """Player fields safe to show on the management UI (never headers)."""
+    if not isinstance(data, dict):
+        return None
+    player = data.get("player")
+    if player is not None and hasattr(player, "to_dict"):
+        player = player.to_dict()
+    if not isinstance(player, dict):
+        return None
+    return {
+        key: player.get(key)
+        for key in ("id", "name", "level", "energy", "arena_rank", "grand_rank")
+    }
+
+
+def _run_log_summary(row: RunLog) -> dict[str, Any]:
+    accounts = row.accounts if isinstance(row.accounts, list) else []
+    ok = sum(1 for a in accounts if isinstance(a, dict) and a.get("ok"))
+    return {
+        "id": row.id,
+        "started_at": row.started_at.isoformat() if row.started_at else None,
+        "mode": row.mode,
+        "status": row.status,
+        "ok": ok,
+        "total": len(accounts),
+        "exit_code": row.exit_code,
+        "hostname": row.hostname,
+    }
+
+
+_UI_HTML = """<!DOCTYPE html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>HW-Genie 管理画面</title>
+<style>
+body { font-family: system-ui, sans-serif; margin: 2em; }
+table { border-collapse: collapse; margin-bottom: 2em; }
+th, td { border: 1px solid #999; padding: 4px 8px; }
+tr[data-run-id] { cursor: pointer; }
+pre { background: #111; color: #ddd; padding: 1em; white-space: pre-wrap; }
+</style></head>
+<body>
+<h1>HW-Genie 管理画面（読み取り専用）</h1>
+<p>/accounts と run_logs の閲覧用です。設定の変更はここからは行えません（CLI / DB を直接編集してください）。</p>
+<h2>アカウント</h2>
+<table id="accounts"><thead><tr><th>名前</th><th>レベル</th><th>エネルギー</th><th>Arena</th><th>Grand Arena</th></tr></thead><tbody></tbody></table>
+<h2>実行履歴</h2>
+<table id="run-logs"><thead><tr><th>ID</th><th>開始</th><th>モード</th><th>状態</th><th>成功</th><th>終了コード</th><th>環境</th></tr></thead><tbody></tbody></table>
+<h2>ログ詳細</h2>
+<p id="status"></p>
+<pre id="log-detail">行をクリックするとログ全文が表示されます。</pre>
+<script>
+function cell(parent, text) {
+  const td = document.createElement('td');
+  td.textContent = text == null ? '-' : String(text);
+  parent.appendChild(td);
+}
+async function loadAccounts() {
+  const rows = await (await fetch('/api/ui/accounts')).json();
+  const tbody = document.querySelector('#accounts tbody');
+  for (const a of rows) {
+    const tr = document.createElement('tr');
+    const p = a.player || {};
+    cell(tr, a.name); cell(tr, p.level); cell(tr, p.energy);
+    cell(tr, p.arena_rank); cell(tr, p.grand_rank);
+    tbody.appendChild(tr);
+  }
+}
+async function loadRunLogs() {
+  const rows = await (await fetch('/api/ui/run-logs?limit=50')).json();
+  const tbody = document.querySelector('#run-logs tbody');
+  for (const r of rows) {
+    const tr = document.createElement('tr');
+    tr.dataset.runId = r.id;
+    cell(tr, r.id); cell(tr, r.started_at); cell(tr, r.mode); cell(tr, r.status);
+    cell(tr, r.ok + '/' + r.total); cell(tr, r.exit_code); cell(tr, r.hostname);
+    tr.addEventListener('click', async () => {
+      try {
+        const d = await (await fetch('/api/ui/run-logs/' + r.id)).json();
+        const head = '[' + d.mode + '] ' + (d.error_summary || '') + '\\n';
+        document.getElementById('log-detail').textContent = head + (d.log_text || '');
+      } catch (e) { showError(e); }
+    });
+    tbody.appendChild(tr);
+  }
+}
+function showError(e) {
+  document.getElementById('status').textContent = '読み込みに失敗しました: ' + e;
+}
+loadAccounts().catch(showError); loadRunLogs().catch(showError);
+</script>
+</body>
+</html>"""
+
+
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
     init_db()  # Ensure tables exist before handling requests
@@ -263,10 +414,60 @@ def create_app() -> FastAPI:
         allow_methods=["GET", "POST"],
         allow_headers=["Content-Type"],
     )
+    app.add_middleware(_SuppressUiCorsMiddleware)
 
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/ui", response_class=HTMLResponse)
+    def ui_index(request: Request) -> str:
+        _require_loopback(request)
+        return _UI_HTML
+
+    @app.get("/api/ui/accounts")
+    def ui_accounts(request: Request) -> list[dict[str, Any]]:
+        _require_loopback(request)
+        return [
+            {"name": alias, "player": _player_summary(SessionManager.load(alias))}
+            for alias in SessionManager.list_accounts()
+            if isinstance(alias, str)
+        ]
+
+    @app.get("/api/ui/run-logs")
+    def ui_run_logs(
+        request: Request, limit: int = Query(50, ge=1, le=200)
+    ) -> list[dict[str, Any]]:
+        _require_loopback(request)
+        return [_run_log_summary(row) for row in list_run_logs(limit=limit)]
+
+    @app.get("/api/ui/run-logs/{run_id}")
+    def ui_run_log_detail(request: Request, run_id: int) -> dict[str, Any]:
+        _require_loopback(request)
+        row = get_run_log(run_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="run log not found")
+        masked_accounts: list[Any] = []
+        for entry in row.accounts if isinstance(row.accounts, list) else []:
+            if isinstance(entry, dict):
+                copied = dict(entry)
+                if isinstance(copied.get("error"), str):
+                    copied["error"] = mask_sensitive(copied["error"])
+                masked_accounts.append(copied)
+            elif isinstance(entry, str):
+                masked_accounts.append(mask_sensitive(entry))
+            else:
+                masked_accounts.append(entry)
+        return {
+            **_run_log_summary(row),
+            "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+            "error_summary": (
+                mask_sensitive(row.error_summary) if row.error_summary else None
+            ),
+            "log_file": row.log_file,
+            "accounts": masked_accounts,
+            "log_text": mask_sensitive(row.log_text) if row.log_text else None,
+        }
 
     @app.get("/nonce")
     def get_nonce() -> NonceResponse:
