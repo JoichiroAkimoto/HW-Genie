@@ -1,14 +1,5 @@
-import pytest
-from unittest.mock import MagicMock
-from hw_genie.core.client import HWClient, ResponseStatus
+from hw_genie.core.client import ResponseStatus
 
-@pytest.fixture
-def client_with_mock_session():
-    """requests.Sessionをモック化したHWClientを作成"""
-    mock_session = MagicMock()
-    headers = {"x-auth-token": "test-token", "x-auth-player-id": "123", "x-request-id": "100"}
-    client = HWClient(headers, session=mock_session)
-    return client, mock_session
 
 def test_call_malformed_response(client_with_mock_session):
     """レスポンスが想定外の構造（キー不足など）の場合の挙動を検証"""

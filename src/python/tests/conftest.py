@@ -75,6 +75,16 @@ def mock_client():
     
     return client, mock_call
 
+
+@pytest.fixture
+def client_with_mock_session():
+    """requests.Sessionをモック化したHWClientを作成"""
+    mock_session = MagicMock()
+    headers = {"x-auth-token": "test-token", "x-auth-player-id": "123", "x-request-id": "100"}
+    client = HWClient(headers, session=mock_session)
+    return client, mock_session
+
+
 @pytest.fixture
 def mock_sleep(mocker):
     return mocker.patch("time.sleep", return_value=None)

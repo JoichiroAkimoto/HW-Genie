@@ -286,27 +286,19 @@ def test_get_user_info_non_auth_error_shape_falls_through(mock_post):
     assert info["message"] == "API error"
 
 
-@patch("os.path.exists")
-@patch("builtins.open")
-def test_session_save_load(mock_open, mock_exists):
-    """セッションの保存と読み込みを検証"""
-    SessionManager._cached_data = None
-    
-    test_data = {"headers": {"token": "test"}, "player": {"id": "test_id", "name": "test"}}
+def test_session_save_load():
+    """セッションが DB 経由で保存・取得でき、署名ヘッダーは保存対象から外れる。"""
+    test_data = {
+        "headers": {"token": "test", "x-auth-signature": "test-signature"},
+        "player": {"id": "test_id", "name": "test"},
+    }
 
-    # セッションファイルの読み書きをモック
-    mock_file = MagicMock()
-    mock_file.read.return_value = json.dumps({}) # 既存データなし
-    mock_open.return_value.__enter__.return_value = mock_file
-    mock_exists.return_value = True
-
-    # 1. 保存テスト
     save_session(test_data, account="test_acc")
-    
-    # 2. 読み込みテスト
-    mock_file.read.return_value = json.dumps({"headers": {"token": "test"}, "player": {"name": "test"}})
-    
+
+    # 保存境界で署名が除外されていること（load 側の除外に依存しない）
+    stored = SessionManager.repo.get_data("test_acc")
+    assert stored["headers"] == {"token": "test"}
+
     loaded = load_session(account="test_acc")
-    expected_player = PlayerStatus(name="test")
     assert loaded["headers"] == {"token": "test"}
-    assert loaded["player"] == expected_player
+    assert loaded["player"] == PlayerStatus(name="test")

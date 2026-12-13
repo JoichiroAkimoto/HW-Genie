@@ -74,10 +74,8 @@ def test_auth_error_handling_401(default_headers, mock_sleep):
         mock_response.status_code = 401
         mock_post.return_value = mock_response
 
-        # HWClient.call のパッチを一時的に無効化して本来のメソッドを呼ぶ
-        with patch("hw_genie.core.client.HWClient.call", side_effect=HWClient.call, autospec=True):
-            with pytest.raises(HWAuthError):
-                client.call({"calls": []})
+        with pytest.raises(HWAuthError):
+            client.call({"calls": []})
 
 
 def test_auth_error_handling_json(default_headers, mock_sleep):
@@ -92,9 +90,8 @@ def test_auth_error_handling_json(default_headers, mock_sleep):
         mock_response.json.return_value = {"error": {"name": "auth", "detail": "session expired"}}
         mock_post.return_value = mock_response
 
-        with patch("hw_genie.core.client.HWClient.call", side_effect=HWClient.call, autospec=True):
-            with pytest.raises(HWAuthError):
-                client.call({"calls": []})
+        with pytest.raises(HWAuthError):
+            client.call({"calls": []})
 
 
 def test_auth_error_handling_invalid_session(default_headers, mock_sleep):
@@ -109,9 +106,8 @@ def test_auth_error_handling_invalid_session(default_headers, mock_sleep):
         mock_response.json.return_value = {"error": {"name": "InvalidSession", "description": "session expired"}}
         mock_post.return_value = mock_response
 
-        with patch("hw_genie.core.client.HWClient.call", side_effect=HWClient.call, autospec=True):
-            with pytest.raises(HWAuthError):
-                client.call({"calls": []})
+        with pytest.raises(HWAuthError):
+            client.call({"calls": []})
 
 
 def test_update_headers_never_moves_request_id_backwards(default_headers, mock_sleep):
