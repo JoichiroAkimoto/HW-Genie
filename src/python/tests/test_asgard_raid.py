@@ -1,5 +1,6 @@
 import logging
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -1625,6 +1626,66 @@ def _invoke_main(argv: list[str], monkeypatch, *, expect_exit: bool = False):
         return exc
     finally:
         logging.getLogger().setLevel(previous)
+
+
+def test_cli_asgard_team_list_error_exits_1(monkeypatch, capsys):
+    """AsgardRaidError は main() の共通ハンドラで終了コード1・stderr になる。"""
+    _register_alice()
+
+    def _boom(*args, **kwargs):
+        raise AsgardRaidError("boom-asgard")
+
+    monkeypatch.setattr("hw_genie.commands.asgard_raid.list_asgard_raid_teams", _boom)
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "team", "list", "-a", "Alice"],
+        monkeypatch,
+        expect_exit=True,
+    )
+    assert result.value.code == 1
+    err = capsys.readouterr().err
+    assert "❌ boom-asgard" in err
+    assert "Unexpected Error" not in err
+
+
+def test_cmd_asgard_raid_team_import_log_propagates_read_error(monkeypatch):
+    """AsgardRaidReadError（サブクラス）もハンドラで握り潰されず伝播する。"""
+    import hw_genie.main as cli
+    from hw_genie.commands.asgard_raid import AsgardRaidReadError
+
+    _register_alice()
+
+    def _boom(*args, **kwargs):
+        raise AsgardRaidReadError("boom-read")
+
+    monkeypatch.setattr("hw_genie.commands.asgard_raid.import_teams_from_log", _boom)
+    monkeypatch.setattr(cli, "resolve_account", lambda account: "Alice")
+    args = SimpleNamespace(
+        account="Alice", boss="osh", user_id="123",
+        overwrite=False, dry_run=True, latest=False,
+    )
+    with pytest.raises(AsgardRaidReadError, match="boom-read"):
+        cli.cmd_asgard_raid_team_import_log(args)
+
+
+def test_cli_asgard_raid_read_error_exits_1(monkeypatch, capsys):
+    """AsgardRaidReadError（サブクラス）も main() で終了コード1・stderr になる。"""
+    from hw_genie.commands.asgard_raid import AsgardRaidReadError
+
+    _register_alice()
+
+    def _boom(*args, **kwargs):
+        raise AsgardRaidReadError("boom-read")
+
+    monkeypatch.setattr("hw_genie.commands.asgard_raid.import_teams_from_log", _boom)
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "team", "import-log", "--boss", "osh", "-a", "Alice"],
+        monkeypatch,
+        expect_exit=True,
+    )
+    assert result.value.code == 1
+    err = capsys.readouterr().err
+    assert "❌ boom-read" in err
+    assert "Unexpected Error" not in err
 
 
 def test_cli_team_set_list_and_remove(monkeypatch, capsys):

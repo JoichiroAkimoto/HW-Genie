@@ -613,7 +613,6 @@ def cmd_asgard_shop(args: argparse.Namespace) -> None:
 def cmd_asgard_raid_team_set(args: argparse.Namespace) -> None:
     """Create/update one Asgard boss-battle team (1-5)."""
     from hw_genie.commands.asgard_raid import (
-        AsgardRaidError,
         AsgardTeam,
         format_team,
         parse_favor_args,
@@ -626,20 +625,16 @@ def cmd_asgard_raid_team_set(args: argparse.Namespace) -> None:
 
     account = resolve_account(args.account)
     _require_registered_account(account)
-    try:
-        team = AsgardTeam(
-            boss=validate_boss(args.boss),
-            slot=validate_slot(args.slot),
-            heroes=parse_heroes(args.heroes),
-            pet=validate_pet(args.pet),
-            favor=parse_favor_args(args.favor),
-            enabled=not args.disabled,
-            memo=args.memo,
-        )
-        set_asgard_raid_team(account, team)
-    except AsgardRaidError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
+    team = AsgardTeam(
+        boss=validate_boss(args.boss),
+        slot=validate_slot(args.slot),
+        heroes=parse_heroes(args.heroes),
+        pet=validate_pet(args.pet),
+        favor=parse_favor_args(args.favor),
+        enabled=not args.disabled,
+        memo=args.memo,
+    )
+    set_asgard_raid_team(account, team)
     state = "enabled" if team.enabled else "disabled"
     memo = f" memo={team.memo}" if team.memo else ""
     print(
@@ -651,18 +646,13 @@ def cmd_asgard_raid_team_set(args: argparse.Namespace) -> None:
 def cmd_asgard_raid_team_list(args: argparse.Namespace) -> None:
     """List stored Asgard boss-battle teams."""
     from hw_genie.commands.asgard_raid import (
-        AsgardRaidError,
         format_team,
         list_asgard_raid_teams,
     )
 
     account = resolve_account(args.account)
     _require_registered_account(account)
-    try:
-        teams = list_asgard_raid_teams(account, args.boss)
-    except AsgardRaidError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
+    teams = list_asgard_raid_teams(account, args.boss)
     if not teams:
         scope = f" ({args.boss})" if args.boss else ""
         print(f"{Emojis.INFO}No Asgard raid teams registered for '{account}'{scope}.")
@@ -678,67 +668,47 @@ def cmd_asgard_raid_team_list(args: argparse.Namespace) -> None:
 
 def cmd_asgard_raid_team_remove(args: argparse.Namespace) -> None:
     """Delete one stored Asgard boss-battle team."""
-    from hw_genie.commands.asgard_raid import AsgardRaidError, remove_asgard_raid_team
+    from hw_genie.commands.asgard_raid import remove_asgard_raid_team
 
     account = resolve_account(args.account)
     _require_registered_account(account)
-    try:
-        remove_asgard_raid_team(account, args.boss, args.slot)
-    except AsgardRaidError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
+    remove_asgard_raid_team(account, args.boss, args.slot)
     print(f"{Emojis.SUCCESS}Removed {args.boss} slot {args.slot} for '{account}'.")
 
 
 def cmd_asgard_raid_team_import_log(args: argparse.Namespace) -> None:
     """Rebuild boss-battle teams from clanRaid_logBoss."""
-    from hw_genie.commands.asgard_raid import (
-        AsgardRaidError,
-        AsgardRaidReadError,
-        import_teams_from_log,
-    )
+    from hw_genie.commands.asgard_raid import import_teams_from_log
 
     account = resolve_account(args.account)
     _require_registered_account(account)
     headers = _ensure_session(args, account)
     client = HWClient(headers)
-    try:
-        import_teams_from_log(
-            client,
-            account_alias=account,
-            boss=args.boss,
-            user_id=args.user_id,
-            overwrite=bool(args.overwrite),
-            dry_run=bool(args.dry_run),
-            latest=bool(getattr(args, "latest", False)),
-        )
-    except (AsgardRaidReadError, AsgardRaidError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
+    import_teams_from_log(
+        client,
+        account_alias=account,
+        boss=args.boss,
+        user_id=args.user_id,
+        overwrite=bool(args.overwrite),
+        dry_run=bool(args.dry_run),
+        latest=bool(getattr(args, "latest", False)),
+    )
 
 
 def cmd_asgard_raid_run(args: argparse.Namespace) -> None:
     """Run the enabled Asgard boss-battle teams for the current week."""
-    from hw_genie.commands.asgard_raid import (
-        AsgardRaidError,
-        AsgardRaidReadError,
-        run_asgard_raid,
-    )
+    from hw_genie.commands.asgard_raid import run_asgard_raid
 
     account = resolve_account(args.account)
     _require_registered_account(account)
     headers = _ensure_session(args, account)
     client = HWClient(headers)
-    try:
-        result = run_asgard_raid(
-            client,
-            account_alias=account,
-            boss=args.boss,
-            dry_run=bool(args.dry_run),
-        )
-    except (AsgardRaidReadError, AsgardRaidError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
+    result = run_asgard_raid(
+        client,
+        account_alias=account,
+        boss=args.boss,
+        dry_run=bool(args.dry_run),
+    )
     if result.error or result.failed_count:
         sys.exit(1)
 
@@ -5834,6 +5804,7 @@ def main(argv: Iterable[str] | None = None) -> None:
         os.environ["TURSO_SYNC_ON_CONNECT"] = "false"
 
     from hw_genie.battle.engine import BridgeError
+    from hw_genie.commands.asgard_raid import AsgardRaidError
     from hw_genie.core.battle_log import BattleLogError
     from hw_genie.commands.challenge import ChallengeError
     from hw_genie.core.client import HWAuthError
@@ -5869,13 +5840,7 @@ def main(argv: Iterable[str] | None = None) -> None:
     except HWAuthError as e:
         print(f"\n{Emojis.ERROR}Authentication Error: {e}", file=sys.stderr)
         sys.exit(1)
-    except HWCliError as e:
-        print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
-        sys.exit(1)
-    except ChallengeError as e:
-        print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
-        sys.exit(1)
-    except (BattleLogError, BridgeError) as e:
+    except (HWCliError, ChallengeError, BattleLogError, BridgeError, AsgardRaidError) as e:
         print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
         sys.exit(1)
     except SchemaVersionError as e:
