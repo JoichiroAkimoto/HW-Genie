@@ -775,7 +775,10 @@ _env_load_lock = threading.Lock()
 
 
 def ensure_env_loaded() -> None:
-    """Load ``.env`` into ``os.environ`` on first call (idempotent per process)."""
+    """Load ``.env`` into ``os.environ`` on first call (idempotent per process).
+
+    ``.env`` の値は既存の環境変数を上書きする。
+    """
     global _env_loaded
     if _env_loaded:
         return

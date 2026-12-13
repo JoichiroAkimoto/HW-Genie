@@ -3,7 +3,7 @@ import pytest
 from unittest.mock import patch
 from fastapi.testclient import TestClient
 
-from hw_genie.commands.auth_server import create_app, AuthServer, run_server, validate_auth_headers
+from hw_genie.commands.auth_server import _get_allowed_origins, create_app, AuthServer, run_server, validate_auth_headers
 from hw_genie.core.client import PlayerStatus
 
 
@@ -216,3 +216,15 @@ class TestAuthServerStartup:
         args, kwargs = mock_uvicorn_run.call_args
         assert not isinstance(args[0], str)
         assert kwargs.get("reload") is None
+
+
+class TestAllowedOriginsResolution:
+    def test_get_allowed_origins_reflects_runtime_env(self, monkeypatch):
+        monkeypatch.setenv("HW_GENIE_AUTH_ALLOWED_ORIGINS", "https://example.com")
+        assert _get_allowed_origins() == ["https://example.com"]
+
+    def test_create_app_uses_runtime_allowed_origins(self, monkeypatch):
+        monkeypatch.setenv("HW_GENIE_AUTH_ALLOWED_ORIGINS", "https://example.com")
+        app = create_app()
+        cors = next(m for m in app.user_middleware if m.cls.__name__ == "CORSMiddleware")
+        assert cors.kwargs["allow_origins"] == ["https://example.com"]
