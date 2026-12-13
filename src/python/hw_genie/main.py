@@ -11,15 +11,20 @@ import sys
 import textwrap
 import json
 from functools import partial
+from collections.abc import Callable, Iterable
+from types import FrameType
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, overload
 from hw_genie.core.client import (
     HWClient,
+    PlayerStatus,
     AccountResolutionError,
     Emojis,
     get_header,
     resolve_account,
 )
-from hw_genie.core.auth import load_session, update_session_with_headers, extract_headers_from_curl, extract_payload_from_curl
+from hw_genie.core.auth import SessionData, load_session, update_session_with_headers, extract_headers_from_curl, extract_payload_from_curl
 from hw_genie.core.utils import format_number_with_suffix
+from hw_genie.core.battle_log import as_int
 from hw_genie.commands.hero_raid import run_hero_raid
 from hw_genie.commands.item_raid import run_item_raid
 from hw_genie.commands.hero_shopping import run_hero_shopping
@@ -38,6 +43,10 @@ from hw_genie.runner import (
 )
 from hw_genie.runner import run_all_accounts, set_quiet, summarize, resolve_max_parallel
 
+_NamespaceT = TypeVar("_NamespaceT")
+
+if TYPE_CHECKING:
+    from hw_genie.core.database import RunLog
 
 _SENSITIVE_HEADER_PREFIXES = ("x-auth-", "authorization", "cookie")
 
@@ -61,18 +70,18 @@ def _redact_headers(headers: dict) -> dict:
     }
 
 
-def _prepare_info_for_json(info: dict) -> dict:
+def _prepare_info_for_json(info: SessionData) -> dict[str, Any]:
     """JSON出力用にヘッダーを伏字化し、PlayerStatus オブジェクトを辞書に変換する
 
     表示用の変換であり、元の ``info`` は変更しない（``update_session_with_headers``
     が保存済みのデータに伏字が波及しないようにする）。
     """
-    output = info.copy()
+    output: dict[str, Any] = dict(info)
     headers = output.get("headers")
     if isinstance(headers, dict):
         output["headers"] = _redact_headers(headers)
     player = output.get("player")
-    if hasattr(player, "to_dict"):
+    if isinstance(player, PlayerStatus):
         output["player"] = player.to_dict()
     return output
 
@@ -158,7 +167,7 @@ def _load_session_headers(account: str) -> dict[str, str] | None:
     return headers or None
 
 
-def _ensure_session(args, account: str | None = None) -> dict[str, str]:
+def _ensure_session(args: argparse.Namespace, account: str | None = None) -> dict[str, str]:
     """セッションヘッダーを検証し、なければエラーを出して終了する
 
     ``account`` に解決済みの登録名を渡すと ``resolve_account`` を再度呼ばない。
@@ -184,7 +193,7 @@ def _require_registered_account(account: str) -> None:
         sys.exit(1)
 
 
-def cmd_auth(args):
+def cmd_auth(args: argparse.Namespace) -> None:
     """認証情報の更新・表示"""
     # --fresh は --list との併用が必須（--list-names 併用は常にエラー）
     if getattr(args, "fresh", False):
@@ -367,7 +376,7 @@ def cmd_auth(args):
                     if j == 0:
                         styled.append(style(padded, bold=True, dim=dim_row))
                     elif j in rank_keys:
-                        color = rank_color(player.get(rank_keys[j]))
+                        color = rank_color(as_int(player.get(rank_keys[j])))
                         # 色付きセルはゼブラでも dim しない（色を保つ）
                         styled.append(style(padded, fg=color, dim=dim_row and not color))
                     elif j == energy_col:
@@ -436,31 +445,31 @@ def cmd_auth(args):
     # 単に情報を表示する場合
     # 既存アカウントが対象のため、未指定時は自動解決する
     resolved_account = resolve_account(account_alias)
-    session_data = load_session(resolved_account)
-    if not session_data:
+    loaded_session = load_session(resolved_account)
+    if not loaded_session:
         print(f"Error: Session not found for account '{resolved_account}'")
         sys.exit(1)
 
     if args.info:
         # 現在のヘッダーを使って最新情報を取得し直す
-        info = update_session_with_headers(session_data["headers"], account_alias)
+        info = update_session_with_headers(loaded_session["headers"], account_alias)
         print(json.dumps(_prepare_info_for_json(info), indent=2))
     else:
-        headers = session_data.get("headers") or {}
+        headers = loaded_session.get("headers") or {}
         # キーの大小文字を無視して秘匿ヘッダー（x-auth-* / authorization /
         # cookie）を伏字にする（``--update '{"X-Auth-Token": ...}'`` のように
         # 大文字キーで保存されたトークンも平文表示しない）
         print(json.dumps(_redact_headers(headers), indent=2))
 
 
-def cmd_auth_server(args):
+def cmd_auth_server(args: argparse.Namespace) -> None:
     """認証キャプチャサーバーを起動"""
     host = os.environ.get("HW_GENIE_AUTH_HOST", "127.0.0.1")
     port = args.port or int(os.environ.get("HW_GENIE_AUTH_PORT", 8765))
     run_server(host=host, port=port, once=args.once)
 
 
-def cmd_raid_hero(args):
+def cmd_raid_hero(args: argparse.Namespace) -> None:
     """ヒーローレイド実行"""
     headers = None
     account_alias = args.account or None
@@ -482,7 +491,7 @@ def cmd_raid_hero(args):
     run_hero_raid(client, args.mission_ids, args.times)
 
 
-def cmd_raid_item(args):
+def cmd_raid_item(args: argparse.Namespace) -> None:
     """アイテムレイド実行"""
     headers = None
     payload = None
@@ -537,7 +546,7 @@ def cmd_raid_item(args):
     )
 
 
-def cmd_shop(args):
+def cmd_shop(args: argparse.Namespace) -> None:
     """ショップ購入"""
     headers = _ensure_session(args)
 
@@ -548,7 +557,7 @@ def cmd_shop(args):
     client.exchange_stones()
 
 
-def cmd_inventory(args):
+def cmd_inventory(args: argparse.Namespace) -> None:
     """consumable 等の在庫表示"""
     from hw_genie.commands.consumables import run_inventory
 
@@ -560,7 +569,7 @@ def cmd_inventory(args):
         print(json.dumps(raw, indent=2))
 
 
-def cmd_consumable_run(args):
+def cmd_consumable_run(args: argparse.Namespace) -> None:
     """登録済み consumable の一括消費"""
     from hw_genie.commands.consumables import run_consumable_use
 
@@ -580,7 +589,7 @@ def cmd_consumable_run(args):
         sys.exit(1)
 
 
-def cmd_asgard_shop(args):
+def cmd_asgard_shop(args: argparse.Namespace) -> None:
     """Asgard（ギルドレイド）ショップの自動購入（Osh / Maestro 週）"""
     account = resolve_account(args.account)
     headers = _ensure_session(args, account)
@@ -598,7 +607,7 @@ def cmd_asgard_shop(args):
         sys.exit(1)
 
 
-def cmd_asgard_raid_team_set(args):
+def cmd_asgard_raid_team_set(args: argparse.Namespace) -> None:
     """Create/update one Asgard boss-battle team (1-5)."""
     from hw_genie.commands.asgard_raid import (
         AsgardRaidError,
@@ -636,7 +645,7 @@ def cmd_asgard_raid_team_set(args):
     )
 
 
-def cmd_asgard_raid_team_list(args):
+def cmd_asgard_raid_team_list(args: argparse.Namespace) -> None:
     """List stored Asgard boss-battle teams."""
     from hw_genie.commands.asgard_raid import (
         AsgardRaidError,
@@ -664,7 +673,7 @@ def cmd_asgard_raid_team_list(args):
         )
 
 
-def cmd_asgard_raid_team_remove(args):
+def cmd_asgard_raid_team_remove(args: argparse.Namespace) -> None:
     """Delete one stored Asgard boss-battle team."""
     from hw_genie.commands.asgard_raid import AsgardRaidError, remove_asgard_raid_team
 
@@ -678,7 +687,7 @@ def cmd_asgard_raid_team_remove(args):
     print(f"{Emojis.SUCCESS}Removed {args.boss} slot {args.slot} for '{account}'.")
 
 
-def cmd_asgard_raid_team_import_log(args):
+def cmd_asgard_raid_team_import_log(args: argparse.Namespace) -> None:
     """Rebuild boss-battle teams from clanRaid_logBoss."""
     from hw_genie.commands.asgard_raid import (
         AsgardRaidError,
@@ -705,7 +714,7 @@ def cmd_asgard_raid_team_import_log(args):
         sys.exit(1)
 
 
-def cmd_asgard_raid_run(args):
+def cmd_asgard_raid_run(args: argparse.Namespace) -> None:
     """Run the enabled Asgard boss-battle teams for the current week."""
     from hw_genie.commands.asgard_raid import (
         AsgardRaidError,
@@ -731,7 +740,7 @@ def cmd_asgard_raid_run(args):
         sys.exit(1)
 
 
-def cmd_seers_game(args):
+def cmd_seers_game(args: argparse.Namespace) -> None:
     """Seer's Game をコイン枯渇まで自動周回する"""
     # argparse に choices= は付けない（live の event.size 上限は実行時に
     # _check_pick が検証するため）。ここでは正の整数であることだけを、
@@ -775,7 +784,7 @@ def cmd_seers_game(args):
         sys.exit(1)
 
 
-def cmd_power_tournament(args):
+def cmd_power_tournament(args: argparse.Namespace) -> None:
     """Power Tournament の状態・グループ上位・受取可能報酬を表示/受取する。"""
     from hw_genie.commands.power_tournament import (
         render_power_tournament,
@@ -809,7 +818,7 @@ def cmd_power_tournament(args):
         sys.exit(1)
 
 
-def cmd_gift(args):
+def cmd_gift(args: argparse.Namespace) -> None:
     """エレメントギフトの現況表示 / 一括 MAX 化 / 一括リセット"""
     from hw_genie.commands.element_gift import (
         DEFAULT_MAX_POWER,
@@ -864,7 +873,7 @@ def cmd_gift(args):
         sys.exit(1)
 
 
-def cmd_arena_status(args):
+def cmd_arena_status(args: argparse.Namespace) -> None:
     """Show Arena rank, attempts/cooldown, saved team, and attack window."""
     from hw_genie.commands.arena import ArenaError, fetch_arena_status, run_arena_status
 
@@ -883,7 +892,7 @@ def cmd_arena_status(args):
         sys.exit(1)
 
 
-def cmd_arena_top(args):
+def cmd_arena_top(args: argparse.Namespace) -> None:
     """Show the top-50 Arena ranking."""
     from hw_genie.commands.arena import ArenaError, run_arena_top
 
@@ -896,7 +905,7 @@ def cmd_arena_top(args):
         sys.exit(1)
 
 
-def cmd_arena_find_enemies(args):
+def cmd_arena_find_enemies(args: argparse.Namespace) -> None:
     """Call arenaFindEnemies once and save the candidate snapshot."""
     from hw_genie.commands.arena import ArenaError, run_arena_find_enemies
 
@@ -910,7 +919,7 @@ def cmd_arena_find_enemies(args):
         sys.exit(1)
 
 
-def cmd_arena_snapshot(args):
+def cmd_arena_snapshot(args: argparse.Namespace) -> None:
     """Show the saved snapshot alongside current own/target ranks."""
     from hw_genie.commands.arena import ArenaError, run_arena_snapshot
 
@@ -924,7 +933,7 @@ def cmd_arena_snapshot(args):
         sys.exit(1)
 
 
-def cmd_arena_team_set(args):
+def cmd_arena_team_set(args: argparse.Namespace) -> None:
     """Create/update a named Arena team preset."""
     from hw_genie.commands.arena import (
         ArenaError,
@@ -953,7 +962,7 @@ def cmd_arena_team_set(args):
         sys.exit(1)
 
 
-def cmd_arena_team_list(args):
+def cmd_arena_team_list(args: argparse.Namespace) -> None:
     """List stored Arena team presets."""
     from hw_genie.commands.arena import ArenaError, run_arena_team_list
 
@@ -966,7 +975,7 @@ def cmd_arena_team_list(args):
         sys.exit(1)
 
 
-def cmd_arena_team_remove(args):
+def cmd_arena_team_remove(args: argparse.Namespace) -> None:
     """Delete a stored Arena team preset."""
     from hw_genie.commands.arena import ArenaError, run_arena_team_remove
 
@@ -979,7 +988,7 @@ def cmd_arena_team_remove(args):
         sys.exit(1)
 
 
-def cmd_arena_attack(args):
+def cmd_arena_attack(args: argparse.Namespace) -> None:
     """Attack a player ranked above the current account."""
     from hw_genie.commands.arena import (
         ArenaError,
@@ -1047,7 +1056,7 @@ def cmd_arena_attack(args):
                 f"⚠️  No favor entry for heroes: {', '.join(map(str, missing))}",
                 file=sys.stderr,
             )
-        if from_snapshot:
+        if snapshot is not None:
             target = resolve_snapshot_target(
                 snapshot, rank=args.rank, user_id=args.user_id
             )
@@ -1080,7 +1089,7 @@ def cmd_arena_attack(args):
         sys.exit(1)
 
 
-def _resolve_toe_progress(args, default: str = "line") -> str:
+def _resolve_toe_progress(args: argparse.Namespace, default: str = "line") -> str:
     """Return a valid ``--progress`` mode for ToE commands.
 
     ``MagicMock``-style legacy args (tests) auto-create attributes, so only
@@ -1096,7 +1105,7 @@ def _resolve_toe_progress(args, default: str = "line") -> str:
     return default
 
 
-def _resolve_toe_bank_best_loss(args) -> bool:
+def _resolve_toe_bank_best_loss(args: argparse.Namespace) -> bool:
     """Return whether improving-loss banking is enabled for ToE commands.
 
     Only an explicit ``--no-bank-best-loss`` (real ``True``) disables it;
@@ -1110,7 +1119,7 @@ def _resolve_toe_bank_best_loss(args) -> bool:
     return False if value is True else True
 
 
-def _resolve_toe_end_on_loss(args) -> bool | None:
+def _resolve_toe_end_on_loss(args: argparse.Namespace) -> bool | None:
     """Return the loss-banking policy for ToE tier runs (``None`` = auto).
 
     ``--no-end-on-loss`` (real ``True``) abandons non-improving losses;
@@ -1132,14 +1141,14 @@ def _resolve_toe_end_on_loss(args) -> bool | None:
     return None
 
 
-def _sanitize_progress_log_text(text: str | None) -> str | None:
+def _sanitize_progress_log_text(text: str) -> str:
     """Strip ``\\r`` in-place updates before persisting run-log output."""
-    if text is None or "\r" not in text:
+    if "\r" not in text:
         return text
     try:
         from hw_genie.runner import sanitize_progress_log
 
-        return sanitize_progress_log(text)
+        return sanitize_progress_log(text) or ""
     except Exception:
         return "\n".join(
             line.rsplit("\r", 1)[-1] if "\r" in line else line
@@ -1147,7 +1156,7 @@ def _sanitize_progress_log_text(text: str | None) -> str | None:
         )
 
 
-def cmd_arena_plan(args):
+def cmd_arena_plan(args: argparse.Namespace) -> None:
     """Recommend attacker lineups from the imported battle corpus."""
     from hw_genie.commands.arena import ArenaError, run_arena_plan
 
@@ -1170,7 +1179,7 @@ def cmd_arena_plan(args):
         sys.exit(1)
 
 
-def cmd_toe_attack(args):
+def cmd_toe_attack(args: argparse.Namespace) -> None:
     """Titan Arena attack with arbitrary titans (app-native, no browser)."""
     headers = _ensure_session(args)
     client = HWClient(headers)
@@ -1216,7 +1225,7 @@ def cmd_toe_attack(args):
     )
 
 
-def cmd_toe_run(args):
+def cmd_toe_run(args: argparse.Namespace) -> None:
     """Drive a full ToE tier end-to-end (raid + rivals + CompleteTier)."""
     headers = _ensure_session(args)
     client = HWClient(headers)
@@ -1307,7 +1316,7 @@ def cmd_toe_run(args):
         return
 
 
-def cmd_toe_status(args):
+def cmd_toe_status(args: argparse.Namespace) -> None:
     """Show Titan Arena status."""
     headers = _ensure_session(args)
     client = HWClient(headers)
@@ -1317,7 +1326,7 @@ def cmd_toe_status(args):
     print(json.dumps(status, indent=2, ensure_ascii=False))
 
 
-def cmd_arena_auto(args):
+def cmd_arena_auto(args: argparse.Namespace) -> None:
     """Pick the highest non-guild candidate and attack if the log gate passes."""
     from hw_genie.commands.arena import ArenaError, run_arena_auto
 
@@ -1343,7 +1352,7 @@ def cmd_arena_auto(args):
         sys.exit(1)
 
 
-def cmd_arena_target_watch(args):
+def cmd_arena_target_watch(args: argparse.Namespace) -> None:
     """Watch pre-fetched targets and attack one matching defense once."""
     from hw_genie.commands.arena import ArenaError, run_arena_target_watch
 
@@ -1372,7 +1381,7 @@ def cmd_arena_target_watch(args):
         sys.exit(1)
 
 
-def cmd_battle_import(args):
+def cmd_battle_import(args: argparse.Namespace) -> None:
     """Import battle replays into the local corpus."""
     from hw_genie.battle.engine import normalize_battle_type
     from hw_genie.commands.battle import BattleLogError, run_battle_import
@@ -1396,7 +1405,7 @@ def cmd_battle_import(args):
         sys.exit(1)
 
 
-def cmd_battle_stats(args):
+def cmd_battle_stats(args: argparse.Namespace) -> None:
     """Show win rates from the imported battle corpus."""
     from hw_genie.battle.engine import normalize_battle_type
     from hw_genie.commands.battle import BattleLogError, run_battle_stats
@@ -1421,7 +1430,7 @@ def cmd_battle_stats(args):
         sys.exit(1)
 
 
-def cmd_battle_simulate(args):
+def cmd_battle_simulate(args: argparse.Namespace) -> None:
     """Re-simulate fetched replays with the headless oracle."""
     from hw_genie.battle.engine import BridgeError, normalize_battle_type
     from hw_genie.commands.battle import BattleLogError, run_battle_simulate
@@ -1455,7 +1464,7 @@ def cmd_battle_simulate(args):
         sys.exit(1)
 
 
-def cmd_battle_config_getters(args):
+def cmd_battle_config_getters(args: argparse.Namespace) -> None:
     """List BattleConfigStorage getters from the game page."""
     from hw_genie.battle.engine import BridgeError
     from hw_genie.commands.battle import BattleLogError, run_battle_config_getters
@@ -1477,7 +1486,7 @@ def cmd_battle_config_getters(args):
         sys.exit(1)
 
 
-def cmd_battle_import_hwa(args):
+def cmd_battle_import_hwa(args: argparse.Namespace) -> None:
     """Import an HWAssistant snapshot into the battle corpus."""
     from datetime import datetime, timedelta, timezone
 
@@ -1526,7 +1535,7 @@ def cmd_battle_import_hwa(args):
         sys.exit(1)
 
 
-def cmd_battle_watch(args):
+def cmd_battle_watch(args: argparse.Namespace) -> None:
     """Poll arena/grand replays and import new battles."""
     from hw_genie.commands.battle import (
         BattleLogError,
@@ -1561,7 +1570,7 @@ def cmd_battle_watch(args):
         sys.exit(1)
 
 
-def cmd_battle_prune(args):
+def cmd_battle_prune(args: argparse.Namespace) -> None:
     """Delete old battle-corpus rows (and comparisons)."""
     from datetime import datetime, timedelta, timezone
 
@@ -1616,7 +1625,7 @@ def cmd_battle_prune(args):
         sys.exit(1)
 
 
-def cmd_chat(args):
+def cmd_chat(args: argparse.Namespace) -> None:
     """チャット履歴（chatGetAll）または個人チャットの会話一覧（chatGetTalks）の取得・表示"""
     from hw_genie.commands.chat import run_chat
     from hw_genie.core.session_manager import SessionManager
@@ -1658,7 +1667,7 @@ def _challenge_client(account: str) -> HWClient:
     return HWClient(headers)
 
 
-def cmd_challenge_send(args):
+def cmd_challenge_send(args: argparse.Namespace) -> None:
     """Send a friendly personal-chat challenge (chatSendChallenge)."""
     from hw_genie.commands.challenge import ChallengeError, run_challenge_send
 
@@ -1678,7 +1687,7 @@ def cmd_challenge_send(args):
         sys.exit(1)
 
 
-def cmd_challenge_accept(args):
+def cmd_challenge_accept(args: argparse.Namespace) -> None:
     """Battle the newest pending challenge (chatAcceptChallenge)."""
     from hw_genie.commands.challenge import ChallengeError, run_challenge_accept
 
@@ -1700,7 +1709,7 @@ def cmd_challenge_accept(args):
         sys.exit(1)
 
 
-def cmd_challenge_list(args):
+def cmd_challenge_list(args: argparse.Namespace) -> None:
     """List challenge messages and messageIds in one personal thread."""
     from hw_genie.commands.challenge import ChallengeError, run_challenge_list
 
@@ -1719,7 +1728,7 @@ def cmd_challenge_list(args):
         sys.exit(1)
 
 
-def cmd_challenge_config(args):
+def cmd_challenge_config(args: argparse.Namespace) -> None:
     """Show or update the per-account challenge target (challenge_defaults)."""
     from hw_genie.commands.challenge import (
         ChallengeError,
@@ -1755,7 +1764,7 @@ def cmd_challenge_config(args):
         sys.exit(1)
 
 
-def cmd_challenge_battle(args):
+def cmd_challenge_battle(args: argparse.Namespace) -> None:
     """Send a challenge and battle it (same account or another registered account)."""
     from hw_genie.commands.challenge import (
         ChallengeError,
@@ -1798,7 +1807,7 @@ def cmd_challenge_battle(args):
         sys.exit(1)
 
 
-def cmd_quests(args):
+def cmd_quests(args: argparse.Namespace) -> None:
     """クエスト（デイリー等）の取得・表示"""
     from hw_genie.commands.quests import (
         GUILD_GLYPH_DEFAULTS_KEY,
@@ -1893,7 +1902,7 @@ def cmd_quests(args):
     )
 
 
-def cmd_daily(args):
+def cmd_daily(args: argparse.Namespace) -> None:
     """デイリーレイド実行"""
     headers = None
     item_payload = {}
@@ -1970,13 +1979,13 @@ def _sync_replica(quiet: bool = False) -> bool:
     return True
 
 
-def cmd_sync(args):
+def cmd_sync(args: argparse.Namespace) -> None:
     """Sync the local Turso replica with the remote cloud database."""
     if not _sync_replica(quiet=False):
         sys.exit(1)
 
 
-def cmd_db_check(args):
+def cmd_db_check(args: argparse.Namespace) -> None:
     """全アカウントの account_configs に壊れた JSON が無いか検査する。
 
     ``get_data`` は壊れた行を（警告付きで）スキップして読み取りを続行する
@@ -2060,7 +2069,7 @@ def _is_interrupted_account(mode: str, result: object | None, err: BaseException
     return False
 
 
-def _find_multi_mode_index(argv, mode=None):
+def _find_multi_mode_index(argv: list[str], mode: str | None = None) -> int | None:
     """Return the index of the multi mode token in ``argv``, or ``None``.
 
     Top-level options before ``multi`` and multi-body options before
@@ -2110,7 +2119,7 @@ def _find_multi_mode_index(argv, mode=None):
     return None
 
 
-def _strip_multi_accounts(argv, mode):
+def _strip_multi_accounts(argv: list[str], mode: str) -> list[str] | None:
     """Return ``argv`` without account tokens after the multi mode.
 
     Option values are kept. Returns ``None`` when the mode token or the
@@ -2127,8 +2136,8 @@ def _strip_multi_accounts(argv, mode):
         if leaf is None:
             return None
         opt_map = _option_map(leaf)
-        for opt, action in _option_map(multi_parser).items():
-            opt_map.setdefault(opt, action)
+        for opt, existing_action in _option_map(multi_parser).items():
+            opt_map.setdefault(opt, existing_action)
         kept = list(argv[: mode_idx + 1])
         rest = argv[mode_idx + 1 :]
         j = 0
@@ -2161,7 +2170,7 @@ def _strip_multi_accounts(argv, mode):
         return None
 
 
-def _multi_rerun_line(argv, mode, failed_accounts):
+def _multi_rerun_line(argv: list[str] | None, mode: str, failed_accounts: list[str]) -> str | None:
     """Build the rerun command for ``failed_accounts``, or ``None``."""
     stripped = _strip_multi_accounts(argv, mode) if argv else None
     if stripped is None:
@@ -2174,7 +2183,7 @@ def _multi_rerun_line(argv, mode, failed_accounts):
     return shlex.join(["hw-genie", *stripped, *separator, *failed_accounts])
 
 
-def cmd_multi(args):
+def cmd_multi(args: argparse.Namespace) -> None:
     """Run a routine against all accounts inside a single process (parallel)."""
     import signal
     import traceback
@@ -2478,6 +2487,7 @@ def cmd_multi(args):
                 _toe_url = getattr(args, "auth_server_url", "http://127.0.0.1:8765") or "http://127.0.0.1:8765"
             except Exception:
                 _toe_url = "http://127.0.0.1:8765"
+            _probe_bridge: Callable[[str], None] | None
             try:
                 from hw_genie.runner import _warn_if_bridge_unreachable as _probe_bridge
             except Exception:
@@ -2505,7 +2515,7 @@ def cmd_multi(args):
         _orig_sigint = None
     _sig_state: dict = {"count": 0}
 
-    def _sigint_handler(signum, frame):  # pragma: no cover - signal path
+    def _sigint_handler(signum: int, frame: FrameType | None) -> None:  # pragma: no cover - signal path
         if _sig_state["count"] == 0:
             _sig_state["count"] += 1
             try:
@@ -2985,12 +2995,12 @@ def _build_run_log_summary(
     return entries, error_summary
 
 
-def cmd_log_ls(args):
+def cmd_log_ls(args: argparse.Namespace) -> None:
     """List recent run logs (newest first)."""
     from hw_genie.core.run_log import list_run_logs
     from hw_genie.core.utils import format_timestamp_for_display
 
-    def _account_counts(row):
+    def _account_counts(row: "RunLog") -> tuple[int, int]:
         accounts = row.accounts or []
         ok = sum(1 for a in accounts if isinstance(a, dict) and a.get("ok"))
         return ok, len(accounts)
@@ -3030,7 +3040,7 @@ def cmd_log_ls(args):
         )
 
 
-def cmd_log_show(args):
+def cmd_log_show(args: argparse.Namespace) -> None:
     """Show one run log in full (metadata + captured output)."""
     from hw_genie.core.run_log import get_run_log
     from hw_genie.core.utils import format_timestamp_for_display
@@ -3086,12 +3096,12 @@ def cmd_log_show(args):
         print(row.log_text, end="" if row.log_text.endswith("\n") else "\n")
 
 
-def _completion_tree(parser):
+def _completion_tree(parser: argparse.ArgumentParser) -> tuple[list[tuple[tuple[str, ...], list[str], list[str]]], list[str]]:
     """Collect (path, subcommands, options) per parser plus value options."""
     nodes = []
     value_opts = []
 
-    def options_of(p):
+    def options_of(p: argparse.ArgumentParser) -> list[str]:
         opts = []
         for action in getattr(p, "_actions", []):
             for opt in getattr(action, "option_strings", []):
@@ -3101,7 +3111,7 @@ def _completion_tree(parser):
                     value_opts.append(opt)
         return opts
 
-    def walk(p, path):
+    def walk(p: argparse.ArgumentParser, path: tuple[str, ...]) -> None:
         subs = list(_subparser_choices(p))
         nodes.append((path, subs, options_of(p)))
         for name, sub in _subparser_choices(p).items():
@@ -3111,7 +3121,7 @@ def _completion_tree(parser):
     return nodes, value_opts
 
 
-def _generate_bash_completion(parser) -> str:
+def _generate_bash_completion(parser: argparse.ArgumentParser) -> str:
     """Generate a bash completion script from the parser tree."""
     nodes, value_opts = _completion_tree(parser)
     paths = " ".join(" ".join(path) for path, _subs, _opts in nodes if path)
@@ -3180,7 +3190,7 @@ def _generate_bash_completion(parser) -> str:
     return "\n".join(lines)
 
 
-def _generate_zsh_completion(parser) -> str:
+def _generate_zsh_completion(parser: argparse.ArgumentParser) -> str:
     """Generate a zsh completion script from the parser tree.
 
     Account names are fetched from ``hw-genie auth --list-names`` only
@@ -3254,7 +3264,7 @@ def _generate_zsh_completion(parser) -> str:
     return "\n".join(lines)
 
 
-def cmd_completion(args):
+def cmd_completion(args: argparse.Namespace) -> None:
     """Print a shell completion script for the selected shell."""
     parser = _build_parser()
     if getattr(args, "completion_shell", None) == "zsh":
@@ -3290,7 +3300,7 @@ _MULTI_MODES = (
 class _ClampedHelpFormatter(argparse.HelpFormatter):
     """Help formatter whose width is clamped to 60-100 columns."""
 
-    def __init__(self, prog, indent_increment=2, max_help_position=24, width=None):
+    def __init__(self, prog: str, indent_increment: int = 2, max_help_position: int = 24, width: int | None = None) -> None:
         if width is None:
             width = min(100, max(60, shutil.get_terminal_size().columns))
         super().__init__(
@@ -3300,7 +3310,7 @@ class _ClampedHelpFormatter(argparse.HelpFormatter):
             width=width,
         )
 
-    def _fill_text(self, text, width, indent):
+    def _fill_text(self, text: str, width: int, indent: str) -> str:
         """Wrap description/epilog text line by line.
 
         Authored line breaks (for example the ``examples:`` block) are
@@ -3310,9 +3320,9 @@ class _ClampedHelpFormatter(argparse.HelpFormatter):
         with internal whitespace collapsed.
         """
         lines = []
-        paragraph = []
+        paragraph: list[str] = []
 
-        def flush_paragraph():
+        def flush_paragraph() -> None:
             if paragraph:
                 lines.extend(
                     textwrap.wrap(
@@ -3357,7 +3367,7 @@ class _ClampedHelpFormatter(argparse.HelpFormatter):
         return "\n".join(lines)
 
 
-def _subparser_choices(parser):
+def _subparser_choices(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
     """Return the subparser choice mapping of ``parser`` ({} when absent)."""
     for action in getattr(parser, "_actions", []):
         if isinstance(action, argparse._SubParsersAction):
@@ -3365,7 +3375,7 @@ def _subparser_choices(parser):
     return {}
 
 
-def _reorder_multi_accounts(argv, parser):
+def _reorder_multi_accounts(argv: list[str], parser: argparse.ArgumentParser) -> list[str]:
     """Move ``multi <mode>`` accounts after that mode's options.
 
     argparse cannot intermix a ``nargs="*"`` positional with options, so
@@ -3388,17 +3398,17 @@ def _reorder_multi_accounts(argv, parser):
         if leaf is None:
             return argv
         opt_map = _option_map(leaf)
-        for opt, action in _option_map(multi_parser).items():
-            opt_map.setdefault(opt, action)
+        for opt, existing_action in _option_map(multi_parser).items():
+            opt_map.setdefault(opt, existing_action)
 
-        def option_like(tok):
+        def option_like(tok: str) -> bool:
             return (
                 tok.startswith("-")
                 and tok != "-"
                 and not (len(tok) > 1 and tok[1].isdigit())
             )
 
-        def consume_count(action, rest):
+        def consume_count(action: argparse.Action, rest: list[str]) -> int:
             n = action.nargs
             if n == 0:
                 return 0
@@ -3415,7 +3425,7 @@ def _reorder_multi_accounts(argv, parser):
                 count += 1
             return count
 
-        def required_count(action):
+        def required_count(action: argparse.Action) -> int:
             n = action.nargs
             if n is None:
                 return 1
@@ -3425,7 +3435,7 @@ def _reorder_multi_accounts(argv, parser):
                 return 1
             return 0
 
-        def available_count(rest):
+        def available_count(rest: list[str]) -> int:
             count = 0
             for tok in rest:
                 if tok == "--" or option_like(tok):
@@ -3433,7 +3443,7 @@ def _reorder_multi_accounts(argv, parser):
                 count += 1
             return count
 
-        def lacks_required_values(action, rest):
+        def lacks_required_values(action: argparse.Action, rest: list[str]) -> bool:
             return available_count(rest) < required_count(action)
 
         options = []
@@ -3481,16 +3491,16 @@ def _reorder_multi_accounts(argv, parser):
         return argv
 
 
-def _option_map(parser):
+def _option_map(parser: argparse.ArgumentParser) -> dict[str, argparse.Action]:
     """Map option strings to actions for ``parser``."""
-    result = {}
+    result: dict[str, argparse.Action] = {}
     for action in getattr(parser, "_actions", []):
         for opt in getattr(action, "option_strings", []):
             result[opt] = action
     return result
 
 
-def _is_option_like(tok):
+def _is_option_like(tok: str) -> bool:
     return (
         tok.startswith("-")
         and tok != "-"
@@ -3498,7 +3508,7 @@ def _is_option_like(tok):
     )
 
 
-def _consume_plain_values(action, rest):
+def _consume_plain_values(action: argparse.Action, rest: list[str]) -> int:
     """Count plain (non-option) value tokens an option consumes."""
     n = action.nargs
     if n == 0:
@@ -3522,7 +3532,7 @@ def _consume_plain_values(action, rest):
     return count
 
 
-def _skip_option(argv, j, opt_map):
+def _skip_option(argv: list[str], j: int, opt_map: dict[str, argparse.Action]) -> int:
     """Return the index after the option at ``argv[j]`` and its values."""
     tok = argv[j]
     j += 1
@@ -3538,7 +3548,7 @@ def _skip_option(argv, j, opt_map):
     return j + _consume_plain_values(action, argv[j:])
 
 
-def _find_deepest_parser(root, argv):
+def _find_deepest_parser(root: argparse.ArgumentParser, argv: list[str]) -> argparse.ArgumentParser:
     """Approximately walk ``argv`` to the deepest selected parser."""
     current = root
     i = 0
@@ -3566,7 +3576,7 @@ def _find_deepest_parser(root, argv):
             return current
 
 
-def _did_you_mean(message, parser):
+def _did_you_mean(message: str, parser: argparse.ArgumentParser) -> str | None:
     """Return a quoted suggestion for a likely typo, or ``None``."""
     m = re.search(r"invalid choice: '([^']+)'", message)
     if m:
@@ -3599,9 +3609,9 @@ def _did_you_mean(message, parser):
     return None
 
 
-def _set_argv_tree(parser, argv, root):
-    parser._hwgenie_argv = argv
-    parser._hwgenie_root = root
+def _set_argv_tree(parser: argparse.ArgumentParser, argv: list[str], root: argparse.ArgumentParser) -> None:
+    setattr(parser, "_hwgenie_argv", argv)
+    setattr(parser, "_hwgenie_root", root)
     for sub in _subparser_choices(parser).values():
         _set_argv_tree(sub, argv, root)
 
@@ -3609,7 +3619,16 @@ def _set_argv_tree(parser, argv, root):
 class _ArgumentParser(argparse.ArgumentParser):
     """ArgumentParser with multi account reordering and rich errors."""
 
-    def parse_args(self, args=None, namespace=None):
+    @overload
+    def parse_args(self, args: Iterable[str] | None = ..., namespace: None = ...) -> argparse.Namespace: ...
+
+    @overload
+    def parse_args(self, args: Iterable[str] | None, namespace: _NamespaceT) -> _NamespaceT: ...
+
+    @overload
+    def parse_args(self, *, namespace: _NamespaceT) -> _NamespaceT: ...
+
+    def parse_args(self, args: Iterable[str] | None = None, namespace: Any = None) -> Any:
         argv = list(sys.argv[1:]) if args is None else list(args)
         if argv and argv[0] == "help":
             argv = [*argv[1:], "--help"]
@@ -3619,12 +3638,21 @@ class _ArgumentParser(argparse.ArgumentParser):
         _normalize_parsed_args(parsed)
         return parsed
 
-    def parse_known_args(self, args=None, namespace=None):
+    @overload
+    def parse_known_args(self, args: Iterable[str] | None = ..., namespace: None = ...) -> tuple[argparse.Namespace, list[str]]: ...
+
+    @overload
+    def parse_known_args(self, args: Iterable[str] | None, namespace: _NamespaceT) -> tuple[_NamespaceT, list[str]]: ...
+
+    @overload
+    def parse_known_args(self, *, namespace: _NamespaceT) -> tuple[_NamespaceT, list[str]]: ...
+
+    def parse_known_args(self, args: Iterable[str] | None = None, namespace: Any = None) -> Any:
         argv = list(sys.argv[1:]) if args is None else list(args)
         _set_argv_tree(self, argv, self)
         return super().parse_known_args(argv, namespace)
 
-    def error(self, message):
+    def error(self, message: str) -> NoReturn:
         root = getattr(self, "_hwgenie_root", self)
         argv = getattr(self, "_hwgenie_argv", [])
         try:
@@ -3638,31 +3666,34 @@ class _ArgumentParser(argparse.ArgumentParser):
         sys.exit(2)
 
 
-def _subparser(subparsers, name, **kwargs):
-    """Create a subparser with the clamped formatter and full option spelling."""
+def _subparser(subparsers: "argparse._SubParsersAction[Any]", name: str, **kwargs: Any) -> argparse.ArgumentParser:
+    """Create a subparser with the clamped formatter and full option spelling.
+
+    ``**kwargs`` は ``add_parser`` の引数をそのまま渡す。
+    """
     kwargs.setdefault("formatter_class", _ClampedHelpFormatter)
     kwargs.setdefault("allow_abbrev", False)
     return subparsers.add_parser(name, **kwargs)
 
 
-def _get_or_create_group(parser, title):
+def _get_or_create_group(parser: argparse.ArgumentParser, title: str) -> argparse._ArgumentGroup:
     for group in parser._action_groups:  # noqa: SLF001 - argparse group registry
         if group.title == title:
             return group
     return parser.add_argument_group(title)
 
 
-def _execution_group(parser):
+def _execution_group(parser: argparse.ArgumentParser) -> argparse._ArgumentGroup:
     """Return the ``execution control`` option group of ``parser``."""
     return _get_or_create_group(parser, "execution control")
 
 
-def _output_group(parser):
+def _output_group(parser: argparse.ArgumentParser) -> argparse._ArgumentGroup:
     """Return the ``output`` option group of ``parser``."""
     return _get_or_create_group(parser, "output")
 
 
-def _add_common_options(parser, *, account=True):
+def _add_common_options(parser: argparse.ArgumentParser, *, account: bool = True) -> argparse._ArgumentGroup:
     """Add ``-a/--account`` (optional), ``--debug`` and ``--quiet`` last.
 
     All options default to :data:`argparse.SUPPRESS` so a value given at
@@ -3697,7 +3728,7 @@ def _add_common_options(parser, *, account=True):
     return group
 
 
-def _normalize_parsed_args(args) -> None:
+def _normalize_parsed_args(args: argparse.Namespace) -> None:
     """Fill SUPPRESS-defaulted common options that were not supplied."""
     if not hasattr(args, "account"):
         args.account = None
@@ -3712,7 +3743,7 @@ def _normalize_parsed_args(args) -> None:
             args.accounts = []
 
 
-def _order_parser_option_groups(parser) -> None:
+def _order_parser_option_groups(parser: argparse.ArgumentParser) -> None:
     """Order custom option groups as execution, output, then common.
 
     Mutually exclusive groups are stored separately by argparse and keep
@@ -3726,13 +3757,13 @@ def _order_parser_option_groups(parser) -> None:
     ]
     rest = [g for g in parser._action_groups if g not in head]  # noqa: SLF001
     parser._action_groups = head + sorted(  # noqa: SLF001
-        rest, key=lambda g: priority.get(g.title, 2)
+        rest, key=lambda g: priority.get(g.title or "", 2)
     )
     for sub in _subparser_choices(parser).values():
         _order_parser_option_groups(sub)
 
 
-def _add_multi_common(parser, *, include_accounts=True):
+def _add_multi_common(parser: argparse.ArgumentParser, *, include_accounts: bool = True) -> argparse._ArgumentGroup:
     """Add ``multi`` common options: accounts, ``--parallel``, ``--debug``."""
     if include_accounts:
         parser.add_argument(
@@ -3768,7 +3799,7 @@ def _add_multi_common(parser, *, include_accounts=True):
     return group
 
 
-def _add_gold_options(parser) -> None:
+def _add_gold_options(parser: argparse.ArgumentParser) -> None:
     """Add the mutually exclusive ``--gold``/``--no-gold`` options."""
     gold_group = parser.add_mutually_exclusive_group()
     gold_group.add_argument(
@@ -3786,7 +3817,7 @@ def _add_gold_options(parser) -> None:
     )
 
 
-def _add_toe_tier_options(parser, *, engine_default, engine_help) -> None:
+def _add_toe_tier_options(parser: argparse.ArgumentParser, *, engine_default: str, engine_help: str) -> None:
     """Add the shared ``toe run`` / ``multi toe`` tier options.
 
     ``--engine`` uses the caller-supplied default and help text; every
@@ -5824,7 +5855,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv=None):
+def main(argv: Iterable[str] | None = None) -> None:
     parser = _build_parser()
     effective_argv = list(sys.argv[1:]) if argv is None else list(argv)
     args = parser.parse_args(effective_argv)

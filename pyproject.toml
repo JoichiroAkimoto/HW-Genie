@@ -29,8 +29,7 @@ select = ["E4", "E7", "E9", "F"]
 
 [tool.mypy]
 python_version = "3.13"
-# 型チェックのゲート範囲。hw_genie.main は本体のエラーを抑止しつつ
-# 呼び出し側の型は追従するため follow_imports = "silent" で除外する。
+# 型チェックのゲート範囲（hw_genie パッケージ配下の全モジュール）。
 files = [
     "src/python/hw_genie/__init__.py",
     "src/python/hw_genie/battle/__init__.py",
@@ -69,14 +68,11 @@ files = [
     "src/python/hw_genie/core/shop.py",
     "src/python/hw_genie/core/signing.py",
     "src/python/hw_genie/core/utils.py",
+    "src/python/hw_genie/main.py",
     "src/python/hw_genie/runner.py",
 ]
 check_untyped_defs = true
 disallow_untyped_defs = true
-
-[[tool.mypy.overrides]]
-module = "hw_genie.main"
-follow_imports = "silent"
 
 [[tool.mypy.overrides]]
 # py.typed 未同梱のサードパーティモジュール（型スタブが存在しないため無視する）。
