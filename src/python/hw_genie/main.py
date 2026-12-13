@@ -1665,69 +1665,56 @@ def _challenge_client(account: str) -> HWClient:
 
 def cmd_challenge_send(args: argparse.Namespace) -> None:
     """Send a friendly personal-chat challenge (chatSendChallenge)."""
-    from hw_genie.commands.challenge import ChallengeError, run_challenge_send
+    from hw_genie.commands.challenge import run_challenge_send
 
     account = resolve_account(args.account)
     client = _challenge_client(account)
-    try:
-        run_challenge_send(
-            client,
-            account,
-            args.user_id,
-            args.type,
-            args.heroes,
-            dry_run=bool(args.dry_run),
-        )
-    except ChallengeError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    run_challenge_send(
+        client,
+        account,
+        args.user_id,
+        args.type,
+        args.heroes,
+        dry_run=bool(args.dry_run),
+    )
 
 
 def cmd_challenge_accept(args: argparse.Namespace) -> None:
     """Battle the newest pending challenge (chatAcceptChallenge)."""
-    from hw_genie.commands.challenge import ChallengeError, run_challenge_accept
+    from hw_genie.commands.challenge import run_challenge_accept
 
     account = resolve_account(args.account)
     client = _challenge_client(account)
-    try:
-        run_challenge_accept(
-            client,
-            account,
-            args.user_id,
-            message_id=args.message_id,
-            heroes=args.heroes,
-            count=args.count,
-            sent=bool(args.sent),
-            dry_run=bool(args.dry_run),
-        )
-    except ChallengeError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    run_challenge_accept(
+        client,
+        account,
+        args.user_id,
+        message_id=args.message_id,
+        heroes=args.heroes,
+        count=args.count,
+        sent=bool(args.sent),
+        dry_run=bool(args.dry_run),
+    )
 
 
 def cmd_challenge_list(args: argparse.Namespace) -> None:
     """List challenge messages and messageIds in one personal thread."""
-    from hw_genie.commands.challenge import ChallengeError, run_challenge_list
+    from hw_genie.commands.challenge import run_challenge_list
 
     account = resolve_account(args.account)
     client = _challenge_client(account)
-    try:
-        run_challenge_list(
-            client,
-            account,
-            args.user_id,
-            count=args.count,
-            json_output=bool(args.json),
-        )
-    except ChallengeError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    run_challenge_list(
+        client,
+        account,
+        args.user_id,
+        count=args.count,
+        json_output=bool(args.json),
+    )
 
 
 def cmd_challenge_config(args: argparse.Namespace) -> None:
     """Show or update the per-account challenge target (challenge_defaults)."""
     from hw_genie.commands.challenge import (
-        ChallengeError,
         clear_challenge_defaults,
         load_challenge_defaults,
         set_challenge_defaults,
@@ -1741,29 +1728,24 @@ def cmd_challenge_config(args: argparse.Namespace) -> None:
         )
         sys.exit(2)
     _require_registered_account(account)
-    try:
-        if args.clear:
-            clear_challenge_defaults(account)
-            print(f"ℹ️  Cleared challenge_defaults for {account}.")
-            return
-        if args.user_id is not None or args.type is not None:
-            defaults = set_challenge_defaults(
-                account, user_id=args.user_id, challenge_type=args.type
-            )
-            print(f"ℹ️  challenge_defaults for {account}: {json.dumps(defaults, ensure_ascii=False)}")
-            return
-        defaults = load_challenge_defaults(account)
-        body = json.dumps(defaults, ensure_ascii=False) if defaults else "(none)"
-        print(f"ℹ️  challenge_defaults for {account}: {body}")
-    except ChallengeError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    if args.clear:
+        clear_challenge_defaults(account)
+        print(f"ℹ️  Cleared challenge_defaults for {account}.")
+        return
+    if args.user_id is not None or args.type is not None:
+        defaults = set_challenge_defaults(
+            account, user_id=args.user_id, challenge_type=args.type
+        )
+        print(f"ℹ️  challenge_defaults for {account}: {json.dumps(defaults, ensure_ascii=False)}")
+        return
+    defaults = load_challenge_defaults(account)
+    body = json.dumps(defaults, ensure_ascii=False) if defaults else "(none)"
+    print(f"ℹ️  challenge_defaults for {account}: {body}")
 
 
 def cmd_challenge_battle(args: argparse.Namespace) -> None:
     """Send a challenge and battle it (same account or another registered account)."""
     from hw_genie.commands.challenge import (
-        ChallengeError,
         run_challenge_battle,
         run_challenge_self_battle,
     )
@@ -1773,34 +1755,30 @@ def cmd_challenge_battle(args: argparse.Namespace) -> None:
         sys.exit(2)
     sender_account = resolve_account(args.account)
     sender_client = _challenge_client(sender_account)
-    try:
-        if args.accept_account is not None:
-            accept_account = resolve_account(args.accept_account)
-            run_challenge_battle(
-                sender_client,
-                sender_account,
-                _challenge_client(accept_account),
-                accept_account,
-                challenge_type=args.type,
-                heroes=args.heroes,
-                accept_heroes=args.accept_heroes,
-                dry_run=bool(args.dry_run),
-                wait_seconds=float(args.wait),
-            )
-        else:
-            run_challenge_self_battle(
-                sender_client,
-                sender_account,
-                args.user_id,
-                challenge_type=args.type,
-                heroes=args.heroes,
-                accept_heroes=args.accept_heroes,
-                dry_run=bool(args.dry_run),
-                wait_seconds=float(args.wait),
-            )
-    except ChallengeError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    if args.accept_account is not None:
+        accept_account = resolve_account(args.accept_account)
+        run_challenge_battle(
+            sender_client,
+            sender_account,
+            _challenge_client(accept_account),
+            accept_account,
+            challenge_type=args.type,
+            heroes=args.heroes,
+            accept_heroes=args.accept_heroes,
+            dry_run=bool(args.dry_run),
+            wait_seconds=float(args.wait),
+        )
+    else:
+        run_challenge_self_battle(
+            sender_client,
+            sender_account,
+            args.user_id,
+            challenge_type=args.type,
+            heroes=args.heroes,
+            accept_heroes=args.accept_heroes,
+            dry_run=bool(args.dry_run),
+            wait_seconds=float(args.wait),
+        )
 
 
 def cmd_quests(args: argparse.Namespace) -> None:
@@ -5886,6 +5864,7 @@ def main(argv: Iterable[str] | None = None) -> None:
         # .env は読み込み済みのため、この上書きは後段のロードで上書きされない。
         os.environ["TURSO_SYNC_ON_CONNECT"] = "false"
 
+    from hw_genie.commands.challenge import ChallengeError
     from hw_genie.core.client import HWAuthError
     from hw_genie.core.database import SchemaVersionError, init_db
 
@@ -5920,6 +5899,9 @@ def main(argv: Iterable[str] | None = None) -> None:
         print(f"\n{Emojis.ERROR}Authentication Error: {e}", file=sys.stderr)
         sys.exit(1)
     except HWCliError as e:
+        print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
+        sys.exit(1)
+    except ChallengeError as e:
         print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
         sys.exit(1)
     except SchemaVersionError as e:

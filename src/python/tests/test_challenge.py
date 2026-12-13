@@ -316,6 +316,24 @@ def _invoke_main(
         logging.getLogger().setLevel(previous)
 
 
+def test_cli_challenge_send_error_exits_1(monkeypatch, capsys):
+    """ChallengeError は main() の共通ハンドラで終了コード1・stderr になる。"""
+    _register_alice()
+
+    def _boom(*args, **kwargs):
+        raise ChallengeError("boom-challenge")
+
+    monkeypatch.setattr("hw_genie.commands.challenge.run_challenge_send", _boom)
+    result = _invoke_main(
+        ["hw-genie", "challenge", "send", "-a", "Alice", "--user-id", "11111111"],
+        monkeypatch,
+    )
+    assert result.value.code == 1
+    err = capsys.readouterr().err
+    assert "❌ boom-challenge" in err
+    assert "Unexpected Error" not in err
+
+
 def test_cli_challenge_battle_targets_are_mutually_exclusive(monkeypatch):
     both = _invoke_main(
         ["hw-genie", "challenge", "battle", "--user-id", "11111111", "--accept-account", "Bob"],
