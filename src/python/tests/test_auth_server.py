@@ -330,11 +330,14 @@ class TestManagementUi:
         assert response.status_code == 200
         assert "access-control-allow-origin" not in response.headers
         assert "access-control-allow-credentials" not in response.headers
+        assert response.headers.get("cache-control") == "no-store"
+        assert response.headers.get("x-content-type-options") == "nosniff"
 
         page = client.get("/ui", headers={"Origin": "https://www.hero-wars.com"})
         assert page.status_code == 200
         assert "access-control-allow-origin" not in page.headers
         assert "access-control-allow-credentials" not in page.headers
+        assert page.headers.get("cache-control") == "no-store"
 
     def test_ui_run_logs_limit_validation(self, client):
         assert client.get("/api/ui/run-logs?limit=0").status_code == 422

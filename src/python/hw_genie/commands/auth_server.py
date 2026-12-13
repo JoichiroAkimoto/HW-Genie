@@ -303,6 +303,8 @@ class _SuppressUiCorsMiddleware(BaseHTTPMiddleware):
             for header in ("access-control-allow-origin", "access-control-allow-credentials"):
                 if header in response.headers:
                     del response.headers[header]
+            response.headers["cache-control"] = "no-store"
+            response.headers["x-content-type-options"] = "nosniff"
         return response
 
 
