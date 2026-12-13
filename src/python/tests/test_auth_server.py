@@ -230,3 +230,138 @@ class TestAllowedOriginsResolution:
         app = create_app()
         cors = next(m for m in app.user_middleware if m.cls.__name__ == "CORSMiddleware")
         assert cors.kwargs["allow_origins"] == ["https://example.com"]
+
+
+class TestManagementUi:
+    """管理画面（読み取り専用・ループバック限定）のテスト。"""
+
+    @pytest.fixture
+    def client(self):
+        return TestClient(
+            create_app(),
+            base_url="http://127.0.0.1:8765",
+            client=("127.0.0.1", 50000),
+        )
+
+    def test_ui_page_served(self, client):
+        response = client.get("/ui")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/html")
+        assert "HW-Genie 管理画面" in response.text
+        assert "innerHTML" not in response.text
+
+    def test_ui_accounts_omit_headers(self, client):
+        from hw_genie.core.session_manager import SessionManager
+
+        SessionManager.save(
+            "Alice",
+            {
+                "headers": {"x-auth-token": "secret-token-value"},
+                "player": {
+                    "id": "a1", "name": "Alice", "level": 130,
+                    "energy": 39, "arena_rank": 2, "grand_rank": 5,
+                },
+            },
+        )
+        response = client.get("/api/ui/accounts")
+        assert response.status_code == 200
+        assert "secret-token-value" not in response.text
+        assert "x-auth-token" not in response.text
+        accounts = response.json()
+        assert accounts == [
+            {
+                "name": "Alice",
+                "player": {
+                    "name": "Alice", "level": 130,
+                    "energy": 39, "arena_rank": 2, "grand_rank": 5,
+                },
+            }
+        ]
+
+    def test_ui_run_logs_and_detail(self, client):
+        from datetime import datetime, timezone
+
+        from hw_genie.core.run_log import record_run_log
+
+        now = datetime.now(timezone.utc)
+        run_id = record_run_log(
+            started_at=now,
+            finished_at=now,
+            mode="daily",
+            status="success",
+            exit_code=0,
+            accounts=[{"account": "Alice", "ok": True}],
+            error_summary=None,
+            log_text="hello log",
+        )
+        assert run_id is not None
+
+        listing = client.get("/api/ui/run-logs")
+        assert listing.status_code == 200
+        rows = [r for r in listing.json() if r["id"] == run_id]
+        assert len(rows) == 1
+        assert rows[0]["mode"] == "daily"
+        assert rows[0]["ok"] == 1 and rows[0]["total"] == 1
+        assert "log_text" not in rows[0]
+
+        detail = client.get(f"/api/ui/run-logs/{run_id}")
+        assert detail.status_code == 200
+        assert detail.json()["log_text"] == "hello log"
+
+        missing = client.get("/api/ui/run-logs/424242")
+        assert missing.status_code == 404
+
+    def test_ui_rejects_non_loopback_client(self):
+        app = create_app()
+        remote = TestClient(app, client=("8.8.8.8", 50000))
+        assert remote.get("/api/ui/accounts").status_code == 403
+        assert remote.get("/ui").status_code == 403
+        assert remote.get("/api/ui/run-logs").status_code == 403
+        assert remote.get("/api/ui/run-logs/1").status_code == 403
+
+    def test_ui_rejects_non_loopback_host_header(self, client):
+        response = client.get("/api/ui/accounts", headers={"Host": "evil.example.com"})
+        assert response.status_code == 403
+
+    def test_ui_api_responses_have_no_cors_origin_header(self, client):
+        response = client.get(
+            "/api/ui/accounts", headers={"Origin": "https://www.hero-wars.com"}
+        )
+        assert response.status_code == 200
+        assert "access-control-allow-origin" not in response.headers
+        assert "access-control-allow-credentials" not in response.headers
+        assert response.headers.get("cache-control") == "no-store"
+        assert response.headers.get("x-content-type-options") == "nosniff"
+
+        page = client.get("/ui", headers={"Origin": "https://www.hero-wars.com"})
+        assert page.status_code == 200
+        assert "access-control-allow-origin" not in page.headers
+        assert "access-control-allow-credentials" not in page.headers
+        assert page.headers.get("cache-control") == "no-store"
+
+    def test_ui_run_logs_limit_validation(self, client):
+        assert client.get("/api/ui/run-logs?limit=0").status_code == 422
+        assert client.get("/api/ui/run-logs?limit=-1").status_code == 422
+        assert client.get("/api/ui/run-logs?limit=201").status_code == 422
+
+    def test_ui_run_log_detail_masks_tokens(self, client):
+        from datetime import datetime, timezone
+
+        from hw_genie.core.run_log import record_run_log
+
+        now = datetime.now(timezone.utc)
+        run_id = record_run_log(
+            started_at=now,
+            finished_at=now,
+            mode="daily",
+            status="failed",
+            exit_code=1,
+            accounts=[{"account": "Alice", "ok": False, "error": "auth_token=SECRET123"}],
+            error_summary="failed auth_token=SECRET123",
+            log_text="connect auth_token=SECRET123 done",
+        )
+        assert run_id is not None
+        detail = client.get(f"/api/ui/run-logs/{run_id}")
+        assert detail.status_code == 200
+        assert "SECRET123" not in detail.text
+        assert "auth_token=***" in detail.text
