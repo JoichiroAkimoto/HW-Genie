@@ -372,7 +372,11 @@ class TestAutoBuyTargets:
 
     @pytest.fixture
     def client(self):
-        return TestClient(create_app())
+        return TestClient(
+            create_app(),
+            base_url="http://127.0.0.1:8765",
+            client=("127.0.0.1", 50000),
+        )
 
     def _register_alice(self):
         from hw_genie.core.session_manager import SessionManager
@@ -514,7 +518,7 @@ class TestAutoBuyTargets:
         )
         assert client.get(
             "/auto-buy/targets", params={"account": "Alice"}
-        ).status_code == 422
+        ).status_code == 500
 
         put = client.put(
             "/auto-buy/targets",

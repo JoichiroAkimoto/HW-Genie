@@ -268,6 +268,8 @@ def _validate_auto_buy_targets(value: Any) -> list[dict[str, str]]:
     """
     if not isinstance(value, list):
         raise HTTPException(status_code=422, detail="targets must be a list")
+    if len(value) > 1000:
+        raise HTTPException(status_code=422, detail="too many targets")
     targets: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for entry in value:
@@ -311,9 +313,11 @@ def _resolve_registered_account(account: Any) -> str:
         if alias == stripped:
             return alias
     wanted = stripped.lower()
-    for alias in aliases:
-        if alias.strip().lower() == wanted:
-            return alias
+    matches = [alias for alias in aliases if alias.strip().lower() == wanted]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise HTTPException(status_code=409, detail=f"ambiguous account: {account}")
     raise HTTPException(status_code=404, detail=f"account not found: {account}")
 
 
@@ -336,6 +340,19 @@ def _request_hostname(request: Request) -> str:
         return raw[1:end].lower() if end != -1 else raw.lower()
     host = raw.rsplit(":", 1)[0] if raw.count(":") == 1 else raw
     return host.lower()
+
+
+def _require_local_host(request: Request) -> None:
+    """Reject non-local Host headers (DNS-rebinding guard for settings writes).
+
+    The socket peer is not checked here: via Docker's published loopback port
+    the peer is the bridge gateway, while the Host header still names the
+    local endpoint the userscript was configured with.
+    """
+    if _request_hostname(request) not in ("127.0.0.1", "localhost", "::1"):
+        raise HTTPException(
+            status_code=403, detail="Local Host header only"
+        )
 
 
 def _require_loopback(request: Request) -> None:
@@ -497,15 +514,26 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/auto-buy/targets")
-    def get_auto_buy_targets(account: str = "") -> dict[str, Any]:
+    def get_auto_buy_targets(request: Request, account: str = "") -> dict[str, Any]:
+        _require_local_host(request)
         resolved = _resolve_registered_account(account)
         data = SessionManager.load(resolved)
         stored = data.get(AUTO_BUY_TARGETS_KEY) if isinstance(data, dict) else None
-        targets = _validate_auto_buy_targets(stored) if stored is not None else []
+        if stored is None:
+            targets: list[dict[str, str]] = []
+        else:
+            try:
+                targets = _validate_auto_buy_targets(stored)
+            except HTTPException as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail="stored auto_buy_targets is invalid",
+                ) from exc
         return {"account": resolved, "targets": targets}
 
     @app.put("/auto-buy/targets")
-    def put_auto_buy_targets(request_body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    def put_auto_buy_targets(request: Request, request_body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        _require_local_host(request)
         resolved = _resolve_registered_account(request_body.get("account"))
         targets = _validate_auto_buy_targets(request_body.get("targets"))
         stored = SessionManager.repo.update_config_merged(
