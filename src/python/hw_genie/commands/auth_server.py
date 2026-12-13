@@ -20,7 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from hw_genie.core.auth import update_session_with_headers
-from hw_genie.core.database import init_db
+from hw_genie.core.database import ensure_env_loaded, init_db
 from hw_genie.core.reload_schedule import build_reload_schedule
 
 logger = logging.getLogger(__name__)
@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 def _get_allowed_origins() -> list[str]:
     """Get allowed CORS origins from env var or defaults."""
+    ensure_env_loaded()
     env_origins = os.environ.get("HW_GENIE_AUTH_ALLOWED_ORIGINS", "")
     if env_origins:
         return [o.strip() for o in env_origins.split(",") if o.strip()]
@@ -48,7 +49,7 @@ def _get_allowed_origins() -> list[str]:
     ]
 
 
-ALLOWED_ORIGINS = _get_allowed_origins()
+# 許可オリジンは create_app() / run_server() の起動時に _get_allowed_origins() で解決する（import 時には評価しない）。
 REQUIRED_HEADER_KEYS = [
     "x-auth-application-id",
     "x-auth-network-ident",
@@ -251,12 +252,13 @@ _toe_jobs = ToeJobStore()
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
     init_db()  # Ensure tables exist before handling requests
+    allowed_origins = _get_allowed_origins()
     app = FastAPI(title="HW-Genie Auth Server")
 
     # CORS middleware - restrict to Hero Wars origins only
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=ALLOWED_ORIGINS,
+        allow_origins=allowed_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST"],
         allow_headers=["Content-Type"],
@@ -269,7 +271,7 @@ def create_app() -> FastAPI:
     @app.get("/nonce")
     def get_nonce() -> NonceResponse:
         nonce = _auth_server.generate_nonce()
-        return NonceResponse(nonce=nonce, allowed_origins=ALLOWED_ORIGINS)
+        return NonceResponse(nonce=nonce, allowed_origins=allowed_origins)
 
     @app.post("/auth", response_model=AuthSuccessResponse)
     def post_auth(request: AuthRequest) -> AuthSuccessResponse:
@@ -384,7 +386,7 @@ def run_server(host: str = "127.0.0.1", port: int = 8765, once: bool = False) ->
         print(f"Auth server starting in single-capture mode on http://{host}:{port}")
     else:
         print(f"Auth server starting on http://{host}:{port}")
-        print(f"Allowed origins: {', '.join(ALLOWED_ORIGINS)}")
+        print(f"Allowed origins: {', '.join(_get_allowed_origins())}")
         print("Press Ctrl+C to stop")
 
     uvicorn.run(create_app(), host=host, port=port, log_level="info")
