@@ -49,6 +49,9 @@ jobs:
     - name: Lint with ruff
       run: uv run --locked ruff check src/python .github/scripts
 
+    - name: Type check with mypy
+      run: uv run --locked mypy
+
     - name: Check CLI reference drift
       run: uv run --locked --python 3.13.14 python .github/scripts/generate_cli_reference.py --check
 

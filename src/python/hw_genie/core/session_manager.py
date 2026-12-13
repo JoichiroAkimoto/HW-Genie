@@ -1,4 +1,4 @@
-from typing import Optional, List
+from typing import Any
 from .repository import SessionRepository, AccountData
 from .signing import SIGNATURE_HEADER
 
@@ -7,7 +7,7 @@ class SessionManager:
     repo = SessionRepository()
 
     @classmethod
-    def save(cls, account: str, data: AccountData):
+    def save(cls, account: str, data: AccountData) -> None:
         account = account.strip()
         resolved_account = account
         accounts = cls.list_accounts()
@@ -25,7 +25,7 @@ class SessionManager:
 
         # PlayerStatus などのオブジェクトを辞書に変換して JSON シリアライズ可能にする
         save_data = data.copy()
-        player = save_data.get("player")
+        player: Any = save_data.get("player")
         if player and hasattr(player, "to_dict"):
             save_data["player"] = player.to_dict()
 
@@ -36,7 +36,7 @@ class SessionManager:
         cls.repo.save_data(resolved_account, save_data)
 
     @classmethod
-    def list_accounts(cls) -> List[str]:
+    def list_accounts(cls) -> list[str]:
         return cls.repo.list_accounts()
 
     @classmethod
@@ -82,12 +82,12 @@ class SessionManager:
         return {**data, "headers": cleaned}
 
     @classmethod
-    def get_last_mission_id(cls, account: str = "default") -> Optional[int]:
+    def get_last_mission_id(cls, account: str = "default") -> int | None:
         account = account.strip()
         return cls.load(account).get("last_item_raid_mission_id")
 
     @classmethod
-    def set_last_mission_id(cls, mission_id: int, account: str = "default"):
+    def set_last_mission_id(cls, mission_id: int | str, account: str = "default") -> None:
         account = account.strip()
         # 文字列（例: "100"）で渡されても int に正規化してから比較・保存する
         mission_id = int(mission_id)
@@ -105,7 +105,7 @@ class SessionManager:
         cls.repo.update_config(resolved_account, {"last_item_raid_mission_id": mission_id})
 
     @classmethod
-    def build_item_raid_payload(cls, account: str = "default") -> dict | None:
+    def build_item_raid_payload(cls, account: str = "default") -> dict[str, Any] | None:
         """Build an item-raid payload for ``account`` from the stored mission id.
 
         Returns ``None`` when no mission id is configured for the account

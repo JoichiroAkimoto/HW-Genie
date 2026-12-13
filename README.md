@@ -271,7 +271,7 @@ hw-genie auth-server
 
 ## 開発環境
 
-- **Backend**: Python 3.13 (Ruff, pytest)
+- **Backend**: Python 3.13 (Ruff, mypy, pytest)
 - **Frontend**: TypeScript (Bun, Vite)
 
 ### 依存関係の更新
