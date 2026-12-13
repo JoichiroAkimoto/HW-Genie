@@ -555,15 +555,12 @@ def test_cmd_arena_plan_json_flag_maps_to_as_json(monkeypatch):
     assert captured["as_json"] is True
 
 
-def test_cmd_arena_plan_error_exits_1(monkeypatch, capsys):
+def test_cmd_arena_plan_error_raises_arena_error(monkeypatch):
     cli, _captured, _session_calls = _patch_plan_handler(monkeypatch)
 
     def _raise(*args, **kwargs):
         raise ArenaError("no saved Arena snapshot")
 
     monkeypatch.setattr(arena_mod, "run_arena_plan", _raise)
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(ArenaError, match="no saved Arena snapshot"):
         cli.cmd_arena_plan(_plan_args())
-
-    assert exc.value.code == 1
-    assert "no saved Arena snapshot" in capsys.readouterr().err

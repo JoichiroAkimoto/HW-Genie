@@ -1828,7 +1828,7 @@ def _patch_attack_handler(monkeypatch):
     return main_mod, arena_mod, session_calls
 
 
-def test_cmd_arena_attack_error_exits_1(monkeypatch):
+def test_cmd_arena_attack_error_raises_arena_error(monkeypatch):
     main_mod, arena_mod, session_calls = _patch_attack_handler(monkeypatch)
 
     def _raise(*args, **kwargs):
@@ -1836,15 +1836,14 @@ def test_cmd_arena_attack_error_exits_1(monkeypatch):
 
     monkeypatch.setattr(arena_mod, "run_arena_attack", _raise)
     args = _attack_args()
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(ArenaError, match="target out of range"):
         main_mod.cmd_arena_attack(args)
-    assert exc.value.code == 1
     # The resolved alias is forwarded so _ensure_session does not resolve twice.
     assert session_calls == [(args, "Alice")]
 
 
 def test_cmd_arena_attack_warning_result_is_not_an_error(monkeypatch, capsys):
-    """A consumed-attempt/cooldown stop is a clean exit; only ArenaError exits 1."""
+    """A consumed-attempt/cooldown stop is a clean exit; only ArenaError propagates."""
     main_mod, arena_mod, session_calls = _patch_attack_handler(monkeypatch)
     monkeypatch.setattr(
         arena_mod,
@@ -1860,14 +1859,6 @@ def test_cmd_arena_attack_warning_result_is_not_an_error(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "Error:" not in captured.err
     assert session_calls == [(args, "Alice")]
-
-    def _raise(*args, **kwargs):
-        raise ArenaError("target out of range")
-
-    monkeypatch.setattr(arena_mod, "run_arena_attack", _raise)
-    with pytest.raises(SystemExit) as exc:
-        main_mod.cmd_arena_attack(_attack_args())
-    assert exc.value.code == 1
 
 
 def test_cmd_arena_attack_passes_candidate_retries(monkeypatch):
@@ -1921,18 +1912,15 @@ def test_cmd_arena_attack_unknown_preset_fails_before_status(monkeypatch):
         "fetch_arena_status",
         lambda client: called.setdefault("status", True),
     )
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(ArenaError, match="Unknown Arena team preset"):
         main_mod.cmd_arena_attack(_attack_args(team="missing"))
-    assert exc.value.code == 1
     assert "status" not in called
 
 
-def test_cmd_arena_attack_force_without_snapshot_errors(monkeypatch, capsys):
+def test_cmd_arena_attack_force_without_snapshot_errors(monkeypatch):
     main_mod, _arena_mod, _session_calls = _patch_attack_handler(monkeypatch)
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(ArenaError, match="--force is only valid"):
         main_mod.cmd_arena_attack(_attack_args(force=True))
-    assert exc.value.code == 1
-    assert "--force" in capsys.readouterr().err
 
 
 def test_cmd_arena_attack_from_snapshot_uses_snapshot_runner(monkeypatch):
@@ -1963,9 +1951,39 @@ def test_cmd_arena_attack_from_snapshot_uses_snapshot_runner(monkeypatch):
 def test_cmd_arena_attack_from_snapshot_without_snapshot_errors(monkeypatch):
     main_mod, arena_mod, _session_calls = _patch_attack_handler(monkeypatch)
     monkeypatch.setattr(arena_mod, "load_arena_snapshot", lambda account, mode=None: None)
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(ArenaError, match="No saved Arena snapshot"):
         main_mod.cmd_arena_attack(_attack_args(from_snapshot=True))
+
+
+def test_main_arena_status_error_exits_1(monkeypatch, capsys):
+    """ArenaError は main() の共通ハンドラで終了コード1・stderr になる。"""
+    import sys
+
+    import hw_genie.main as main_mod
+    from hw_genie.commands import arena as arena_mod
+    from hw_genie.core.session_manager import SessionManager
+
+    SessionManager.save(
+        "Alice",
+        {"headers": {"x-auth-token": "t"}, "player": {"id": "a1", "name": "Alice"}},
+    )
+
+    def _boom(*args, **kwargs):
+        raise ArenaError("boom-arena")
+
+    monkeypatch.setattr(arena_mod, "run_arena_status", _boom)
+    monkeypatch.setattr("hw_genie.core.database.init_db", lambda: None)
+    monkeypatch.setattr(
+        "hw_genie.core.database.install_token_masking_filter", lambda: None
+    )
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False, quiet=False: None)
+    monkeypatch.setattr(sys, "argv", ["hw-genie", "arena", "status", "-a", "Alice"])
+    with pytest.raises(SystemExit) as exc:
+        main_mod.main()
     assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "❌ boom-arena" in err
+    assert "Unexpected Error" not in err
 
 
 def test_arena_cli_registered(monkeypatch, capsys):
@@ -2153,17 +2171,15 @@ def test_cmd_arena_auto_passes_flags(monkeypatch, execute):
     }
 
 
-def test_cmd_arena_auto_error_exits_1(monkeypatch, capsys):
+def test_cmd_arena_auto_error_raises_arena_error(monkeypatch):
     main_mod, arena_mod, _captured = _patch_auto_handler(monkeypatch)
 
     def _raise(*args, **kwargs):
         raise ArenaError("no eligible target")
 
     monkeypatch.setattr(arena_mod, "run_arena_auto", _raise)
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(ArenaError, match="no eligible target"):
         main_mod.cmd_arena_auto(_auto_args())
-    assert exc.value.code == 1
-    assert "no eligible target" in capsys.readouterr().err
 
 
 def _watch_args(**overrides) -> argparse.Namespace:
@@ -2248,7 +2264,7 @@ def test_cmd_arena_target_watch_passes_flags(monkeypatch, execute):
     }
 
 
-def test_cmd_arena_target_watch_error_exits_1(monkeypatch, capsys):
+def test_cmd_arena_target_watch_error_raises_arena_error(monkeypatch):
     (
         main_mod,
         arena_mod,
@@ -2263,13 +2279,11 @@ def test_cmd_arena_target_watch_error_exits_1(monkeypatch, capsys):
 
     monkeypatch.setattr(arena_mod, "run_arena_target_watch", _raise)
     args = _watch_args()
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(ArenaError, match="no saved Arena snapshot"):
         main_mod.cmd_arena_target_watch(args)
     assert session_calls == [(args, "Alice")]
     assert resolved == ["Alice"]
     assert registered == ["Alice"]
-    assert exc.value.code == 1
-    assert "no saved Arena snapshot" in capsys.readouterr().err
 
 
 def _parse_arena_args(monkeypatch, argv: list[str], handler: str) -> dict:
