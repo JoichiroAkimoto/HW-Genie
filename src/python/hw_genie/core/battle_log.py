@@ -31,11 +31,12 @@ import logging
 import math
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator, cast as type_cast, overload
 
-from sqlalchemy import Integer, case, cast, func, or_
+from sqlalchemy import Integer, Table, case, cast, func, or_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import Session, aliased
+from sqlalchemy.sql.expression import ColumnElement
 
 from .database import (
     Account,
@@ -249,6 +250,18 @@ def wilson_lower_bound(wins: int, battles: int, z: float = 1.96) -> float:
     return max(0.0, (centre - margin) / denom)
 
 
+@overload
+def as_int(value: Any) -> int | None: ...
+
+
+@overload
+def as_int(value: Any, default: int) -> int: ...
+
+
+@overload
+def as_int(value: Any, default: int | None) -> int | None: ...
+
+
 def as_int(value: Any, default: int | None = None) -> int | None:
     """Coerce ``value`` to an int, returning ``default`` when unusable.
 
@@ -460,7 +473,8 @@ def _parse_replay(replay: Any, battle_type: str | None = None) -> ParsedBattle |
     if not defender_team:
         return None
 
-    effects = replay.get("effects") if isinstance(replay.get("effects"), dict) else {}
+    effects_raw = replay.get("effects")
+    effects = effects_raw if isinstance(effects_raw, dict) else {}
     attacker = build_team(attackers, banner_id(effects.get("attackersBanner")))
     defender = build_team(defender_team, banner_id(effects.get("defendersBanner")))
     # A team made only of non-hero entries (e.g. a lone pet, or a dict whose
@@ -468,7 +482,8 @@ def _parse_replay(replay: Any, battle_type: str | None = None) -> ParsedBattle |
     if not attacker.heroes or not defender.heroes:
         return None
 
-    result = replay.get("result") if isinstance(replay.get("result"), dict) else {}
+    result_raw = replay.get("result")
+    result = result_raw if isinstance(result_raw, dict) else {}
     # The replay usually carries its own ``type``; fall back to the requested
     # type (e.g. ``grand``) instead of assuming arena.
     battle_type = str(replay.get("type") or battle_type or "arena")
@@ -603,7 +618,7 @@ def build_battle_payload(
     return payload
 
 
-def _resolve_account(db, alias: str) -> Account:
+def _resolve_account(db: Session, alias: str) -> Account:
     account = db.query(Account).filter(Account.alias == alias).order_by(Account.id).first()
     if account is None:
         target = alias.strip().lower()
@@ -620,7 +635,7 @@ def _resolve_account(db, alias: str) -> Account:
     return account
 
 
-def _existing_observation_rows(db, ids: list[str]) -> dict[str, BattleRecord]:
+def _existing_observation_rows(db: Session, ids: list[str]) -> dict[str, BattleRecord]:
     """Existing non-sim rows for ``ids`` keyed by replay id.
 
     ``ids`` is deduplicated first: a batch may repeat a replay id, and splitting
@@ -724,7 +739,7 @@ def _apply_battle_row(
     row.completeness = battle.completeness
 
 
-def _upsert_team(db, team: TeamComponents, cache: dict[str, TeamConfig]) -> tuple[TeamConfig, bool]:
+def _upsert_team(db: Session, team: TeamComponents, cache: dict[str, TeamConfig]) -> tuple[TeamConfig, bool]:
     cached = cache.get(team.config_hash)
     if cached is not None:
         return cached, False
@@ -782,7 +797,7 @@ def _viewer_role(battle: ParsedBattle, player_id: str | None) -> str:
     return "unknown"
 
 
-def _ensure_driver_transaction(db) -> None:
+def _ensure_driver_transaction(db: Session) -> None:
     """Force the driver-level transaction before any SAVEPOINT is issued.
 
     pysqlite's default mode defers the real ``BEGIN`` until the first DML, so a
@@ -981,7 +996,7 @@ def import_battles(
     return retry_on_wal_contention(_attempt, logger=logger)
 
 
-def _existing_config_ids(db, hashes: list[str]) -> dict[str, int]:
+def _existing_config_ids(db: Session, hashes: list[str]) -> dict[str, int]:
     found: dict[str, int] = {}
     for start in range(0, len(hashes), 500):
         chunk = hashes[start : start + 500]
@@ -1095,12 +1110,12 @@ def bulk_import_battles(
                         # first; the savepoint confines the unique conflict so
                         # the rest of the batch can continue.
                         with db.begin_nested():
-                            db.execute(TeamConfig.__table__.insert(), pending_rows)
+                            db.execute(type_cast(Table, TeamConfig.__table__).insert(), pending_rows)
                     except IntegrityError:
                         config_ids.update(
                             _existing_config_ids(
                                 db,
-                                [row["config_hash"] for row in pending_rows],
+                                [type_cast(str, row["config_hash"]) for row in pending_rows],
                             )
                         )
                         remaining = [
@@ -1113,7 +1128,7 @@ def bulk_import_battles(
                         pending_rows = remaining
                         continue
                     inserted_hashes = {
-                        row["config_hash"] for row in pending_rows
+                        type_cast(str, row["config_hash"]) for row in pending_rows
                     }
                     break
                 if inserted_hashes:
@@ -1135,7 +1150,7 @@ def bulk_import_battles(
                             }
                         )
                 if hero_rows:
-                    db.execute(TeamConfigHero.__table__.insert(), hero_rows)
+                    db.execute(type_cast(Table, TeamConfigHero.__table__).insert(), hero_rows)
                 stats.team_configs_inserted = len(inserted_hashes)
 
                 battle_rows = [
@@ -1171,7 +1186,7 @@ def bulk_import_battles(
                     for battle in new_battles
                 ]
                 if battle_rows:
-                    db.execute(BattleRecord.__table__.insert(), battle_rows)
+                    db.execute(type_cast(Table, BattleRecord.__table__).insert(), battle_rows)
                 db.commit()
                 stats.inserted = len(new_battles)
                 return stats
@@ -1179,7 +1194,7 @@ def bulk_import_battles(
     return retry_on_wal_contention(_attempt, logger=logger)
 
 
-def _chunks(values: list[int], size: int = 500):
+def _chunks(values: list[int], size: int = 500) -> Iterator[list[int]]:
     for start in range(0, len(values), size):
         yield values[start : start + size]
 
@@ -1541,7 +1556,7 @@ def record_comparison(
     return retry_on_wal_contention(_attempt, logger=logger)
 
 
-def _account_player_filter(db, account_alias: str):
+def _account_player_filter(db: Session, account_alias: str) -> ColumnElement[bool]:
     """Filter battles where the account's player was on either side.
 
     The corpus deduplicates replays globally (first import wins), so the
@@ -1617,7 +1632,7 @@ def query_matchups(
         if account_alias:
             query = query.filter(_account_player_filter(session, account_alias))
 
-        group_cols = [
+        group_cols: list[Any] = [
             BattleRecord.battle_type,
             BattleRecord.matchup_key,
             atk.heroes_summary,
@@ -1658,7 +1673,7 @@ def query_matchups(
 
 
 def _query_plan_rows(
-    session,
+    session: Session,
     *,
     defender_lineup_key: str,
     defender_id: str | None,
@@ -1666,7 +1681,7 @@ def _query_plan_rows(
     account_alias: str | None,
     game_version: str | None = None,
     attacker_player_id: int | str | None = None,
-):
+) -> list[Any]:
     atk = aliased(TeamConfig)
     battle_count = func.count(BattleRecord.id)
     wins = func.sum(case((BattleRecord.win.is_(True), 1), else_=0))
@@ -1739,7 +1754,7 @@ def _favor_from_config(config_json: Any) -> dict[int, int]:
 
 
 def _latest_favor_by_lineup(
-    session,
+    session: Session,
     *,
     defender_lineup_key: str,
     defender_id: str | None,
@@ -1785,7 +1800,7 @@ def _latest_favor_by_lineup(
 
 
 def _plan_candidate(
-    row,
+    row: Any,
     tier: str,
     *,
     min_samples: int,
