@@ -1171,7 +1171,7 @@ class _ErrorWatchClient:
         pass
 
 
-def test_watch_once_all_errors_exits_nonzero(monkeypatch, capsys):
+def test_watch_once_all_errors_raises_cli_error(monkeypatch, capsys):
     from hw_genie import main as cli
 
     session_calls: list[tuple] = []
@@ -1193,11 +1193,12 @@ def test_watch_once_all_errors_exits_nonzero(monkeypatch, capsys):
         once=True,
         json=True,
     )
-    with pytest.raises(SystemExit) as excinfo:
+    from hw_genie.core.client import HWCliError
+
+    with pytest.raises(HWCliError, match="battle watch reported errors in final pass"):
         cli.cmd_battle_watch(args)
 
     assert session_calls == [(args, "Alice")]
-    assert excinfo.value.code == 1
     payload = json.loads(capsys.readouterr().out)
     assert set(payload["results"]) == {"arena", "grand"}
     assert all("error" in result for result in payload["results"].values())

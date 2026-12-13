@@ -1626,7 +1626,9 @@ def test_cmd_sync_sync_failure(monkeypatch, capsys):
     from hw_genie import main
 
     args = type("A", (), {"account": None, "debug": False})()
-    with pytest.raises(SystemExit):
+    from hw_genie.core.client import HWCliError
+
+    with pytest.raises(HWCliError, match="replica sync failed"):
         main.cmd_sync(args)
     captured = capsys.readouterr()
     assert "Sync failed" in captured.err

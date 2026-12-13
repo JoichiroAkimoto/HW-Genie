@@ -1613,11 +1613,12 @@ def test_init_db_missing_replica_file_requires_sync(monkeypatch, tmp_path):
     assert not db_path.exists()
 
 
-def test_cmd_sync_exits_1_when_real_replica_sync_fails(monkeypatch, tmp_path, capsys):
-    """実 Engine の明示 sync が失敗したら ``hw-genie sync`` は exit 1。"""
+def test_cmd_sync_raises_cli_error_when_real_replica_sync_fails(monkeypatch, tmp_path, capsys):
+    """実 Engine の明示 sync が失敗したら ``hw-genie sync`` は HWCliError を送出する。"""
     from types import SimpleNamespace
 
     from hw_genie import main as cli
+    from hw_genie.core.client import HWCliError
 
     monkeypatch.setenv("TURSO_SYNC_URL", "libsql://example.turso.io")
 
@@ -1628,10 +1629,9 @@ def test_cmd_sync_exits_1_when_real_replica_sync_fails(monkeypatch, tmp_path, ca
     monkeypatch.setattr(db_module, "_is_embedded_replica", lambda eng: True)
     monkeypatch.setattr(db_module, "get_engine", lambda: engine)
 
-    with pytest.raises(SystemExit) as excinfo:
+    with pytest.raises(HWCliError, match="replica sync failed"):
         cli.cmd_sync(SimpleNamespace())
 
-    assert excinfo.value.code == 1
     captured = capsys.readouterr()
     assert "Sync failed" in captured.err
     assert "Local replica synced" not in captured.out

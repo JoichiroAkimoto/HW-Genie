@@ -4065,8 +4065,9 @@ def test_cmd_toe_run_interrupted_summary_exits_zero(mocker):
     cmd_toe_run(args)  # must not raise SystemExit
 
 
-def test_cmd_toe_run_interrupted_summary_with_real_errors_exits_1(mocker):
-    """Single `toe run`: interrupted + real errors exits 1 (not 130)."""
+def test_cmd_toe_run_interrupted_summary_with_real_errors_raises(mocker):
+    """Single `toe run`: interrupted + real errors raises HWCliError (not 130)."""
+    from hw_genie.core.client import HWCliError
     from hw_genie.main import cmd_toe_run
 
     mocker.patch("hw_genie.main._ensure_session", return_value={"x-auth-token": "t"})
@@ -4090,9 +4091,8 @@ def test_cmd_toe_run_interrupted_summary_with_real_errors_exits_1(mocker):
     args.auth_server_url = "http://127.0.0.1:8765"
     args.seeds = 2
     args.max_attempts = None
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(HWCliError, match=r"toe run reported 1 error\(s\)"):
         cmd_toe_run(args)
-    assert exc.value.code == 1
 
 
 # --- Compact ToE progress output (quiet|line|verbose) ---

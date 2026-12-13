@@ -516,3 +516,32 @@ def test_run_live_tier_does_not_guess_when_saved_team_is_missing(monkeypatch):
             user_id="12345678",
             threshold=250,
         )
+
+
+def test_cmd_toe_run_live_failure_raises_cli_error(monkeypatch):
+    """live サマリに errors がある場合は HWCliError を送出する。"""
+    from types import SimpleNamespace
+
+    import hw_genie.main as cli
+    from hw_genie.core.client import HWCliError
+
+    monkeypatch.setattr(
+        cli, "_ensure_session", lambda args: {"x-auth-user-id": "12345678"}
+    )
+    monkeypatch.setattr(cli, "HWClient", lambda headers: object())
+    monkeypatch.setattr(cli, "resolve_account", lambda account: "Alice")
+    monkeypatch.setattr(
+        "hw_genie.commands.toe_live.run_live_tier",
+        lambda *a, **k: {"errors": [{"stage": "live_battle"}], "rival_results": []},
+    )
+    args = SimpleNamespace(
+        account="Alice",
+        engine="live",
+        titans=None,
+        threshold=250,
+        max_attempts=None,
+        rounds=1,
+        auth_server_url="http://127.0.0.1:8765",
+    )
+    with pytest.raises(HWCliError, match="toe live run failed"):
+        cli.cmd_toe_run(args)

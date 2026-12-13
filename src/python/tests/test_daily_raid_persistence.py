@@ -1,5 +1,9 @@
 from unittest.mock import MagicMock, patch
+
+import pytest
+
 from hw_genie.main import cmd_daily
+from hw_genie.core.client import CurlExtractionError
 from hw_genie.core.session_manager import SessionManager
 
 
@@ -113,3 +117,17 @@ def test_run_daily_raid_skips_when_no_mission_id():
 
         # run_item_raid should NOT be called
         mock_item.assert_not_called()
+
+
+def test_daily_curl_without_payload_raises_curl_extraction():
+    """daily --curl でペイロードを抽出できない場合は CurlExtractionError。"""
+    args = MagicMock()
+    args.curl = "curl https://example.invalid/"
+    args.account = None
+
+    with (
+        patch("hw_genie.main.extract_headers_from_curl", return_value={}),
+        patch("hw_genie.main.extract_payload_from_curl", return_value=None),
+        pytest.raises(CurlExtractionError, match="Could not extract JSON payload"),
+    ):
+        cmd_daily(args)

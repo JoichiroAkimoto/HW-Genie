@@ -1193,7 +1193,7 @@ def cmd_toe_run(args: argparse.Namespace) -> None:
             return
         failed = summarize_toe([(account_label or "account", (summary, None))])
         if failed or summary.get("errors"):
-            sys.exit(1)
+            raise HWCliError("toe live run failed")
         return
     if mode == "playwright":
         engine = get_default_engine(mode=mode, headers=headers)
@@ -1246,8 +1246,9 @@ def cmd_toe_run(args: argparse.Namespace) -> None:
     if isinstance(summary, dict) and summary.get("interrupted"):
         # User-aborted tier counts as COMPLETE (ok) unless real bridge/API
         # errors ride along; the interrupt marker itself never fails.
-        if _toe_real_errors(summary.get("errors", [])):
-            sys.exit(1)
+        real_errors = _toe_real_errors(summary.get("errors", []))
+        if real_errors:
+            raise HWCliError(f"toe run reported {len(real_errors)} error(s)")
         return
 
 
@@ -1467,7 +1468,7 @@ def cmd_battle_watch(args: argparse.Namespace) -> None:
     if args.once and passes:
         results = passes[-1].get("results", {})
         if any("error" in result for result in results.values()):
-            sys.exit(1)
+            raise HWCliError("battle watch reported errors in final pass")
 
 
 def cmd_battle_prune(args: argparse.Namespace) -> None:
@@ -1540,9 +1541,9 @@ def cmd_chat(args: argparse.Namespace) -> None:
         last_id=getattr(args, "last_id", None),
         user_id=getattr(args, "user_id", None),
     )
-    # 失敗時は exit 1（空チャットは success=True なので正常終了）
+    # 失敗時は例外で終了する（空チャットは success=True なので正常終了）
     if hasattr(result, "success") and not result.success:
-        sys.exit(1)
+        raise HWCliError("chat request failed")
 
 
 def _challenge_client(account: str) -> HWClient:
@@ -1757,7 +1758,7 @@ def cmd_quests(args: argparse.Namespace) -> None:
             confirm=bool(args.yes),
         )
         if failed:
-            sys.exit(1)
+            raise HWCliError(f"{len(failed)} quest operation(s) failed")
         return
 
     run_quest_status(
@@ -1793,8 +1794,9 @@ def cmd_daily(args: argparse.Namespace) -> None:
         # 2. アイテムレイド用ペイロードを抽出
         extracted_payload = extract_payload_from_curl(args.curl)
         if not extracted_payload:
-            print("Error: Could not extract JSON payload from the provided curl command.")
-            sys.exit(1)
+            raise CurlExtractionError(
+                "Could not extract JSON payload from the provided curl command."
+            )
         item_payload = extracted_payload
 
     # セッション情報の読み込み（curlがない場合、または抽出に失敗した場合）
@@ -1853,7 +1855,7 @@ def _sync_replica(quiet: bool = False) -> bool:
 def cmd_sync(args: argparse.Namespace) -> None:
     """Sync the local Turso replica with the remote cloud database."""
     if not _sync_replica(quiet=False):
-        sys.exit(1)
+        raise HWCliError("replica sync failed")
 
 
 def cmd_db_check(args: argparse.Namespace) -> None:

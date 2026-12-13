@@ -676,3 +676,27 @@ def test_chat_parser_accepts_personal_user_id(monkeypatch):
     main_mod.main()
     assert captured["type"] == "personal"
     assert captured["user_id"] == "30520858"
+
+
+def test_cmd_chat_failure_result_raises_cli_error(monkeypatch):
+    """success=False の結果は HWCliError を送出する。"""
+    from types import SimpleNamespace
+
+    import pytest
+
+    import hw_genie.main as main_mod
+    from hw_genie.commands.chat import ChatResult
+    from hw_genie.core.client import HWCliError
+
+    monkeypatch.setattr(main_mod, "_ensure_session", lambda args, account=None: {"x-auth-token": "t"})
+    monkeypatch.setattr(main_mod, "HWClient", lambda headers: object())
+    monkeypatch.setattr(main_mod, "resolve_account", lambda account=None: "Alice")
+    monkeypatch.setattr(
+        "hw_genie.commands.chat.run_chat",
+        lambda *a, **k: ChatResult((), success=False),
+    )
+    args = SimpleNamespace(
+        account="Alice", type="general", count=5, raw=False, json=False
+    )
+    with pytest.raises(HWCliError, match="chat request failed"):
+        main_mod.cmd_chat(args)
