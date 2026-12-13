@@ -35,7 +35,7 @@ def read_version(path: Path) -> str:
     version = project.get("version")
     if version is None:
         raise ValueError(f"{path}: [project] version がありません")
-    if not isinstance(version, str) or not version:
+    if not isinstance(version, str) or not version.strip():
         raise ValueError(f"{path}: [project] version が不正です: {version!r}")
     return version
 

@@ -42,6 +42,28 @@ def test_read_version_rejects_nonstring(tmp_path):
         read_version(path)
 
 
+@pytest.mark.parametrize("raw", ['version = ""', 'version = "   "'])
+def test_read_version_rejects_empty_or_blank(tmp_path, raw):
+    path = tmp_path / "pyproject.toml"
+    path.write_text(f'[project]\nname = "x"\n{raw}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="version が不正です"):
+        read_version(path)
+
+
+def test_read_version_missing_project_table_raises(tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text('[tool.x]\nname = "x"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="テーブルがありません"):
+        read_version(path)
+
+
+def test_read_version_invalid_toml_raises(tmp_path):
+    path = tmp_path / "pyproject.toml"
+    path.write_text("[project\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        read_version(path)
+
+
 def test_main_detects_mismatch(tmp_path, monkeypatch, capsys):
     root = _write_pyproject(tmp_path / "pyproject.toml", "0.1.0")
     workspace = _write_pyproject(tmp_path / "ws.toml", "0.2.0")
@@ -62,6 +84,16 @@ def test_main_missing_version_returns_1(tmp_path, monkeypatch, capsys):
     assert "version がありません" in capsys.readouterr().err
 
 
+def test_main_missing_file_returns_1(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(check_version_sync, "ROOT_PYPROJECT", tmp_path / "missing.toml")
+    monkeypatch.setattr(
+        check_version_sync, "WORKSPACE_PYPROJECT", tmp_path / "missing-ws.toml"
+    )
+
+    assert check_version_sync.main() == 1
+    assert "error:" in capsys.readouterr().err
+
+
 def test_main_ok_when_versions_match(tmp_path, monkeypatch, capsys):
     root = _write_pyproject(tmp_path / "pyproject.toml", "0.1.0")
     workspace = _write_pyproject(tmp_path / "ws.toml", "0.1.0")
@@ -79,7 +111,8 @@ def test_ci_workflow_runs_version_sync_check():
             encoding="utf-8"
         )
     )
-    assert "pyproject.toml" in workflow[True]["push"]["paths"]
+    trigger = workflow.get(True) or workflow.get("on")
+    assert "pyproject.toml" in trigger["push"]["paths"]
     steps = {step.get("name"): step for step in workflow["jobs"]["test"]["steps"]}
     assert steps["Check pyproject version sync"]["run"] == (
         "uv run --locked --python 3.13.14 "
