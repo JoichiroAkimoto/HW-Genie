@@ -5846,10 +5846,7 @@ def main(argv: Iterable[str] | None = None) -> None:
     except ChallengeError as e:
         print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
         sys.exit(1)
-    except (BattleLogError, BridgeError) as e:
-        print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
-        sys.exit(1)
-    except AsgardRaidError as e:
+    except (BattleLogError, BridgeError, AsgardRaidError) as e:
         print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
         sys.exit(1)
     except SchemaVersionError as e:
