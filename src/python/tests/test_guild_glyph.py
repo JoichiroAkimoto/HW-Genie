@@ -456,8 +456,9 @@ def test_clan_get_info_real_envelope_drives_execution():
 # --- CLI（--set-default glyph / --init-defaults） ---
 
 
-def test_cmd_quests_set_default_glyph_rejects_bad_value(capsys):
+def test_cmd_quests_set_default_glyph_rejects_bad_value():
     import hw_genie.main as main_mod
+    from hw_genie.core.client import HWCliError
 
     _register()
 
@@ -470,11 +471,30 @@ def test_cmd_quests_set_default_glyph_rejects_bad_value(capsys):
         dry_run = False
         yes = False
 
-    with pytest.raises(SystemExit) as exc_info:
+    with pytest.raises(HWCliError, match="must be true or false"):
         main_mod.cmd_quests(_Args())
 
+
+def test_main_cmd_quests_set_default_glyph_rejects_bad_value(monkeypatch, capsys):
+    """glyph の不正値は main() 経由で終了コード1・stderr になる。"""
+    import hw_genie.main as main_mod
+
+    _register()
+    monkeypatch.setattr("hw_genie.core.database.init_db", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "hw_genie.core.database.install_token_masking_filter", lambda: None
+    )
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False, quiet=False: None)
+
+    with pytest.raises(SystemExit) as exc_info:
+        main_mod.main(
+            ["quests", "-a", "Alex", "--set-default", "glyph", "enabled", "no"]
+        )
+
     assert exc_info.value.code == 1
-    assert "must be true or false" in capsys.readouterr().out
+    err = capsys.readouterr().err
+    assert "❌ guild_glyph_defaults['enabled'] must be true or false" in err
+    assert "Unexpected Error" not in err
 
 
 def test_cmd_quests_set_default_glyph_stores_value(capsys):

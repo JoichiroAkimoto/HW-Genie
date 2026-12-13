@@ -1510,7 +1510,7 @@ def _patch_gift_cmd(monkeypatch):
     monkeypatch.setattr(main, "HWClient", lambda headers: object())
 
 
-def test_cmd_gift_status_read_failure_exits_1(monkeypatch, capsys):
+def test_cmd_gift_status_read_failure_raises_read_error(monkeypatch):
     from hw_genie import main
 
     _patch_gift_cmd(monkeypatch)
@@ -1520,11 +1520,33 @@ def test_cmd_gift_status_read_failure_exits_1(monkeypatch, capsys):
 
     monkeypatch.setattr("hw_genie.commands.element_gift.print_status", _boom)
 
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(GiftReadError, match="gift state read failed"):
         main.cmd_gift(_gift_cmd_args("status"))
 
+
+def test_main_gift_status_read_failure_exits_1(monkeypatch, capsys):
+    """GiftReadError は main() の共通ハンドラで終了コード1・stderr になる。"""
+    from hw_genie import main
+
+    _patch_gift_cmd(monkeypatch)
+
+    def _boom(client, account, raw=False):
+        raise GiftReadError("gift state read failed (boom)")
+
+    monkeypatch.setattr("hw_genie.commands.element_gift.print_status", _boom)
+    monkeypatch.setattr("hw_genie.core.database.init_db", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "hw_genie.core.database.install_token_masking_filter", lambda: None
+    )
+    monkeypatch.setattr(main, "setup_logging", lambda debug=False, quiet=False: None)
+
+    with pytest.raises(SystemExit) as exc:
+        main.main(["gift", "status", "-a", "Alice"])
+
     assert exc.value.code == 1
-    assert "gift state read failed" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "❌ gift state read failed" in err
+    assert "Unexpected Error" not in err
 
 
 def test_cmd_gift_up_cancelled_by_user_exits_1(monkeypatch, capsys):
