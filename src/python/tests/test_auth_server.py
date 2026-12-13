@@ -365,3 +365,164 @@ class TestManagementUi:
         assert detail.status_code == 200
         assert "SECRET123" not in detail.text
         assert "auth_token=***" in detail.text
+
+
+class TestAutoBuyTargets:
+    """自動購入対象の設定保存・取得APIのテスト。"""
+
+    @pytest.fixture
+    def client(self):
+        return TestClient(create_app())
+
+    def _register_alice(self):
+        from hw_genie.core.session_manager import SessionManager
+
+        SessionManager.save(
+            "Alice",
+            {
+                "headers": {"x-auth-token": "t"},
+                "player": {"id": "a1", "name": "Alice"},
+            },
+        )
+
+    def test_get_defaults_to_empty_targets(self, client):
+        self._register_alice()
+        response = client.get("/auto-buy/targets", params={"account": "Alice"})
+        assert response.status_code == 200
+        assert response.json() == {"account": "Alice", "targets": []}
+
+    def test_put_then_get_roundtrip_with_dedupe_and_strip(self, client):
+        self._register_alice()
+        payload = {
+            "account": "alice",
+            "targets": [
+                {"shop_id": " soul ", "item_id": " 100 "},
+                {"shop_id": "soul", "item_id": "100"},
+                {"shop_id": "town", "item_id": "200"},
+            ],
+        }
+        put = client.put("/auto-buy/targets", json=payload)
+        assert put.status_code == 200
+        expected = [
+            {"shop_id": "soul", "item_id": "100"},
+            {"shop_id": "town", "item_id": "200"},
+        ]
+        assert put.json() == {"account": "Alice", "targets": expected}
+
+        got = client.get("/auto-buy/targets", params={"account": "Alice"})
+        assert got.json() == {"account": "Alice", "targets": expected}
+
+    def test_unknown_account_is_404(self, client):
+        self._register_alice()
+        assert client.get("/auto-buy/targets", params={"account": "Ghost"}).status_code == 404
+        response = client.put(
+            "/auto-buy/targets", json={"account": "Ghost", "targets": []}
+        )
+        assert response.status_code == 404
+
+    def test_missing_account_is_422(self, client):
+        assert client.get("/auto-buy/targets").status_code == 422
+        response = client.put("/auto-buy/targets", json={"targets": []})
+        assert response.status_code == 422
+
+    @pytest.mark.parametrize(
+        "targets",
+        [
+            "not-a-list",
+            ["not-an-object"],
+            [{"shop_id": "soul"}],
+            [{"shop_id": " ", "item_id": "100"}],
+            [{"shop_id": "soul", "item_id": 100}],
+        ],
+    )
+    def test_put_invalid_targets_is_422(self, client, targets):
+        self._register_alice()
+        response = client.put(
+            "/auto-buy/targets", json={"account": "Alice", "targets": targets}
+        )
+        assert response.status_code == 422
+
+    def test_put_too_many_targets_is_422(self, client):
+        self._register_alice()
+        targets = [{"shop_id": "soul", "item_id": str(i)} for i in range(201)]
+        response = client.put(
+            "/auto-buy/targets", json={"account": "Alice", "targets": targets}
+        )
+        assert response.status_code == 422
+
+    def test_put_many_duplicates_under_cap_after_dedupe(self, client):
+        self._register_alice()
+        targets = [{"shop_id": "soul", "item_id": "100"}] * 201
+        response = client.put(
+            "/auto-buy/targets", json={"account": "Alice", "targets": targets}
+        )
+        assert response.status_code == 200
+        assert response.json()["targets"] == [{"shop_id": "soul", "item_id": "100"}]
+
+    def test_put_overlong_shop_id_is_422(self, client):
+        self._register_alice()
+        response = client.put(
+            "/auto-buy/targets",
+            json={
+                "account": "Alice",
+                "targets": [{"shop_id": "x" * 257, "item_id": "100"}],
+            },
+        )
+        assert response.status_code == 422
+
+    def test_put_replaces_previous_targets(self, client):
+        self._register_alice()
+        client.put(
+            "/auto-buy/targets",
+            json={
+                "account": "Alice",
+                "targets": [{"shop_id": "soul", "item_id": "100"}],
+            },
+        )
+        response = client.put(
+            "/auto-buy/targets",
+            json={
+                "account": "Alice",
+                "targets": [{"shop_id": "town", "item_id": "200"}],
+            },
+        )
+        assert response.json()["targets"] == [{"shop_id": "town", "item_id": "200"}]
+
+    def test_put_missing_targets_field_is_422(self, client):
+        self._register_alice()
+        response = client.put("/auto-buy/targets", json={"account": "Alice"})
+        assert response.status_code == 422
+
+    def test_unknown_account_wins_over_invalid_targets(self, client):
+        self._register_alice()
+        response = client.put(
+            "/auto-buy/targets", json={"account": "Ghost", "targets": "bad"}
+        )
+        assert response.status_code == 404
+
+    def test_corrupt_stored_targets_get_422_and_put_recovers(self, client):
+        from hw_genie.core.session_manager import SessionManager
+
+        self._register_alice()
+        SessionManager.save(
+            "Alice",
+            {
+                "headers": {"x-auth-token": "t"},
+                "player": {"id": "a1", "name": "Alice"},
+                "auto_buy_targets": [{"shop_id": "soul", "item_id": 100}],
+            },
+        )
+        assert client.get(
+            "/auto-buy/targets", params={"account": "Alice"}
+        ).status_code == 422
+
+        put = client.put(
+            "/auto-buy/targets",
+            json={
+                "account": "Alice",
+                "targets": [{"shop_id": "soul", "item_id": "100"}],
+            },
+        )
+        assert put.status_code == 200
+        got = client.get("/auto-buy/targets", params={"account": "Alice"})
+        assert got.json()["targets"] == [{"shop_id": "soul", "item_id": "100"}]

@@ -256,6 +256,67 @@ _auth_server = AuthServer()
 _toe_jobs = ToeJobStore()
 
 
+AUTO_BUY_TARGETS_KEY = "auto_buy_targets"
+_MAX_AUTO_BUY_TARGETS = 200
+
+
+def _validate_auto_buy_targets(value: Any) -> list[dict[str, str]]:
+    """Validate (and normalize) an auto-buy target list from request/stored data.
+
+    Extra keys on entries are dropped. The size cap applies to the
+    deduplicated list.
+    """
+    if not isinstance(value, list):
+        raise HTTPException(status_code=422, detail="targets must be a list")
+    targets: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in value:
+        if not isinstance(entry, dict):
+            raise HTTPException(status_code=422, detail="each target must be an object")
+        shop_id = entry.get("shop_id")
+        item_id = entry.get("item_id")
+        if (
+            not isinstance(shop_id, str)
+            or not shop_id.strip()
+            or len(shop_id.strip()) > 256
+            or not isinstance(item_id, str)
+            or not item_id.strip()
+            or len(item_id.strip()) > 256
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="each target needs non-empty shop_id and item_id strings (max 256 chars)",
+            )
+        key = (shop_id.strip(), item_id.strip())
+        if key in seen:
+            continue
+        seen.add(key)
+        targets.append({"shop_id": key[0], "item_id": key[1]})
+    if len(targets) > _MAX_AUTO_BUY_TARGETS:
+        raise HTTPException(status_code=422, detail="too many targets")
+    return targets
+
+
+def _resolve_registered_account(account: Any) -> str:
+    """Resolve an account alias case-insensitively, or raise 404/422."""
+    if not isinstance(account, str) or not account.strip():
+        raise HTTPException(status_code=422, detail="account is required")
+    stripped = account.strip()
+    aliases = [
+        alias
+        for alias in SessionManager.list_accounts()
+        if isinstance(alias, str)
+    ]
+    for alias in aliases:
+        if alias == stripped:
+            return alias
+    wanted = stripped.lower()
+    for alias in aliases:
+        if alias.strip().lower() == wanted:
+            return alias
+    raise HTTPException(status_code=404, detail=f"account not found: {account}")
+
+
 def _is_loopback_host(host: str) -> bool:
     if host == "localhost":
         return True
@@ -426,7 +487,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=allowed_origins,
         allow_credentials=True,
-        allow_methods=["GET", "POST"],
+        allow_methods=["GET", "POST", "PUT"],
         allow_headers=["Content-Type"],
     )
     app.add_middleware(_SuppressUiCorsMiddleware)
@@ -434,6 +495,23 @@ def create_app() -> FastAPI:
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/auto-buy/targets")
+    def get_auto_buy_targets(account: str = "") -> dict[str, Any]:
+        resolved = _resolve_registered_account(account)
+        data = SessionManager.load(resolved)
+        stored = data.get(AUTO_BUY_TARGETS_KEY) if isinstance(data, dict) else None
+        targets = _validate_auto_buy_targets(stored) if stored is not None else []
+        return {"account": resolved, "targets": targets}
+
+    @app.put("/auto-buy/targets")
+    def put_auto_buy_targets(request_body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        resolved = _resolve_registered_account(request_body.get("account"))
+        targets = _validate_auto_buy_targets(request_body.get("targets"))
+        stored = SessionManager.repo.update_config_merged(
+            resolved, AUTO_BUY_TARGETS_KEY, lambda _existing: targets
+        )
+        return {"account": resolved, "targets": stored}
 
     @app.get("/ui", response_class=HTMLResponse)
     def ui_index(request: Request) -> str:

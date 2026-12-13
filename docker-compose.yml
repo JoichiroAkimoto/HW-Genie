@@ -18,7 +18,9 @@ services:
     restart: unless-stopped
     user: "1000:1000"
     ports:
-      - "8765:8765"
+      # 認証サーバーは認証なしで設定書き込み（/auto-buy/targets 等）を受けるため、
+      # 公開先はホストのループバックに限定する（userscript は同一ホストのブラウザで動く）。
+      - "127.0.0.1:8765:8765"
     environment:
       <<: *db-env
       # 常駐コンテナがローカルレプリカを共有すると、ホスト CLI の書き込みと
