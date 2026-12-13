@@ -114,11 +114,11 @@ def expand_hwa_hero(entry: dict[str, Any]) -> dict[str, Any]:
         return {}
     compact = entry.get("c")
     if not isinstance(compact, list):
-        hero = dict(entry)
+        hero: dict[str, Any] = dict(entry)
         hero["type"] = _normalize_hero_type(hero)
         return hero
 
-    hero: dict[str, Any] = {"id": entry.get("id")}
+    hero = {"id": entry.get("id")}
     for index, name in HWA_HERO_FIELDS.items():
         if index < len(compact) and compact[index] is not None:
             hero[name] = compact[index]
@@ -175,7 +175,8 @@ def parse_hwa_battle(
     if not attackers or not defenders:
         return None
 
-    effects = record.get("effects") if isinstance(record.get("effects"), dict) else {}
+    effects_raw = record.get("effects")
+    effects = effects_raw if isinstance(effects_raw, dict) else {}
     attacker = replace(
         build_team(attackers, banner_id(effects.get("attackersBanner"))),
         completeness="partial",
@@ -189,7 +190,8 @@ def parse_hwa_battle(
     if not attacker.heroes or not defender.heroes:
         return None
 
-    result = record.get("result") if isinstance(record.get("result"), dict) else {}
+    result_raw = record.get("result")
+    result = result_raw if isinstance(result_raw, dict) else {}
     battle_type = str(section_type or "arena")
     occurred_at = (
         parse_epoch(record.get("startTime"))
@@ -354,7 +356,8 @@ def _ga_fallback_id(section_key: Any, index: int, record: dict[str, Any]) -> str
     different sub-battles can never share the id. List-shaped sections report
     ``list-<position>`` keys, keeping their prefix stable.
     """
-    result = record.get("result") if isinstance(record.get("result"), dict) else {}
+    result_raw = record.get("result")
+    result = result_raw if isinstance(result_raw, dict) else {}
     order = as_int(result.get("battleOrder"))
     return (
         f"{section_key}-{index}-"
