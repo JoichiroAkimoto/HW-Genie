@@ -5,6 +5,7 @@ on:
     branches: [ main ]
     paths:
       - 'src/python/**'
+      - 'pyproject.toml'
       - '.github/scripts/**'
       - 'docs/assets/**'
       - 'docs/cli.md'
@@ -51,6 +52,9 @@ jobs:
 
     - name: Type check with mypy
       run: uv run --locked mypy
+
+    - name: Check pyproject version sync
+      run: uv run --locked --python 3.13.14 python .github/scripts/check_version_sync.py
 
     - name: Check CLI reference drift
       run: uv run --locked --python 3.13.14 python .github/scripts/generate_cli_reference.py --check
