@@ -18,7 +18,7 @@ import math
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable, cast
 
 from hw_genie.battle.engine import (
     BattleEngine,
@@ -275,6 +275,7 @@ def _engine_calc_batch(
         return []
     batch = getattr(engine, "calc_batch", None)
     if callable(batch):
+        batch = cast(Callable[..., list[BattleEstimate | Exception]], batch)
         if isinstance(engine, JsBridgeBattleEngine):
             on_progress = (
                 (lambda msg: print(msg, flush=True))
