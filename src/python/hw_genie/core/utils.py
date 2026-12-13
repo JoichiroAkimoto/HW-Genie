@@ -52,8 +52,13 @@ class JsonLogFormatter(logging.Formatter):
         if record.exc_info and record.exc_info[0] is not None:
             payload["exception"] = self.formatException(record.exc_info)
         if record.stack_info:
-            payload["stack"] = record.stack_info
-        return json.dumps(payload)
+            payload["stack"] = self.formatStack(record.stack_info)
+        text = json.dumps(payload, ensure_ascii=False)
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            text = json.dumps(payload)
+        return text
 
 # ANSI SGR 基本色（旧端末でも安全な 8 色のみ使用）
 _FG_CODES = {

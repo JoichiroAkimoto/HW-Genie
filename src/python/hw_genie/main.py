@@ -5959,14 +5959,17 @@ def setup_logging(debug: bool = False, quiet: bool = False) -> None:
     the plain-text format.
     """
     level = logging.DEBUG if debug else logging.WARNING if quiet else logging.INFO
-    if os.environ.get("HWGENIE_LOG_FORMAT", "").lower() == "json":
+    if os.environ.get("HWGENIE_LOG_FORMAT", "").strip().lower() == "json":
         handler = logging.StreamHandler()
         handler.setFormatter(JsonLogFormatter())
         root = logging.getLogger()
-        # 既存ハンドラに付いているフィルタ（トークンマスク等）を引き継ぐ。
+        # 既存ハンドラに付いているフィルタ（トークンマスク等）を重複なく引き継ぐ。
+        seen_filter_ids: set[int] = set()
         for old_handler in root.handlers:
             for log_filter in old_handler.filters:
-                handler.addFilter(log_filter)
+                if id(log_filter) not in seen_filter_ids:
+                    handler.addFilter(log_filter)
+                    seen_filter_ids.add(id(log_filter))
         root.handlers = [handler]
         root.setLevel(level)
         return

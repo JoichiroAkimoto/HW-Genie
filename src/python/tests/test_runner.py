@@ -1329,6 +1329,20 @@ def test_json_log_formatter_includes_exception():
     assert "ValueError: boom" in payload["exception"]
 
 
+def test_json_log_formatter_surrogate_message_stays_encodable():
+    """lone surrogate を含むメッセージでも UTF-8 エンコード可能な文字列を返す。"""
+    import json
+
+    from hw_genie.core.utils import JsonLogFormatter
+
+    record = logging.LogRecord(
+        "hw_genie.x", logging.INFO, __file__, 1, "bad \ud800", (), None
+    )
+    out = JsonLogFormatter().format(record)
+    out.encode("utf-8")  # 例外なく符号化できること
+    assert json.loads(out)["message"] == "bad \ud800"
+
+
 def test_setup_logging_json_format_env(monkeypatch):
     """HWGENIE_LOG_FORMAT=json で JSON フォーマッタのハンドラが設定される。"""
     from hw_genie import main
