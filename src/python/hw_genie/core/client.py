@@ -102,7 +102,8 @@ def resolve_account(account_alias: str | None = None) -> str:
 
 
 class AccountResolutionError(Exception):
-    """Raised when the effective account cannot be resolved for a command."""
+    """Raised when the effective account cannot be resolved for a command,
+    or when no session is stored for it."""
 
 
 class AccountNotFoundError(AccountResolutionError):
@@ -118,6 +119,10 @@ class AccountAmbiguityError(AccountResolutionError):
             f"Multiple accounts registered ({', '.join(accounts)}). "
             "Specify one with --account <name>."
         )
+
+
+class SessionNotFoundError(AccountResolutionError):
+    """Raised when no stored session headers exist for the resolved account."""
 
 
 def load_session_headers(
