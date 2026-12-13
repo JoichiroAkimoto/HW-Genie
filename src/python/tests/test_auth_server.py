@@ -237,7 +237,11 @@ class TestManagementUi:
 
     @pytest.fixture
     def client(self):
-        return TestClient(create_app())
+        return TestClient(
+            create_app(),
+            base_url="http://127.0.0.1:8765",
+            client=("127.0.0.1", 50000),
+        )
 
     def test_ui_page_served(self, client):
         response = client.get("/ui")
@@ -268,7 +272,7 @@ class TestManagementUi:
             {
                 "name": "Alice",
                 "player": {
-                    "id": None, "name": "Alice", "level": 130,
+                    "name": "Alice", "level": 130,
                     "energy": 39, "arena_rank": 2, "grand_rank": 5,
                 },
             }

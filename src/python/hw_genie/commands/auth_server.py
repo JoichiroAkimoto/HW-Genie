@@ -257,7 +257,7 @@ _toe_jobs = ToeJobStore()
 
 
 def _is_loopback_host(host: str) -> bool:
-    if host in ("testclient", "localhost"):
+    if host == "localhost":
         return True
     try:
         addr = ipaddress.ip_address(host)
@@ -288,8 +288,6 @@ def _require_loopback(request: Request) -> None:
         "127.0.0.1",
         "localhost",
         "::1",
-        "testclient",
-        "testserver",
     ):
         raise HTTPException(
             status_code=403, detail="Management UI is available from loopback only"
@@ -301,8 +299,10 @@ class _SuppressUiCorsMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: StarletteRequest, call_next: Any) -> Response:
         response = await call_next(request)
-        if request.url.path.startswith("/api/ui/") and "access-control-allow-origin" in response.headers:
-            del response.headers["access-control-allow-origin"]
+        if request.url.path == "/ui" or request.url.path.startswith("/api/ui/"):
+            for header in ("access-control-allow-origin", "access-control-allow-credentials"):
+                if header in response.headers:
+                    del response.headers[header]
         return response
 
 
@@ -317,7 +317,7 @@ def _player_summary(data: Any) -> dict[str, Any] | None:
         return None
     return {
         key: player.get(key)
-        for key in ("id", "name", "level", "energy", "arena_rank", "grand_rank")
+        for key in ("name", "level", "energy", "arena_rank", "grand_rank")
     }
 
 
@@ -348,7 +348,7 @@ pre { background: #111; color: #ddd; padding: 1em; white-space: pre-wrap; }
 </style></head>
 <body>
 <h1>HW-Genie 管理画面（読み取り専用）</h1>
-<p>/accounts と run_logs の閲覧用です。設定の変更はここからは行えません（CLI / DB を直接編集してください）。</p>
+<p>アカウントと run_logs の閲覧用です。設定の変更はここからは行えません（CLI / DB を直接編集してください）。</p>
 <h2>アカウント</h2>
 <table id="accounts"><thead><tr><th>名前</th><th>レベル</th><th>エネルギー</th><th>Arena</th><th>Grand Arena</th></tr></thead><tbody></tbody></table>
 <h2>実行履歴</h2>
@@ -362,8 +362,14 @@ function cell(parent, text) {
   td.textContent = text == null ? '-' : String(text);
   parent.appendChild(td);
 }
+async function fetchJson(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(url + ': HTTP ' + res.status);
+  return res.json();
+}
 async function loadAccounts() {
-  const rows = await (await fetch('/api/ui/accounts')).json();
+  const rows = await fetchJson('/api/ui/accounts');
+  document.getElementById('status').textContent = '';
   const tbody = document.querySelector('#accounts tbody');
   for (const a of rows) {
     const tr = document.createElement('tr');
@@ -374,7 +380,8 @@ async function loadAccounts() {
   }
 }
 async function loadRunLogs() {
-  const rows = await (await fetch('/api/ui/run-logs?limit=50')).json();
+  const rows = await fetchJson('/api/ui/run-logs?limit=50');
+  document.getElementById('status').textContent = '';
   const tbody = document.querySelector('#run-logs tbody');
   for (const r of rows) {
     const tr = document.createElement('tr');
@@ -383,9 +390,10 @@ async function loadRunLogs() {
     cell(tr, r.ok + '/' + r.total); cell(tr, r.exit_code); cell(tr, r.hostname);
     tr.addEventListener('click', async () => {
       try {
-        const d = await (await fetch('/api/ui/run-logs/' + r.id)).json();
+        const d = await fetchJson('/api/ui/run-logs/' + r.id);
         const head = '[' + d.mode + '] ' + (d.error_summary || '') + '\\n';
         document.getElementById('log-detail').textContent = head + (d.log_text || '');
+        document.getElementById('status').textContent = '';
       } catch (e) { showError(e); }
     });
     tbody.appendChild(tr);
