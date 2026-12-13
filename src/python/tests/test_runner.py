@@ -1263,6 +1263,165 @@ def test_main_sets_logging_level_info(monkeypatch):
     assert logging.getLogger().level == logging.DEBUG
 
 
+def test_json_log_formatter_includes_account_and_fields():
+    """JSON フォーマッタは相関IDを含む1行JSONを出力する。"""
+    import json
+
+    from hw_genie.core.utils import JsonLogFormatter, reset_log_account, set_log_account
+
+    record = logging.LogRecord(
+        "hw_genie.x", logging.INFO, __file__, 1, "hello %s", ("world",), None
+    )
+    token = set_log_account("Alice")
+    try:
+        out = JsonLogFormatter().format(record)
+    finally:
+        reset_log_account(token)
+
+    payload = json.loads(out)
+    assert payload["level"] == "INFO"
+    assert payload["logger"] == "hw_genie.x"
+    assert payload["message"] == "hello world"
+    assert payload["account"] == "Alice"
+    from datetime import datetime
+
+    assert datetime.fromisoformat(payload["ts"]).tzinfo is not None
+
+
+def test_json_log_formatter_omits_account_when_unset():
+    """相関ID未設定時は account キーを含まない。"""
+    import json
+
+    from hw_genie.core.utils import (
+        JsonLogFormatter,
+        get_log_account,
+        reset_log_account,
+        set_log_account,
+    )
+
+    token = set_log_account(None)
+    try:
+        assert get_log_account() is None
+        record = logging.LogRecord(
+            "hw_genie.x", logging.WARNING, __file__, 1, "plain", (), None
+        )
+        payload = json.loads(JsonLogFormatter().format(record))
+    finally:
+        reset_log_account(token)
+    assert "account" not in payload
+    assert payload["message"] == "plain"
+
+
+def test_json_log_formatter_includes_exception():
+    """例外情報は exception フィールドに入る。"""
+    import json
+    import sys
+
+    from hw_genie.core.utils import JsonLogFormatter
+
+    try:
+        raise ValueError("boom")
+    except ValueError:
+        record = logging.LogRecord(
+            "hw_genie.x", logging.ERROR, __file__, 1, "failed", (), sys.exc_info()
+        )
+    payload = json.loads(JsonLogFormatter().format(record))
+    assert "ValueError: boom" in payload["exception"]
+
+
+def test_setup_logging_json_format_env(monkeypatch):
+    """HWGENIE_LOG_FORMAT=json で JSON フォーマッタのハンドラが設定される。"""
+    from hw_genie import main
+    from hw_genie.core.utils import JsonLogFormatter
+
+    root = logging.getLogger()
+    saved_handlers = root.handlers[:]
+    saved_level = root.level
+    monkeypatch.setenv("HWGENIE_LOG_FORMAT", "json")
+    try:
+        main.setup_logging(debug=False)
+        assert root.level == logging.INFO
+        assert len(root.handlers) == 1
+        assert isinstance(root.handlers[0].formatter, JsonLogFormatter)
+    finally:
+        root.handlers = saved_handlers
+        root.setLevel(saved_level)
+
+
+def test_setup_logging_json_preserves_existing_filters(monkeypatch):
+    """JSON 化しても既存ハンドラのフィルタ（トークンマスク）が引き継がれる。"""
+    import io
+
+    from hw_genie import main
+    from hw_genie.core.database import TokenMaskingFilter
+
+    root = logging.getLogger()
+    saved_handlers = root.handlers[:]
+    saved_level = root.level
+    dummy = logging.StreamHandler(io.StringIO())
+    dummy.addFilter(TokenMaskingFilter())
+    root.handlers = [dummy]
+    monkeypatch.setenv("HWGENIE_LOG_FORMAT", "json")
+    try:
+        main.setup_logging(debug=False)
+        handler = root.handlers[0]
+        stream = io.StringIO()
+        handler.setStream(stream)
+        logging.getLogger("hw_genie.x").info("auth_token=SECRET123")
+        out = stream.getvalue()
+        assert "SECRET123" not in out
+        assert "***" in out
+    finally:
+        root.handlers = saved_handlers
+        root.setLevel(saved_level)
+
+
+def test_run_for_account_entry_sets_and_resets_log_account():
+    """ワーカー入口は相関IDを設定し、例外時も必ず戻す。"""
+    from hw_genie.core.session_manager import SessionManager
+    from hw_genie.core.utils import get_log_account
+    from hw_genie.runner import _run_for_account_entry
+
+    SessionManager.repo.save_data(
+        "Alice",
+        {
+            "headers": {"x-auth-token": "t"},
+            "player": {"id": "a1", "name": "Alice"},
+        },
+    )
+    seen = []
+
+    def routine(client, account):
+        seen.append(get_log_account())
+        raise RuntimeError("boom")
+
+    _account, result, err = _run_for_account_entry("Alice", routine)
+
+    assert seen == ["Alice"]
+    assert result is None
+    assert isinstance(err, RuntimeError)
+    assert get_log_account() is None
+
+
+def test_main_ensures_env_loaded_before_setup_logging(monkeypatch):
+    """main() は setup_logging より先に .env を読み込む（HWGENIE_LOG_FORMAT を拾うため）。"""
+    import hw_genie.core.database as db_module
+    import hw_genie.main as main_mod
+
+    order = []
+    monkeypatch.setattr(db_module, "ensure_env_loaded", lambda: order.append("ensure"))
+    monkeypatch.setattr(main_mod, "setup_logging", lambda *a, **k: order.append("setup"))
+    monkeypatch.setattr(
+        db_module, "init_db", lambda enforce_version=True: order.append("init")
+    )
+    monkeypatch.setattr(db_module, "install_token_masking_filter", lambda: None)
+    monkeypatch.setattr(main_mod, "cmd_sync", lambda args: None)
+
+    main_mod.main(["sync"])
+
+    assert order.index("ensure") < order.index("setup") < order.index("init")
+
+
 
 def test_render_summary_table_widths_are_dynamic_and_have_no_lv():
     """The summary table sizes columns to content and never shows Lv (UX fix)."""
