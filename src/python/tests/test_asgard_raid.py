@@ -1688,6 +1688,21 @@ def test_cli_asgard_raid_read_error_exits_1(monkeypatch, capsys):
     assert "Unexpected Error" not in err
 
 
+def test_cmd_asgard_raid_run_failed_count_raises_cli_error(monkeypatch):
+    """failed_count > 0 の結果は HWCliError を送出する。"""
+    import hw_genie.main as cli
+    from hw_genie.core.client import HWCliError
+
+    _register_alice()
+    fake = SimpleNamespace(error=None, failed_count=1)
+    monkeypatch.setattr(
+        "hw_genie.commands.asgard_raid.run_asgard_raid", lambda *a, **k: fake
+    )
+    args = SimpleNamespace(account="Alice", boss="osh", dry_run=False)
+    with pytest.raises(HWCliError, match=r"1 raid team\(s\) failed"):
+        cli.cmd_asgard_raid_run(args)
+
+
 def test_cli_team_set_list_and_remove(monkeypatch, capsys):
     _register_alice()
     _invoke_main(

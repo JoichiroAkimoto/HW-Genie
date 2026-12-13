@@ -1549,8 +1549,9 @@ def test_main_gift_status_read_failure_exits_1(monkeypatch, capsys):
     assert "Unexpected Error" not in err
 
 
-def test_cmd_gift_up_cancelled_by_user_exits_1(monkeypatch, capsys):
+def test_cmd_gift_up_cancelled_by_user_raises_cli_error(monkeypatch):
     from hw_genie import main
+    from hw_genie.core.client import HWCliError
 
     _patch_gift_cmd(monkeypatch)
     monkeypatch.setattr(
@@ -1560,11 +1561,8 @@ def test_cmd_gift_up_cancelled_by_user_exits_1(monkeypatch, capsys):
         ),
     )
 
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(HWCliError, match="gift up failed: skipped by user"):
         main.cmd_gift(_gift_cmd_args("up"))
-
-    assert exc.value.code == 1
-    assert "skipped by user" in capsys.readouterr().err
 
 
 def test_cmd_gift_reset_no_targets_does_not_exit(monkeypatch):

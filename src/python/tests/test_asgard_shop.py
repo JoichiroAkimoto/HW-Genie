@@ -669,12 +669,13 @@ def test_fetch_missing_coins_defaults_to_zero():
 # --- main.cmd_asgard_shop（exit code / エラー検知） ---
 
 
-def test_cmd_asgard_shop_fetch_failure_exits_nonzero():
-    """main.cmd_asgard_shop は在庫取得失敗（result.error）時に exit code 1 で終了する。"""
+def test_cmd_asgard_shop_fetch_failure_raises_cli_error():
+    """main.cmd_asgard_shop は在庫取得失敗（result.error）時に HWCliError を送出する。"""
     import pytest
 
     import hw_genie.main as main_mod
     from hw_genie.commands.asgard_shop import AsgardRunResult
+    from hw_genie.core.client import HWCliError
 
     class _Args:
         account = None
@@ -704,9 +705,8 @@ def test_cmd_asgard_shop_fetch_failure_exits_nonzero():
 
         mp.setattr(main_mod.HWClient, "__init__", lambda self, headers: None)
         mp.setattr("hw_genie.commands.asgard_shop.run_asgard_shop", _run)
-        with pytest.raises(SystemExit) as exc_info:
+        with pytest.raises(HWCliError, match=r"clanRaid_getInfo failed \(notFound\)"):
             main_mod.cmd_asgard_shop(_Args())
-    assert exc_info.value.code == 1
     # _ensure_session は解決済み account をそのまま受け取る（再解決しない）。
     assert session_accounts == ["Alice"]
 

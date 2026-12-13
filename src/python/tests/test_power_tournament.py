@@ -2115,3 +2115,29 @@ def test_summarize_counts_ranking_failure(mock_client, mock_sleep, capsys):
     out = capsys.readouterr().out
     assert failed == 1
     assert "Ranking unavailable" in out
+
+
+def test_cmd_power_tournament_failed_claims_raises_cli_error(monkeypatch):
+    """failed_claims > 0 の結果は HWCliError を送出する。"""
+    from types import SimpleNamespace
+
+    import hw_genie.main as main_mod
+    from hw_genie.core.client import HWCliError
+    from hw_genie.core.session_manager import SessionManager
+
+    SessionManager.save(
+        "Alice",
+        {"headers": {"x-auth-token": "t"}, "player": {"id": "a1", "name": "Alice"}},
+    )
+    result = SimpleNamespace(error=None, ranking_error=None, failed_claims=1)
+    monkeypatch.setattr(
+        "hw_genie.commands.power_tournament.run_power_tournament",
+        lambda *a, **k: result,
+    )
+    monkeypatch.setattr(
+        "hw_genie.commands.power_tournament.render_power_tournament",
+        lambda r: None,
+    )
+    args = SimpleNamespace(top=10, account="Alice", dry_run=False, json=False)
+    with pytest.raises(HWCliError, match=r"1 claim\(s\) failed"):
+        main_mod.cmd_power_tournament(args)

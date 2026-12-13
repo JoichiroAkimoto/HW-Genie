@@ -1005,3 +1005,22 @@ def test_consumable_routine_wraps_run(mock_client, mock_sleep):
     by_id = {r.lib_id: r for r in result}
     assert by_id[215].status == ResponseStatus.SUCCESS
     assert sum(r.status == ResponseStatus.SKIPPED for r in result) == len(result) - 1
+
+
+def test_cmd_consumable_run_error_result_raises_cli_error(monkeypatch):
+    """ERROR 結果がある場合は HWCliError を送出する。"""
+    from types import SimpleNamespace
+
+    import hw_genie.main as main_mod
+    from hw_genie.core.client import HWCliError
+
+    monkeypatch.setattr(main_mod, "_ensure_session", lambda args: {"x-auth-token": "t"})
+    monkeypatch.setattr(main_mod, "HWClient", lambda headers: object())
+    failed = SimpleNamespace(status=ResponseStatus.ERROR)
+    monkeypatch.setattr(
+        "hw_genie.commands.consumables.run_consumable_use",
+        lambda *a, **k: [failed],
+    )
+    args = SimpleNamespace(lib_ids=None, method=None, dry_run=False)
+    with pytest.raises(HWCliError, match="consumable run reported errors"):
+        main_mod.cmd_consumable_run(args)
