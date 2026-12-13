@@ -2087,16 +2087,16 @@ def test_cmd_arena_team_set_direct_heroes_needs_no_session(monkeypatch):
     assert captured["from_saved"] is False
 
 
-def test_cmd_arena_team_list_unregistered_account_exits_1(monkeypatch, capsys):
+def test_cmd_arena_team_list_unregistered_account_raises_not_found(monkeypatch):
     import hw_genie.main as main_mod
+    from hw_genie.core.client import AccountNotFoundError
     from hw_genie.core.session_manager import SessionManager
 
     monkeypatch.setattr(main_mod, "resolve_account", lambda account: "Ghost")
     monkeypatch.setattr(SessionManager, "load", lambda account: None)
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(AccountNotFoundError) as exc:
         main_mod.cmd_arena_team_list(_team_args(account="Ghost"))
-    assert exc.value.code == 1
-    assert "not registered" in capsys.readouterr().err
+    assert "not registered" in str(exc.value)
 
 
 # --- arena auto / target-watch CLI wiring ---

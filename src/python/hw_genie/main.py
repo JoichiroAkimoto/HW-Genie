@@ -17,7 +17,9 @@ from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, overload
 from hw_genie.core.client import (
     HWClient,
     PlayerStatus,
+    AccountNotFoundError,
     AccountResolutionError,
+    SessionNotFoundError,
     Emojis,
     get_header,
     resolve_account,
@@ -168,29 +170,29 @@ def _load_session_headers(account: str) -> dict[str, str] | None:
 
 
 def _ensure_session(args: argparse.Namespace, account: str | None = None) -> dict[str, str]:
-    """セッションヘッダーを検証し、なければエラーを出して終了する
+    """セッションヘッダーを検証し、なければ SessionNotFoundError を送出する
 
     ``account`` に解決済みの登録名を渡すと ``resolve_account`` を再度呼ばない。
     """
     resolved = account if account is not None else resolve_account(args.account)
     headers = _load_session_headers(resolved)
     if not headers:
-        print(f"Error: Session not found for account '{resolved}'. Please provide a valid curl with --curl.")
-        sys.exit(1)
+        raise SessionNotFoundError(
+            f"Session not found for account '{resolved}'. "
+            "Please provide a valid curl with --curl."
+        )
     return headers
 
 
 def _require_registered_account(account: str) -> None:
-    """Exit with a clear error when the account has no DB row."""
+    """Raise AccountNotFoundError when the account has no DB row."""
     from hw_genie.core.session_manager import SessionManager
 
     if not SessionManager.load(account):
-        print(
-            f"Error: Account '{account}' is not registered in the database. "
-            "Use `auth --list` to see registered accounts.",
-            file=sys.stderr,
+        raise AccountNotFoundError(
+            f"Account '{account}' is not registered in the database. "
+            "Use `auth --list` to see registered accounts."
         )
-        sys.exit(1)
 
 
 def cmd_auth(args: argparse.Namespace) -> None:
@@ -1658,12 +1660,10 @@ def _challenge_client(account: str) -> HWClient:
     """Build an authenticated client for an already-resolved account alias."""
     headers = _load_session_headers(account)
     if not headers:
-        print(
-            f"Error: Session not found for account '{account}'. "
-            "Please provide a valid curl with --curl.",
-            file=sys.stderr,
+        raise SessionNotFoundError(
+            f"Session not found for account '{account}'. "
+            "Please provide a valid curl with --curl."
         )
-        sys.exit(1)
     return HWClient(headers)
 
 

@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 from hw_genie.core.client import load_session_headers
 from hw_genie.core.session_manager import SessionManager
@@ -46,3 +48,53 @@ def test_resolve_account_no_accounts_raises_not_found():
 
     with pytest.raises(AccountNotFoundError):
         resolve_account(None)
+
+
+def test_ensure_session_raises_session_not_found(monkeypatch):
+    """ヘッダーが無い場合は SessionNotFoundError になる（終了処理は main() 側）。"""
+    from hw_genie.core.client import SessionNotFoundError
+    from hw_genie.main import _ensure_session
+
+    monkeypatch.setattr("hw_genie.main._load_session_headers", lambda account: None)
+
+    with pytest.raises(SessionNotFoundError, match="Session not found for account 'Alice'"):
+        _ensure_session(SimpleNamespace(account=None), account="Alice")
+
+
+def test_main_missing_session_exits_1_to_stderr(capsys):
+    """main() は SessionNotFoundError を終了コード1+stderrへ変換する（stdoutを汚染しない）。"""
+    from hw_genie.main import main
+
+    SessionManager.repo.save_data("Alice", {"player": {"id": "a1", "name": "Alice"}})
+
+    with pytest.raises(SystemExit) as exc:
+        main(["arena", "-a", "Alice", "status"])
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "Session not found for account 'Alice'" in captured.err
+    assert "Unexpected Error" not in captured.err
+    assert "Session not found" not in captured.out
+
+
+def test_challenge_client_raises_session_not_found(monkeypatch):
+    """ヘッダーが無い場合は SessionNotFoundError になる（終了処理は main() 側）。"""
+    from hw_genie.core.client import SessionNotFoundError
+    from hw_genie.main import _challenge_client
+
+    monkeypatch.setattr("hw_genie.main._load_session_headers", lambda account: None)
+
+    with pytest.raises(SessionNotFoundError, match="Session not found for account 'Alice'"):
+        _challenge_client("Alice")
+
+
+def test_require_registered_account_raises_when_unregistered(monkeypatch):
+    """DB行が無い場合は AccountNotFoundError になる（終了処理は main() 側）。"""
+    from hw_genie.core.client import AccountNotFoundError
+    from hw_genie.main import _require_registered_account
+
+    monkeypatch.setattr(
+        SessionManager, "load", classmethod(lambda cls, account: None)
+    )
+
+    with pytest.raises(AccountNotFoundError, match="not registered in the database"):
+        _require_registered_account("Ghost")
