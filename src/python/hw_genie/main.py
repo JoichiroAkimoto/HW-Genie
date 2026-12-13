@@ -848,68 +848,51 @@ def cmd_gift(args: argparse.Namespace) -> None:
 
 def cmd_arena_status(args: argparse.Namespace) -> None:
     """Show Arena rank, attempts/cooldown, saved team, and attack window."""
-    from hw_genie.commands.arena import ArenaError, fetch_arena_status, run_arena_status
+    from hw_genie.commands.arena import fetch_arena_status, run_arena_status
 
     alias = resolve_account(args.account) if args.account else None
     client = HWClient(_ensure_session(args, alias))
-    try:
-        if getattr(args, "json", False):
-            from dataclasses import asdict
+    if getattr(args, "json", False):
+        from dataclasses import asdict
 
-            status = fetch_arena_status(client)
-            print(json.dumps(asdict(status), ensure_ascii=False, indent=2))
-        else:
-            run_arena_status(client, account_alias=alias)
-    except ArenaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+        status = fetch_arena_status(client)
+        print(json.dumps(asdict(status), ensure_ascii=False, indent=2))
+    else:
+        run_arena_status(client, account_alias=alias)
 
 
 def cmd_arena_top(args: argparse.Namespace) -> None:
     """Show the top-50 Arena ranking."""
-    from hw_genie.commands.arena import ArenaError, run_arena_top
+    from hw_genie.commands.arena import run_arena_top
 
     headers = _ensure_session(args)
     client = HWClient(headers)
-    try:
-        run_arena_top(client, limit=args.limit, raw=bool(args.raw))
-    except ArenaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    run_arena_top(client, limit=args.limit, raw=bool(args.raw))
 
 
 def cmd_arena_find_enemies(args: argparse.Namespace) -> None:
     """Call arenaFindEnemies once and save the candidate snapshot."""
-    from hw_genie.commands.arena import ArenaError, run_arena_find_enemies
+    from hw_genie.commands.arena import run_arena_find_enemies
 
     account = resolve_account(args.account)
     _require_registered_account(account)
     client = HWClient(_ensure_session(args, account))
-    try:
-        run_arena_find_enemies(client, account, raw=bool(args.raw))
-    except ArenaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    run_arena_find_enemies(client, account, raw=bool(args.raw))
 
 
 def cmd_arena_snapshot(args: argparse.Namespace) -> None:
     """Show the saved snapshot alongside current own/target ranks."""
-    from hw_genie.commands.arena import ArenaError, run_arena_snapshot
+    from hw_genie.commands.arena import run_arena_snapshot
 
     account = resolve_account(args.account)
     _require_registered_account(account)
     client = HWClient(_ensure_session(args, account))
-    try:
-        run_arena_snapshot(client, account)
-    except ArenaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    run_arena_snapshot(client, account)
 
 
 def cmd_arena_team_set(args: argparse.Namespace) -> None:
     """Create/update a named Arena team preset."""
     from hw_genie.commands.arena import (
-        ArenaError,
         parse_favor_args,
         run_arena_team_set,
     )
@@ -917,48 +900,36 @@ def cmd_arena_team_set(args: argparse.Namespace) -> None:
     account = resolve_account(args.account)
     _require_registered_account(account)
     client = HWClient(_ensure_session(args, account)) if args.from_saved else None
-    try:
-        favor = parse_favor_args(args.favor)
-        run_arena_team_set(
-            account,
-            args.name,
-            client=client,
-            from_saved=bool(args.from_saved),
-            heroes=args.heroes,
-            pet=args.pet,
-            banner=args.banner,
-            favor=favor,
-            default=bool(getattr(args, "default", False)),
-        )
-    except ArenaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    favor = parse_favor_args(args.favor)
+    run_arena_team_set(
+        account,
+        args.name,
+        client=client,
+        from_saved=bool(args.from_saved),
+        heroes=args.heroes,
+        pet=args.pet,
+        banner=args.banner,
+        favor=favor,
+        default=bool(getattr(args, "default", False)),
+    )
 
 
 def cmd_arena_team_list(args: argparse.Namespace) -> None:
     """List stored Arena team presets."""
-    from hw_genie.commands.arena import ArenaError, run_arena_team_list
+    from hw_genie.commands.arena import run_arena_team_list
 
     account = resolve_account(args.account)
     _require_registered_account(account)
-    try:
-        run_arena_team_list(account)
-    except ArenaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    run_arena_team_list(account)
 
 
 def cmd_arena_team_remove(args: argparse.Namespace) -> None:
     """Delete a stored Arena team preset."""
-    from hw_genie.commands.arena import ArenaError, run_arena_team_remove
+    from hw_genie.commands.arena import run_arena_team_remove
 
     account = resolve_account(args.account)
     _require_registered_account(account)
-    try:
-        run_arena_team_remove(account, args.name)
-    except ArenaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    run_arena_team_remove(account, args.name)
 
 
 def cmd_arena_attack(args: argparse.Namespace) -> None:
@@ -979,87 +950,83 @@ def cmd_arena_attack(args: argparse.Namespace) -> None:
 
     account = resolve_account(args.account)
     client = HWClient(_ensure_session(args, account))
-    try:
-        from_snapshot = bool(getattr(args, "from_snapshot", False))
-        force = bool(getattr(args, "force", False))
-        if force and not from_snapshot:
-            raise ArenaError("--force is only valid with --from-snapshot.")
+    from_snapshot = bool(getattr(args, "from_snapshot", False))
+    force = bool(getattr(args, "force", False))
+    if force and not from_snapshot:
+        raise ArenaError("--force is only valid with --from-snapshot.")
 
-        favor = parse_favor_args(args.favor)
-        # Validate direct flags before the first API call. Fields omitted here
-        # are filled from the preset/saved team later (favor merge included).
-        validate_partial_team(
-            heroes=args.heroes,
-            pet=args.pet,
-            banner=args.banner,
-            favor=favor,
+    favor = parse_favor_args(args.favor)
+    # Validate direct flags before the first API call. Fields omitted here
+    # are filled from the preset/saved team later (favor merge included).
+    validate_partial_team(
+        heroes=args.heroes,
+        pet=args.pet,
+        banner=args.banner,
+        favor=favor,
+    )
+    preset = None
+    if args.team:
+        presets = load_arena_presets(account)
+        preset = presets.get(args.team)
+        if preset is None:
+            raise ArenaError(
+                f"Unknown Arena team preset '{args.team}'. Use `arena team list`."
+            )
+    snapshot = None
+    if from_snapshot:
+        snapshot = load_arena_snapshot(account)
+        if snapshot is None:
+            raise ArenaError(
+                "No saved Arena snapshot. Run `arena find-enemies` first."
+            )
+    status = fetch_arena_status(client)
+    if status.saved_team is None and preset is None and args.heroes is not None:
+        print(
+            "⚠️  Could not read the saved Arena team; pet/banner/favor fall "
+            "back to --pet/--banner/--favor only.",
+            file=sys.stderr,
         )
-        preset = None
-        if args.team:
-            presets = load_arena_presets(account)
-            preset = presets.get(args.team)
-            if preset is None:
-                raise ArenaError(
-                    f"Unknown Arena team preset '{args.team}'. Use `arena team list`."
-                )
-        snapshot = None
-        if from_snapshot:
-            snapshot = load_arena_snapshot(account)
-            if snapshot is None:
-                raise ArenaError(
-                    "No saved Arena snapshot. Run `arena find-enemies` first."
-                )
-        status = fetch_arena_status(client)
-        if status.saved_team is None and preset is None and args.heroes is not None:
-            print(
-                "⚠️  Could not read the saved Arena team; pet/banner/favor fall "
-                "back to --pet/--banner/--favor only.",
-                file=sys.stderr,
-            )
-        team, missing = resolve_team(
-            heroes=args.heroes,
-            pet=args.pet,
-            banner=args.banner,
-            favor=favor,
-            preset=preset,
-            saved=status.saved_team,
+    team, missing = resolve_team(
+        heroes=args.heroes,
+        pet=args.pet,
+        banner=args.banner,
+        favor=favor,
+        preset=preset,
+        saved=status.saved_team,
+    )
+    if missing:
+        print(
+            f"⚠️  No favor entry for heroes: {', '.join(map(str, missing))}",
+            file=sys.stderr,
         )
-        if missing:
-            print(
-                f"⚠️  No favor entry for heroes: {', '.join(map(str, missing))}",
-                file=sys.stderr,
-            )
-        if snapshot is not None:
-            target = resolve_snapshot_target(
-                snapshot, rank=args.rank, user_id=args.user_id
-            )
-            run_arena_attack_from_snapshot(
-                client,
-                status,
-                target,
-                team,
-                dry_run=bool(args.dry_run),
-                force=force,
-            )
-        else:
-            target = resolve_target(
-                client,
-                status,
-                rank=args.rank,
-                user_id=args.user_id,
-                candidate_retries=args.candidate_retries,
-            )
-            run_arena_attack(
-                client,
-                status,
-                target,
-                team,
-                dry_run=bool(args.dry_run),
-                candidate_retries=args.candidate_retries,
-            )
-    except ArenaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    if snapshot is not None:
+        target = resolve_snapshot_target(
+            snapshot, rank=args.rank, user_id=args.user_id
+        )
+        run_arena_attack_from_snapshot(
+            client,
+            status,
+            target,
+            team,
+            dry_run=bool(args.dry_run),
+            force=force,
+        )
+    else:
+        target = resolve_target(
+            client,
+            status,
+            rank=args.rank,
+            user_id=args.user_id,
+            candidate_retries=args.candidate_retries,
+        )
+        run_arena_attack(
+            client,
+            status,
+            target,
+            team,
+            dry_run=bool(args.dry_run),
+            candidate_retries=args.candidate_retries,
+        )
 
 
 def _resolve_toe_progress(args: argparse.Namespace, default: str = "line") -> str:
@@ -1131,25 +1098,21 @@ def _sanitize_progress_log_text(text: str) -> str:
 
 def cmd_arena_plan(args: argparse.Namespace) -> None:
     """Recommend attacker lineups from the imported battle corpus."""
-    from hw_genie.commands.arena import ArenaError, run_arena_plan
+    from hw_genie.commands.arena import run_arena_plan
 
     headers = _ensure_session(args)
     client = HWClient(headers)
-    try:
-        run_arena_plan(
-            client,
-            rank=args.rank,
-            user_id=args.user_id,
-            min_samples=args.min_samples,
-            min_win_rate=args.min_win_rate,
-            limit=args.limit,
-            candidate_retries=args.candidate_retries,
-            game_version=args.game_version,
-            as_json=bool(args.json),
-        )
-    except ArenaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    run_arena_plan(
+        client,
+        rank=args.rank,
+        user_id=args.user_id,
+        min_samples=args.min_samples,
+        min_win_rate=args.min_win_rate,
+        limit=args.limit,
+        candidate_retries=args.candidate_retries,
+        game_version=args.game_version,
+        as_json=bool(args.json),
+    )
 
 
 def cmd_toe_attack(args: argparse.Namespace) -> None:
@@ -1301,57 +1264,49 @@ def cmd_toe_status(args: argparse.Namespace) -> None:
 
 def cmd_arena_auto(args: argparse.Namespace) -> None:
     """Pick the highest non-guild candidate and attack if the log gate passes."""
-    from hw_genie.commands.arena import ArenaError, run_arena_auto
+    from hw_genie.commands.arena import run_arena_auto
 
     headers = _ensure_session(args)
     client = HWClient(headers)
-    try:
-        # An explicit --dry-run wins even if --execute is also given,
-        # regardless of argument order (same contract as `battle prune`).
-        execute = bool(args.execute) and not bool(args.dry_run)
-        run_arena_auto(
-            client,
-            execute=execute,
-            max_attacks=args.max_attacks,
-            min_samples=args.min_samples,
-            min_win_rate=args.min_win_rate,
-            game_version=args.game_version,
-            candidate_retries=args.candidate_retries,
-            stop_on_loss=not args.no_stop_on_loss,
-            allow_same_lineup=bool(args.allow_same_lineup),
-        )
-    except ArenaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    # An explicit --dry-run wins even if --execute is also given,
+    # regardless of argument order (same contract as `battle prune`).
+    execute = bool(args.execute) and not bool(args.dry_run)
+    run_arena_auto(
+        client,
+        execute=execute,
+        max_attacks=args.max_attacks,
+        min_samples=args.min_samples,
+        min_win_rate=args.min_win_rate,
+        game_version=args.game_version,
+        candidate_retries=args.candidate_retries,
+        stop_on_loss=not args.no_stop_on_loss,
+        allow_same_lineup=bool(args.allow_same_lineup),
+    )
 
 
 def cmd_arena_target_watch(args: argparse.Namespace) -> None:
     """Watch pre-fetched targets and attack one matching defense once."""
-    from hw_genie.commands.arena import ArenaError, run_arena_target_watch
+    from hw_genie.commands.arena import run_arena_target_watch
 
     account = resolve_account(args.account)
     _require_registered_account(account)
     client = HWClient(_ensure_session(args, account))
-    try:
-        # An explicit --dry-run wins even if --execute is also given,
-        # regardless of argument order (same contract as `battle prune`).
-        execute = bool(args.execute) and not bool(args.dry_run)
-        run_arena_target_watch(
-            client,
-            account,
-            team_name=args.team,
-            target_heroes=list(args.target_heroes),
-            min_gap=args.min_gap,
-            interval=args.interval,
-            once=bool(args.once),
-            max_polls=args.max_polls,
-            capture_retries=args.capture_retries,
-            from_snapshot=bool(args.from_snapshot),
-            execute=execute,
-        )
-    except ArenaError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    # An explicit --dry-run wins even if --execute is also given,
+    # regardless of argument order (same contract as `battle prune`).
+    execute = bool(args.execute) and not bool(args.dry_run)
+    run_arena_target_watch(
+        client,
+        account,
+        team_name=args.team,
+        target_heroes=list(args.target_heroes),
+        min_gap=args.min_gap,
+        interval=args.interval,
+        once=bool(args.once),
+        max_polls=args.max_polls,
+        capture_retries=args.capture_retries,
+        from_snapshot=bool(args.from_snapshot),
+        execute=execute,
+    )
 
 
 def cmd_battle_import(args: argparse.Namespace) -> None:
@@ -5804,6 +5759,7 @@ def main(argv: Iterable[str] | None = None) -> None:
         os.environ["TURSO_SYNC_ON_CONNECT"] = "false"
 
     from hw_genie.battle.engine import BridgeError
+    from hw_genie.commands.arena import ArenaError
     from hw_genie.commands.asgard_raid import AsgardRaidError
     from hw_genie.core.battle_log import BattleLogError
     from hw_genie.commands.challenge import ChallengeError
@@ -5840,7 +5796,7 @@ def main(argv: Iterable[str] | None = None) -> None:
     except HWAuthError as e:
         print(f"\n{Emojis.ERROR}Authentication Error: {e}", file=sys.stderr)
         sys.exit(1)
-    except (HWCliError, ChallengeError, BattleLogError, BridgeError, AsgardRaidError) as e:
+    except (HWCliError, ChallengeError, BattleLogError, BridgeError, AsgardRaidError, ArenaError) as e:
         print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
         sys.exit(1)
     except SchemaVersionError as e:
