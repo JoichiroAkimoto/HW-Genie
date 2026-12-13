@@ -202,14 +202,9 @@ def cmd_auth(args: argparse.Namespace) -> None:
     # --fresh は --list との併用が必須（--list-names 併用は常にエラー）
     if getattr(args, "fresh", False):
         if getattr(args, "list_names", False):
-            print(
-                "Error: --fresh cannot be combined with --list-names.",
-                file=sys.stderr,
-            )
-            sys.exit(1)
+            raise HWCliError("--fresh cannot be combined with --list-names.")
         if not args.list:
-            print("Error: --fresh requires --list.", file=sys.stderr)
-            sys.exit(1)
+            raise HWCliError("--fresh requires --list.")
 
     # 一覧表示
     if args.list or getattr(args, "list_names", False):
@@ -416,6 +411,14 @@ def cmd_auth(args: argparse.Namespace) -> None:
         print(f"Successfully updated memo for account '{resolved_account}' to: '{args.memo}'")
         return
 
+    def _store_session(headers: dict) -> None:
+        info = update_session_with_headers(headers, account_alias)
+        if info["status"] == "success":
+            print(f"Successfully updated session for {info['player'].name}")
+            print(json.dumps(_prepare_info_for_json(info), indent=2))
+        else:
+            raise SessionUpdateError(str(info.get("message") or "Failed to update session"))
+
     # curlコマンドからヘッダーを抽出する場合
     if args.curl:
         headers = extract_headers_from_curl(args.curl)
@@ -423,29 +426,18 @@ def cmd_auth(args: argparse.Namespace) -> None:
             raise CurlExtractionError(
                 "Could not extract x-auth-* headers from the provided curl command."
             )
-
-        info = update_session_with_headers(headers, account_alias)
-        if info["status"] == "success":
-            print(f"Successfully updated session for {info['player'].name}")
-            print(json.dumps(_prepare_info_for_json(info), indent=2))
-        else:
-            raise SessionUpdateError(f"Error updating session: {info.get('message')}")
+        _store_session(headers)
         return
 
     # curl等からヘッダーJSONが渡された場合
     if args.update:
         try:
             headers = json.loads(args.update)
-        except Exception as e:
+        except (ValueError, TypeError) as e:
             raise CurlExtractionError(f"Failed to parse headers: {e}") from e
         if not isinstance(headers, dict):
             raise CurlExtractionError("Failed to parse headers: expected a JSON object")
-        info = update_session_with_headers(headers, account_alias)
-        if info["status"] == "success":
-            print(f"Successfully updated session for {info['player'].name}")
-            print(json.dumps(_prepare_info_for_json(info), indent=2))
-        else:
-            raise SessionUpdateError(f"Error updating session: {info.get('message')}")
+        _store_session(headers)
         return
 
     # 単に情報を表示する場合

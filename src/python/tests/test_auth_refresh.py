@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from hw_genie.core import auth as auth_module
-from hw_genie.core.client import CurlExtractionError, SessionUpdateError
+from hw_genie.core.client import CurlExtractionError, HWCliError, SessionUpdateError
 from hw_genie.core.session_manager import SessionManager
 from hw_genie.main import cmd_auth
 
@@ -418,13 +418,11 @@ def test_redact_headers_covers_authorization_and_cookie():
     assert headers["X-Auth-Token"] == "SECRET"
 
 
-def test_cmd_auth_fresh_requires_list(capsys):
-    """--fresh 単体（--list なし）はエラーメッセージとともに終了する。"""
+def test_cmd_auth_fresh_requires_list():
+    """--fresh 単体（--list なし）は HWCliError を送出する。"""
     args = SimpleNamespace(fresh=True, list=False, list_names=False, account=None)
-    with pytest.raises(SystemExit) as exc_info:
+    with pytest.raises(HWCliError, match="--fresh requires --list"):
         cmd_auth(args)
-    assert exc_info.value.code == 1
-    assert "--fresh requires --list" in capsys.readouterr().err
 
 
 def test_cmd_auth_fresh_with_account_refreshes_only_that_account(capsys, monkeypatch):
@@ -462,22 +460,18 @@ def test_cmd_auth_fresh_failure_shows_warning_and_old_values(capsys):
     assert "Bob" in captured.out
 
 
-def test_cmd_auth_fresh_with_list_names_is_rejected(capsys):
-    """--fresh と --list-names の併用はエラーメッセージとともに終了する。"""
+def test_cmd_auth_fresh_with_list_names_is_rejected():
+    """--fresh と --list-names の併用は HWCliError を送出する。"""
     args = SimpleNamespace(fresh=True, list=False, list_names=True, account=None)
-    with pytest.raises(SystemExit) as exc_info:
+    with pytest.raises(HWCliError, match="--fresh cannot be combined with --list-names"):
         cmd_auth(args)
-    assert exc_info.value.code == 1
-    assert "--fresh cannot be combined with --list-names" in capsys.readouterr().err
 
 
-def test_cmd_auth_fresh_list_with_list_names_is_rejected(capsys):
+def test_cmd_auth_fresh_list_with_list_names_is_rejected():
     """--fresh --list --list-names の 3 併用も --fresh が黙って無視されずエラーになる。"""
     args = SimpleNamespace(fresh=True, list=True, list_names=True, account=None)
-    with pytest.raises(SystemExit) as exc_info:
+    with pytest.raises(HWCliError, match="--fresh cannot be combined with --list-names"):
         cmd_auth(args)
-    assert exc_info.value.code == 1
-    assert "--fresh cannot be combined with --list-names" in capsys.readouterr().err
 
 
 def test_cmd_auth_list_without_fresh_skips_refresh(capsys):
@@ -785,5 +779,5 @@ def test_cmd_auth_update_failure_raises_session_update(monkeypatch):
         fresh=False, list=False, list_names=False, account=None,
         memo=None, curl=None, update='{"x-auth-token": "t"}',
     )
-    with pytest.raises(SessionUpdateError, match="Error updating session: boom-api-error"):
+    with pytest.raises(SessionUpdateError, match="boom-api-error"):
         cmd_auth(args)
