@@ -1975,9 +1975,15 @@ def test_main_no_sync_flag_wins_over_dotenv(tmp_path, monkeypatch):
     monkeypatch.setattr(db_module, "install_token_masking_filter", lambda: None)
     monkeypatch.setattr("hw_genie.main.cmd_battle_import", lambda args: None)
 
+    import logging
+
     from hw_genie.main import main
 
-    main(["battle", "import", "--no-sync"])
+    root_level = logging.getLogger().level
+    try:
+        main(["battle", "import", "--no-sync"])
+    finally:
+        logging.getLogger().setLevel(root_level)
     assert seen["value"] == "false"
 
 
