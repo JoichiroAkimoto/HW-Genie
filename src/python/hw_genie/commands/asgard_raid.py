@@ -345,7 +345,7 @@ def remove_asgard_raid_team(account: str, boss: str, slot: int) -> None:
 
 def _team_from_row(row: dict[str, Any]) -> AsgardTeam:
     return AsgardTeam(
-        boss=str(row.get("boss")),
+        boss=str(row["boss"]),
         slot=int(row["slot"]),
         heroes=tuple(int(hero) for hero in row.get("heroes") or []),
         pet=int(row["pet"]) if row.get("pet") is not None else None,
