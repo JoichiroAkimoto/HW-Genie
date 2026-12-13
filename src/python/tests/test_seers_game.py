@@ -277,7 +277,7 @@ def test_summarize_seers_game_depletion_zero_games_ok(capsys):
     assert failed == 1
 
 
-def test_cmd_seers_game_read_error_exit_1(monkeypatch, capsys):
+def test_cmd_seers_game_read_error_raises(monkeypatch):
     import pytest
 
     import hw_genie.main as main_mod
@@ -287,25 +287,48 @@ def test_cmd_seers_game_read_error_exit_1(monkeypatch, capsys):
         raise SeersGameReadError("eventPicker_getState failed (timeout)")
 
     _patch_seers_handler(monkeypatch, fake_raise)
-    with pytest.raises(SystemExit) as e:
+    with pytest.raises(SeersGameReadError, match="eventPicker_getState failed"):
         main_mod.cmd_seers_game(_seers_handler_args())
-    assert e.value.code == 1
-    assert "Error" in capsys.readouterr().err
 
 
-def test_cmd_seers_game_value_error_exit_1(monkeypatch, capsys):
+def test_cmd_seers_game_value_error_raises_cli_error(monkeypatch):
     import pytest
 
     import hw_genie.main as main_mod
+    from hw_genie.core.client import HWCliError
 
     def fake_raise(*a, **k):
         raise ValueError("pick must be between 1 and 3, but got 5")
 
     _patch_seers_handler(monkeypatch, fake_raise)
-    with pytest.raises(SystemExit) as e:
+    with pytest.raises(HWCliError, match="pick must be between 1 and 3"):
         main_mod.cmd_seers_game(_seers_handler_args(pick=5))
-    assert e.value.code == 1
-    assert "Error" in capsys.readouterr().err
+
+
+def test_main_seers_game_read_error_exits_1(monkeypatch, capsys):
+    """SeersGameReadError は main() の共通ハンドラで終了コード1・stderr になる。"""
+    import pytest
+
+    import hw_genie.main as main_mod
+    from hw_genie.commands.seers_game import SeersGameReadError
+
+    def fake_raise(*a, **k):
+        raise SeersGameReadError("eventPicker_getState failed (timeout)")
+
+    _patch_seers_handler(monkeypatch, fake_raise)
+    monkeypatch.setattr("hw_genie.core.database.init_db", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "hw_genie.core.database.install_token_masking_filter", lambda: None
+    )
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False, quiet=False: None)
+
+    with pytest.raises(SystemExit) as exc:
+        main_mod.main(["seers-game"])
+
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "❌ eventPicker_getState failed (timeout)" in err
+    assert "Unexpected Error" not in err
 
 
 def test_cmd_seers_game_invalid_pick_exit_2(monkeypatch, capsys):

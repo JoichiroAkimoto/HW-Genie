@@ -728,7 +728,7 @@ def cmd_seers_game(args: argparse.Namespace) -> None:
     headers = _ensure_session(args)
 
     client = HWClient(headers)
-    from hw_genie.commands.seers_game import SeersGameReadError, run_seers_game
+    from hw_genie.commands.seers_game import run_seers_game
 
     try:
         result = run_seers_game(
@@ -738,11 +738,8 @@ def cmd_seers_game(args: argparse.Namespace) -> None:
             dry_run=bool(args.dry_run),
             account_alias=args.account or None,
         )
-    except (SeersGameReadError, ValueError) as e:
-        # 読み取り失敗・pick 範囲外はトレースバックなしで exit 1。
-        # HWAuthError / HWCliError は main() の共通ハンドラに任せる。
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    except ValueError as exc:
+        raise HWCliError(str(exc)) from exc
     # exit-code 判定（cmd_asgard_shop の `if result.error: sys.exit(1)` に対応）。
     # 枯渇 break（NotEnough。0 ゲームでも含む）は正常終了 exit 0。
     # 枯渇以外の last_error が残った場合（getState 読み取り失敗等）は失敗として exit 1。
@@ -795,7 +792,6 @@ def cmd_gift(args: argparse.Namespace) -> None:
     """エレメントギフトの現況表示 / 一括 MAX 化 / 一括リセット"""
     from hw_genie.commands.element_gift import (
         DEFAULT_MAX_POWER,
-        GiftReadError,
         print_status,
         run_gift_reset,
         run_gift_up,
@@ -817,11 +813,7 @@ def cmd_gift(args: argparse.Namespace) -> None:
     client = HWClient(headers)
 
     if args.action == "status":
-        try:
-            print_status(client, account, raw=bool(args.raw))
-        except GiftReadError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            sys.exit(1)
+        print_status(client, account, raw=bool(args.raw))
         return
 
     if args.action == "up":
@@ -1742,8 +1734,7 @@ def cmd_quests(args: argparse.Namespace) -> None:
             try:
                 stored = set_guild_glyph_defaults(account, key, value)
             except ValueError as exc:
-                print(f"Error: {exc}")
-                sys.exit(1)
+                raise HWCliError(str(exc)) from exc
             print(f"ℹ️  Registered guild_glyph_defaults[{key}] = {stored} ({type(stored).__name__}) for {account}")
         else:
             stored = set_quest_defaults(account, int(quest_id), key, value)
@@ -5761,6 +5752,8 @@ def main(argv: Iterable[str] | None = None) -> None:
     from hw_genie.battle.engine import BridgeError
     from hw_genie.commands.arena import ArenaError
     from hw_genie.commands.asgard_raid import AsgardRaidError
+    from hw_genie.commands.element_gift import GiftReadError
+    from hw_genie.commands.seers_game import SeersGameReadError
     from hw_genie.core.battle_log import BattleLogError
     from hw_genie.commands.challenge import ChallengeError
     from hw_genie.core.client import HWAuthError
@@ -5796,7 +5789,16 @@ def main(argv: Iterable[str] | None = None) -> None:
     except HWAuthError as e:
         print(f"\n{Emojis.ERROR}Authentication Error: {e}", file=sys.stderr)
         sys.exit(1)
-    except (HWCliError, ChallengeError, BattleLogError, BridgeError, AsgardRaidError, ArenaError) as e:
+    except (
+        HWCliError,
+        ChallengeError,
+        BattleLogError,
+        BridgeError,
+        AsgardRaidError,
+        ArenaError,
+        GiftReadError,
+        SeersGameReadError,
+    ) as e:
         print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
         sys.exit(1)
     except SchemaVersionError as e:

@@ -456,8 +456,9 @@ def test_clan_get_info_real_envelope_drives_execution():
 # --- CLI（--set-default glyph / --init-defaults） ---
 
 
-def test_cmd_quests_set_default_glyph_rejects_bad_value(capsys):
+def test_cmd_quests_set_default_glyph_rejects_bad_value():
     import hw_genie.main as main_mod
+    from hw_genie.core.client import HWCliError
 
     _register()
 
@@ -470,11 +471,8 @@ def test_cmd_quests_set_default_glyph_rejects_bad_value(capsys):
         dry_run = False
         yes = False
 
-    with pytest.raises(SystemExit) as exc_info:
+    with pytest.raises(HWCliError, match="must be true or false"):
         main_mod.cmd_quests(_Args())
-
-    assert exc_info.value.code == 1
-    assert "must be true or false" in capsys.readouterr().out
 
 
 def test_cmd_quests_set_default_glyph_stores_value(capsys):
