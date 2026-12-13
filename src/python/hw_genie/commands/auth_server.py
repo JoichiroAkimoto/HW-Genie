@@ -389,7 +389,7 @@ async function loadRunLogs() {
     tr.addEventListener('click', async () => {
       try {
         const d = await fetchJson('/api/ui/run-logs/' + r.id);
-        const head = '[' + d.mode + '] ' + (d.error_summary || '') + '\\n';
+        const head = '[' + d.mode + ']' + (d.error_summary ? ' ' + d.error_summary : '') + '\\n';
         document.getElementById('log-detail').textContent = head + (d.log_text || '');
         document.getElementById('status').textContent = '';
       } catch (e) { showError(e); }
@@ -401,8 +401,8 @@ function showError(e) {
   document.getElementById('status').textContent = '読み込みに失敗しました: ' + e;
 }
 Promise.allSettled([loadAccounts(), loadRunLogs()]).then((results) => {
-  const failed = results.find((r) => r.status === 'rejected');
-  if (failed) showError(failed.reason);
+  const reasons = results.filter((r) => r.status === 'rejected').map((r) => r.reason);
+  if (reasons.length) showError(reasons.join(' / '));
 });
 </script>
 </body>
