@@ -451,6 +451,14 @@ def test_create_connect_args_clears_replica_mode_for_remote():
     assert dialect._replica_mode is False
 
 
+class _FakeLibsqlError(Exception):
+    pass
+
+
+def _fake_libsql_module(conn_cls):
+    return type("m", (), {"Connection": conn_cls, "Error": _FakeLibsqlError})()
+
+
 def test_on_connect_syncs_replica_when_enabled(monkeypatch):
     """replica モードで on_connect が conn.sync() を呼ぶ（デフォルト有効）。"""
     from hw_genie.core.database import TursoReplicaDialect
@@ -464,7 +472,7 @@ def test_on_connect_syncs_replica_when_enabled(monkeypatch):
     # import_dbapi 経由で Connection 型を差し替え
     monkeypatch.setattr(
         TursoReplicaDialect, "import_dbapi",
-        lambda cls: type("m", (), {"Connection": FakeLibsqlConn})(),
+        lambda cls: _fake_libsql_module(FakeLibsqlConn),
     )
     # super().on_connect() は None を返す想定
     monkeypatch.setattr(
@@ -492,7 +500,7 @@ def test_on_connect_skips_sync_when_disabled(monkeypatch):
 
     monkeypatch.setattr(
         TursoReplicaDialect, "import_dbapi",
-        lambda cls: type("m", (), {"Connection": FakeLibsqlConn})(),
+        lambda cls: _fake_libsql_module(FakeLibsqlConn),
     )
     monkeypatch.setattr(
         "hw_genie.core.database.SQLiteDialect_libsql.on_connect",
@@ -518,7 +526,7 @@ def test_on_connect_skips_sync_for_non_replica(monkeypatch):
 
     monkeypatch.setattr(
         TursoReplicaDialect, "import_dbapi",
-        lambda cls: type("m", (), {"Connection": FakeLibsqlConn})(),
+        lambda cls: _fake_libsql_module(FakeLibsqlConn),
     )
     monkeypatch.setattr(
         "hw_genie.core.database.SQLiteDialect_libsql.on_connect",
@@ -1042,11 +1050,11 @@ def test_on_connect_sync_retries_on_wal_contention(monkeypatch, mock_sleep):
         def sync(self):
             calls.append("sync")
             if len(calls) < 3:
-                raise ValueError("wal_insert_begin failed")
+                raise _FakeLibsqlError("wal_insert_begin failed")
 
     monkeypatch.setattr(
         TursoReplicaDialect, "import_dbapi",
-        lambda cls: type("m", (), {"Connection": FakeLibsqlConn})(),
+        lambda cls: _fake_libsql_module(FakeLibsqlConn),
     )
     monkeypatch.setattr(
         "hw_genie.core.database.SQLiteDialect_libsql.on_connect",
@@ -1068,11 +1076,11 @@ def test_on_connect_sync_warns_after_retries_exhausted(monkeypatch, caplog, mock
 
     class FakeLibsqlConn:
         def sync(self):
-            raise ValueError("wal_insert_begin failed")
+            raise _FakeLibsqlError("wal_insert_begin failed")
 
     monkeypatch.setattr(
         TursoReplicaDialect, "import_dbapi",
-        lambda cls: type("m", (), {"Connection": FakeLibsqlConn})(),
+        lambda cls: _fake_libsql_module(FakeLibsqlConn),
     )
     monkeypatch.setattr(
         "hw_genie.core.database.SQLiteDialect_libsql.on_connect",
@@ -1087,6 +1095,58 @@ def test_on_connect_sync_warns_after_retries_exhausted(monkeypatch, caplog, mock
 
     assert "sync() failed on connect" in caplog.text
 
+
+def test_on_connect_sync_value_error_warns_and_continues(monkeypatch, caplog, mock_sleep):
+    """実ドライバの ValueError も再試行後に警告のみで継続する（connect は失敗させない）。"""
+    import logging as _logging
+
+    from hw_genie.core.database import TursoReplicaDialect
+
+    class FakeLibsqlConn:
+        def sync(self):
+            raise ValueError("wal_insert_begin failed")
+
+    monkeypatch.setattr(
+        TursoReplicaDialect, "import_dbapi",
+        lambda cls: _fake_libsql_module(FakeLibsqlConn),
+    )
+    monkeypatch.setattr(
+        "hw_genie.core.database.SQLiteDialect_libsql.on_connect",
+        lambda self: None,
+    )
+
+    with caplog.at_level(_logging.WARNING, logger="hw_genie.core.database"):
+        dialect = TursoReplicaDialect()
+        dialect._replica_mode = True
+        hook = dialect.on_connect()
+        hook(FakeLibsqlConn())  # 例外なしで戻ること
+
+    assert "sync() failed on connect" in caplog.text
+
+
+def test_on_connect_sync_propagates_unexpected_errors(monkeypatch, mock_sleep):
+    """`libsql.Error` / `ValueError` 以外の想定外例外（`RuntimeError` 等）は警告で握りつぶさず伝播させる。"""
+    from hw_genie.core.database import TursoReplicaDialect
+
+    class FakeLibsqlConn:
+        def sync(self):
+            raise RuntimeError("bug")
+
+    monkeypatch.setattr(
+        TursoReplicaDialect, "import_dbapi",
+        lambda cls: _fake_libsql_module(FakeLibsqlConn),
+    )
+    monkeypatch.setattr(
+        "hw_genie.core.database.SQLiteDialect_libsql.on_connect",
+        lambda self: None,
+    )
+
+    dialect = TursoReplicaDialect()
+    dialect._replica_mode = True
+    hook = dialect.on_connect()
+
+    with pytest.raises(RuntimeError, match="bug"):
+        hook(FakeLibsqlConn())
 
 
 @pytest.mark.skipif(

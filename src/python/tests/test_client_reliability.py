@@ -90,3 +90,12 @@ def test_retry_on_500_server_error(client):
         res = client.call({"calls": []})
         assert res.is_success
         assert mock_post.call_count == 2
+
+
+def test_unexpected_error_propagates_instead_of_unexpected_response(client):
+    """想定外の RuntimeError は network_or_parse_error に化けさせず伝播させる。"""
+    with patch("requests.Session.post") as mock_post:
+        mock_post.side_effect = RuntimeError("bug in transport")
+
+        with pytest.raises(RuntimeError, match="bug in transport"):
+            client.call({"calls": []})
