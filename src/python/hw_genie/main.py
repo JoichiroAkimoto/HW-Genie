@@ -751,7 +751,9 @@ def cmd_seers_game(args: argparse.Namespace) -> None:
         and result.last_error
         and not is_clean_depletion(result.last_error)
     ):
-        raise HWCliError(f"Seer's Game failed: {result.last_error}")
+        raise HWCliError(
+            f"Seer's Game failed: {result.last_error or f'{result.games_failed} game(s) failed'}"
+        )
 
 
 def cmd_power_tournament(args: argparse.Namespace) -> None:
