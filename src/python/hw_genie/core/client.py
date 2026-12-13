@@ -101,7 +101,11 @@ def resolve_account(account_alias: str | None = None) -> str:
     )
 
 
-class AccountResolutionError(Exception):
+class HWCliError(Exception):
+    """Base for CLI-facing errors that main() converts to exit code 1."""
+
+
+class AccountResolutionError(HWCliError):
     """Raised when the effective account cannot be resolved for a command,
     or when no session is stored for it."""
 
@@ -123,6 +127,14 @@ class AccountAmbiguityError(AccountResolutionError):
 
 class SessionNotFoundError(AccountResolutionError):
     """Raised when no stored session headers exist for the resolved account."""
+
+
+class CurlExtractionError(HWCliError):
+    """Raised when auth headers cannot be extracted or parsed from user input."""
+
+
+class SessionUpdateError(HWCliError):
+    """Raised when a session update attempt (--curl/--update) fails."""
 
 
 def load_session_headers(

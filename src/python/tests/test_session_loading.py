@@ -87,6 +87,17 @@ def test_challenge_client_raises_session_not_found(monkeypatch):
         _challenge_client("Alice")
 
 
+def test_cmd_chat_missing_session_raises_session_not_found():
+    """cmd_chat はセッション欠落時に SessionNotFoundError を送出する。"""
+    from hw_genie.core.client import SessionNotFoundError
+    from hw_genie.main import cmd_chat
+
+    SessionManager.repo.save_data("Alice", {"player": {"id": "a1", "name": "Alice"}})
+
+    with pytest.raises(SessionNotFoundError, match="Session not found for account 'Alice'"):
+        cmd_chat(SimpleNamespace(account="Alice"))
+
+
 def test_require_registered_account_raises_when_unregistered(monkeypatch):
     """DB行が無い場合は AccountNotFoundError になる（終了処理は main() 側）。"""
     from hw_genie.core.client import AccountNotFoundError
