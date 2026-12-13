@@ -242,7 +242,7 @@ class JsBridgeBattleEngine:
         self,
         battles: list[dict[str, Any]],
         on_progress: Callable[[str], None] | None = None,
-    ) -> list[BattleEstimate | BaseException]:  # pragma: no cover - network
+    ) -> list[BattleEstimate | Exception]:  # pragma: no cover - network
         """Simulate several battles with all jobs queued up front.
 
         The userscript drains its queue in one tick, so submitting every raid
@@ -256,7 +256,7 @@ class JsBridgeBattleEngine:
         import time
 
         try:
-            results: list[BattleEstimate | BaseException | None] = [None] * len(battles)
+            results: list[BattleEstimate | Exception | None] = [None] * len(battles)
             pending: dict[str, tuple[int, float, float]] = {}
             for index, battle in enumerate(battles):
                 if _cancel_requested():

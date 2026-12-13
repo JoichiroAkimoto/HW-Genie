@@ -1866,7 +1866,8 @@ def _run_raid(
             # any dummy is counted, so the streak needs no reset here.
             _vprint(progress, f"  - raid rival {rid}: skipped (missing {'/'.join(missing)})")
             continue
-        assert defender_team is not None and seed is not None
+        if defender_team is None or seed is None:
+            raise RuntimeError("raid rival is missing its defender team or seed")
         pending.append(
             (
                 rid,
