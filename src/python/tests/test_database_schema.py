@@ -1981,6 +1981,7 @@ def test_main_no_sync_flag_wins_over_dotenv(tmp_path, monkeypatch):
 
     from hw_genie.main import main
 
+    monkeypatch.setattr(logging, "basicConfig", lambda *args, **kwargs: None)
     root_level = logging.getLogger().level
     try:
         main(["battle", "import", "--no-sync"])
