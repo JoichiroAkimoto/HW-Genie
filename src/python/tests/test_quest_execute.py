@@ -1864,12 +1864,13 @@ def test_note_ignored_in_operation_args(caplog, capsys):
 # --- main.cmd_quests（exit code / 表示） ---
 
 
-def test_cmd_quests_execute_failure_exits_nonzero():
-    """main.cmd_quests は execute 失敗時に exit code 1 で終了する。"""
+def test_cmd_quests_execute_failure_raises_cli_error():
+    """main.cmd_quests は execute 失敗時に HWCliError を送出する。"""
     import pytest
 
     import hw_genie.main as main_mod
     from hw_genie.commands import quests as quests_mod
+    from hw_genie.core.client import HWCliError
 
     _register("Alex")
 
@@ -1887,9 +1888,8 @@ def test_cmd_quests_execute_failure_exits_nonzero():
             "run_quest_execute",
             lambda *a, **k: ([], [{"step": "fetch", "error": "boom"}], []),
         )
-        with pytest.raises(SystemExit) as exc_info:
+        with pytest.raises(HWCliError, match=r"1 quest operation\(s\) failed"):
             main_mod.cmd_quests(_Args())
-    assert exc_info.value.code == 1
 
 
 def test_cmd_quests_execute_success_exits_zero():
