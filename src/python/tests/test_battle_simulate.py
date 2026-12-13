@@ -1077,6 +1077,60 @@ def test_cmd_battle_prune_rejects_account_scope(capsys):
         assert db.query(BattleRecord).count() == 1
 
 
+def test_main_battle_stats_error_exits_1(monkeypatch, capsys):
+    """BattleLogError は main() の共通ハンドラで終了コード1・stderr になる。"""
+    import logging
+
+    from hw_genie import main as cli
+    from hw_genie.commands.battle import BattleLogError
+
+    def _boom(*args, **kwargs):
+        raise BattleLogError("boom-battle")
+
+    monkeypatch.setattr("hw_genie.commands.battle.run_battle_stats", _boom)
+    monkeypatch.setattr(logging, "basicConfig", lambda *a, **k: None)
+    root_level = logging.getLogger().level
+    try:
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["battle", "stats"])
+    finally:
+        logging.getLogger().setLevel(root_level)
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "❌ boom-battle" in err
+    assert "Unexpected Error" not in err
+
+
+def test_main_battle_config_getters_bridge_error_exits_1(monkeypatch, capsys):
+    """BridgeError も main() の共通ハンドラで終了コード1・stderr になる。"""
+    import logging
+
+    from hw_genie import main as cli
+    from hw_genie.battle.engine import BridgeTimeoutError
+    from hw_genie.core.session_manager import SessionManager
+
+    SessionManager.save(
+        "Alice",
+        {"headers": {"x-auth-token": "test"}, "player": {"id": "a1", "name": "Alice"}},
+    )
+
+    def _boom(*args, **kwargs):
+        raise BridgeTimeoutError("boom-bridge")
+
+    monkeypatch.setattr("hw_genie.commands.battle.run_battle_config_getters", _boom)
+    monkeypatch.setattr(logging, "basicConfig", lambda *a, **k: None)
+    root_level = logging.getLogger().level
+    try:
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["battle", "config-getters"])
+    finally:
+        logging.getLogger().setLevel(root_level)
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "❌ boom-bridge" in err
+    assert "Unexpected Error" not in err
+
+
 def test_cmd_battle_prune_defaults_to_90_day_window_and_dry_run(capsys, monkeypatch):
     """``--execute`` / ``--dry-run`` / ``--days`` are read with ``getattr``.
 

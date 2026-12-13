@@ -1387,56 +1387,48 @@ def cmd_arena_target_watch(args: argparse.Namespace) -> None:
 def cmd_battle_import(args: argparse.Namespace) -> None:
     """Import battle replays into the local corpus."""
     from hw_genie.battle.engine import normalize_battle_type
-    from hw_genie.commands.battle import BattleLogError, run_battle_import
+    from hw_genie.commands.battle import run_battle_import
 
     alias = resolve_account(args.account)
     client = HWClient(_ensure_session(args, alias))
     battle_type = normalize_battle_type(args.battle_type)
-    try:
-        run_battle_import(
-            client,
-            alias,
-            battle_type=battle_type,
-            limit=args.limit,
-            offset=args.offset,
-            dry_run=bool(args.dry_run),
-            as_json=bool(args.json),
-            no_sync=bool(getattr(args, "no_sync", False)),
-        )
-    except BattleLogError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    run_battle_import(
+        client,
+        alias,
+        battle_type=battle_type,
+        limit=args.limit,
+        offset=args.offset,
+        dry_run=bool(args.dry_run),
+        as_json=bool(args.json),
+        no_sync=bool(getattr(args, "no_sync", False)),
+    )
 
 
 def cmd_battle_stats(args: argparse.Namespace) -> None:
     """Show win rates from the imported battle corpus."""
     from hw_genie.battle.engine import normalize_battle_type
-    from hw_genie.commands.battle import BattleLogError, run_battle_stats
+    from hw_genie.commands.battle import run_battle_stats
 
     alias = resolve_account(args.account) if args.account else None
     battle_type = None
     if args.battle_type:
         battle_type = normalize_battle_type(args.battle_type)
-    try:
-        run_battle_stats(
-            account_alias=alias,
-            battle_type=battle_type,
-            defender_id=args.defender_id,
-            game_version=args.game_version,
-            by=args.by,
-            min_samples=args.min_samples,
-            limit=args.limit,
-            as_json=bool(args.json),
-        )
-    except BattleLogError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    run_battle_stats(
+        account_alias=alias,
+        battle_type=battle_type,
+        defender_id=args.defender_id,
+        game_version=args.game_version,
+        by=args.by,
+        min_samples=args.min_samples,
+        limit=args.limit,
+        as_json=bool(args.json),
+    )
 
 
 def cmd_battle_simulate(args: argparse.Namespace) -> None:
     """Re-simulate fetched replays with the headless oracle."""
-    from hw_genie.battle.engine import BridgeError, normalize_battle_type
-    from hw_genie.commands.battle import BattleLogError, run_battle_simulate
+    from hw_genie.battle.engine import normalize_battle_type
+    from hw_genie.commands.battle import run_battle_simulate
 
     alias = resolve_account(args.account)
     client = HWClient(_ensure_session(args, alias))
@@ -1444,49 +1436,40 @@ def cmd_battle_simulate(args: argparse.Namespace) -> None:
     timeout = getattr(args, "timeout", None)
     if timeout is None:
         timeout = 120.0 if getattr(args, "headed", False) else 30.0
-    try:
-        run_battle_simulate(
-            client,
-            alias,
-            battle_type=battle_type,
-            limit=args.limit,
-            offset=args.offset,
-            battle_id=args.battle_id,
-            dry_run=bool(args.dry_run),
-            as_json=bool(args.json),
-            recycle_every=args.recycle_every,
-            config_getter=getattr(args, "config_getter", None),
-            seeds=getattr(args, "seeds", 1),
-            headless=not getattr(args, "headed", False),
-            timeout=timeout,
-            allow_partial=bool(getattr(args, "allow_partial", False)),
-            no_sync=bool(getattr(args, "no_sync", False)),
-        )
-    except (BattleLogError, BridgeError) as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    run_battle_simulate(
+        client,
+        alias,
+        battle_type=battle_type,
+        limit=args.limit,
+        offset=args.offset,
+        battle_id=args.battle_id,
+        dry_run=bool(args.dry_run),
+        as_json=bool(args.json),
+        recycle_every=args.recycle_every,
+        config_getter=getattr(args, "config_getter", None),
+        seeds=getattr(args, "seeds", 1),
+        headless=not getattr(args, "headed", False),
+        timeout=timeout,
+        allow_partial=bool(getattr(args, "allow_partial", False)),
+        no_sync=bool(getattr(args, "no_sync", False)),
+    )
 
 
 def cmd_battle_config_getters(args: argparse.Namespace) -> None:
     """List BattleConfigStorage getters from the game page."""
-    from hw_genie.battle.engine import BridgeError
-    from hw_genie.commands.battle import BattleLogError, run_battle_config_getters
+    from hw_genie.commands.battle import run_battle_config_getters
 
     headers = _ensure_session(args)
     client = HWClient(headers)
     timeout = getattr(args, "timeout", None)
     if timeout is None:
         timeout = 120.0 if getattr(args, "headed", False) else 30.0
-    try:
-        run_battle_config_getters(
-            client,
-            as_json=bool(args.json),
-            headless=not getattr(args, "headed", False),
-            timeout=timeout,
-        )
-    except (BridgeError, BattleLogError) as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    run_battle_config_getters(
+        client,
+        as_json=bool(args.json),
+        headless=not getattr(args, "headed", False),
+        timeout=timeout,
+    )
 
 
 def cmd_battle_import_hwa(args: argparse.Namespace) -> None:
@@ -1494,7 +1477,6 @@ def cmd_battle_import_hwa(args: argparse.Namespace) -> None:
     from datetime import datetime, timedelta, timezone
 
     from hw_genie.commands.battle import (
-        BattleLogError,
         parse_battle_types,
         run_battle_import_hwa,
     )
@@ -1516,68 +1498,59 @@ def cmd_battle_import_hwa(args: argparse.Namespace) -> None:
         if days > 0:
             since = datetime.now(timezone.utc) - timedelta(days=days)
 
-    try:
-        types = parse_battle_types(args.types)
-        # run_battle_import_hwa owns the sync: it skips the per-connection
-        # sync for the batch and syncs once when the import ends (including
-        # after a failure), so the handler must not sync a second time.
-        run_battle_import_hwa(
-            alias,
-            args.source,
-            types=types,
-            since=since,
-            offset=getattr(args, "offset", 0),
-            limit=getattr(args, "limit", None),
-            batch_size=args.batch_size,
-            dry_run=bool(args.dry_run),
-            as_json=bool(args.json),
-            no_sync=bool(getattr(args, "no_sync", False)),
-        )
-    except (BattleLogError, OSError) as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    types = parse_battle_types(args.types)
+    # run_battle_import_hwa owns the sync: it skips the per-connection
+    # sync for the batch and syncs once when the import ends (including
+    # after a failure), so the handler must not sync a second time.
+    run_battle_import_hwa(
+        alias,
+        args.source,
+        types=types,
+        since=since,
+        offset=getattr(args, "offset", 0),
+        limit=getattr(args, "limit", None),
+        batch_size=args.batch_size,
+        dry_run=bool(args.dry_run),
+        as_json=bool(args.json),
+        no_sync=bool(getattr(args, "no_sync", False)),
+    )
 
 
 def cmd_battle_watch(args: argparse.Namespace) -> None:
     """Poll arena/grand replays and import new battles."""
     from hw_genie.commands.battle import (
-        BattleLogError,
         parse_battle_types,
         run_battle_watch,
     )
 
     alias = resolve_account(args.account)
     client = HWClient(_ensure_session(args, alias))
-    try:
-        types = parse_battle_types(args.types)
-        prune = bool(getattr(args, "prune", False))
-        keep_days = int(getattr(args, "keep_days", 90) or 0)
-        passes = run_battle_watch(
-            client,
-            alias,
-            types=types,
-            interval=args.interval,
-            limit=args.limit,
-            offset=getattr(args, "offset", 0),
-            once=bool(args.once),
-            prune=prune,
-            keep_days=keep_days,
-            as_json=bool(args.json),
-        )
-        if args.once and passes:
-            results = passes[-1].get("results", {})
-            if any("error" in result for result in results.values()):
-                sys.exit(1)
-    except BattleLogError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    types = parse_battle_types(args.types)
+    prune = bool(getattr(args, "prune", False))
+    keep_days = int(getattr(args, "keep_days", 90) or 0)
+    passes = run_battle_watch(
+        client,
+        alias,
+        types=types,
+        interval=args.interval,
+        limit=args.limit,
+        offset=getattr(args, "offset", 0),
+        once=bool(args.once),
+        prune=prune,
+        keep_days=keep_days,
+        as_json=bool(args.json),
+    )
+    if args.once and passes:
+        results = passes[-1].get("results", {})
+        if any("error" in result for result in results.values()):
+            sys.exit(1)
 
 
 def cmd_battle_prune(args: argparse.Namespace) -> None:
     """Delete old battle-corpus rows (and comparisons)."""
     from datetime import datetime, timedelta, timezone
 
-    from hw_genie.commands.battle import BattleLogError, run_battle_prune
+    from hw_genie.commands.battle import run_battle_prune
 
     # The battle corpus is shared by every account, so ``-a/--account``
     # cannot scope the deletion. Reject it loudly: silently pruning all
@@ -1617,15 +1590,11 @@ def cmd_battle_prune(args: argparse.Namespace) -> None:
             )
         before = datetime.now(timezone.utc) - timedelta(days=days)
 
-    try:
-        run_battle_prune(
-            before,
-            dry_run=dry_run,
-            as_json=bool(args.json),
-        )
-    except BattleLogError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    run_battle_prune(
+        before,
+        dry_run=dry_run,
+        as_json=bool(args.json),
+    )
 
 
 def cmd_chat(args: argparse.Namespace) -> None:
@@ -5864,6 +5833,8 @@ def main(argv: Iterable[str] | None = None) -> None:
         # .env は読み込み済みのため、この上書きは後段のロードで上書きされない。
         os.environ["TURSO_SYNC_ON_CONNECT"] = "false"
 
+    from hw_genie.battle.engine import BridgeError
+    from hw_genie.core.battle_log import BattleLogError
     from hw_genie.commands.challenge import ChallengeError
     from hw_genie.core.client import HWAuthError
     from hw_genie.core.database import SchemaVersionError, init_db
@@ -5902,6 +5873,9 @@ def main(argv: Iterable[str] | None = None) -> None:
         print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
         sys.exit(1)
     except ChallengeError as e:
+        print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
+        sys.exit(1)
+    except (BattleLogError, BridgeError) as e:
         print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
         sys.exit(1)
     except SchemaVersionError as e:
