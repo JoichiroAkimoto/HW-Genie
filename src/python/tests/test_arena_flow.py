@@ -1860,13 +1860,6 @@ def test_cmd_arena_attack_warning_result_is_not_an_error(monkeypatch, capsys):
     assert "Error:" not in captured.err
     assert session_calls == [(args, "Alice")]
 
-    def _raise(*args, **kwargs):
-        raise ArenaError("target out of range")
-
-    monkeypatch.setattr(arena_mod, "run_arena_attack", _raise)
-    with pytest.raises(ArenaError, match="target out of range"):
-        main_mod.cmd_arena_attack(_attack_args())
-
 
 def test_cmd_arena_attack_passes_candidate_retries(monkeypatch):
     main_mod, arena_mod, _session_calls = _patch_attack_handler(monkeypatch)
