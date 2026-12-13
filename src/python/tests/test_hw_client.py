@@ -1,4 +1,7 @@
+import logging
+
 import pytest
+import requests
 from unittest.mock import MagicMock, patch
 
 # パス追加
@@ -174,3 +177,209 @@ def test_safe_int_bool_none(value, expected):
 
 def test_safe_int_custom_default():
     assert _safe_int("nope", default=99) == 99
+
+
+def test_update_action_tss_updates_context_and_stash_params():
+    """_update_action_tss は context と stashClient 内部 params の actionTs を更新する。"""
+    payload = {
+        "calls": [
+            {"name": "a", "context": {"actionTs": 0}},
+            {
+                "name": "stashClient",
+                "args": {
+                    "data": [
+                        {"params": {"actionTs": 0, "keep": 1}},
+                        {"params": {"other": 2}},
+                        "not-a-dict",
+                    ]
+                },
+            },
+            {"name": "b"},
+        ]
+    }
+
+    with patch("hw_genie.core.client.time.time", return_value=1234567890):
+        HWClient._update_action_tss(payload)
+
+    assert payload["calls"][0]["context"]["actionTs"] == 1234567890
+    assert payload["calls"][1]["args"]["data"][0]["params"] == {"actionTs": 1234567890, "keep": 1}
+    assert payload["calls"][1]["args"]["data"][1]["params"] == {"other": 2}
+    assert "context" not in payload["calls"][2]
+
+
+def test_update_action_tss_without_calls_is_noop():
+    payload = {"something": 1}
+    HWClient._update_action_tss(payload)
+    assert payload == {"something": 1}
+
+
+def test_parse_response_global_auth_error_raises():
+    from hw_genie.core.client import HWAuthError
+
+    with pytest.raises(HWAuthError):
+        HWClient._parse_response({"error": {"name": "auth"}}, 42)
+
+
+def test_parse_response_single_success_and_error():
+    from hw_genie.core.client import ResponseStatus
+
+    ok = HWClient._parse_response({"results": [{"result": {"ok": True}}]}, 7)
+    assert ok.status == ResponseStatus.SUCCESS
+    assert ok.detail == {"ok": True}
+    assert ok.request_id == 7
+
+    err = HWClient._parse_response({"results": [{"error": {"name": "notEnoughStamina"}}]}, 7)
+    assert err.status == ResponseStatus.ERROR
+    assert err.error_name == "notEnoughStamina"
+
+
+def test_parse_response_multiple_results_keyed_by_ident():
+    res = HWClient._parse_response(
+        {"results": [{"ident": "x", "result": 1}, {"result": 2}]}, 9
+    )
+    assert res.is_success
+    assert res.detail == {"x": {"ident": "x", "result": 1}, "1": {"result": 2}}
+
+
+def test_parse_response_empty_results_is_unexpected():
+    from hw_genie.core.client import ResponseStatus
+
+    res = HWClient._parse_response({"results": []}, 3)
+    assert res.status == ResponseStatus.UNEXPECTED
+    assert res.error_name == "empty_results"
+    assert res.request_id == 3
+
+
+def test_send_once_signs_the_body_it_posts(default_headers):
+    """_send_once は送信 body に対して署名し、レスポンスをそのまま返す。"""
+    from hw_genie.core.signing import compute_signature
+
+    session = MagicMock()
+    response = MagicMock(status_code=200)
+    response.raise_for_status.return_value = None
+    session.post.return_value = response
+    client = HWClient(default_headers, session=session)
+    headers = client.get_headers()
+
+    returned = client._send_once({"calls": [{"name": "test", "ident": "x"}]}, headers)
+
+    assert returned is response
+    body = session.post.call_args.kwargs["data"].decode("utf-8")
+    assert headers["x-auth-signature"] == compute_signature(headers, body)
+
+
+def test_send_once_unserializable_payload_raises_internal_error(default_headers):
+    from hw_genie.core.client import _InvalidPayloadError
+
+    session = MagicMock()
+    client = HWClient(default_headers, session=session)
+
+    with pytest.raises(_InvalidPayloadError):
+        client._send_once({"calls": [{"args": {"v": object()}}]}, client.get_headers())
+    session.post.assert_not_called()
+
+
+def test_decode_response_json_plain_text_invalid_signature_is_auth_error():
+    from hw_genie.core.client import HWAuthError
+
+    response = MagicMock(status_code=200)
+    response.text = "Invalid signature"
+    response.json.side_effect = ValueError("not json")
+
+    with pytest.raises(HWAuthError):
+        HWClient._decode_response_json(response)
+
+
+def test_exchange_stones_unparseable_detail_logs_warning_and_zero(mock_client, mock_sleep, caplog):
+    """換金詳細のパース失敗は握りつぶさず警告ログを残し、stones=0 として扱う。"""
+    client, mock_call = mock_client
+
+    res = MagicMock()
+    res.is_success = True
+    res.detail = {"response": {"cost": {"fragmentHero": {"3": "not-a-number"}}}}
+    mock_call.return_value = res
+
+    with caplog.at_level(logging.WARNING):
+        result = client.exchange_stones()
+
+    assert result.exchange_info.stones == 0
+    assert "exchange_stones" in caplog.text
+
+
+def test_exchange_stones_unexpected_parse_error_propagates(mock_client, mock_sleep):
+    """想定外の例外は握りつぶさずに伝播させる。"""
+    client, mock_call = mock_client
+
+    res = MagicMock()
+    res.is_success = True
+    res.detail = MagicMock()
+    res.detail.get.side_effect = RuntimeError("bug")
+    mock_call.return_value = res
+
+    with pytest.raises(RuntimeError, match="bug"):
+        client.exchange_stones()
+
+
+def test_call_other_request_exception_returns_unexpected_without_retry(default_headers, mock_sleep):
+    """Timeout/Connection/HTTP 以外の RequestException はリトライせず UNEXPECTED を返す。"""
+    from hw_genie.core.client import ResponseStatus
+
+    session = MagicMock()
+    session.post.side_effect = requests.exceptions.InvalidURL("bad url")
+    client = HWClient(default_headers, session=session)
+
+    res = client.call({"calls": []})
+
+    assert res.status == ResponseStatus.UNEXPECTED
+    assert res.error_name == "network_or_parse_error"
+    assert session.post.call_count == 1
+
+
+def test_call_malformed_response_shape_returns_unexpected(default_headers, mock_sleep):
+    """results が数値のような想定外の形でも TypeError を UNEXPECTED に変換する。"""
+    from hw_genie.core.client import ResponseStatus
+
+    session = MagicMock()
+    response = MagicMock(status_code=200)
+    response.raise_for_status.return_value = None
+    response.json.return_value = {"results": 123}
+    session.post.return_value = response
+    client = HWClient(default_headers, session=session)
+
+    res = client.call({"calls": []})
+
+    assert res.status == ResponseStatus.UNEXPECTED
+    assert res.error_name == "network_or_parse_error"
+
+
+def test_call_recursion_error_from_response_json_returns_unexpected(default_headers, mock_sleep):
+    """深すぎるレスポンス JSON の RecursionError は UNEXPECTED として返す。"""
+    from hw_genie.core.client import ResponseStatus
+
+    session = MagicMock()
+    response = MagicMock(status_code=200)
+    response.raise_for_status.return_value = None
+    response.json.side_effect = RecursionError("maximum recursion depth exceeded")
+    session.post.return_value = response
+    client = HWClient(default_headers, session=session)
+
+    res = client.call({"calls": []})
+
+    assert res.status == ResponseStatus.UNEXPECTED
+    assert res.error_name == "network_or_parse_error"
+
+
+def test_send_once_recursion_error_becomes_invalid_payload(default_headers):
+    """深すぎる payload の RecursionError も直列化失敗として invalid_payload 経路に入れる。"""
+    from hw_genie.core.client import _InvalidPayloadError
+
+    session = MagicMock()
+    client = HWClient(default_headers, session=session)
+
+    with patch(
+        "hw_genie.core.client.serialize_body",
+        side_effect=RecursionError("maximum recursion depth exceeded"),
+    ):
+        with pytest.raises(_InvalidPayloadError):
+            client._send_once({"calls": []}, client.get_headers())
+    session.post.assert_not_called()

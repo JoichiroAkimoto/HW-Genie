@@ -1,3 +1,4 @@
+import logging
 from unittest.mock import MagicMock, patch
 import pytest
 from datetime import datetime
@@ -54,6 +55,85 @@ def test_extract_payload_from_curl_multiple_valid():
     assert "missionRaid" in names
     assert "userGetInfo" in names
     assert "stashClient" not in names
+
+
+def test_extract_payload_from_curl_invalid_json_returns_none_and_logs(caplog):
+    """壊れた JSON は None を返しつつ、失敗を debug ログに残す。"""
+    curl_cmd = "curl '...' --data-raw '{not json}'"
+
+    with caplog.at_level(logging.DEBUG, logger="hw_genie.core.auth"):
+        payload = extract_payload_from_curl(curl_cmd)
+
+    assert payload is None
+    assert "extract_payload_from_curl" in caplog.text
+
+
+def test_extract_payload_from_curl_unexpected_error_propagates(monkeypatch):
+    """JSONDecodeError 等の想定内エラー以外は握りつぶさず伝播させる。"""
+    import hw_genie.core.auth as auth_module
+
+    def boom(_payload_str):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(auth_module.json, "loads", boom)
+    curl_cmd = "curl '...' --data-raw '{\"calls\": []}'"
+
+    with pytest.raises(RuntimeError, match="bug"):
+        extract_payload_from_curl(curl_cmd)
+
+
+@patch("requests.post")
+def test_get_user_info_malformed_result_returns_error(mock_post):
+    """ident の無い結果は KeyError として捕捉し、エラーを返す (従来挙動の維持)。"""
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {"results": [{"result": {"response": {}}}]}
+    mock_post.return_value = mock_response
+
+    info = get_user_info({"x-request-id": "100"})
+
+    assert info["status"] == "error"
+    assert "ident" in info["message"]
+
+
+@patch("requests.post")
+def test_get_user_info_unexpected_error_propagates(mock_post):
+    """想定外の例外はエラーレスポンスに化けさせず伝播させる。"""
+    mock_post.side_effect = RuntimeError("bug")
+
+    with pytest.raises(RuntimeError, match="bug"):
+        get_user_info({"x-request-id": "100"})
+
+
+def test_extract_payload_from_curl_recursion_error_returns_none_and_logs(monkeypatch, caplog):
+    """深すぎる JSON の RecursionError も None + debug ログとして扱う。"""
+    import hw_genie.core.auth as auth_module
+
+    def boom(_payload_str):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(auth_module.json, "loads", boom)
+    curl_cmd = "curl '...' --data-raw '{\"calls\": []}'"
+
+    with caplog.at_level(logging.DEBUG, logger="hw_genie.core.auth"):
+        payload = extract_payload_from_curl(curl_cmd)
+
+    assert payload is None
+    assert "extract_payload_from_curl" in caplog.text
+
+
+@patch("requests.post")
+def test_get_user_info_recursion_error_returns_error(mock_post):
+    """深すぎるレスポンス JSON の RecursionError はエラーレスポンスとして返す。"""
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.side_effect = RecursionError("maximum recursion depth exceeded")
+    mock_post.return_value = mock_response
+
+    info = get_user_info({"x-request-id": "100"})
+
+    assert info["status"] == "error"
+    assert info["message"] == "maximum recursion depth exceeded"
 
 
 @patch("requests.post")

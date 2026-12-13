@@ -308,7 +308,7 @@ class TursoReplicaDialect(SQLiteDialect_libsql):
                         retry_on_wal_contention(
                             _sync, attempts=3, base_delay=0.25, logger=logger
                         )
-                    except Exception:  # pragma: no cover - best-effort
+                    except (libsql.Error, ValueError):  # pragma: no cover - best-effort
                         logger.warning(
                             "Turso replica sync() failed on connect; "
                             "continuing with locally cached data.",

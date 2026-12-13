@@ -328,6 +328,10 @@ class HWAuthError(Exception):
     pass
 
 
+class _InvalidPayloadError(Exception):
+    """``HWClient.call`` 送信前の payload 直列化失敗を表す内部例外。"""
+
+
 class HWClient:
     """Hero Wars API の共通クライアント"""
 
@@ -368,6 +372,109 @@ class HWClient:
         set_header(headers, "x-request-id", str(self.request_id))
         return headers
 
+    @staticmethod
+    def _update_action_tss(payload: dict[str, Any]) -> None:
+        """payload 内の全 call context と stashClient 内部 data の ``actionTs`` を現在時刻に更新する。"""
+        now = int(time.time())
+        if "calls" in payload:
+            for call_item in payload["calls"]:
+                if "context" in call_item:
+                    call_item["context"]["actionTs"] = now
+                # stashClient などの内部データに含まれる actionTs も更新を試みる
+                if "args" in call_item and isinstance(call_item["args"], dict) and "data" in call_item["args"]:
+                    for data_item in call_item["args"]["data"]:
+                        if isinstance(data_item, dict) and "params" in data_item and "actionTs" in data_item["params"]:
+                            data_item["params"]["actionTs"] = now
+
+    def _send_once(self, payload: dict[str, Any], headers: dict[str, str]) -> requests.Response:
+        """payload を直列化・署名して 1 回だけ送信し、成功ステータスのレスポンスを返す。
+
+        署名は送信するバイト列に対して毎回計算する（キャプチャした署名の再利用や
+        ``json=`` での送信は ``Invalid signature`` になる）。直列化できない payload は
+        :class:`_InvalidPayloadError` に変換し、リトライ可否の判断は呼び出し側に委ねる。
+        """
+        try:
+            body = serialize_body(payload)
+        except (TypeError, ValueError, RecursionError) as e:
+            # NaN / Infinity など厳密な JSON でない値や、JSON 直列化できない
+            # オブジェクトはリトライしても直らないため、送信せずに payload 不正
+            # として呼び出し側で即返す（network_or_parse_error に混ぜない）。
+            raise _InvalidPayloadError(str(e)) from e
+        # ログにも署名対象と同じバイト列（compact JSON）を出す。
+        logging.debug("Payload: %s", body)
+        ensure_json_content_type(headers)
+        sign_headers(headers, body)
+        response = self.session.post(
+            self.API_URL, headers=headers, data=body.encode("utf-8"), timeout=self.DEFAULT_TIMEOUT
+        )
+        if response.status_code == 401:
+            raise HWAuthError(Messages.AUTH_ERROR)
+        response.raise_for_status()
+        return response
+
+    @staticmethod
+    def _decode_response_json(response: requests.Response) -> Any:
+        """レスポンスを JSON として読み取る。署名不正のプレーンテキストは認証エラーにする。"""
+        try:
+            return response.json()
+        except ValueError:
+            # 署名不正はステータス 200 + text/plain で返ることがある。
+            # JSON でない応答は従来どおり network_or_parse_error 経路へ流す。
+            if is_invalid_signature_response(response.text):
+                raise HWAuthError(Messages.AUTH_ERROR)
+            raise
+
+    @staticmethod
+    def _response_error_name(error: Any) -> Any:
+        return error.get("name") if isinstance(error, dict) else str(error)
+
+    @staticmethod
+    def _parse_response(res_data: Any, request_id: int) -> HWResponse:
+        """デコード済みレスポンスを ``HWResponse`` に変換する。認証エラー名は ``HWAuthError`` を送出する。"""
+        # 1. Global error check
+        if "error" in res_data:
+            error = res_data["error"]
+            error_name = HWClient._response_error_name(error)
+
+            if str(error_name) in AUTH_ERROR_NAMES:
+                raise HWAuthError(Messages.AUTH_ERROR)
+
+            return HWResponse(status=ResponseStatus.ERROR, error_name=error_name, detail=error, request_id=request_id)
+
+        # 2. Call-level response check
+        if "results" in res_data and len(res_data["results"]) > 0:
+            results = res_data["results"]
+
+            # 単一コールの場合は従来通り最初の結果を返す (後方互換性)
+            if len(results) == 1:
+                call_result = results[0]
+                if "error" in call_result:
+                    error = call_result["error"]
+                    error_name = HWClient._response_error_name(error)
+
+                    if str(error_name) in AUTH_ERROR_NAMES:
+                        raise HWAuthError(Messages.AUTH_ERROR)
+
+                    return HWResponse(status=ResponseStatus.ERROR, error_name=error_name, detail=error, request_id=request_id)
+                elif "result" in call_result:
+                    return HWResponse(status=ResponseStatus.SUCCESS, detail=call_result["result"], request_id=request_id)
+                else:
+                    return HWResponse(
+                        status=ResponseStatus.UNEXPECTED, error_name="unknown_format", detail=call_result, request_id=request_id
+                    )
+
+            # 複数コールの場合は ident をキーにした辞書を返す
+            results_map = {}
+            for i, call_result in enumerate(results):
+                # ident がない場合はインデックスを使用。payload の calls リストと
+                # results リストの順序は一致している前提で、results 内の ident を優先する。
+                ident = call_result.get("ident", str(i))
+                results_map[ident] = call_result
+
+            return HWResponse(status=ResponseStatus.SUCCESS, detail=results_map, request_id=request_id)
+        else:
+            return HWResponse(status=ResponseStatus.UNEXPECTED, error_name="empty_results", detail=res_data, request_id=request_id)
+
     def call(
         self, payload: dict[str, Any], *, max_retries: int | None = None
     ) -> HWResponse:
@@ -386,6 +493,9 @@ class HWClient:
             HWResponse オブジェクト
         Raises:
             HWAuthError: 認証エラーが発生した場合
+
+        送信・解析系の列挙例外（``requests.RequestException``、JSON・応答構造のエラー）は
+        ``HWResponse`` に変換する。それ以外の例外は変換せずに呼び出し側に伝播する。
         """
         retries = self.MAX_RETRIES if max_retries is None else max(0, int(max_retries))
         headers = self.get_headers()
@@ -394,102 +504,19 @@ class HWClient:
         attempt = 0
         while True:
             try:
-                # actionTs の更新 (payload 内のすべての call context および params)
-                now = int(time.time())
-                if "calls" in payload:
-                    for call_item in payload["calls"]:
-                        if "context" in call_item:
-                            call_item["context"]["actionTs"] = now
-                        # stashClient などの内部データに含まれる actionTs も更新を試みる
-                        if "args" in call_item and isinstance(call_item["args"], dict) and "data" in call_item["args"]:
-                            for data_item in call_item["args"]["data"]:
-                                if isinstance(data_item, dict) and "params" in data_item and "actionTs" in data_item["params"]:
-                                    data_item["params"]["actionTs"] = now
-
-                # ゲームは body + x-request-id に紐づく署名を要求する。
-                # 送信するバイト列と署名対象を一致させるため、compact JSON を
-                # 直接送る（署名はリトライ毎に actionTs 更新後の body で再計算）。
+                self._update_action_tss(payload)
                 try:
-                    body = serialize_body(payload)
-                except (TypeError, ValueError) as e:
-                    # NaN / Infinity など厳密な JSON でない値や、JSON 直列化
-                    # できないオブジェクトはリトライしても直らないため、
-                    # 送信せずに payload 不正として即返す
-                    # （network_or_parse_error に混ぜると原因が読めなくなる）。
+                    response = self._send_once(payload, headers)
+                except _InvalidPayloadError as e:
                     return HWResponse(
                         status=ResponseStatus.UNEXPECTED,
                         error_name="invalid_payload",
                         detail=str(e),
                         request_id=current_request_id,
                     )
-                # ログにも署名対象と同じバイト列（compact JSON）を出す。
-                logging.debug("Payload: %s", body)
-                ensure_json_content_type(headers)
-                sign_headers(headers, body)
-                response = self.session.post(
-                    self.API_URL, headers=headers, data=body.encode("utf-8"), timeout=self.DEFAULT_TIMEOUT
-                )
+                res_data = self._decode_response_json(response)
 
-                # 0. Auth error check (HTTP 401)
-                if response.status_code == 401:
-                    raise HWAuthError(Messages.AUTH_ERROR)
-
-                response.raise_for_status()
-                try:
-                    res_data = response.json()
-                except ValueError:
-                    # 署名不正はステータス 200 + text/plain で返ることがある。
-                    # JSON でない応答は従来どおり network_or_parse_error 経路へ流す。
-                    if is_invalid_signature_response(response.text):
-                        raise HWAuthError(Messages.AUTH_ERROR)
-                    raise
-
-                # 1. Global error check
-                if "error" in res_data:
-                    error = res_data["error"]
-                    error_name = error.get("name") if isinstance(error, dict) else str(error)
-
-                    if str(error_name) in AUTH_ERROR_NAMES:
-                        raise HWAuthError(Messages.AUTH_ERROR)
-
-                    return HWResponse(status=ResponseStatus.ERROR, error_name=error_name, detail=error, request_id=current_request_id)
-
-                # 2. Call-level response check
-                if "results" in res_data and len(res_data["results"]) > 0:
-                    results = res_data["results"]
-
-                    # 単一コールの場合は従来通り最初の結果を返す (後方互換性)
-                    if len(results) == 1:
-                        call_result = results[0]
-                        if "error" in call_result:
-                            error = call_result["error"]
-                            error_name = error.get("name") if isinstance(error, dict) else str(error)
-
-                            if str(error_name) in AUTH_ERROR_NAMES:
-                                raise HWAuthError(Messages.AUTH_ERROR)
-
-                            return HWResponse(status=ResponseStatus.ERROR, error_name=error_name, detail=error, request_id=current_request_id)
-                        elif "result" in call_result:
-                            return HWResponse(status=ResponseStatus.SUCCESS, detail=call_result["result"], request_id=current_request_id)
-                        else:
-                            return HWResponse(
-                                status=ResponseStatus.UNEXPECTED, error_name="unknown_format", detail=call_result, request_id=current_request_id
-                            )
-
-                    # 複数コールの場合は ident をキーにした辞書を返す
-                    results_map = {}
-                    for i, call_result in enumerate(results):
-                        # ident がない場合はインデックスを使用
-                        # 注意: payload の calls リストと results リストの順序は一致している
-                        # ここでは payload を辿って ident を取得するのが確実だが、
-                        # 簡易的に results 内に ident が含まれているか確認 (API 仕様に依存)
-                        # もし含まれていない場合は、呼び出し側で index 指定で取得してもらう
-                        ident = call_result.get("ident", str(i))
-                        results_map[ident] = call_result
-
-                    return HWResponse(status=ResponseStatus.SUCCESS, detail=results_map, request_id=current_request_id)
-                else:
-                    return HWResponse(status=ResponseStatus.UNEXPECTED, error_name="empty_results", detail=res_data, request_id=current_request_id)
+                return self._parse_response(res_data, current_request_id)
 
             except HWAuthError:
                 raise
@@ -529,7 +556,9 @@ class HWClient:
                 headers = self.get_headers()
                 current_request_id = self.request_id
 
-            except Exception as e:
+            except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, RecursionError) as e:
+                # 列挙した送信・解析系の例外は UNEXPECTED に変換し、それ以外は伝播させる。
+                logging.debug("HWClient.call failed with unexpected transport/parse error", exc_info=True)
                 return HWResponse(status=ResponseStatus.UNEXPECTED, error_name="network_or_parse_error", detail=str(e), request_id=current_request_id)
 
     def mission_get_all(self) -> HWResponse:
@@ -813,8 +842,11 @@ class HWClient:
                 # 複数のヒーローIDが含まれる場合でも、すべての個数の総和を計算
                 total_stones = sum(fragment_hero.values()) if isinstance(fragment_hero, dict) else 0
                 res.exchange_info = ExchangeInfo(stones=total_stones)
-            except Exception:
-                # 解析に失敗した場合は 0 stones として扱う
+            except (AttributeError, TypeError, ValueError, KeyError):
+                logging.warning(
+                    "exchange_stones response parse failed; treating exchanged stones as 0",
+                    exc_info=True,
+                )
                 res.exchange_info = ExchangeInfo(stones=0)
 
         return res

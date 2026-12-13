@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from typing import TypedDict, Optional
@@ -19,6 +20,8 @@ from hw_genie.core.signing import (
     set_header,
     sign_headers,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class SessionData(TypedDict, total=False):
@@ -66,8 +69,8 @@ def extract_payload_from_curl(curl_command):
                 if filtered_calls:
                     return {"calls": filtered_calls}
             return full_payload
-        except Exception:
-            pass
+        except (ValueError, TypeError, AttributeError, RecursionError) as exc:
+            logger.debug("extract_payload_from_curl: failed to parse JSON payload; ignoring (%s: %s)", type(exc).__name__, exc)
     return None
 
 
@@ -87,7 +90,8 @@ def _unexpected_response_message(response) -> str:
 def get_user_info(headers: dict[str, str]) -> SessionData:
     """ゲーム API からプレイヤー情報を取得する。
 
-    失敗時は ``{"status": "error", "message": ...}`` を返す。セッション失効
+    失敗時は ``{"status": "error", "message": ...}`` を返す（変換対象はネットワーク・HTTP・
+    JSON・応答構造の例外に限る。それ以外は呼び出し側に伝播する）。セッション失効
     （HTTP 401 / "Invalid signature" / ``InvalidSession`` エラー）は原因が
     特定できるメッセージで報告し、JSON でない応答は本文の一部を表示する。
 
@@ -161,7 +165,7 @@ def get_user_info(headers: dict[str, str]) -> SessionData:
             }
             return {"headers": stored_headers, "status": "success", "last_updated": datetime.now(timezone.utc).isoformat(), "player": player}
         return {"status": "error", "message": "API error"}
-    except Exception as e:
+    except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as e:
         return {"status": "error", "message": str(e)}
 
 
