@@ -3,3 +3,58 @@
 <link rel="icon" type="image/x-icon" href="{{ '/assets/favicon.ico' | relative_url }}">
 <link rel="icon" type="image/png" sizes="512x512" href="{{ '/assets/hw-genie-icon.png' | relative_url }}">
 <link rel="apple-touch-icon" href="{{ '/assets/hw-genie-icon-solid.png' | relative_url }}">
+<style>
+  div.mermaid:not([data-processed]) { visibility: hidden; }
+  div.mermaid { overflow-x: auto; }
+</style>
+<script type="module">
+  // Rouge に mermaid の lexer が無いため kramdown は
+  // <pre><code class="language-mermaid"> を出す。highlighter の設定が変わって
+  // <div class="language-mermaid"> になっても拾えるよう両方の形を見る。
+  const blocks = document.querySelectorAll("div.language-mermaid, pre > code.language-mermaid");
+  if (blocks.length) {
+    for (const block of blocks) {
+      const isCode = block.matches("code");
+      const container = document.createElement("div");
+      container.className = "mermaid";
+      container.textContent = block.textContent;
+      (isCode ? block.parentElement : block).replaceWith(container);
+    }
+
+    let timedOut = false;
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(new Error("Mermaid load timed out"));
+      }, 10000);
+    });
+    const render = async () => {
+      const { default: mermaid } = await import(
+        "https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.esm.min.mjs"
+      );
+      if (timedOut) return;
+      mermaid.initialize({
+        startOnLoad: false,
+        theme: "dark",
+        flowchart: { useMaxWidth: false },
+      });
+      if (timedOut) return;
+      await mermaid.run({ querySelector: ".mermaid" });
+    };
+
+    try {
+      await Promise.race([render(), timeout]);
+    } catch (error) {
+      console.error("Mermaid failed to render", error);
+      document.querySelectorAll("div.mermaid").forEach((block) => {
+        if (block.querySelector("svg")) return;
+        const fallback = document.createElement("pre");
+        fallback.textContent = "図を読み込めませんでした（ソース表示）\n" + block.textContent;
+        block.replaceWith(fallback);
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+</script>
