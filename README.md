@@ -12,6 +12,8 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 
 📐 内部構成（モジュール責務・依存方向）: [docs/architecture.md](docs/architecture.md)
 
+📖 CLI リファレンス（コマンド・引数、argparse から自動生成）: [docs/cli.md](docs/cli.md)
+
 <p align="center">
   <img src="docs/assets/hw-genie-demo.gif" alt="HW-Genie demo — auth --list and daily routine" width="800" />
 </p>
@@ -53,7 +55,7 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 
 ### Python CLI (hw-genie)
 
-Python 3.13 と [uv](https://github.com/astral-sh/uv) の使用を推奨しています。DB の状態確認には [turso CLI](https://docs.turso.tech/reference/turso-cli) が便利です（`turso auth login` 後、`turso db shell hw-genie-db "SELECT ..."` でクラウド上の最新データを直接参照できます）。
+Python 3.13.14 と [uv](https://github.com/astral-sh/uv) の使用を推奨しています。DB の状態確認には [turso CLI](https://docs.turso.tech/reference/turso-cli) が便利です（`turso auth login` 後、`turso db shell hw-genie-db "SELECT ..."` でクラウド上の最新データを直接参照できます）。
 
 ```bash
 uv sync  # 依存関係のインストール（初回のみ）
