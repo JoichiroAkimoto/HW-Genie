@@ -76,6 +76,17 @@ def test_main_missing_session_exits_1_to_stderr(capsys):
     assert "Session not found" not in captured.out
 
 
+def test_challenge_client_raises_session_not_found(monkeypatch):
+    """ヘッダーが無い場合は SessionNotFoundError になる（終了処理は main() 側）。"""
+    from hw_genie.core.client import SessionNotFoundError
+    from hw_genie.main import _challenge_client
+
+    monkeypatch.setattr("hw_genie.main._load_session_headers", lambda account: None)
+
+    with pytest.raises(SessionNotFoundError, match="Session not found for account 'Alice'"):
+        _challenge_client("Alice")
+
+
 def test_require_registered_account_raises_when_unregistered(monkeypatch):
     """DB行が無い場合は AccountNotFoundError になる（終了処理は main() 側）。"""
     from hw_genie.core.client import AccountNotFoundError
