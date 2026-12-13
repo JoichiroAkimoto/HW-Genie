@@ -640,6 +640,31 @@ def test_cmd_auth_list_colors_when_supported(capsys, monkeypatch):
     assert "\033[31m" in out  # Energy 5000 > 上限 190 = 赤
 
 
+def test_cmd_auth_list_colors_string_and_float_ranks(capsys, monkeypatch):
+    """文字列・float の順位も数値化されて色付く。"""
+    monkeypatch.setattr("hw_genie.core.utils.supports_color", lambda stream=None: True)
+    SessionManager.save("Alice", {"player": {"id": "a1", "name": "Alice"}})
+    raw = {
+        "player": {
+            "id": "a1",
+            "name": "Alice",
+            "level": 130,
+            "energy": 39,
+            "arena_rank": "1",
+            "grand_rank": 5.0,
+        }
+    }
+    monkeypatch.setattr(
+        SessionManager, "load", classmethod(lambda cls, account="default": raw)
+    )
+    args = SimpleNamespace(fresh=False, list=True, list_names=False, account=None)
+    cmd_auth(args)
+
+    out = capsys.readouterr().out
+    assert "\033[33m" in out  # Arena "1" = 金
+    assert "\033[32m" in out  # GA 5.0 = 緑
+
+
 def test_cmd_auth_list_rule_width_matches_plain_header(capsys, monkeypatch):
     """罫線はプレーンなヘッダー幅と一致する（ANSI コードを幅に数えない）。"""
     import re
