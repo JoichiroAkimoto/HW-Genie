@@ -475,6 +475,28 @@ def test_cmd_quests_set_default_glyph_rejects_bad_value():
         main_mod.cmd_quests(_Args())
 
 
+def test_main_cmd_quests_set_default_glyph_rejects_bad_value(monkeypatch, capsys):
+    """glyph の不正値は main() 経由で終了コード1・stderr になる。"""
+    import hw_genie.main as main_mod
+
+    _register()
+    monkeypatch.setattr("hw_genie.core.database.init_db", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "hw_genie.core.database.install_token_masking_filter", lambda: None
+    )
+    monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False, quiet=False: None)
+
+    with pytest.raises(SystemExit) as exc_info:
+        main_mod.main(
+            ["quests", "-a", "Alex", "--set-default", "glyph", "enabled", "no"]
+        )
+
+    assert exc_info.value.code == 1
+    err = capsys.readouterr().err
+    assert "❌ must be true or false" in err
+    assert "Unexpected Error" not in err
+
+
 def test_cmd_quests_set_default_glyph_stores_value(capsys):
     import hw_genie.main as main_mod
 
