@@ -1127,7 +1127,8 @@ def test_import_hwa_no_sync_syncs_once_quietly_after_import(
     assert "replica sync failed" in captured.err
 
 
-def test_import_hwa_sync_failure_does_not_mask_import_error(monkeypatch, capsys):
+def test_cmd_battle_import_hwa_propagates_battle_log_error(monkeypatch, capsys):
+    """BattleLogError はハンドラで握り潰されずそのまま伝播する。"""
     from hw_genie import main as cli
 
     def _fail_run(alias, source, **kwargs):
@@ -1137,16 +1138,29 @@ def test_import_hwa_sync_failure_does_not_mask_import_error(monkeypatch, capsys)
         "hw_genie.commands.battle.run_battle_import_hwa", _fail_run
     )
     monkeypatch.setattr(cli, "resolve_account", lambda account: "Alice")
-    monkeypatch.setattr(cli, "_sync_replica", lambda quiet=False: False)
-    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "true")
 
-    with pytest.raises(SystemExit) as excinfo:
+    with pytest.raises(BattleLogError, match="import exploded"):
         cli.cmd_battle_import_hwa(_import_hwa_args())
 
-    assert excinfo.value.code == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "import exploded" in captured.err
+    assert captured.err == ""
+
+
+def test_cmd_battle_import_hwa_propagates_oserror(monkeypatch):
+    """OSError はハンドラで捕捉されず伝播する（main() の汎用ハンドラで exit 1）。"""
+    from hw_genie import main as cli
+
+    def _fail_run(alias, source, **kwargs):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(
+        "hw_genie.commands.battle.run_battle_import_hwa", _fail_run
+    )
+    monkeypatch.setattr(cli, "resolve_account", lambda account: "Alice")
+
+    with pytest.raises(OSError, match="disk gone"):
+        cli.cmd_battle_import_hwa(_import_hwa_args())
 
 
 class _ErrorWatchClient:
