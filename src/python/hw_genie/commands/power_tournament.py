@@ -627,7 +627,7 @@ def fetch_member_stats(
         for entry in entries
         if entry.clan_id and (entry.stats is None or not entry.stats.is_complete())
     ]
-    clan_ids = sorted({entry.clan_id for entry in missing})
+    clan_ids = sorted({clan_id for entry in missing if (clan_id := entry.clan_id)})
     if not clan_ids:
         return {}, None
 

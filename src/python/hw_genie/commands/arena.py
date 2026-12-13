@@ -323,7 +323,7 @@ def _response_map(detail: Any) -> dict[str, Any]:
     return {str(ident): _unwrap_item(item) for ident, item in detail.items()}
 
 
-def _parse_top_entry(item: Any, users: dict[str, Any]) -> ArenaTopEntry | None:
+def _parse_top_entry(item: Any, users: dict[Any, Any]) -> ArenaTopEntry | None:
     if not isinstance(item, dict):
         return None
     place = _safe_int(item.get("place"), None)
@@ -562,7 +562,7 @@ def resolve_team(
         )
 
     if pet is not None:
-        selected_pet = pet
+        selected_pet: int | None = pet
     elif preset is not None and preset.pet is not None:
         selected_pet = preset.pet
     else:
@@ -3847,12 +3847,13 @@ def run_multi_arena_watch(
             f"candidate(s) for {account!r}; the watch does not re-fetch."
         )
     else:
-        snapshot = load_arena_snapshot(account, mode)
-        if snapshot is None:
+        loaded_snapshot = load_arena_snapshot(account, mode)
+        if loaded_snapshot is None:
             raise ArenaError(
                 f"No saved Arena snapshot for {account!r}. Run "
                 f"`hw-genie arena find-enemies -a {account}` first, or add --capture."
             )
+        snapshot = loaded_snapshot
 
     usable = [
         entry

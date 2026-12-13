@@ -39,6 +39,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from hw_genie.core.battle_log import as_int
 from hw_genie.core.client import Emojis, HWClient, load_session_headers
 from hw_genie.commands.titan_arena import (
     _complete_tier,
@@ -177,10 +178,7 @@ def _score_for(status: dict[str, Any], rival_id: str) -> tuple[bool, int | None]
     info = rivals.get(key)
     if not isinstance(info, dict):
         return True, None
-    try:
-        return True, int(info.get("attackScore"))
-    except (TypeError, ValueError):
-        return True, None
+    return True, as_int(info.get("attackScore"))
 
 
 def _remaining(status: dict[str, Any], threshold: int) -> int:
@@ -191,10 +189,8 @@ def _remaining(status: dict[str, Any], threshold: int) -> int:
     for info in rivals.values():
         if not isinstance(info, dict):
             continue
-        try:
-            if int(info.get("attackScore")) < threshold:
-                count += 1
-        except (TypeError, ValueError):
+        score = as_int(info.get("attackScore"))
+        if score is None or score < threshold:
             count += 1
     return count
 
@@ -368,7 +364,8 @@ def run_live_tier(
                     result = _battle_with_retry(live, str(rival_id), team)
                     ok = bool(result.get("ok"))
                     error = result.get("error")
-                    battle_result = result.get("result") if isinstance(result.get("result"), dict) else {}
+                    battle_result_raw = result.get("result")
+                    battle_result = battle_result_raw if isinstance(battle_result_raw, dict) else {}
                     summary["rival_results"].append(
                         {
                             "rivalId": str(rival_id),

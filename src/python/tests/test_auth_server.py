@@ -86,15 +86,15 @@ class TestAuthServerEndpoints:
     def test_post_auth_success(self, mock_update, client):
         mock_update.return_value = {
             "status": "success",
-            "player": {
-                "name": "TestPlayer",
-                "level": 100,
-                "gold": 1000,
-                "gems": 500,
-                "energy": 120,
-                "arena_rank": 10,
-                "grand_rank": 5,
-            }
+            "player": PlayerStatus(
+                name="TestPlayer",
+                level=100,
+                gold=1000,
+                gems=500,
+                energy=120,
+                arena_rank=10,
+                grand_rank=5,
+            ),
         }
 
         nonce_resp = client.get("/nonce")

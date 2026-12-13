@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from types import TracebackType
 from typing import Any, Callable, Protocol
 
 logger = logging.getLogger(__name__)
@@ -736,16 +737,17 @@ class PersistentPlaywrightBattleEngine:
         self.recycle_every = max(0, int(recycle_every))
         self.config_getter = config_getter
         self.engine_name = "oracle-playwright"
-        self._playwright = None
-        self._browser = None
-        self._context = None
-        self._page = None
+        # Playwright は任意依存で gate 環境に未導入のため、ブラウザ系属性は Any とする。
+        self._playwright: Any = None
+        self._browser: Any = None
+        self._context: Any = None
+        self._page: Any = None
         # Counts every calc() call, including failures: a failed attempt may
         # leave the page in an unknown state, so it must advance the recycle
         # schedule exactly like a success.
         self._attempts = 0
 
-    def _ensure_page(self):  # pragma: no cover - browser
+    def _ensure_page(self) -> Any:  # pragma: no cover - browser
         if self._page is not None:
             return self._page
         try:
@@ -855,10 +857,15 @@ class PersistentPlaywrightBattleEngine:
         except Exception as exc:
             raise BridgeError(str(exc)) from exc
 
-    def __enter__(self):
+    def __enter__(self) -> PersistentPlaywrightBattleEngine:
         return self
 
-    def __exit__(self, exc_type, exc, tb):
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self.close()
 
 

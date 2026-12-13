@@ -1,9 +1,16 @@
+from typing import Any
+
 from hw_genie.core.client import Emojis, HWClient, resolve_account
 from hw_genie.core.utils import print_player_status
 from hw_genie.core.session_manager import SessionManager
 
 
-def run_item_raid(client_or_headers, payload_template, max_iterations=9999, account=None):
+def run_item_raid(
+    client_or_headers: HWClient | dict[str, str],
+    payload_template: dict[str, Any],
+    max_iterations: int = 9999,
+    account: str | None = None,
+) -> None:
     if isinstance(client_or_headers, dict):
         client = HWClient(client_or_headers)
         # プレイヤー名を取得してアカウント名として使用

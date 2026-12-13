@@ -1,6 +1,8 @@
-from hw_genie.core.client import Emojis, resolve_account
-from hw_genie.commands.hero_raid import run_hero_raid
-from hw_genie.commands.hero_shopping import run_hero_shopping
+from typing import Any
+
+from hw_genie.core.client import Emojis, ExchangeInfo, HWClient, resolve_account
+from hw_genie.commands.hero_raid import MissionResult, run_hero_raid
+from hw_genie.commands.hero_shopping import ShopResult, run_hero_shopping
 from hw_genie.commands.item_raid import run_item_raid
 from hw_genie.core.utils import print_player_status
 from hw_genie.core.session_manager import SessionManager
@@ -10,11 +12,11 @@ HERO_MISSION_IDS = [76, 116, 193, 198, 203, 204, 214]
 
 
 def run_daily_raid(
-    client_or_headers,
-    item_payload=None,
-    account_alias=None,
+    client_or_headers: HWClient | dict[str, str],
+    item_payload: dict[str, Any] | None = None,
+    account_alias: str | None = None,
     item_max_iterations: int = 9999,
-):
+) -> tuple[tuple[list[MissionResult], int, ExchangeInfo | None], tuple[list[ShopResult] | None, None]]:
     if isinstance(client_or_headers, dict):
         from hw_genie.core.client import HWClient
 

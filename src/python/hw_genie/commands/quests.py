@@ -552,7 +552,7 @@ def run_quest_status(
     """
     account = resolve_account(account_alias)
 
-    def _emit_empty(error=None):
+    def _emit_empty(error: str | None = None) -> None:
         if as_json:
             payload = {"account": account, "total": 0, "quests": []}
             if error is not None:
@@ -628,15 +628,15 @@ def run_quest_status(
 
     shown_any = False
     for cat in CATEGORIES:
-        items = [q for q in visible if q.category == cat]
-        if not items:
+        cat_quests = [q for q in visible if q.category == cat]
+        if not cat_quests:
             continue
         shown_any = True
-        claimable = sum(1 for q in items if q.is_claimable)
+        claimable = sum(1 for q in cat_quests if q.is_claimable)
         label = CATEGORY_LABELS[cat]
         suffix = f" ({claimable} claimable)" if show_all and claimable else ""
         print(f"\n🔹 {label}{suffix}")
-        for q in items:
+        for q in cat_quests:
             target = q.target if q.target is not None else "?"
             mark = "🎁" if q.is_claimable else ("⏳" if q.progress > 0 else "⬜")
             print(
@@ -653,7 +653,9 @@ def get_quest_defaults(account: str) -> dict[int, dict[str, Any]]:
     """``account_configs`` の ``quest_defaults`` を読み込む（quest_id → 引数上書き値）。"""
     data = SessionManager.load(account)
     raw = data.get(QUEST_DEFAULTS_KEY) or {}
-    return {int(k): dict(v) for k, v in raw.items()}
+    # raw 形式不正時は空として扱う（エントリ単位の検証は行わない）。
+    raw_map = raw if isinstance(raw, dict) else {}
+    return {int(k): dict(v) for k, v in raw_map.items()}
 
 
 def set_quest_defaults(account: str, quest_id: int, key: str, value: Any) -> Any:
@@ -1729,10 +1731,10 @@ def _run_guild_glyph_phase(
         print(f"\nℹ️  [{account}] {GUILD_GLYPH_LABEL}: already ran this cycle ({at_label}); skipping.")
         return
 
-    args, error = _guild_glyph_args(defaults)
+    args, glyph_error = _guild_glyph_args(defaults)
     if args is None:
-        failures.append(_guild_glyph_failure(account, "heroEnchantRune", error or "-"))
-        print(f"❌ [{account}] {GUILD_GLYPH_LABEL} cannot execute: {error}")
+        failures.append(_guild_glyph_failure(account, "heroEnchantRune", glyph_error or "-"))
+        print(f"❌ [{account}] {GUILD_GLYPH_LABEL} cannot execute: {glyph_error}")
         return
 
     rpc_name = _rpc_display(ApiAction.HERO_ENCHANT_RUNE)
