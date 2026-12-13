@@ -2,7 +2,7 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Any, Optional, TypedDict, cast
+from typing import Any, TypedDict, cast
 import requests
 from hw_genie.core.client import (
     AUTH_ERROR_NAMES,
@@ -178,7 +178,7 @@ def save_session(data: SessionData, account: str = "default") -> None:
     SessionManager.save(account, cast(AccountData, payload))
 
 
-def load_session(account: str = "default") -> Optional[SessionData]:
+def load_session(account: str = "default") -> SessionData | None:
     loaded: dict[str, Any] = cast(dict[str, Any], SessionManager.load(account))
     if not loaded:
         return None

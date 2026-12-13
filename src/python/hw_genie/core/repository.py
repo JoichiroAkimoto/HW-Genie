@@ -2,7 +2,7 @@ import copy
 import json
 import logging
 from collections.abc import Callable
-from typing import Any, TypedDict, cast
+from typing import Any, TypedDict, TypeVar, cast
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 from .database import (
@@ -114,8 +114,11 @@ def _deserialize_config_value(raw_value: Any) -> Any:
     return raw_value
 
 
+T = TypeVar("T")
+
+
 class SessionRepository:
-    def _read_with_retry(self, fn: Callable[[], Any]) -> Any:
+    def _read_with_retry(self, fn: Callable[[], T]) -> T:
         """Run a read ``fn``, retrying transient DB errors (Hrana stream death).
 
         In remote-direct mode (``TURSO_READ_REMOTE=true``, used by the
@@ -125,7 +128,7 @@ class SessionRepository:
         validation errors do not dispose (connections stay healthy).
         """
 
-        def _attempt() -> Any:
+        def _attempt() -> T:
             try:
                 return fn()
             except Exception as exc:
@@ -468,7 +471,7 @@ class SessionRepository:
                     if k == "player":
                         continue
                     if k == "memo":
-                        account_rec.memo = cast(str, v)
+                        account_rec.memo = cast(str | None, v)
                     elif k == "last_item_raid_mission_id":
                         try:
                             account_rec.last_mission_id = int(cast(Any, v))

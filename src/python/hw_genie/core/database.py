@@ -12,7 +12,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import Any, NotRequired, TypedDict, cast
+from typing import Any, NotRequired, TypedDict, TypeVar, cast
 import urllib.parse
 from sqlalchemy import create_engine
 from sqlalchemy import util
@@ -180,13 +180,16 @@ def defer_sigint() -> Iterator[None]:
             )
 
 
+T = TypeVar("T")
+
+
 def retry_on_wal_contention(
-    fn: Callable[[], Any],
+    fn: Callable[[], T],
     *,
     attempts: int = 5,
     base_delay: float = 0.2,
     logger: logging.Logger | None = None,
-) -> Any:
+) -> T:
     """Call ``fn`` (no args), retrying transient DB errors with backoff.
 
     NOTE: the name is historical — this helper no longer retries only WAL
@@ -223,6 +226,7 @@ def retry_on_wal_contention(
                 )
             jittered = base_delay * (2 ** (attempt - 1)) * random.uniform(0.5, 1.5)
             time.sleep(jittered)
+    raise AssertionError("unreachable")
 
 
 # Backwards-compatible alias for the historical name (the helper now retries
@@ -357,7 +361,7 @@ class TursoReplicaDialect(SQLiteDialect_libsql):
             ("secure", bool),
         )
         opts = dict(url.query)
-        connect_args: dict = {}
+        connect_args: dict[str, Any] = {}
         for key, type_ in pysqlite_args:
             util.coerce_kw_type(opts, key, type_, dest=connect_args)
 
@@ -508,10 +512,10 @@ class Account(Base):
 
 class AccountConfig(Base):
     __tablename__ = "account_configs"
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    account_id = Column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False)
-    config_key = Column(String, nullable=False)
-    config_value = Column(JSON)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False)
+    config_key: Mapped[str] = mapped_column(String, nullable=False)
+    config_value: Mapped[Any] = mapped_column(JSON, nullable=True)
     __table_args__ = (UniqueConstraint("account_id", "config_key", name="_account_config_uc"),)
     # Using a unique constraint on (account_id, config_key) to ensure Key-Value uniqueness per account
 
@@ -551,18 +555,18 @@ class RunLog(Base):
     """
 
     __tablename__ = "run_logs"
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    started_at = Column(DateTime, nullable=False)
-    finished_at = Column(DateTime, nullable=False)
-    mode = Column(String, nullable=False)
-    status = Column(String, nullable=False)
-    exit_code = Column(Integer, nullable=True)
-    accounts = Column(JSON, nullable=False)
-    error_summary = Column(String, nullable=True)
-    log_text = Column(Text, nullable=True)
-    log_file = Column(String, nullable=True)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    finished_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    mode: Mapped[str] = mapped_column(String, nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    accounts: Mapped[Any] = mapped_column(JSON, nullable=False)
+    error_summary: Mapped[str | None] = mapped_column(String, nullable=True)
+    log_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    log_file: Mapped[str | None] = mapped_column(String, nullable=True)
     # 実行環境識別子（例: "ak@ak-mac"）。HWGENIE_HOST で明示上書き可能。
-    hostname = Column(String, nullable=True)
+    hostname: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class TeamConfig(Base):
@@ -575,31 +579,29 @@ class TeamConfig(Base):
     """
 
     __tablename__ = "team_configs"
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    config_hash = Column(String(64), unique=True, nullable=False)
-    lineup_key = Column(String(64), nullable=False, index=True)
-    format = Column(String(16), nullable=False)
-    heroes_summary = Column(String(64), nullable=False)
-    pet_id = Column(Integer, nullable=True)
-    banner_id = Column(Integer, nullable=True)
-    config_json = Column(JSON, nullable=False)
-    completeness = Column(String(16), nullable=False, default="full")
-    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    config_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    lineup_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    format: Mapped[str] = mapped_column(String(16), nullable=False)
+    heroes_summary: Mapped[str] = mapped_column(String(64), nullable=False)
+    pet_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    banner_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    config_json: Mapped[Any] = mapped_column(JSON, nullable=False)
+    completeness: Mapped[str] = mapped_column(String(16), nullable=False, default="full")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
 
 
 class TeamConfigHero(Base):
     """Per-slot hero rows for a :class:`TeamConfig` (searchable form)."""
 
     __tablename__ = "team_config_heroes"
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    team_config_id = Column(
-        Integer, ForeignKey("team_configs.id", ondelete="CASCADE"), nullable=False
-    )
-    slot = Column(Integer, nullable=False)
-    hero_id = Column(Integer, nullable=False, index=True)
-    level = Column(Integer, nullable=True)
-    star = Column(Integer, nullable=True)
-    power = Column(Integer, nullable=True)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    team_config_id: Mapped[int] = mapped_column(Integer, ForeignKey("team_configs.id", ondelete="CASCADE"), nullable=False)
+    slot: Mapped[int] = mapped_column(Integer, nullable=False)
+    hero_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    level: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    star: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    power: Mapped[int | None] = mapped_column(Integer, nullable=True)
     __table_args__ = (
         UniqueConstraint("team_config_id", "slot", name="_team_config_hero_uc"),
     )
@@ -630,36 +632,31 @@ class BattleRecord(Base):
     """
 
     __tablename__ = "battle_records"
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    account_id = Column(
-        Integer,
-        ForeignKey("accounts.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
-    battle_type = Column(String(16), nullable=False)
-    source = Column(String(16), nullable=False)
-    source_record_id = Column(String(64), nullable=False)
-    battle_id = Column(String(64), nullable=True)
-    occurred_at = Column(DateTime, nullable=False)
-    ended_at = Column(DateTime, nullable=True)
-    game_version = Column(String(32), nullable=True)
-    attacker_config_id = Column(Integer, ForeignKey("team_configs.id"), nullable=True)
-    defender_config_id = Column(Integer, ForeignKey("team_configs.id"), nullable=True)
-    attacker_lineup_key = Column(String(64), nullable=False)
-    defender_lineup_key = Column(String(64), nullable=False)
-    matchup_key = Column(String(64), nullable=False)
-    attacker_player_id = Column(String(32), nullable=True)
-    defender_player_id = Column(String(32), nullable=True)
-    viewer_role = Column(String(16), nullable=True)
-    seed = Column(BigInteger, nullable=True)
-    win = Column(Boolean, nullable=True)
-    stars = Column(Integer, nullable=True)
-    deterministic = Column(Boolean, nullable=True)
-    authoritative = Column(Boolean, nullable=False, default=True)
-    engine = Column(String(24), nullable=False, default="game-server")
-    completeness = Column(String(16), nullable=False, default="full")
-    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False, index=True)
+    battle_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+    source_record_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    battle_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    game_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    attacker_config_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("team_configs.id"), nullable=True)
+    defender_config_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("team_configs.id"), nullable=True)
+    attacker_lineup_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    defender_lineup_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    matchup_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    attacker_player_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    defender_player_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    viewer_role: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    seed: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    win: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    stars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    deterministic: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    authoritative: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    engine: Mapped[str] = mapped_column(String(24), nullable=False, default="game-server")
+    completeness: Mapped[str] = mapped_column(String(16), nullable=False, default="full")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
     __table_args__ = (
         UniqueConstraint("source", "source_record_id", name="_battle_source_uc"),
         # Global replay-id uniqueness for observation sources. Simulations use a
@@ -708,26 +705,17 @@ class BattleComparison(Base):
     """One prediction-vs-actual comparison of two :class:`BattleRecord` rows."""
 
     __tablename__ = "battle_comparisons"
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    account_id = Column(
-        Integer,
-        ForeignKey("accounts.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
-    predicted_battle_id = Column(
-        Integer, ForeignKey("battle_records.id"), nullable=False
-    )
-    actual_battle_id = Column(
-        Integer, ForeignKey("battle_records.id"), nullable=False
-    )
-    expected_win = Column(Boolean, nullable=True)
-    actual_win = Column(Boolean, nullable=True)
-    expected_stars = Column(Integer, nullable=True)
-    actual_stars = Column(Integer, nullable=True)
-    mismatch_type = Column(String(16), nullable=False)
-    delta_stars = Column(Integer, nullable=True)
-    evaluated_at = Column(DateTime, server_default=func.now(), nullable=False)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False, index=True)
+    predicted_battle_id: Mapped[int] = mapped_column(Integer, ForeignKey("battle_records.id"), nullable=False)
+    actual_battle_id: Mapped[int] = mapped_column(Integer, ForeignKey("battle_records.id"), nullable=False)
+    expected_win: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    actual_win: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    expected_stars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    actual_stars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    mismatch_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    delta_stars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    evaluated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
     __table_args__ = (
         UniqueConstraint(
             "predicted_battle_id",
@@ -990,7 +978,7 @@ def _build_remote_libsql_url(
     """
     turso_sync_url = env.get("TURSO_SYNC_URL")
     turso_auth_token = env.get("TURSO_AUTH_TOKEN")
-    if turso_sync_url is None:
+    if not turso_sync_url:
         raise ValueError("TURSO_SYNC_URL is required")
     parsed = urllib.parse.urlparse(turso_sync_url)
     netloc = parsed.netloc or turso_sync_url

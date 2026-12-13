@@ -72,7 +72,7 @@ class SessionManager:
         headers = data.get("headers")
         if not isinstance(headers, dict):
             return data
-        cleaned: dict[str, Any] = {
+        cleaned = {
             key: value
             for key, value in headers.items()
             if str(key).lower() != SIGNATURE_HEADER
@@ -105,7 +105,7 @@ class SessionManager:
         cls.repo.update_config(resolved_account, {"last_item_raid_mission_id": mission_id})
 
     @classmethod
-    def build_item_raid_payload(cls, account: str = "default") -> dict | None:
+    def build_item_raid_payload(cls, account: str = "default") -> dict[str, Any] | None:
         """Build an item-raid payload for ``account`` from the stored mission id.
 
         Returns ``None`` when no mission id is configured for the account

@@ -5,7 +5,7 @@ import unicodedata
 
 from datetime import datetime, timezone
 
-from typing import TYPE_CHECKING, Any, TextIO, cast
+from typing import TYPE_CHECKING, TextIO
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 if TYPE_CHECKING:
@@ -89,9 +89,11 @@ def energy_over_cap(level: int | str | None, energy: int | str | None) -> bool:
     Auto-recovery stops once energy is above the cap, so this is a "stuck"
     state worth highlighting red. Unknown/non-numeric level or energy → False.
     """
+    if level is None or energy is None:
+        return False
     try:
-        level_int = int(cast(Any, level))
-        energy_int = int(cast(Any, energy))
+        level_int = int(level)
+        energy_int = int(energy)
     except (TypeError, ValueError):
         return False
     return energy_int > max_energy_for_level(level_int)
