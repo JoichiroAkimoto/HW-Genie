@@ -5840,13 +5840,7 @@ def main(argv: Iterable[str] | None = None) -> None:
     except HWAuthError as e:
         print(f"\n{Emojis.ERROR}Authentication Error: {e}", file=sys.stderr)
         sys.exit(1)
-    except HWCliError as e:
-        print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
-        sys.exit(1)
-    except ChallengeError as e:
-        print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
-        sys.exit(1)
-    except (BattleLogError, BridgeError, AsgardRaidError) as e:
+    except (HWCliError, ChallengeError, BattleLogError, BridgeError, AsgardRaidError) as e:
         print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
         sys.exit(1)
     except SchemaVersionError as e:
