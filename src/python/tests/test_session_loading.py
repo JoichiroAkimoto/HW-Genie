@@ -87,7 +87,7 @@ def test_challenge_client_raises_session_not_found(monkeypatch):
         _challenge_client("Alice")
 
 
-def test_cmd_chat_missing_session_raises_session_not_found(monkeypatch):
+def test_cmd_chat_missing_session_raises_session_not_found():
     """cmd_chat はセッション欠落時に SessionNotFoundError を送出する。"""
     from hw_genie.core.client import SessionNotFoundError
     from hw_genie.main import cmd_chat
