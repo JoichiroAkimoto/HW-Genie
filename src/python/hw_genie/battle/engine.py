@@ -606,6 +606,56 @@ def _browser_headers(headers: dict[str, str] | None) -> dict[str, str] | None:
     return filtered or None
 
 
+class _PageLike(Protocol):
+    """Playwright のページ操作で本モジュールが使う面だけを表す。"""
+
+    def goto(
+        self, url: str, *, wait_until: str | None = ..., timeout: float | None = ...
+    ) -> Any: ...
+
+    def wait_for_function(
+        self, expression: str, *args: Any, timeout: float | None = ...
+    ) -> Any: ...
+
+    def evaluate(self, expression: str, arg: Any = ...) -> Any: ...
+
+
+class _ContextLike(Protocol):
+    def new_page(self) -> _PageLike: ...
+
+    def close(self) -> None: ...
+
+
+class _BrowserLike(Protocol):
+    def new_context(
+        self, *, extra_http_headers: dict[str, str] | None = ...
+    ) -> _ContextLike: ...
+
+    def close(self) -> None: ...
+
+
+class _ChromiumLike(Protocol):
+    def launch(self, *, headless: bool = ...) -> _BrowserLike: ...
+
+
+class _PlaywrightLike(Protocol):
+    """起動済み Playwright の使用面。"""
+
+    chromium: _ChromiumLike
+
+    def stop(self) -> None: ...
+
+
+class _SyncPlaywrightLike(Protocol):
+    """``sync_playwright()`` の戻り値（起動前マネージャ）。"""
+
+    def start(self) -> _PlaywrightLike: ...
+
+    def __enter__(self) -> _PlaywrightLike: ...
+
+    def __exit__(self, *args: Any) -> bool | None: ...
+
+
 class PlaywrightBattleEngine:
     """Headless browser battle engine via Playwright.
 
@@ -643,7 +693,8 @@ class PlaywrightBattleEngine:
         import json
 
         try:
-            with sync_playwright() as p:
+            playwright: _SyncPlaywrightLike = sync_playwright()
+            with playwright as p:
                 browser = p.chromium.launch(headless=self.headless)
                 try:
                     # Isolated context per battle (equiv. to Firefox container)
@@ -737,17 +788,17 @@ class PersistentPlaywrightBattleEngine:
         self.recycle_every = max(0, int(recycle_every))
         self.config_getter = config_getter
         self.engine_name = "oracle-playwright"
-        # Playwright は任意依存で gate 環境に未導入のため、ブラウザ系属性は Any とする。
-        self._playwright: Any = None
-        self._browser: Any = None
-        self._context: Any = None
-        self._page: Any = None
+        # Playwright は任意依存で gate 環境に未導入のため、ブラウザ系は Protocol で表す。
+        self._playwright: _PlaywrightLike | None = None
+        self._browser: _BrowserLike | None = None
+        self._context: _ContextLike | None = None
+        self._page: _PageLike | None = None
         # Counts every calc() call, including failures: a failed attempt may
         # leave the page in an unknown state, so it must advance the recycle
         # schedule exactly like a success.
         self._attempts = 0
 
-    def _ensure_page(self) -> Any:  # pragma: no cover - browser
+    def _ensure_page(self) -> _PageLike:  # pragma: no cover - browser
         if self._page is not None:
             return self._page
         try:
