@@ -6,7 +6,13 @@ from unittest.mock import patch
 import pytest
 
 from hw_genie.core import auth as auth_module
-from hw_genie.core.client import CurlExtractionError, HWCliError, SessionUpdateError
+from hw_genie.core.client import (
+    AccountNotFoundError,
+    CurlExtractionError,
+    HWCliError,
+    SessionNotFoundError,
+    SessionUpdateError,
+)
 from hw_genie.core.session_manager import SessionManager
 from hw_genie.main import cmd_auth
 
@@ -745,6 +751,30 @@ def test_cmd_auth_curl_without_headers_raises_curl_extraction():
         memo=None, curl="curl https://example.invalid/", update=None,
     )
     with pytest.raises(CurlExtractionError, match="Could not extract x-auth-"):
+        cmd_auth(args)
+
+
+def test_cmd_auth_memo_unregistered_raises_account_not_found(monkeypatch):
+    """--memo 対象が DB に無い場合は AccountNotFoundError を送出する。"""
+    monkeypatch.setattr(SessionManager, "load", classmethod(lambda cls, account: None))
+    monkeypatch.setattr("hw_genie.main.resolve_account", lambda account: "Ghost")
+    args = SimpleNamespace(
+        fresh=False, list=False, list_names=False, account="Ghost",
+        memo="hi", curl=None, update=None,
+    )
+    with pytest.raises(AccountNotFoundError, match="not found in database"):
+        cmd_auth(args)
+
+
+def test_cmd_auth_display_missing_session_raises_session_not_found(monkeypatch):
+    """表示時にセッションが無い場合は SessionNotFoundError を送出する。"""
+    monkeypatch.setattr("hw_genie.main.resolve_account", lambda account: "Ghost")
+    monkeypatch.setattr("hw_genie.main.load_session", lambda account: None)
+    args = SimpleNamespace(
+        fresh=False, list=False, list_names=False, account="Ghost",
+        memo=None, curl=None, update=None, info=False,
+    )
+    with pytest.raises(SessionNotFoundError, match="Session not found for account 'Ghost'"):
         cmd_auth(args)
 
 
