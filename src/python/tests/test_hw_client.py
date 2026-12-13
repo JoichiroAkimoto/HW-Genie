@@ -79,6 +79,9 @@ def test_auth_error_handling_401(default_headers, mock_sleep):
             with pytest.raises(HWAuthError):
                 client.call({"calls": []})
 
+        # 401 ではリトライせず1回だけ送信する
+        assert mock_post.call_count == 1
+
 
 def test_auth_error_handling_json(default_headers, mock_sleep):
     """JSON 内の 'auth' エラー名による認証エラー検知のテスト"""

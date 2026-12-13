@@ -99,3 +99,18 @@ def test_unexpected_error_propagates_instead_of_unexpected_response(client):
 
         with pytest.raises(RuntimeError, match="bug in transport"):
             client.call({"calls": []})
+
+
+def test_repeated_calls_reuse_injected_session_and_increment_request_id(client_with_mock_session):
+    """注入された同一セッションへの複数回呼び出しで request-id が毎回増える。"""
+    client, mock_session = client_with_mock_session
+    ok = MagicMock(status_code=200)
+    ok.json.return_value = {"results": [{"result": {"status": "ok"}}]}
+    mock_session.post.return_value = ok
+
+    for _ in range(3):
+        assert client.call({"calls": []}).is_success
+
+    assert mock_session.post.call_count == 3
+    posted_ids = [c.kwargs["headers"]["x-request-id"] for c in mock_session.post.call_args_list]
+    assert posted_ids == ["101", "102", "103"]
