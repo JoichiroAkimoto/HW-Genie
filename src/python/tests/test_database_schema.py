@@ -1892,3 +1892,58 @@ def test_is_schema_meta_missing_value_column_accepts_qualified_name():
     assert db_module._is_schema_meta_missing_value_column(
         Exception("no such column: main.schema_meta.value")
     )
+
+
+def test_ensure_env_loaded_reads_dotenv_once(tmp_path, monkeypatch):
+    """.env は初回呼び出し時にのみ読み込み、以降は再読み込みしない。"""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "HWGENIE_TEST_KEY=from-dotenv\n# comment\n\nOTHER_KEY=1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(db_module, "env_path", str(env_file))
+    monkeypatch.setattr(db_module, "_env_loaded", False)
+    monkeypatch.setenv("HWGENIE_TEST_KEY", "from-shell")
+    monkeypatch.setenv("OTHER_KEY", "sentinel")
+
+    db_module.ensure_env_loaded()
+    assert os.environ["HWGENIE_TEST_KEY"] == "from-dotenv"
+    assert os.environ["OTHER_KEY"] == "1"
+
+    env_file.write_text("HWGENIE_TEST_KEY=changed\n", encoding="utf-8")
+    db_module.ensure_env_loaded()
+    assert os.environ["HWGENIE_TEST_KEY"] == "from-dotenv"
+
+
+def test_build_database_config_without_env_loads_dotenv(tmp_path, monkeypatch):
+    """env 省略時は .env を読み込み、明示した場合は読み込まない。"""
+    env_file = tmp_path / ".env"
+    env_file.write_text("HWGENIE_TEST_KEY=from-dotenv\n", encoding="utf-8")
+    monkeypatch.setattr(db_module, "env_path", str(env_file))
+    monkeypatch.setattr(db_module, "_env_loaded", False)
+    monkeypatch.setenv("HWGENIE_TEST_KEY", "from-shell")
+
+    db_module.build_database_config(env={})
+    assert os.environ["HWGENIE_TEST_KEY"] == "from-shell"
+
+    db_module.build_database_config()
+    assert os.environ["HWGENIE_TEST_KEY"] == "from-dotenv"
+
+
+def test_get_write_engine_loads_dotenv(tmp_path, monkeypatch):
+    """get_write_engine は TURSO_WRITE_REMOTE を読む前に .env を読み込む。"""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "HWGENIE_TEST_KEY=from-dotenv\nTURSO_WRITE_REMOTE=false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(db_module, "env_path", str(env_file))
+    monkeypatch.setattr(db_module, "_env_loaded", False)
+    monkeypatch.setattr(db_module, "_write_engine", None)
+    monkeypatch.setenv("HWGENIE_TEST_KEY", "from-shell")
+    monkeypatch.setenv("TURSO_WRITE_REMOTE", "sentinel")
+    sentinel = object()
+    monkeypatch.setattr(db_module, "get_engine", lambda: sentinel)
+
+    assert db_module.get_write_engine() is sentinel
+    assert os.environ["HWGENIE_TEST_KEY"] == "from-dotenv"

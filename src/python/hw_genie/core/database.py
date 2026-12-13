@@ -768,15 +768,28 @@ def _find_pkg_root(start: str) -> str:
 
 PKG_ROOT = _find_pkg_root(__file__)
 
-# .env ファイルが存在する場合は環境変数にロードする
+# .env は import 時には読み込まず、初回の DB 設定構築時に ensure_env_loaded() で読む。
 env_path = os.path.join(PKG_ROOT, ".env")
-if os.path.exists(env_path):
-    with open(env_path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                key, val = line.split("=", 1)
-                os.environ[key.strip()] = val.strip()
+_env_loaded = False
+_env_load_lock = threading.Lock()
+
+
+def ensure_env_loaded() -> None:
+    """Load ``.env`` into ``os.environ`` on first call (idempotent per process)."""
+    global _env_loaded
+    if _env_loaded:
+        return
+    with _env_load_lock:
+        if _env_loaded:
+            return
+        if os.path.exists(env_path):
+            with open(env_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#") and "=" in line:
+                        key, val = line.split("=", 1)
+                        os.environ[key.strip()] = val.strip()
+        _env_loaded = True
 
 DEFAULT_DB_PATH = os.path.join(PKG_ROOT, "data", "hw_genie.db")
 DEFAULT_DB_URL = f"sqlite:///{DEFAULT_DB_PATH}"
@@ -803,9 +816,9 @@ def build_database_config(env: Mapping[str, str] | None = None) -> tuple[str, Da
     Build the database connection URL and SQLAlchemy connect_args.
 
     Reads the relevant environment variables (or ``os.environ`` when ``env`` is
-    omitted) and resolves the final ``db_url`` / ``connect_args`` pair. This is a
-    pure function: it has no module-level side effects and is safe to call from
-    tests with a mocked environment.
+    omitted, loading ``.env`` on first use) and resolves the final ``db_url`` /
+    ``connect_args`` pair. Passing an explicit ``env`` mapping keeps the call
+    side-effect free and safe to use from tests instead of ``os.environ``.
 
     Turso Embedded Replicas (Syncs) are enabled by setting ``TURSO_SYNC_URL``.
     In that mode the local SQLite file (from ``DATABASE_URL``) becomes a replica
@@ -814,7 +827,9 @@ def build_database_config(env: Mapping[str, str] | None = None) -> tuple[str, Da
     Returns:
         tuple: ``(db_url, connect_args)``.
     """
-    env = os.environ if env is None else env
+    if env is None:
+        ensure_env_loaded()
+        env = os.environ
 
     # 環境変数 DATABASE_URL で接続先を切り替え可能に
     db_url = env.get("DATABASE_URL", DEFAULT_DB_URL)
@@ -1007,7 +1022,9 @@ def build_write_database_config(env: Mapping[str, str] | None = None) -> tuple[s
     With the flag off (default), writes use the same replica config as reads
     (backwards compatible).
     """
-    env = os.environ if env is None else env
+    if env is None:
+        ensure_env_loaded()
+        env = os.environ
 
     if (
         env.get("TURSO_WRITE_REMOTE", "false").lower() == "true"
@@ -1073,6 +1090,7 @@ def get_write_engine() -> Engine:
     if _write_engine is None:
         with _init_lock:
             if _write_engine is None:
+                ensure_env_loaded()
                 env = os.environ
                 if env.get("TURSO_WRITE_REMOTE", "false").lower() != "true":
                     # No remote writes configured: reuse the (replica) read engine.

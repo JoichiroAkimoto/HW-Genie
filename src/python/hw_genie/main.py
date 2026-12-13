@@ -464,6 +464,9 @@ def cmd_auth(args: argparse.Namespace) -> None:
 
 def cmd_auth_server(args: argparse.Namespace) -> None:
     """認証キャプチャサーバーを起動"""
+    from hw_genie.core.database import ensure_env_loaded
+
+    ensure_env_loaded()
     host = os.environ.get("HW_GENIE_AUTH_HOST", "127.0.0.1")
     port = args.port or int(os.environ.get("HW_GENIE_AUTH_PORT", 8765))
     run_server(host=host, port=port, once=args.once)
@@ -1948,6 +1951,9 @@ def _sync_replica(quiet: bool = False) -> bool:
     ``battle import`` / ``battle import-hwa`` with ``--no-sync``) can keep
     stdout JSON-clean and report the failure itself on stderr.
     """
+    from hw_genie.core.database import ensure_env_loaded
+
+    ensure_env_loaded()
     sync_url = os.environ.get("TURSO_SYNC_URL")
     if not sync_url:
         if not quiet:
@@ -5874,6 +5880,10 @@ def main(argv: Iterable[str] | None = None) -> None:
     # so it keeps the on-connect sync to read a fresh replica (there is no
     # terminal sync to replace it).
     if getattr(args, "no_sync", False) and not getattr(args, "dry_run", False):
+        from hw_genie.core.database import ensure_env_loaded
+
+        # .env を先に読み込んでから上書きする（後段の初回ロードで .env 値に上書きされないように）。
+        ensure_env_loaded()
         os.environ["TURSO_SYNC_ON_CONNECT"] = "false"
 
     from hw_genie.core.client import HWAuthError
