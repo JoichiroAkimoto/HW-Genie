@@ -209,13 +209,14 @@ def test_cmd_seers_game_clean_zero_games_exit_0(monkeypatch):
     main_mod.cmd_seers_game(_seers_handler_args())
 
 
-def test_cmd_seers_game_failure_exit_1(monkeypatch, capsys):
+def test_cmd_seers_game_failure_raises_cli_error(monkeypatch):
     import pytest
 
     import hw_genie.main as main_mod
     from hw_genie.commands.seers_game import SeersGameResult
+    from hw_genie.core.client import HWCliError
 
-    # 1 ゲームも消化できず last_error が残った場合は失敗（exit 1）。
+    # 1 ゲームも消化できず last_error が残った場合は失敗として送出する。
     # ただし枯渇 (NotEnough) は正常終了のため別テストで確認する。
     _patch_seers_handler(
         monkeypatch,
@@ -223,29 +224,26 @@ def test_cmd_seers_game_failure_exit_1(monkeypatch, capsys):
             games_played=0, games_failed=1, last_error="boom"
         ),
     )
-    with pytest.raises(SystemExit) as e:
+    with pytest.raises(HWCliError, match="Seer's Game failed: boom"):
         main_mod.cmd_seers_game(_seers_handler_args())
-    assert e.value.code == 1
-    assert "Error" in capsys.readouterr().err
 
 
-def test_cmd_seers_game_played_with_failure_exit_1(monkeypatch, capsys):
+def test_cmd_seers_game_played_with_failure_raises_cli_error(monkeypatch):
     import pytest
 
     import hw_genie.main as main_mod
     from hw_genie.commands.seers_game import SeersGameResult
+    from hw_genie.core.client import HWCliError
 
-    # ≥1 ゲーム消化後も games_failed>=1 は失敗（exit 1）。
+    # ≥1 ゲーム消化後も games_failed>=1 は失敗として送出する。
     _patch_seers_handler(
         monkeypatch,
         lambda *a, **k: SeersGameResult(
             games_played=1, games_failed=1, last_error="LimitReached"
         ),
     )
-    with pytest.raises(SystemExit) as e:
+    with pytest.raises(HWCliError, match="Seer's Game failed: LimitReached"):
         main_mod.cmd_seers_game(_seers_handler_args())
-    assert e.value.code == 1
-    assert "Error" in capsys.readouterr().err
 
 
 def test_cmd_seers_game_depletion_zero_games_exit_0(monkeypatch, capsys):

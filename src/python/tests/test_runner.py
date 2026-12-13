@@ -1800,6 +1800,61 @@ def test_cmd_item_raid_falls_back_to_times(monkeypatch):
     assert captured["max_iterations"] == 3
 
 
+def _raid_item_args(payload):
+    args = MagicMock()
+    args.account = None
+    args.curl = None
+    args.payload = payload
+    args.iterations = None
+    args.times = 1
+    return args
+
+
+def test_cmd_item_raid_invalid_payload_raises_curl_extraction(monkeypatch):
+    from hw_genie import main
+    from hw_genie.core.client import CurlExtractionError
+
+    monkeypatch.setattr("hw_genie.main._ensure_session", lambda a: {"headers": {}})
+
+    with pytest.raises(CurlExtractionError, match="Failed to load payload"):
+        main.cmd_raid_item(_raid_item_args("{not json"))
+
+    nested = '{"a":' * 10000 + "1" + "}" * 10000
+    with pytest.raises(CurlExtractionError, match="Failed to load payload"):
+        main.cmd_raid_item(_raid_item_args(nested))
+
+
+def test_cmd_item_raid_missing_payload_file_raises_curl_extraction(monkeypatch):
+    from hw_genie import main
+    from hw_genie.core.client import CurlExtractionError
+
+    monkeypatch.setattr("hw_genie.main._ensure_session", lambda a: {"headers": {}})
+
+    with pytest.raises(CurlExtractionError, match="Failed to load payload"):
+        main.cmd_raid_item(_raid_item_args("/nonexistent/payload.json"))
+
+
+def test_cmd_item_raid_curl_without_payload_raises_curl_extraction(monkeypatch):
+    from hw_genie import main
+    from hw_genie.core.client import CurlExtractionError
+
+    monkeypatch.setattr("hw_genie.main._ensure_session", lambda a: {"headers": {}})
+    args = _raid_item_args(None)
+    args.curl = "curl https://example.invalid/"
+    with pytest.raises(CurlExtractionError, match="Could not extract JSON payload"):
+        main.cmd_raid_item(args)
+
+
+def test_cmd_item_raid_missing_payload_raises_cli_error(monkeypatch):
+    from hw_genie import main
+    from hw_genie.core.client import HWCliError
+
+    monkeypatch.setattr("hw_genie.main._ensure_session", lambda a: {"headers": {}})
+
+    with pytest.raises(HWCliError, match="No payload provided"):
+        main.cmd_raid_item(_raid_item_args(None))
+
+
 def test_cmd_daily_passes_iterations(monkeypatch):
     from hw_genie import main
 

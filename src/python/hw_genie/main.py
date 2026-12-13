@@ -516,8 +516,9 @@ def cmd_raid_item(args: argparse.Namespace) -> None:
         # 2. ペイロードを抽出
         payload = extract_payload_from_curl(args.curl)
         if not payload:
-            print("Error: Could not extract JSON payload from the provided curl command.")
-            sys.exit(1)
+            raise CurlExtractionError(
+                "Could not extract JSON payload from the provided curl command."
+            )
     else:
         try:
             if args.payload and args.payload.startswith("{"):
@@ -525,17 +526,15 @@ def cmd_raid_item(args: argparse.Namespace) -> None:
             elif args.payload:
                 with open(args.payload, "r") as f:
                     payload = json.load(f)
-        except Exception as e:
-            print(f"Error loading payload: {e}")
-            sys.exit(1)
+        except (OSError, ValueError, RecursionError) as e:
+            raise CurlExtractionError(f"Failed to load payload: {e}") from e
 
     # セッション情報の読み込み（curlがない場合、または抽出に失敗した場合）
     if not headers:
         headers = _ensure_session(args)
 
     if not payload:
-        print("Error: No payload provided. Use --curl or provide a JSON payload.")
-        sys.exit(1)
+        raise HWCliError("No payload provided. Use --curl or provide a JSON payload.")
 
     client = HWClient(headers)
     max_iterations = (
@@ -589,7 +588,7 @@ def cmd_consumable_run(args: argparse.Namespace) -> None:
     from hw_genie.core.client import ResponseStatus
 
     if any(r.status in (ResponseStatus.ERROR, ResponseStatus.UNEXPECTED) for r in results):
-        sys.exit(1)
+        raise HWCliError("consumable run reported errors")
 
 
 def cmd_asgard_shop(args: argparse.Namespace) -> None:
@@ -607,7 +606,7 @@ def cmd_asgard_shop(args: argparse.Namespace) -> None:
         gold_buffs=args.gold_buffs,
     )
     if result.error:
-        sys.exit(1)
+        raise HWCliError(result.error)
 
 
 def cmd_asgard_raid_team_set(args: argparse.Namespace) -> None:
@@ -710,7 +709,9 @@ def cmd_asgard_raid_run(args: argparse.Namespace) -> None:
         dry_run=bool(args.dry_run),
     )
     if result.error or result.failed_count:
-        sys.exit(1)
+        raise HWCliError(
+            result.error or f"{result.failed_count} raid team(s) failed"
+        )
 
 
 def cmd_seers_game(args: argparse.Namespace) -> None:
@@ -740,7 +741,7 @@ def cmd_seers_game(args: argparse.Namespace) -> None:
         )
     except ValueError as exc:
         raise HWCliError(str(exc)) from exc
-    # exit-code 判定（cmd_asgard_shop の `if result.error: sys.exit(1)` に対応）。
+    # exit-code 判定（cmd_asgard_shop の `if result.error: raise HWCliError(...)` に対応）。
     # 枯渇 break（NotEnough。0 ゲームでも含む）は正常終了 exit 0。
     # 枯渇以外の last_error が残った場合（getState 読み取り失敗等）は失敗として exit 1。
     from hw_genie.commands.seers_game import is_clean_depletion
@@ -750,8 +751,9 @@ def cmd_seers_game(args: argparse.Namespace) -> None:
         and result.last_error
         and not is_clean_depletion(result.last_error)
     ):
-        print(f"Error: Seer's Game failed: {result.last_error}", file=sys.stderr)
-        sys.exit(1)
+        raise HWCliError(
+            f"Seer's Game failed: {result.last_error or f'{result.games_failed} game(s) failed'}"
+        )
 
 
 def cmd_power_tournament(args: argparse.Namespace) -> None:
@@ -785,7 +787,11 @@ def cmd_power_tournament(args: argparse.Namespace) -> None:
     else:
         render_power_tournament(result)
     if result.error or result.ranking_error or result.failed_claims:
-        sys.exit(1)
+        raise HWCliError(
+            result.error
+            or result.ranking_error
+            or f"{result.failed_claims} claim(s) failed"
+        )
 
 
 def cmd_gift(args: argparse.Namespace) -> None:
@@ -834,8 +840,9 @@ def cmd_gift(args: argparse.Namespace) -> None:
             limit=limit,
         )
     if result.is_failure:
-        print(f"Error: gift {result.mode} failed: {result.error or f'{result.failed} hero(es)'}", file=sys.stderr)
-        sys.exit(1)
+        raise HWCliError(
+            f"gift {result.mode} failed: {result.error or f'{result.failed} hero(es)'}"
+        )
 
 
 def cmd_arena_status(args: argparse.Namespace) -> None:
