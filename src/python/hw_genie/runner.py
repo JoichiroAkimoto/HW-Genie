@@ -31,7 +31,14 @@ from hw_genie.core.client import (
     load_session_headers,
 )
 from hw_genie.core.session_manager import SessionManager
-from hw_genie.core.utils import display_width, pad, rank_color, style
+from hw_genie.core.utils import (
+    display_width,
+    pad,
+    rank_color,
+    reset_log_account,
+    set_log_account,
+    style,
+)
 
 if TYPE_CHECKING:
     from hw_genie.core.battle_log import ImportStats
@@ -264,6 +271,17 @@ class ToeProgressDashboard:
                 pass
 
 
+def _run_for_account_entry(
+    account: str,
+    routine: Callable[[HWClient, str], object],
+) -> tuple[str, object | None, BaseException | None]:
+    token = set_log_account(account)
+    try:
+        return run_for_account(account, routine)
+    finally:
+        reset_log_account(token)
+
+
 def run_for_account(
     account: str,
     routine: Callable[[HWClient, str], object],
@@ -440,7 +458,7 @@ def run_all_accounts(
     results: dict[str, tuple[object | None, BaseException | None]] = {}
     pool = ThreadPoolExecutor(max_workers=workers)
     futures = {
-        pool.submit(run_for_account, acc, routine): acc for acc in accounts
+        pool.submit(_run_for_account_entry, acc, routine): acc for acc in accounts
     }
     try:
         for fut in as_completed(futures):

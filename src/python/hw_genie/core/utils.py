@@ -1,15 +1,64 @@
+import json
+import logging
 import os
 import shutil
 import sys
 import unicodedata
 
+from contextvars import ContextVar, Token
 from datetime import datetime, timezone
 
-from typing import TYPE_CHECKING, TextIO
+from typing import TYPE_CHECKING, Any, TextIO
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 if TYPE_CHECKING:
     from hw_genie.core.client import PlayerStatus
+
+# 構造化ログのアカウント相関ID。multi 実行時はワーカーごとに設定され、
+# JsonLogFormatter が全ログ行へ ``account`` として埋め込む。
+log_account_var: ContextVar[str | None] = ContextVar(
+    "hw_genie_log_account", default=None
+)
+
+
+def set_log_account(account: str | None) -> Token[str | None]:
+    """Set the account correlation id for subsequent log records."""
+    return log_account_var.set(account)
+
+
+def get_log_account() -> str | None:
+    """Return the current log correlation id, if any."""
+    return log_account_var.get()
+
+
+def reset_log_account(token: Token[str | None]) -> None:
+    """Restore the previous log correlation id."""
+    log_account_var.reset(token)
+
+
+class JsonLogFormatter(logging.Formatter):
+    """Format each log record as one JSON object per line."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, Any] = {
+            "ts": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        account = get_log_account()
+        if account is not None:
+            payload["account"] = account
+        if record.exc_info and record.exc_info[0] is not None:
+            payload["exception"] = self.formatException(record.exc_info)
+        if record.stack_info:
+            payload["stack"] = self.formatStack(record.stack_info)
+        text = json.dumps(payload, ensure_ascii=False)
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            text = json.dumps(payload)
+        return text
 
 # ANSI SGR 基本色（旧端末でも安全な 8 色のみ使用）
 _FG_CODES = {

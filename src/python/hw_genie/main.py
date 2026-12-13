@@ -27,7 +27,7 @@ from hw_genie.core.client import (
     resolve_account,
 )
 from hw_genie.core.auth import SessionData, load_session, update_session_with_headers, extract_headers_from_curl, extract_payload_from_curl
-from hw_genie.core.utils import format_number_with_suffix
+from hw_genie.core.utils import JsonLogFormatter, format_number_with_suffix
 from hw_genie.core.battle_log import as_int
 from hw_genie.commands.hero_raid import run_hero_raid
 from hw_genie.commands.item_raid import run_item_raid
@@ -5879,11 +5879,11 @@ def main(argv: Iterable[str] | None = None) -> None:
     # wrap their writes in ``_suppress_remote_sync``. A dry run writes nothing,
     # so it keeps the on-connect sync to read a fresh replica (there is no
     # terminal sync to replace it).
-    if getattr(args, "no_sync", False) and not getattr(args, "dry_run", False):
-        from hw_genie.core.database import ensure_env_loaded
+    from hw_genie.core.database import ensure_env_loaded
 
-        # .env を先に読み込んでから上書きする（後段の初回ロードで .env 値に上書きされないように）。
-        ensure_env_loaded()
+    ensure_env_loaded()
+    if getattr(args, "no_sync", False) and not getattr(args, "dry_run", False):
+        # .env は読み込み済みのため、この上書きは後段のロードで上書きされない。
         os.environ["TURSO_SYNC_ON_CONNECT"] = "false"
 
     from hw_genie.core.client import HWAuthError
@@ -5953,8 +5953,26 @@ def setup_logging(debug: bool = False, quiet: bool = False) -> None:
     shown. ``quiet`` selects WARNING (debug takes precedence over quiet).
     ``install_token_masking_filter`` (called later in ``main``) only
     calls ``basicConfig`` when no handler exists yet, so this INFO setup wins.
+
+    ``HWGENIE_LOG_FORMAT=json`` selects one-JSON-object-per-line output
+    (with per-account correlation in multi runs); any other value keeps
+    the plain-text format.
     """
     level = logging.DEBUG if debug else logging.WARNING if quiet else logging.INFO
+    if os.environ.get("HWGENIE_LOG_FORMAT", "").strip().lower() == "json":
+        handler = logging.StreamHandler()
+        handler.setFormatter(JsonLogFormatter())
+        root = logging.getLogger()
+        # 既存ハンドラに付いているフィルタ（トークンマスク等）を重複なく引き継ぐ。
+        seen_filter_ids: set[int] = set()
+        for old_handler in root.handlers:
+            for log_filter in old_handler.filters:
+                if id(log_filter) not in seen_filter_ids:
+                    handler.addFilter(log_filter)
+                    seen_filter_ids.add(id(log_filter))
+        root.handlers = [handler]
+        root.setLevel(level)
+        return
     # basicConfig only acts when no handler exists yet; force the level so the
     # parallel runner's progress/summary is shown even if a handler (e.g. the
     # token-masking filter) was already attached.
