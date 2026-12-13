@@ -387,16 +387,20 @@ async function loadRunLogs() {
     cell(tr, r.id); cell(tr, r.started_at); cell(tr, r.mode); cell(tr, r.status);
     cell(tr, r.ok + '/' + r.total); cell(tr, r.exit_code); cell(tr, r.hostname);
     tr.addEventListener('click', async () => {
+      const seq = ++detailSeq;
       try {
         const d = await fetchJson('/api/ui/run-logs/' + r.id);
-        const head = '[' + d.mode + ']' + (d.error_summary ? ' ' + d.error_summary : '') + '\\n';
+        if (seq !== detailSeq) return;
+        const head = '[' + d.mode + ']' + (d.error_summary ? ' ' + d.error_summary : '') + '\\n'
+          + (d.log_file ? 'log_file: ' + d.log_file + '\\n' : '');
         document.getElementById('log-detail').textContent = head + (d.log_text || '');
         document.getElementById('status').textContent = '';
-      } catch (e) { showError(e); }
+      } catch (e) { if (seq === detailSeq) showError(e); }
     });
     tbody.appendChild(tr);
   }
 }
+let detailSeq = 0;
 function showError(e) {
   document.getElementById('status').textContent = '読み込みに失敗しました: ' + e;
 }
