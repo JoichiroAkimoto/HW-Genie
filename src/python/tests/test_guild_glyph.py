@@ -493,7 +493,7 @@ def test_main_cmd_quests_set_default_glyph_rejects_bad_value(monkeypatch, capsys
 
     assert exc_info.value.code == 1
     err = capsys.readouterr().err
-    assert "❌ must be true or false" in err
+    assert "❌ guild_glyph_defaults['enabled'] must be true or false" in err
     assert "Unexpected Error" not in err
 
 
