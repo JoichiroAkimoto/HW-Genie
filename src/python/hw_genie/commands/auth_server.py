@@ -369,7 +369,6 @@ async function fetchJson(url) {
 }
 async function loadAccounts() {
   const rows = await fetchJson('/api/ui/accounts');
-  document.getElementById('status').textContent = '';
   const tbody = document.querySelector('#accounts tbody');
   for (const a of rows) {
     const tr = document.createElement('tr');
@@ -381,7 +380,6 @@ async function loadAccounts() {
 }
 async function loadRunLogs() {
   const rows = await fetchJson('/api/ui/run-logs?limit=50');
-  document.getElementById('status').textContent = '';
   const tbody = document.querySelector('#run-logs tbody');
   for (const r of rows) {
     const tr = document.createElement('tr');
@@ -402,7 +400,10 @@ async function loadRunLogs() {
 function showError(e) {
   document.getElementById('status').textContent = '読み込みに失敗しました: ' + e;
 }
-loadAccounts().catch(showError); loadRunLogs().catch(showError);
+Promise.allSettled([loadAccounts(), loadRunLogs()]).then((results) => {
+  const failed = results.find((r) => r.status === 'rejected');
+  if (failed) showError(failed.reason);
+});
 </script>
 </body>
 </html>"""

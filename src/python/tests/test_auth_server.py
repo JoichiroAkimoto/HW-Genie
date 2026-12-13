@@ -329,6 +329,12 @@ class TestManagementUi:
         )
         assert response.status_code == 200
         assert "access-control-allow-origin" not in response.headers
+        assert "access-control-allow-credentials" not in response.headers
+
+        page = client.get("/ui", headers={"Origin": "https://www.hero-wars.com"})
+        assert page.status_code == 200
+        assert "access-control-allow-origin" not in page.headers
+        assert "access-control-allow-credentials" not in page.headers
 
     def test_ui_run_logs_limit_validation(self, client):
         assert client.get("/api/ui/run-logs?limit=0").status_code == 422
