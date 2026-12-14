@@ -211,15 +211,13 @@ def test_use_consumable_recursive_only_for_lootbox(mock_client, caplog):
     assert sent == [{"libId": 17, "amount": 1}, {"libId": 509, "amount": 17}]
     assert any(
         "recursive" in r.getMessage()
-        and "Stamina Potion (120)" in r.getMessage()
-        and "17" in r.getMessage()
+        and "Stamina Potion (120) (libId 17)" in r.getMessage()
         and "consumableUseStamina" in r.getMessage()
         for r in caplog.records
     )
     assert any(
         "recursive" in r.getMessage()
-        and "Mead Festival Chest" in r.getMessage()
-        and "509" in r.getMessage()
+        and "Mead Festival Chest (libId 509)" in r.getMessage()
         and "consumableUseStamina" in r.getMessage()
         for r in caplog.records
     )
@@ -244,15 +242,13 @@ def test_use_consumable_choice_only_for_lootbox(mock_client, caplog):
     assert call_args["calls"][0]["args"] == {"libId": 47, "amount": 3}
     assert any(
         "recursive" in r.getMessage()
-        and "Chest of Defender Titans" in r.getMessage()
-        and "47" in r.getMessage()
+        and "Chest of Defender Titans (libId 47)" in r.getMessage()
         and "consumableUseStamina" in r.getMessage()
         for r in caplog.records
     )
     assert any(
         "playerRewardChoiceIndex" in r.getMessage()
-        and "Chest of Defender Titans" in r.getMessage()
-        and "47" in r.getMessage()
+        and "Chest of Defender Titans (libId 47)" in r.getMessage()
         and "consumableUseStamina" in r.getMessage()
         for r in caplog.records
     )

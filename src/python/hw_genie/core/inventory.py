@@ -171,6 +171,7 @@ def use_consumable(
     Raises:
         HWAuthError: 認証エラー（握りつぶさず再送出）
     """
+    name = display_name(lib_id)
     args: dict[str, Any] = {"libId": lib_id, "amount": amount}
     if method == "consumableUseLootBox":
         if player_reward_choice_index is not None:
@@ -209,7 +210,7 @@ def use_consumable(
     except Exception as exc:  # noqa: BLE001
         return ConsumableUseResult(
             lib_id=lib_id,
-            name=display_name(lib_id),
+            name=name,
             stock=amount,
             status=ResponseStatus.UNEXPECTED,
             error_name=str(exc),
@@ -217,7 +218,7 @@ def use_consumable(
     if not res.is_success:
         return ConsumableUseResult(
             lib_id=lib_id,
-            name=display_name(lib_id),
+            name=name,
             stock=amount,
             status=ResponseStatus.ERROR,
             error_name=res.error_name,
@@ -225,7 +226,7 @@ def use_consumable(
     rewards = parse_use_rewards(res.detail, amount)
     return ConsumableUseResult(
         lib_id=lib_id,
-        name=display_name(lib_id),
+        name=name,
         stock=amount,
         consumed=_actual_consumed(res.detail, amount),
         rewards=rewards,
