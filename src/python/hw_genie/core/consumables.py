@@ -349,3 +349,9 @@ def display_name(lib_id: int) -> str | None:
     """登録済みアイテムの表示名を返す（未登録は ``None``）。"""
     info = CONSUMABLE_REGISTRY.get(lib_id)
     return info.name if info else None
+
+
+def item_label(lib_id: int) -> str:
+    """表示名があれば ``名前 (libId N)``、なければ ``libId N`` を返す。"""
+    name = display_name(lib_id)
+    return f"{name} (libId {lib_id})" if name else f"libId {lib_id}"

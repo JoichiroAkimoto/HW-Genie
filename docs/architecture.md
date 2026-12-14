@@ -55,7 +55,7 @@ flowchart LR
 | [core/battle_log.py][battle_log] | 戦闘ログ・チーム構成の取り込み、正規化、照合統計 | `core/database.py` |
 | [core/hwa_log.py][hwa_log] | HWAssistant スナップショットの取り込み | `core/battle_log.py`, `core/database.py` |
 | [core/run_log.py][run_log] | 実行履歴（`run_logs`）の記録・一覧 | `core/database.py` |
-| [core/shop.py][shop] / [core/inventory.py][inventory] | ショップ・在庫の取得と解釈の共通ヘルパー | `core/client.py` |
+| [core/shop.py][shop] / [core/inventory.py][inventory] | ショップ・在庫の取得と解釈の共通ヘルパー | `core/client.py`（`core/inventory.py` は `core/consumables.py` にも依存） |
 | [core/consumables.py][consumables] | consumable の libId → `(名前, メソッド)` 定義レジストリ | なし |
 | [core/utils.py][utils] | 表示幅・色・タイムゾーンなどの表示ユーティリティ | なし |
 | [core/reload_schedule.py][reload_schedule] | Userscript に返すリロード時刻の計算 | なし |

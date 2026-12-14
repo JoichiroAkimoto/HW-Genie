@@ -17,6 +17,7 @@ from typing import Any
 import logging
 
 from hw_genie.core.client import ApiAction, HWAuthError, HWClient, ResponseStatus, _safe_int
+from hw_genie.core.consumables import display_name, item_label
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +171,7 @@ def use_consumable(
     Raises:
         HWAuthError: 認証エラー（握りつぶさず再送出）
     """
+    name = display_name(lib_id)
     args: dict[str, Any] = {"libId": lib_id, "amount": amount}
     if method == "consumableUseLootBox":
         if player_reward_choice_index is not None:
@@ -179,15 +181,15 @@ def use_consumable(
     else:
         if recursive:
             logger.warning(
-                "recursive=True ignored for non-lootbox method (libId %d, method %s)",
-                lib_id,
+                "recursive=True ignored for non-lootbox method (%s, method %s)",
+                item_label(lib_id),
                 method,
             )
         if player_reward_choice_index is not None:
             logger.warning(
-                "playerRewardChoiceIndex %d ignored for non-lootbox method (libId %d, method %s)",
+                "playerRewardChoiceIndex %d ignored for non-lootbox method (%s, method %s)",
                 player_reward_choice_index,
-                lib_id,
+                item_label(lib_id),
                 method,
             )
     try:
@@ -207,15 +209,24 @@ def use_consumable(
         raise
     except Exception as exc:  # noqa: BLE001
         return ConsumableUseResult(
-            lib_id=lib_id, stock=amount, status=ResponseStatus.UNEXPECTED, error_name=str(exc)
+            lib_id=lib_id,
+            name=name,
+            stock=amount,
+            status=ResponseStatus.UNEXPECTED,
+            error_name=str(exc),
         )
     if not res.is_success:
         return ConsumableUseResult(
-            lib_id=lib_id, stock=amount, status=ResponseStatus.ERROR, error_name=res.error_name
+            lib_id=lib_id,
+            name=name,
+            stock=amount,
+            status=ResponseStatus.ERROR,
+            error_name=res.error_name,
         )
     rewards = parse_use_rewards(res.detail, amount)
     return ConsumableUseResult(
         lib_id=lib_id,
+        name=name,
         stock=amount,
         consumed=_actual_consumed(res.detail, amount),
         rewards=rewards,

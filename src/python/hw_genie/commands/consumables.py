@@ -31,6 +31,7 @@ from hw_genie.core.client import Emojis, HWClient, ResponseStatus, _safe_int
 from hw_genie.core.consumables import (
     CONSUMABLE_USE_TARGETS,
     display_name,
+    item_label,
     max_amount,
     player_reward_choice_index,
     recursive_flag,
@@ -46,12 +47,6 @@ logger = logging.getLogger(__name__)
 
 #: 消費ループの最大ラウンド数（マトリョーシカ系の再出現に対するクライアント側ラウンドループの安全弁。サーバー側 recursive とは別）。
 MAX_USE_ROUNDS = 30
-
-
-def _item_label(lib_id: int) -> str:
-    """表示名があれば ``名前 (libId N)``、なければ ``libId N`` を返す。"""
-    name = display_name(lib_id)
-    return f"{name} (libId {lib_id})" if name else f"libId {lib_id}"
 
 
 def _reward_text(rewards: dict[str, int]) -> str:
@@ -102,7 +97,7 @@ def _plan_consumable_use(
     consumables = snapshot.consumable
     results: list[ConsumableUseResult] = []
     for index, lib_id in enumerate(targets, start=1):
-        label = _item_label(lib_id)
+        label = item_label(lib_id)
         name = display_name(lib_id)
 
         method = resolve_use_method(lib_id, method_override)
@@ -239,7 +234,7 @@ def run_consumable_use(
                 )
             break
         if round_no > max_rounds:
-            leftovers = ", ".join(f"{_item_label(lib_id)} x{stock}" for lib_id, stock in pending)
+            leftovers = ", ".join(f"{item_label(lib_id)} x{stock}" for lib_id, stock in pending)
             print(
                 f"  {Emojis.WARNING}{prefix}Stopped after {max_rounds} rounds (safety cap); "
                 f"still remaining: {leftovers}",
@@ -265,7 +260,7 @@ def run_consumable_use(
             )
 
         for index, (lib_id, stock) in enumerate(pending, start=1):
-            label = _item_label(lib_id)
+            label = item_label(lib_id)
             name = display_name(lib_id)
 
             method = resolve_use_method(lib_id, method_override)
@@ -329,8 +324,8 @@ def run_consumable_use(
                         flush=True,
                     )
                     logger.warning(
-                        "Consumable use failed for libId %d (%s)",
-                        lib_id,
+                        "Consumable use failed for %s (%s)",
+                        label,
                         result.error_name or result.status.value,
                     )
                     if result.status == ResponseStatus.ERROR:
@@ -378,7 +373,7 @@ def run_inventory(client: HWClient, show_all: bool = False, min_amount: int = 0)
             count = _safe_int(qty)
             if min_amount and count < min_amount:
                 continue
-            label = _item_label(lib_id)
+            label = item_label(lib_id)
             rows.append((label, count))
         if not rows:
             print("  (none)")
