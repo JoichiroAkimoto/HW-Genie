@@ -7,7 +7,7 @@ import pytest
 from . import dummy_responses as dummy
 from hw_genie.commands.consumables import run_consumable_use, run_inventory, _chunk_sizes
 from hw_genie.core.client import HWAuthError, ResponseStatus
-from hw_genie.core.consumables import CONSUMABLE_USE_TARGETS, CONSUMABLE_REGISTRY
+from hw_genie.core.consumables import CONSUMABLE_USE_TARGETS, CONSUMABLE_REGISTRY, item_label
 from hw_genie.core.inventory import (
     ConsumableUseResult,
     fetch_inventory,
@@ -94,6 +94,19 @@ def test_use_consumable_reraises_auth_error(mock_client):
         use_consumable(client, lib_id=215, amount=48, method="consumableUseLootBox")
 
 
+# --- item_label ---
+
+
+def test_item_label_registered():
+    """登録済み libId は ``名前 (libId N)`` 形式で返す。"""
+    assert item_label(215) == "Equipment Fragment Chest (libId 215)"
+
+
+def test_item_label_unregistered():
+    """未登録 libId は ``libId N`` 形式で返す。"""
+    assert item_label(9999) == "libId 9999"
+
+
 # --- parse_use_rewards / use_consumable ---
 
 
@@ -126,6 +139,7 @@ def test_use_consumable_success(mock_client):
     assert call_args["calls"][0]["args"] == {"libId": 215, "amount": 48}
     assert result.status == ResponseStatus.SUCCESS
     assert result.consumed == 48
+    assert result.name == "Equipment Fragment Chest"
     assert result.rewards["fragmentScroll"] == 35
 
 
@@ -196,11 +210,17 @@ def test_use_consumable_recursive_only_for_lootbox(mock_client, caplog):
     sent = [c.args[0]["calls"][0]["args"] for c in mock_call.call_args_list]
     assert sent == [{"libId": 17, "amount": 1}, {"libId": 509, "amount": 17}]
     assert any(
-        "recursive" in r.getMessage() and "17" in r.getMessage() and "consumableUseStamina" in r.getMessage()
+        "recursive" in r.getMessage()
+        and "Stamina Potion (120)" in r.getMessage()
+        and "17" in r.getMessage()
+        and "consumableUseStamina" in r.getMessage()
         for r in caplog.records
     )
     assert any(
-        "recursive" in r.getMessage() and "509" in r.getMessage() and "consumableUseStamina" in r.getMessage()
+        "recursive" in r.getMessage()
+        and "Mead Festival Chest" in r.getMessage()
+        and "509" in r.getMessage()
+        and "consumableUseStamina" in r.getMessage()
         for r in caplog.records
     )
 
@@ -223,11 +243,15 @@ def test_use_consumable_choice_only_for_lootbox(mock_client, caplog):
     call_args = mock_call.call_args.args[0]
     assert call_args["calls"][0]["args"] == {"libId": 47, "amount": 3}
     assert any(
-        "recursive" in r.getMessage() and "47" in r.getMessage() and "consumableUseStamina" in r.getMessage()
+        "recursive" in r.getMessage()
+        and "Chest of Defender Titans" in r.getMessage()
+        and "47" in r.getMessage()
+        and "consumableUseStamina" in r.getMessage()
         for r in caplog.records
     )
     assert any(
         "playerRewardChoiceIndex" in r.getMessage()
+        and "Chest of Defender Titans" in r.getMessage()
         and "47" in r.getMessage()
         and "consumableUseStamina" in r.getMessage()
         for r in caplog.records
@@ -245,7 +269,20 @@ def test_use_consumable_api_error(mock_client):
 
     assert result.status == ResponseStatus.ERROR
     assert result.error_name == "limitReached"
+    assert result.name == "Equipment Fragment Chest"
     assert result.consumed == 0
+
+
+def test_use_consumable_unexpected_on_exception(mock_client):
+    """一般例外は status=UNEXPECTED で返し、名前と例外文字列を載せる。"""
+    client, mock_call = mock_client
+    mock_call.side_effect = Exception("boom")
+
+    result = use_consumable(client, lib_id=215, amount=48, method="consumableUseLootBox")
+
+    assert result.status == ResponseStatus.UNEXPECTED
+    assert result.name == "Equipment Fragment Chest"
+    assert result.error_name == "boom"
 
 
 def test_use_consumable_capped_response_counts_actual(mock_client):
@@ -896,7 +933,7 @@ def test_run_consumable_use_dry_run(mock_client, mock_sleep):
     assert mock_call.call_count == 1  # inventoryGet のみ
 
 
-def test_run_consumable_use_reports_api_error(mock_client, mock_sleep):
+def test_run_consumable_use_reports_api_error(mock_client, mock_sleep, caplog):
     """消費 API の失敗（limitReached）は ERROR で報告され、後続は継続する。"""
     client, mock_call = mock_client
     mock_call.side_effect = [
@@ -905,10 +942,16 @@ def test_run_consumable_use_reports_api_error(mock_client, mock_sleep):
         _res_from(dummy.INVENTORY_GET_NO_STOCK),  # 検証: 失敗済みのため再試行なし
     ]
 
-    results = run_consumable_use(client, lib_ids=[215])
+    with caplog.at_level(logging.WARNING):
+        results = run_consumable_use(client, lib_ids=[215])
 
     assert results[0].status == ResponseStatus.ERROR
     assert results[0].error_name == "limitReached"
+    assert any(
+        "Consumable use failed for Equipment Fragment Chest (libId 215)" in r.getMessage()
+        and "limitReached" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 # --- run_inventory（表示） ---
