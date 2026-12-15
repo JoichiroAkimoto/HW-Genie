@@ -8,7 +8,7 @@
     ],
     "input_cost_per_1m": 0.75,
     "output_cost_per_1m": 3.75,
-    "max_diff_chars": 2000000,
+    "max_diff_chars": 400000,
     "provider": "gemini",
     "fallback": true,
     "thinking_level": "MEDIUM"
@@ -22,7 +22,7 @@
     ],
     "input_cost_per_1m": 0.30,
     "output_cost_per_1m": 2.50,
-    "max_diff_chars": 2000000,
+    "max_diff_chars": 400000,
     "provider": "gemini",
     "fallback": true,
     "thinking_level": "HIGH"
@@ -36,7 +36,7 @@
     ],
     "input_cost_per_1m": 1.50,
     "output_cost_per_1m": 7.50,
-    "max_diff_chars": 2000000,
+    "max_diff_chars": 400000,
     "provider": "gemini",
     "fallback": true,
     "thinking_level": "HIGH"
@@ -49,7 +49,7 @@
     ],
     "input_cost_per_1m": 0.0,
     "output_cost_per_1m": 0.0,
-    "max_diff_chars": 500000,
+    "max_diff_chars": 400000,
     "thinking_level": null,
     "provider": "gemini",
     "fallback": false
@@ -78,7 +78,7 @@
     ],
     "input_cost_per_1m": 0.0,
     "output_cost_per_1m": 0.0,
-    "max_diff_chars": 2000000,
+    "max_diff_chars": 250000,
     "provider": "opencode",
     "variants": ["low", "high", "max"],
     "default_variant": "high"
@@ -92,7 +92,7 @@
     ],
     "input_cost_per_1m": 0.0,
     "output_cost_per_1m": 0.0,
-    "max_diff_chars": 2000000,
+    "max_diff_chars": 400000,
     "provider": "opencode",
     "variants": ["none", "high"],
     "default_variant": "high"
@@ -105,7 +105,7 @@
     ],
     "input_cost_per_1m": 0.0,
     "output_cost_per_1m": 0.0,
-    "max_diff_chars": 2000000,
+    "max_diff_chars": 400000,
     "provider": "opencode",
     "variants": ["none", "high"],
     "default_variant": "high"
@@ -117,7 +117,7 @@
     ],
     "input_cost_per_1m": 0.15,
     "output_cost_per_1m": 0.6,
-    "max_diff_chars": 2000000,
+    "max_diff_chars": 400000,
     "provider": "opencode",
     "variants": ["low", "high", "max"],
     "default_variant": "high"

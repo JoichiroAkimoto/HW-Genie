@@ -38,6 +38,12 @@ RETRY_DELAY_429 = 30
 RETRY_MAX_DELAY_429 = 120
 # 変更ファイル全文の合計バッファ上限（文字数）。モデル別のコンテキスト予算とも連動する。
 FILE_CONTENTS_BUDGET = 200000
+# プロンプト総量（文字数）の上限。入力トークンの実効上限はプロバイダ依存で、
+# コード中心の差分では約 0.3 トークン/字の実測がある一方、日本語中心の文章では
+# トークン数がこの換算を超えうる。あくまで文字数ベースの近似として総量（system
+# 指示を除く）を抑え、差分上限と頭セクション実量の残量で配分する。
+PROMPT_TOTAL_CHAR_BUDGET = 600000
+_PROMPT_TRUNCATION_MARKER = "\n(以下省略: プロンプト長上限超過)\n"
 
 # コメント投稿（新規 REST POST / 既存 REST PATCH 共通）のリトライ設定。
 # GraphQL (gh pr comment) の一時エラーで check が落ちる問題への対策として、
@@ -83,6 +89,10 @@ OPENROUTER_FALLBACK_BUDGET = float(
 # 1 試行の上限。2 試行＋リトライ待機でもジョブ残時間内に収まるようにする。
 OPENCODE_TIMEOUT = float(os.environ.get("OPENCODE_TIMEOUT", "240") or 240)
 OPENCODE_RETRY_DELAY = 2.0
+# 初回失敗時の再試行でプロンプトを縮小する最低ライン（これ以下は縮小しない）。
+OPENCODE_SHRINK_MIN_CHARS = 1000
+# variant の降格順（弱い順）。再試行時は現在値より弱い最大位へ落とす。
+OPENCODE_VARIANT_RANK = ("none", "low", "medium", "high", "max")
 OPENCODE_ATTEMPT_BUDGET = 2 * OPENCODE_TIMEOUT + OPENCODE_RETRY_DELAY
 # コメント投稿と OpenRouter 最低試行のための予備時間。
 POST_FALLBACK_MARGIN_SECONDS = float(
@@ -311,7 +321,7 @@ def load_model_config():
     except Exception as e:
         print(f"Error loading models.json: {e}")
         # Fallback basic config（models.json が読めなくても既定モデルと
-        # Gemini フォールバック連鎖が成立するよう、連鎖内の全モデルを定義する）
+        # Gemini / OpenCode フォールバック連鎖が成立するよう連鎖内の全モデルを定義する）
         return {
             "hydrogen": {
                 "name": "gemini-4-hydrogen",
@@ -322,7 +332,7 @@ def load_model_config():
                 ],
                 "input_cost_per_1m": 1.50,
                 "output_cost_per_1m": 7.50,
-                "max_diff_chars": 2000000,
+                "max_diff_chars": 400000,
                 "provider": "gemini",
                 "thinking_level": "HIGH",
             },
@@ -335,7 +345,7 @@ def load_model_config():
                 ],
                 "input_cost_per_1m": 0.30,
                 "output_cost_per_1m": 2.50,
-                "max_diff_chars": 2000000,
+                "max_diff_chars": 400000,
                 "provider": "gemini",
                 "thinking_level": "HIGH",
             },
@@ -348,9 +358,35 @@ def load_model_config():
                 ],
                 "input_cost_per_1m": 0.75,
                 "output_cost_per_1m": 3.75,
-                "max_diff_chars": 2000000,
+                "max_diff_chars": 400000,
                 "provider": "gemini",
                 "thinking_level": "MEDIUM",
+            },
+            "opencode-go-deepseek-flash": {
+                "name": "opencode-go/deepseek-v4.1-flash",
+                "aliases": [
+                    "opencode-go/deepseek-v4.1-flash",
+                ],
+                "input_cost_per_1m": 0.15,
+                "output_cost_per_1m": 0.6,
+                "max_diff_chars": 400000,
+                "provider": "opencode",
+                "variants": ["low", "high", "max"],
+                "default_variant": "high",
+            },
+            "opencode-deepseek-free": {
+                "name": "opencode/deepseek-v4.1-flash-free",
+                "aliases": [
+                    "opencode/deepseek-v4.1-flash-free",
+                    "deepseek-v4.1-flash-free",
+                    "deepseek-free",
+                ],
+                "input_cost_per_1m": 0.0,
+                "output_cost_per_1m": 0.0,
+                "max_diff_chars": 250000,
+                "provider": "opencode",
+                "variants": ["low", "high", "max"],
+                "default_variant": "high",
             },
         }
 
@@ -1284,6 +1320,11 @@ def _generate_with_openrouter(
 class OpenCodeResponse(OpenRouterResponse):
     """``opencode run`` の stdout を Gemini レスポンス互換でラップする。"""
 
+    def __init__(self, *args, prompt_shrunk: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        # 再試行でプロンプトを縮小して生成したかどうか（切り詰め警告の表示用）。
+        self.prompt_shrunk = prompt_shrunk
+
 
 def _is_opencode_model_id(model_id: str) -> bool:
     """opencode / opencode-go のモデル ID として安全な形式か判定する。
@@ -1421,12 +1462,48 @@ def _is_opencode_transient(detail: str) -> bool:
     return any(pattern in lowered for pattern in OPENCODE_TRANSIENT_PATTERNS)
 
 
+def _downgraded_variant(variant: str | None, variants: list) -> str | None:
+    """現在値より弱い最大位の variant を返す（降格先が無ければ現在値を据え置く）。
+
+    モデル定義の ``variants`` が空（未定義モデル）の場合は ``none`` を除く
+    rank 内の値を降格先として許可する（``none`` の有効性が不明なため）。
+    """
+    if variant is None or variant not in OPENCODE_VARIANT_RANK:
+        return variant
+    idx = OPENCODE_VARIANT_RANK.index(variant)
+    if variants:
+        candidates = [v for v in OPENCODE_VARIANT_RANK[:idx] if v in variants]
+    else:
+        # 未定義モデルでは none の有効性が不明なため low を下限にする。
+        candidates = [v for v in OPENCODE_VARIANT_RANK[:idx] if v != "none"]
+    return candidates[-1] if candidates else variant
+
+
+def _shrunk_prompt(prompt: str) -> str:
+    """再試行用にプロンプトを縮小する。
+
+    ``_build_review_prompt`` が生成する区切り（``---`` と差分見出し）で
+    差分セクションを特定し、その末尾だけを半分にして頭は残す。区切りが
+    無い場合は全体を半分にする。一定長以下では縮小せず同値を返す。
+    """
+    if len(prompt) <= OPENCODE_SHRINK_MIN_CHARS:
+        return prompt
+    separator = "\n---\n【差分 (diff)】\n"
+    idx = prompt.rfind(separator)
+    if idx < 0:
+        return prompt[: max(1, len(prompt) // 2)]
+    head_end = idx + len(separator)
+    tail = prompt[head_end:]
+    return prompt[:head_end] + _truncate_diff(tail, max(1, len(tail) // 2))
+
+
 def _generate_with_opencode(
     model_name: str,
     prompt: str,
     system_instruction: str,
     effort: str | None,
     model_info: dict,
+    shrunk_only: bool = False,
 ) -> tuple[OpenCodeResponse, str | None]:
     """OpenCode CLI (``opencode run``) 経由でレビューを生成する。
 
@@ -1439,11 +1516,48 @@ def _generate_with_opencode(
 
     variant, effort_display = _opencode_variant(model_info, effort)
     selector = f"{model_name}#{variant}" if variant else model_name
+    # 初回失敗時の再試行は条件を変える: 差分セクションを半分にし、variant は
+    # 一段下げる。同一条件の再実行では、巨大プロンプトのタイムアウト等は
+    # 再現するだけになる。
+    retry_variant = _downgraded_variant(variant, list(model_info.get("variants") or []))
+    retry_selector = f"{model_name}#{retry_variant}" if retry_variant else model_name
+    retry_prompt = _shrunk_prompt(prompt)
+    retry_changes: list[str] = []
+    if retry_prompt != prompt:
+        retry_changes.append("プロンプト縮小")
+    if retry_variant != variant:
+        retry_changes.append(
+            f"variant {variant or 'default'} -> {retry_variant or 'default'}"
+        )
+    if retry_changes:
+        reason = (
+            "前段失敗・残時間制約のため" if shrunk_only else "初回失敗のため"
+        )
+        action = "で実行" if shrunk_only else "で再試行"
+        retry_display = (
+            f"{retry_variant or 'モデル既定'} "
+            f"（{reason}{'・'.join(retry_changes)}{action}、元表示: {effort_display}）"
+        )
+    else:
+        retry_display = effort_display
+    retry_spec = (retry_prompt, retry_selector, retry_display)
+    attempts = [retry_spec] if shrunk_only else [(prompt, selector, effort_display), retry_spec]
+    variant_label = variant or "default"
+    retry_variant_label = retry_variant or "default"
+    if retry_prompt != prompt:
+        retry_note = (
+            f"retrying with a shrunk prompt (variant: {variant_label} -> {retry_variant_label})"
+        )
+    elif retry_variant != variant:
+        retry_note = (
+            f"retrying once with a downgraded variant "
+            f"(variant: {variant_label} -> {retry_variant_label})"
+        )
+    else:
+        retry_note = "retrying once"
 
     with tempfile.TemporaryDirectory(prefix="opencode-review-") as workdir:
         path = os.path.join(workdir, "prompt.txt")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(prompt)
         # システム指示はエージェント定義（system 側）に分離し、ユーザーメッセージ
         # には添付ファイルを読む指示だけを渡す（信頼境界を他 provider と揃える）。
         agent_dir = os.path.join(workdir, ".opencode", "agents")
@@ -1459,20 +1573,22 @@ def _generate_with_opencode(
         # 許可リスト方式: GH_TOKEN / GEMINI_API_KEY / OPENROUTER_API_KEY 等は渡さない。
         env = {k: os.environ[k] for k in OPENCODE_SUBPROCESS_ENV_KEYS if k in os.environ}
         env["OPENCODE_API_KEY"] = api_key
-        cmd = [
-            OPENCODE_CLI,
-            "run",
-            "--standalone",
-            "--archived",
-            "--agent",
-            "reviewer",
-            "--model",
-            selector,
-            "--file",
-            "prompt.txt",  # cwd からの相対パス
-            OPENCODE_PROMPT,
-        ]
-        for attempt in range(2):
+        for attempt, (attempt_prompt, selector, attempt_display) in enumerate(attempts):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(attempt_prompt)
+            cmd = [
+                OPENCODE_CLI,
+                "run",
+                "--standalone",
+                "--archived",
+                "--agent",
+                "reviewer",
+                "--model",
+                selector,
+                "--file",
+                "prompt.txt",  # cwd からの相対パス
+                OPENCODE_PROMPT,
+            ]
             try:
                 proc = subprocess.run(
                     cmd,
@@ -1488,8 +1604,8 @@ def _generate_with_opencode(
                     stdin=subprocess.DEVNULL,
                 )
             except subprocess.TimeoutExpired:
-                if attempt == 0:
-                    print("::warning::OpenCode run timed out; retrying once.")
+                if attempt < len(attempts) - 1:
+                    print(f"::warning::OpenCode run timed out; {retry_note}.")
                     time.sleep(OPENCODE_RETRY_DELAY)
                     continue
                 raise
@@ -1497,15 +1613,15 @@ def _generate_with_opencode(
                 full_detail = (proc.stderr or proc.stdout or "").strip()
                 detail = full_detail.replace(api_key, "[REDACTED]")[:1000]
                 err = RuntimeError(f"opencode run failed (exit {proc.returncode}): {detail}")
-                if attempt == 0 and _is_opencode_transient(full_detail):
-                    print("::warning::OpenCode transient failure; retrying once.")
+                if attempt < len(attempts) - 1 and _is_opencode_transient(full_detail):
+                    print(f"::warning::OpenCode transient failure; {retry_note}.")
                     time.sleep(OPENCODE_RETRY_DELAY)
                     continue
                 raise err
             text = _sanitize_review_output(_strip_ansi(proc.stdout).strip(), api_key)
             if not text or not _is_review_output_valid(text):
-                if attempt == 0:
-                    print("::warning::OpenCode output is empty or invalid; retrying once.")
+                if attempt < len(attempts) - 1:
+                    print(f"::warning::OpenCode output is empty or invalid; {retry_note}.")
                     time.sleep(OPENCODE_RETRY_DELAY)
                     continue
                 raise RuntimeError(
@@ -1513,8 +1629,13 @@ def _generate_with_opencode(
                     "(expected **判定** with APPROVE/CHANGES_REQUESTED)"
                 )
             return (
-                OpenCodeResponse(text=text, model_version=selector, retry_count=attempt),
-                effort_display,
+                OpenCodeResponse(
+                    text=text,
+                    model_version=selector,
+                    retry_count=attempt,
+                    prompt_shrunk=attempt_prompt != prompt,
+                ),
+                attempt_display,
             )
         # 到達不能: 各 attempt は return / raise / continue のいずれかで終了する。
 
@@ -1628,7 +1749,10 @@ def build_execution_metadata(
     # 6. リトライ情報
     retry_count = getattr(response, "_retry_count", 0) if response else 0
     if retry_count and retry_count > 0:
-        metadata += f"- **APIリトライ**: `{retry_count} 回` (レート制限または一時エラーからの回復)\n"
+        if getattr(response, "prompt_shrunk", False) is True:
+            metadata += f"- **再試行**: `{retry_count} 回` (OpenCode の縮小プロンプト再試行)\n"
+        else:
+            metadata += f"- **APIリトライ**: `{retry_count} 回` (レート制限または一時エラーからの回復)\n"
 
     # 7. 切り詰め警告
     if is_truncated:
@@ -2066,6 +2190,77 @@ def _publish_review(
     return False
 
 
+_DIFF_TRUNCATION_MARKER = "\n(以下省略: 差分長上限超過)\n"
+_DIFF_CHUNK_BOUNDARY_PREFIXES = ("diff --git ", "[注: `")
+
+
+def _truncate_diff(diff: str, max_diff_chars: int) -> str:
+    """差分を上限内に収め、ファイル単位で均等に切り詰める。
+
+    先頭から順に埋めるだけでは後半ファイルが丸ごと消えるため、各ファイルの
+    ヘッダ（境界行。preamble を含む chunk では preamble 行群＋境界行）を
+    全額確保したうえで本文枠を均等配分し、余った枠を大きなファイルへ
+    greedy に再分配する（``_fetch_file_contents`` と同じ方針）。
+    lock 等の省略注記行（``[注: `` 始まり）も境界として全文保持する。
+    先頭の境界外行（preamble）は最初のファイルに付属させる。
+    ヘッダ合計とマーカー控除で上限内に収まらない場合は先頭切りへ戻る。
+    """
+    if len(diff) <= max_diff_chars:
+        return diff
+    if max_diff_chars <= 0:
+        return ""
+    marker = _DIFF_TRUNCATION_MARKER
+    chunks: list[str] = []
+    current: list[str] = []
+    for line in diff.splitlines(keepends=True):
+        if line.startswith(_DIFF_CHUNK_BOUNDARY_PREFIXES) and current:
+            chunks.append("".join(current))
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        chunks.append("".join(current))
+    if len(chunks) > 1 and not chunks[0].startswith(_DIFF_CHUNK_BOUNDARY_PREFIXES):
+        chunks = [chunks[0] + chunks[1], *chunks[2:]]
+    if len(chunks) <= 1:
+        if max_diff_chars <= len(marker):
+            return diff[:max_diff_chars]
+        return diff[: max_diff_chars - len(marker)] + marker
+    headers: list[str] = []
+    sources: list[str] = []
+    for chunk in chunks:
+        # ヘッダは境界行まで（preamble をマージした chunk では preamble 行群と
+        # 最初の境界行）。境界行が無い chunk は全体をヘッダとする。
+        header = ""
+        offset = 0
+        for line in chunk.splitlines(keepends=True):
+            header += line
+            offset += len(line)
+            if line.startswith(_DIFF_CHUNK_BOUNDARY_PREFIXES):
+                break
+        headers.append(header)
+        sources.append(chunk[offset:])
+    header_total = sum(len(h) for h in headers)
+    # マーカー分は全ファイルが切り詰められると仮定して控除する（安全側）。
+    body_budget = max_diff_chars - header_total - len(chunks) * len(marker)
+    if body_budget < 0:
+        return diff[:max_diff_chars]
+    per_chunk = body_budget // len(chunks)
+    bodies = [src[:per_chunk] for src in sources]
+    spare = body_budget - sum(len(b) for b in bodies)
+    truncated_idx = [i for i, src in enumerate(sources) if len(bodies[i]) < len(src)]
+    for i in sorted(truncated_idx, key=lambda i: len(sources[i]), reverse=True):
+        if spare <= 0:
+            break
+        add = min(len(sources[i]) - len(bodies[i]), spare)
+        bodies[i] = sources[i][: len(bodies[i]) + add]
+        spare -= add
+    return "".join(
+        headers[i] + bodies[i] + (marker if len(bodies[i]) < len(sources[i]) else "")
+        for i in range(len(chunks))
+    )
+
+
 def _build_review_prompt(
     pr_metadata: str,
     user_comments: str,
@@ -2077,27 +2272,66 @@ def _build_review_prompt(
     """モデル別の差分上限を適用したプロンプトを組み立てる。
 
     Returns:
-        (prompt, truncated): truncated は差分が切り詰められたかどうか。
+        (prompt, truncated): truncated は差分または頭セクションが
+        切り詰められたかどうか。
     """
-    used_diff = diff[:max_diff_chars] if len(diff) > max_diff_chars else diff
-    prompt = f"""
-【PR情報】
-{pr_metadata if pr_metadata else "(取得できませんでした)"}
+    meta_section = f"\n【PR情報】\n{pr_metadata if pr_metadata else '(取得できませんでした)'}\n\n"
+    comments_header = "【ユーザーコメント】\n"
+    comments_section = (
+        f"{comments_header}{user_comments if user_comments else '(コメントはありません)'}\n\n"
+    )
+    files_header = "【変更ファイルの全文】（差分では省略された文脈を確認するための参考情報）\n"
+    files_section = (
+        f"{files_header}{file_contents if file_contents else '(取得できませんでした)'}\n\n"
+    )
+    previous_header = "【前回のレビュー結果】\n"
+    previous_section = (
+        f"{previous_header}{previous_review if previous_review else '初回レビューです。'}\n\n"
+    )
+    heading = "---\n【差分 (diff)】\n"
+    # 差分に希望量を先に確保し、頭は残量に収まるよう切り詰める。
+    # 差分見出しは切り詰め対象から外して常に付加する。末尾の改行込みで
+    # 総量が予算以内に収まるよう、見出しと改行分を差し引く。
+    desired = max(
+        0,
+        min(
+            max_diff_chars,
+            len(diff),
+            max(0, PROMPT_TOTAL_CHAR_BUDGET - len(heading) - 1),
+        ),
+    )
+    head_budget = PROMPT_TOTAL_CHAR_BUDGET - desired - len(heading) - 1
+    head_truncated = False
+    pre_head = meta_section + comments_section + files_section + previous_section
+    if len(pre_head) > head_budget:
+        head_truncated = True
+        marker = _PROMPT_TRUNCATION_MARKER
 
-【ユーザーコメント】
-{user_comments if user_comments else "(コメントはありません)"}
+        def _cut_section(section: str, header: str, excess: int) -> tuple[str, int]:
+            """section の末尾から削り、実際の削減量を返す（見出しは保持）。"""
+            max_reduction = len(section) - (len(header) + len(marker))
+            if max_reduction <= 0:
+                return section, 0
+            if excess >= max_reduction:
+                return header + marker, max_reduction
+            return section[: len(section) - excess - len(marker)] + marker, excess
 
-【変更ファイルの全文】（差分では省略された文脈を確認するための参考情報）
-{file_contents if file_contents else "(取得できませんでした)"}
-
-【前回のレビュー結果】
-{previous_review if previous_review else "初回レビューです。"}
-
----
-【差分 (diff)】
-{used_diff}
-"""
-    return prompt, len(diff) > max_diff_chars
+        # 削減優先順: ファイル全文 → 前回レビュー → コメント。メタ情報は削らない。
+        sections = [meta_section, comments_section, files_section, previous_section]
+        headers = ["\n【PR情報】\n", comments_header, files_header, previous_header]
+        excess = len(pre_head) - head_budget
+        for idx in (2, 3, 1):
+            if excess <= 0:
+                break
+            sections[idx], reduced = _cut_section(sections[idx], headers[idx], excess)
+            excess -= reduced
+        pre_head = "".join(sections)
+        if len(pre_head) > head_budget:
+            # メタ情報単体が予算を超える場合の最後の手段。
+            pre_head = pre_head[:head_budget]
+    used_diff = _truncate_diff(diff, desired)
+    prompt = pre_head + heading + used_diff + "\n"
+    return prompt, head_truncated or len(diff) > desired
 
 
 def main():
@@ -2353,6 +2587,8 @@ def main():
                     model_name, prompt, system_instruction, thinking_effort, model_info
                 )
                 used_opencode = True
+                if getattr(response, "prompt_shrunk", False) is True:
+                    is_truncated = True
                 print(f"OpenCode succeeded with model {model_name}")
             except Exception as oe:  # noqa: BLE001
                 last_exc = oe
@@ -2447,10 +2683,17 @@ def main():
             and allow_opencode_fallback
             and (gemini_failed or not gemini_keys)
         )
-        for fallback_key in OPENCODE_FALLBACK_MODEL_KEYS:
+        for fallback_index, fallback_key in enumerate(OPENCODE_FALLBACK_MODEL_KEYS):
             if not use_opencode_fallback or response is not None:
                 break
-            if not _budget_allows(start_time, opencode_budget):
+            # 2 本目以降は満額予算を要求せず、縮小プロンプトでの単回試行に必要な
+            # 時間と後続の最低予備だけをゲートにする（初回全消費後に到達可能にする）。
+            needed = (
+                opencode_budget
+                if fallback_index == 0
+                else OPENCODE_TIMEOUT + or_min_request + POST_FALLBACK_MARGIN_SECONDS
+            )
+            if not _budget_allows(start_time, needed):
                 fallback_notes.append("OpenCode 予算不足 → OpenRouter")
                 break
             model_key = fallback_key
@@ -2460,9 +2703,16 @@ def main():
             print(f"Using model (fallback): {model_key} ({model_name})")
             try:
                 response, opencode_effort_display = _generate_with_opencode(
-                    model_name, prompt, system_instruction, thinking_effort, model_info
+                    model_name,
+                    prompt,
+                    system_instruction,
+                    thinking_effort,
+                    model_info,
+                    shrunk_only=fallback_index > 0,
                 )
                 used_opencode = True
+                if getattr(response, "prompt_shrunk", False) is True:
+                    is_truncated = True
                 print(f"OpenCode fallback succeeded with model {model_name}")
             except Exception as oe:  # noqa: BLE001
                 last_exc = oe

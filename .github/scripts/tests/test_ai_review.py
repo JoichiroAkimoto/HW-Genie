@@ -2318,6 +2318,57 @@ def test_resolve_model_opencode_go_deepseek_flash():
     assert info["default_variant"] == "high"
 
 
+def test_prod_model_diff_limits():
+    """全モデルの差分上限を固定する。
+
+    Gemini 系と OpenCode 経路は入力枠 / 240 秒制限に合わせて 400,000 字、
+    フォールバック連鎖 2 番目の無料 DeepSeek は縮小再試行のため 250,000 字。
+    OpenRouter 無料経路（openrouter-free）はモデル別上限 500,000 字のまま。
+    ただしプロンプト総量予算（PROMPT_TOTAL_CHAR_BUDGET）で頭セクション分が
+    差し引かれるため、実効上限は総量予算で決まる。
+    """
+    expected = {
+        "flash": 400000,
+        "flash-lite": 400000,
+        "hydrogen": 400000,
+        "gemma": 400000,
+        "openrouter-free": 500000,
+        "opencode-deepseek-free": 250000,
+        "opencode-hy4-free": 400000,
+        "opencode-go-hy4-free": 400000,
+        "opencode-go-deepseek-flash": 400000,
+    }
+    config = _prod_model_config()
+    assert {k: v["max_diff_chars"] for k, v in config.items()} == expected
+
+
+def test_load_model_config_fallback_caps_match_prod(monkeypatch):
+    """models.json が読めない場合もフォールバック連鎖の定義は本番設定と一致する。"""
+    prod = _prod_model_config()
+
+    def failing_open(*args, **kwargs):
+        raise OSError("missing")
+
+    monkeypatch.setattr(ai_review, "open", failing_open, raising=False)
+    fallback = ai_review.load_model_config()
+    common_fields = (
+        "name",
+        "aliases",
+        "input_cost_per_1m",
+        "output_cost_per_1m",
+        "provider",
+        "max_diff_chars",
+    )
+    for key in ai_review.GEMINI_FALLBACK_CHAIN:
+        for field in (*common_fields, "thinking_level"):
+            assert fallback[key][field] == prod[key][field], (key, field)
+    for key in ai_review.OPENCODE_FALLBACK_MODEL_KEYS:
+        for field in (*common_fields, "variants", "default_variant"):
+            assert fallback[key][field] == prod[key][field], (key, field)
+        resolved_info, _ = resolve_model(key, fallback)
+        assert resolved_info["max_diff_chars"] == prod[key]["max_diff_chars"]
+
+
 def test_opencode_variant_default_and_effort():
     """既定 variant と --effort の上書き、表示の出所を検証する。"""
     info = _prod_model_config()["opencode-deepseek-free"]
@@ -2433,6 +2484,26 @@ def test_generate_with_opencode_passes_variant_and_attached_prompt(monkeypatch):
     assert not os.path.exists(captured["attached_path"])  # 一時ディレクトリは後始末される
 
 
+def _record_opencode_call(cmd, kwargs, seen, outcome):
+    """``opencode run`` の selector と添付プロンプト内容を記録して outcome を返す。"""
+    attached = cmd[cmd.index("--file") + 1]
+    with open(os.path.join(kwargs["cwd"], attached), encoding="utf-8") as f:
+        content = f.read()
+    seen.append((cmd[cmd.index("--model") + 1], content))
+    if isinstance(outcome, BaseException):
+        raise outcome
+    return outcome
+
+
+def _capturing_opencode_run(outcomes, seen):
+    queue = list(outcomes)
+
+    def fake_run(cmd, **kwargs):
+        return _record_opencode_call(cmd, kwargs, seen, queue.pop(0))
+
+    return fake_run
+
+
 def test_generate_with_opencode_empty_output_raises(monkeypatch):
     monkeypatch.setenv("OPENCODE_API_KEY", "secret")
     monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
@@ -2450,13 +2521,16 @@ def test_generate_with_opencode_retries_invalid_output(monkeypatch):
     """判定セクションの無い stdout は 1 回再試行し、改善なければ例外にする。"""
     monkeypatch.setenv("OPENCODE_API_KEY", "secret")
     bad = subprocess.CompletedProcess([], 0, stdout="\x1b[2KInstalling...\n", stderr="")
-    run = mock.Mock(return_value=bad)
+    seen = []
+    run = mock.Mock(side_effect=lambda cmd, **kwargs: _record_opencode_call(cmd, kwargs, seen, bad))
     monkeypatch.setattr(ai_review.subprocess, "run", run)
     monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
-    info = _prod_model_config()["opencode-hy4-free"]
+    info = _prod_model_config()["opencode-deepseek-free"]
     with pytest.raises(RuntimeError, match="empty or invalid output"):
-        _generate_with_opencode("opencode/hy4-flash-free", "p", "s", None, info)
+        _generate_with_opencode("opencode/deepseek-v4.1-flash-free", "x" * 2000, "s", None, info)
     assert run.call_count == 2
+    assert seen[1][0].endswith("#low")
+    assert seen[1][1] == "x" * 1000
 
 
 def test_review_output_contract_and_ansi_strip():
@@ -2698,22 +2772,30 @@ def test_generate_with_opencode_redacts_api_key(monkeypatch):
 
 
 def test_generate_with_opencode_retries_transient_failure(monkeypatch):
-    """429/5xx 等の一時失敗は 1 回だけ再試行する。"""
+    """429/5xx 等の一時失敗は 1 回だけ、縮小プロンプトと降格 variant で再試行する。"""
     monkeypatch.setenv("OPENCODE_API_KEY", "secret")
     transient = mock.Mock(returncode=1, stderr="HTTP 429 rate limit", stdout="")
     success = subprocess.CompletedProcess(
         [], 0, stdout="**判定**: 【✅ APPROVE】\n**要約**: 問題なし\n", stderr=""
     )
-    run = mock.Mock(side_effect=[transient, success])
+    seen = []
+    run = mock.Mock(
+        side_effect=_capturing_opencode_run([transient, success], seen)
+    )
     monkeypatch.setattr(ai_review.subprocess, "run", run)
     sleep = mock.Mock()
     monkeypatch.setattr(ai_review.time, "sleep", sleep)
 
     info = _prod_model_config()["opencode-deepseek-free"]
-    resp, _ = _generate_with_opencode("opencode/deepseek-v4.1-flash-free", "p", "s", None, info)
+    resp, _ = _generate_with_opencode(
+        "opencode/deepseek-v4.1-flash-free", "x" * 2000, "s", None, info
+    )
     assert "**判定**" in resp.text
     assert resp._retry_count == 1
+    assert resp.prompt_shrunk is True
     assert run.call_count == 2
+    assert seen[1][0].endswith("#low")
+    assert seen[1][1] == "x" * 1000
     sleep.assert_called_once_with(ai_review.OPENCODE_RETRY_DELAY)
 
 
@@ -2747,6 +2829,8 @@ def _run_main_default_priority(
     def fake_opencode(*args, **kwargs):
         if errors:
             err = errors.pop(0)
+            if isinstance(err, ai_review.OpenCodeResponse):
+                return err, "high （既定）"
             if err is not None:
                 raise err
         return ai_review.OpenCodeResponse(text="OpenCode 本文"), "high （既定）"
@@ -2846,6 +2930,34 @@ def test_default_priority_deepseek_failure_then_openrouter(tmp_path, monkeypatch
     assert "opencode/deepseek-v4.1-flash-free 失敗" in review
 
 
+def test_default_priority_second_model_shrunk_only_within_reduced_budget(
+    tmp_path, monkeypatch
+):
+    """初回失敗で残時間が満額予算未満でも、2 番目は縮小単回で到達できる。"""
+    monkeypatch.setattr(
+        ai_review,
+        "_time_left_seconds",
+        mock.Mock(side_effect=[1000, 1000, 400, 400, 400]),
+    )
+    gc, oc, orp, review = _run_main_default_priority(
+        tmp_path,
+        monkeypatch,
+        gemini_error=Exception("Gemini exhausted"),
+        opencode_error=[
+            RuntimeError("Go failed"),
+            ai_review.OpenCodeResponse(text="OpenCode 本文", prompt_shrunk=True),
+        ],
+    )
+    assert gc.call_count == 1
+    assert oc.call_count == 2
+    assert oc.call_args_list[0].kwargs.get("shrunk_only", False) is False
+    assert oc.call_args_list[1].kwargs["shrunk_only"] is True
+    assert orp.call_count == 0
+    assert "OpenCode 本文" in review
+    assert "OpenCode 予算不足" not in review
+    assert "切り詰められました" in review
+
+
 def test_all_providers_fail_still_publishes_review(tmp_path, monkeypatch):
     """全プロバイダ失敗でも review.md に失敗レビューを残す。"""
     with pytest.raises(SystemExit) as excinfo:
@@ -2914,9 +3026,156 @@ def test_build_review_prompt_respects_model_diff_limit():
     prompt, truncated = ai_review._build_review_prompt(
         "meta", "comments", "files", "previous", "x" * 600000, 500000
     )
+    marker = ai_review._DIFF_TRUNCATION_MARKER
     assert truncated
-    assert "x" * 500000 in prompt
-    assert "x" * 500001 not in prompt
+    assert "x" * (500000 - len(marker)) in prompt
+    assert "x" * 500000 not in prompt
+    assert marker in prompt
+
+
+def test_build_review_prompt_total_budget_bounds_prompt():
+    """頭が大きくても見出しと差分の一部が残り、総量は総量予算内に収まる。"""
+    prompt, truncated = ai_review._build_review_prompt(
+        "meta", "c" * 400000, "f" * 200000, "previous", "x" * 600000, 400000
+    )
+    assert truncated
+    assert len(prompt) <= ai_review.PROMPT_TOTAL_CHAR_BUDGET
+    assert "【差分 (diff)】" in prompt
+    assert "x" * 1000 in prompt
+    assert "【前回のレビュー結果】" in prompt
+    assert "previous" in prompt
+
+
+def test_build_review_prompt_total_budget_exact_boundary():
+    """頭がちょうど残量予算のケースでも総量を超えず、切り詰め扱いにならない。"""
+    heading_len = len("---\n【差分 (diff)】\n")
+    desired = 1000
+    base, _ = ai_review._build_review_prompt("meta", "c", "files", "previous", "", 400000)
+    base_pre_len = len(base) - heading_len - 1
+    target_pre_len = ai_review.PROMPT_TOTAL_CHAR_BUDGET - desired - heading_len - 1
+    comments = "c" * (target_pre_len - base_pre_len + 1)
+    prompt, truncated = ai_review._build_review_prompt(
+        "meta", comments, "files", "previous", "x" * desired, 400000
+    )
+    assert not truncated
+    assert len(prompt) == ai_review.PROMPT_TOTAL_CHAR_BUDGET
+
+
+def test_build_review_prompt_truncates_file_contents_before_previous_review():
+    """頭が超過する場合はファイル全文から削り、前回レビューを全文保持する。"""
+    previous = "PREVIOUS-REVIEW-" + "p" * 3000
+    prompt, truncated = ai_review._build_review_prompt(
+        "meta", "c" * 5000, "f" * 200000, previous, "x" * 600000, 400000
+    )
+    assert truncated
+    assert len(prompt) <= ai_review.PROMPT_TOTAL_CHAR_BUDGET
+    assert "【変更ファイルの全文】" in prompt
+    assert "【前回のレビュー結果】" in prompt
+    assert previous in prompt
+    assert "【差分 (diff)】" in prompt
+
+
+def test_build_review_prompt_partially_truncates_previous_review():
+    """ファイル全文だけでは収まらない場合は前回レビューを見出し付きで部分保持する。"""
+    previous = "PREVIOUS-REVIEW-" + "p" * 3000
+    prompt, truncated = ai_review._build_review_prompt(
+        "meta", "c" * 198000, "f" * 1000, previous, "x" * 600000, 400000
+    )
+    files_header = "【変更ファイルの全文】（差分では省略された文脈を確認するための参考情報）\n"
+    marker = ai_review._PROMPT_TRUNCATION_MARKER
+    assert truncated
+    assert len(prompt) <= ai_review.PROMPT_TOTAL_CHAR_BUDGET
+    assert files_header + marker in prompt
+    assert "【前回のレビュー結果】\nPREVIOUS-REVIEW-" in prompt
+    assert "p" * 100 in prompt
+    assert "p" * 2000 not in prompt
+    assert marker in prompt
+
+
+def test_build_review_prompt_total_budget_with_oversized_or_negative_max_diff():
+    """上限設定が総量予算を超える／負数でも総量は予算内に収まる。"""
+    prompt, _ = ai_review._build_review_prompt(
+        "meta", "comments", "files", "previous", "x" * 800000, 700000
+    )
+    assert len(prompt) <= ai_review.PROMPT_TOTAL_CHAR_BUDGET
+    prompt_neg, _ = ai_review._build_review_prompt(
+        "meta", "comments", "files", "previous", "x" * 1000, -5
+    )
+    assert len(prompt_neg) <= ai_review.PROMPT_TOTAL_CHAR_BUDGET
+    assert "x" * 10 not in prompt_neg
+
+
+def test_truncate_diff_under_limit_unchanged():
+    """上限内なら差分はそのまま返る。"""
+    diff = "diff --git a/a.py b/a.py\n+x\n"
+    assert ai_review._truncate_diff(diff, 1000) == diff
+    assert ai_review._truncate_diff(diff, 0) == ""
+
+
+def test_truncate_diff_allocates_per_file():
+    """後半ファイルが丸ごと消えず、小さいファイルは全文保持される。"""
+    def chunk(name, ch, n):
+        return f"diff --git a/{name} b/{name}\n" + ch * n + "\n"
+
+    diff = chunk("a.py", "a", 1000) + chunk("b.py", "b", 1000) + chunk("c.py", "c", 10)
+    out = ai_review._truncate_diff(diff, 300)
+    assert len(out) <= 300
+    assert "diff --git a/a.py b/a.py\n" in out
+    assert "diff --git a/b.py b/b.py\n" in out
+    assert "c" * 10 in out
+    assert out.count("以下省略") == 2
+    assert out.index("a.py") < out.index("b.py") < out.index("c.py")
+
+
+def test_truncate_diff_single_chunk_marker_and_tiny_limit():
+    """境界なし差分はマーカー付き先頭切り。上限がマーカー以下の場合は裸の先頭切り。"""
+    diff = "x" * 1000
+    marker = ai_review._DIFF_TRUNCATION_MARKER
+    assert ai_review._truncate_diff(diff, 100) == "x" * (100 - len(marker)) + marker
+    assert ai_review._truncate_diff(diff, 5) == diff[:5]
+
+
+def test_truncate_diff_exact_limit_and_crlf():
+    """ちょうど上限では不変。CRLF 差分でもヘッダが保持される。"""
+    diff = "diff --git a/a.py b/a.py\r\n+x\r\n"
+    assert ai_review._truncate_diff(diff, len(diff)) == diff
+    big = diff + "diff --git a/b.py b/b.py\r\n" + "y" * 500 + "\r\n"
+    out = ai_review._truncate_diff(big, 120)
+    assert len(out) <= 120
+    assert "diff --git a/a.py b/a.py\r\n" in out
+    assert "diff --git a/b.py b/b.py\r\n" in out
+
+
+def test_truncate_diff_preamble_and_placeholder_preserved():
+    """先頭 preamble と lock 注記行は切り詰め時も全文残る。"""
+    placeholder = "[注: `package-lock.json` は 変更 されました]\n"
+    diff = (
+        "preamble line\n"
+        + placeholder
+        + "diff --git a/a.py b/a.py\n" + "a" * 1000 + "\n"
+        + "diff --git a/b.py b/b.py\n" + "b" * 1000 + "\n"
+    )
+    out = ai_review._truncate_diff(diff, 300)
+    assert len(out) <= 300
+    assert "preamble line\n" in out
+    assert placeholder in out
+    assert "diff --git a/a.py b/a.py\n" in out
+    assert "diff --git a/b.py b/b.py\n" in out
+    assert out.index("package-lock.json") < out.index("a.py") < out.index("b.py")
+    # 小さな上限でも placeholder と最初の diff ヘッダは全文保持される。
+    out200 = ai_review._truncate_diff(diff, 200)
+    assert len(out200) <= 200
+    assert placeholder in out200
+    assert "diff --git a/a.py b/a.py\n" in out200
+
+
+def test_truncate_diff_headers_exceed_limit_falls_back():
+    """ヘッダ合計が上限を超える場合は先頭切りに戻る。"""
+    diff = (
+        "diff --git a/a.py b/a.py\n" + "a" * 100 + "\n"
+        + "diff --git a/b.py b/b.py\n" + "b" * 100 + "\n"
+    )
+    assert ai_review._truncate_diff(diff, 10) == diff[:10]
 
 
 def test_failure_review_does_not_overwrite_existing_comment(
@@ -3031,15 +3290,206 @@ def test_generate_with_opencode_does_not_retry_auth_error(monkeypatch):
 def test_generate_with_opencode_retries_timeout_once_then_raises(monkeypatch):
     monkeypatch.setenv("OPENCODE_API_KEY", "secret")
     timeout = subprocess.TimeoutExpired(["opencode"], ai_review.OPENCODE_TIMEOUT)
-    run = mock.Mock(side_effect=[timeout, timeout])
+    seen = []
+    run = mock.Mock(side_effect=_capturing_opencode_run([timeout, timeout], seen))
     monkeypatch.setattr(ai_review.subprocess, "run", run)
     sleep = mock.Mock()
     monkeypatch.setattr(ai_review.time, "sleep", sleep)
     info = _prod_model_config()["opencode-deepseek-free"]
     with pytest.raises(subprocess.TimeoutExpired):
-        _generate_with_opencode("opencode/deepseek-v4.1-flash-free", "p", "s", None, info)
+        _generate_with_opencode(
+            "opencode/deepseek-v4.1-flash-free", "x" * 2000, "s", None, info
+        )
     assert run.call_count == 2
+    assert seen[1][0].endswith("#low")
+    assert seen[1][1] == "x" * 1000
     sleep.assert_called_once_with(ai_review.OPENCODE_RETRY_DELAY)
+
+
+def test_generate_with_opencode_timeout_retries_shrunk_prompt(monkeypatch):
+    """タイムアウト時はプロンプト半分・variant 降格で再試行し、表示にも出す。"""
+    monkeypatch.setenv("OPENCODE_API_KEY", "secret")
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        attached = cmd[cmd.index("--file") + 1]
+        with open(os.path.join(kwargs["cwd"], attached), encoding="utf-8") as f:
+            content = f.read()
+        seen.append((cmd[cmd.index("--model") + 1], content))
+        if len(seen) == 1:
+            raise subprocess.TimeoutExpired(cmd, ai_review.OPENCODE_TIMEOUT)
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="**判定**: 【✅ APPROVE】\n**要約**: ok\n", stderr=""
+        )
+
+    monkeypatch.setattr(ai_review.subprocess, "run", fake_run)
+    info = _prod_model_config()["opencode-deepseek-free"]
+    resp, display = _generate_with_opencode(
+        "opencode/deepseek-v4.1-flash-free", "x" * 2000, "s", None, info
+    )
+    assert seen[0][0].endswith("#high")
+    assert seen[0][1] == "x" * 2000
+    assert seen[1][0].endswith("#low")
+    assert seen[1][1] == "x" * 1000
+    assert resp.model_version.endswith("#low")
+    assert resp._retry_count == 1
+    assert "縮小" in display
+    assert "high （既定）" in display
+
+
+def test_generate_with_opencode_timeout_shrinks_only_diff_section(monkeypatch):
+    """実プロンプト形状では頭は保持され、差分セクションだけが半分になる。"""
+    monkeypatch.setenv("OPENCODE_API_KEY", "secret")
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    diff = (
+        "diff --git a/a.py b/a.py\n" + "a" * 3000 + "\n【差分 (diff)】\n" + "b" * 3000 + "\n"
+    )
+    prompt, _ = ai_review._build_review_prompt(
+        "meta", "comments", "FILEMARKER-CONTENT", "previous", diff, 400000
+    )
+    separator = "\n---\n【差分 (diff)】\n"
+    head = prompt[: prompt.index(separator) + len(separator)]
+    seen = []
+    timeout = subprocess.TimeoutExpired(["opencode"], ai_review.OPENCODE_TIMEOUT)
+    success = subprocess.CompletedProcess(
+        [], 0, stdout="**判定**: 【✅ APPROVE】\n**要約**: ok\n", stderr=""
+    )
+    monkeypatch.setattr(
+        ai_review.subprocess,
+        "run",
+        _capturing_opencode_run([timeout, success], seen),
+    )
+    info = _prod_model_config()["opencode-deepseek-free"]
+    resp, _display = _generate_with_opencode(
+        "opencode/deepseek-v4.1-flash-free", prompt, "s", None, info
+    )
+    assert seen[0][1] == prompt
+    assert seen[1][1].startswith(head)
+    assert "FILEMARKER-CONTENT" in seen[1][1]
+    assert len(seen[1][1]) == len(head) + (len(prompt) - len(head)) // 2
+    assert resp.prompt_shrunk is True
+
+
+def test_shrunk_prompt_ignores_fake_heading_in_diff():
+    """コメント側・差分本文側の見出しもどきに惑わされず、実差分後尾を半分にする。"""
+    diff = "diff --git a/a.py b/a.py\n" + "a" * 3000 + "\n【差分 (diff)】\n" + "b" * 3000
+    comments = "comments\n---\n【差分 (diff)】\nFAKE-IN-COMMENTS"
+    prompt, _ = ai_review._build_review_prompt(
+        "meta", comments, "files", "previous", diff, 400000
+    )
+    separator = "\n---\n【差分 (diff)】\n"
+    head = prompt[: prompt.rindex(separator) + len(separator)]
+    shrunk = ai_review._shrunk_prompt(prompt)
+    assert shrunk.startswith(head)
+    assert "FAKE-IN-COMMENTS" in shrunk
+    assert len(shrunk) == len(head) + (len(prompt) - len(head)) // 2
+
+
+def test_generate_with_opencode_small_prompt_retry_display(monkeypatch):
+    """縮小も降格も起きない再試行では元の表示をそのまま出す。"""
+    monkeypatch.setenv("OPENCODE_API_KEY", "secret")
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    seen = []
+    timeout = subprocess.TimeoutExpired(["opencode"], ai_review.OPENCODE_TIMEOUT)
+    success = subprocess.CompletedProcess(
+        [], 0, stdout="**判定**: 【✅ APPROVE】\n**要約**: ok\n", stderr=""
+    )
+    monkeypatch.setattr(
+        ai_review.subprocess,
+        "run",
+        _capturing_opencode_run([timeout, success], seen),
+    )
+    info = _prod_model_config()["opencode-deepseek-free"]
+    resp, display = _generate_with_opencode(
+        "opencode/deepseek-v4.1-flash-free", "x" * 500, "s", "low", info
+    )
+    assert seen[1][1] == "x" * 500
+    assert seen[1][0].endswith("#low")
+    assert resp.prompt_shrunk is False
+    assert display == "low （--effort 指定）"
+
+
+def test_generate_with_opencode_variant_downgrade_on_retry(monkeypatch):
+    """再試行時の variant 降格: 定義済みは利用可能な最大位、未定義は none を下限にしない。"""
+    monkeypatch.setenv("OPENCODE_API_KEY", "secret")
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    success = subprocess.CompletedProcess(
+        [], 0, stdout="**判定**: 【✅ APPROVE】\n**要約**: ok\n", stderr=""
+    )
+
+    def run_case(model_name, info, effort):
+        seen = []
+        timeout = subprocess.TimeoutExpired(["opencode"], ai_review.OPENCODE_TIMEOUT)
+        monkeypatch.setattr(
+            ai_review.subprocess,
+            "run",
+            _capturing_opencode_run([timeout, success], seen),
+        )
+        _generate_with_opencode(model_name, "x" * 2000, "s", effort, info)
+        return seen
+
+    prod = _prod_model_config()
+    deepseek = prod["opencode-deepseek-free"]
+    assert run_case("opencode/deepseek-v4.1-flash-free", deepseek, "max")[1][0].endswith("#high")
+    assert run_case("opencode/deepseek-v4.1-flash-free", deepseek, "low")[1][0].endswith("#low")
+    hy4 = prod["opencode-hy4-free"]
+    assert run_case("opencode/hy4-flash-free", hy4, None)[1][0].endswith("#none")
+    undeclared, _ = resolve_model("opencode/future-model", prod)
+    assert run_case("opencode/future-model", undeclared, "high")[1][0].endswith("#medium")
+    assert run_case("opencode/future-model", undeclared, "medium")[1][0].endswith("#low")
+    assert run_case("opencode/future-model", undeclared, "low")[1][0].endswith("#low")
+    defined_medium = {
+        "name": "opencode/custom",
+        "variants": ["low", "medium", "high", "max"],
+        "default_variant": "high",
+    }
+    assert run_case("opencode/custom", defined_medium, "medium")[1][0].endswith("#low")
+
+
+def test_generate_with_opencode_shrunk_only_single_attempt(monkeypatch):
+    """shrunk_only では縮小プロンプトと降格 variant で 1 回だけ試す。"""
+    monkeypatch.setenv("OPENCODE_API_KEY", "secret")
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    seen = []
+    success = subprocess.CompletedProcess(
+        [], 0, stdout="**判定**: 【✅ APPROVE】\n**要約**: ok\n", stderr=""
+    )
+    monkeypatch.setattr(
+        ai_review.subprocess, "run", _capturing_opencode_run([success], seen)
+    )
+    info = _prod_model_config()["opencode-deepseek-free"]
+    resp, display = _generate_with_opencode(
+        "opencode/deepseek-v4.1-flash-free", "x" * 2000, "s", None, info, shrunk_only=True
+    )
+    assert len(seen) == 1
+    assert seen[0][0].endswith("#low")
+    assert seen[0][1] == "x" * 1000
+    assert resp.prompt_shrunk is True
+    assert resp._retry_count == 0
+    assert "前段失敗・残時間制約のため" in display
+    assert "初回失敗のため" not in display
+
+
+def test_execution_metadata_shrunk_retry_label():
+    """縮小再試行では汎用の API リトライ表示ではなく専用ラベルを出す。"""
+    resp = ai_review.OpenCodeResponse(
+        text="**判定**: 【✅ APPROVE】\n**要約**: ok\n",
+        model_version="opencode-go/deepseek-v4.1-flash#low",
+        retry_count=1,
+        prompt_shrunk=True,
+    )
+    metadata = ai_review.build_execution_metadata(
+        model_name="opencode-go/deepseek-v4.1-flash",
+        resolved_model_name="opencode-go/deepseek-v4.1-flash",
+        model_info=_prod_model_config()["opencode-go-deepseek-flash"],
+        response=resp,
+        thinking_config=None,
+        files_modified_count="N/A",
+        duration=1.0,
+    )
+    assert "縮小プロンプト再試行" in metadata
+    assert "APIリトライ" not in metadata
 
 
 def test_default_priority_gemini_success_skips_other_providers(tmp_path, monkeypatch):
