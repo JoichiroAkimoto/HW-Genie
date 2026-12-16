@@ -1387,6 +1387,14 @@ def test_mask_sensitive_masks_userinfo_and_query_token():
     assert masked.startswith("libsql://***@host.turso.io/path?auth_token=***")
 
 
+def test_mask_sensitive_masks_underscore_scheme_userinfo():
+    """_ を含む scheme (sqlite+turso_sync) の userinfo もマスクする。"""
+    from hw_genie.core.database import mask_sensitive
+
+    masked = mask_sensitive("sqlite+turso_sync://user:pass@host/db")
+    assert masked == "sqlite+turso_sync://***@host/db"
+
+
 def test_mask_sensitive_does_not_break_plain_urls():
     """userinfo を持たない通常 URL・ローカルパスを壊さない。"""
     from hw_genie.core.database import mask_sensitive
@@ -2721,7 +2729,8 @@ def test_memory_helpers_match_sqlite_for_file_memory_prefix_and_uri_false():
 
 
 def test_memory_helpers_agree_when_empty_query_param_has_hash():
-    """空値パラメータは SQLAlchemy 同様に破棄され、両メモリ helper が一致する。"""
+    """空値パラメータは URL に残るが SQLAlchemy が落とし、両メモリ helper が一致する。"""
+    from sqlalchemy.engine.url import make_url
     from hw_genie.core.database import _is_memory_engine
 
     raw = "sqlite:///file:db?mode=memory&uri=true&a#b="
@@ -2731,6 +2740,9 @@ def test_memory_helpers_agree_when_empty_query_param_has_hash():
     try:
         assert database._is_memory_database_url(built) is True
         assert _is_memory_engine(engine) is True
+        cargs, cparams = engine.dialect.create_connect_args(make_url(built))
+        assert cparams["uri"] is True
+        assert "a%23b" not in cargs[0]
     finally:
         engine.dispose()
 

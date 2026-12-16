@@ -573,7 +573,7 @@ registry.register("sqlite.turso_sync", __name__, "TursoReplicaDialect")
 # string (e.g. a SQLAlchemy connection URL) so it can be masked. Tokens are
 # long base64url/JWT-like strings with no whitespace or '&'.
 _TOKEN_RE = re.compile(r"(auth_token=|authToken=)\S+", re.IGNORECASE)
-_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
+_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+._-]*://)([^/\s@]+)@")
 
 
 def mask_sensitive(value: str) -> str:
@@ -1274,7 +1274,9 @@ def _ensure_sqlite_uri_flag(db_url: str) -> str:
     SQLite URI query reach sqlite3 unchanged (``+``, ``%XX``, ``#``, etc.), the
     raw SQLite query components are encoded for the SQLAlchemy URL layer. Bare
     query segments without ``=`` and duplicate keys are rejected because
-    SQLAlchemy's mapping cannot round-trip them safely.
+    SQLAlchemy's mapping cannot round-trip them safely. Empty values
+    (``key=``) remain in the URL text but SQLAlchemy's ``make_url`` drops
+    them, so they do not reach sqlite3.
     """
     db_url = _normalize_url_scheme(db_url)
     parsed = _parse_url_parts(db_url)

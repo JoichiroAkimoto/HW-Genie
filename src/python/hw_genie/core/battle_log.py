@@ -840,8 +840,9 @@ def import_battles(
     The batch runs in one outer transaction. Each battle is inserted inside its
     own SAVEPOINT so a non-transient failure (e.g. ``IntegrityError``) rolls
     back only that battle and the rest of the batch keeps importing. Transient
-    DB errors (WAL contention, dropped streams) are re-raised so
-    ``retry_on_wal_contention`` retries the whole batch with a fresh session.
+    DB errors (WAL contention, sync transport errors, DNS failures) are
+    re-raised so ``retry_on_wal_contention`` retries the whole batch with a
+    fresh session.
     """
     items = list(battles)
 
