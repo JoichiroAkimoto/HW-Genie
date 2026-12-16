@@ -2742,7 +2742,8 @@ def test_memory_helpers_agree_when_empty_query_param_has_hash():
         assert _is_memory_engine(engine) is True
         cargs, cparams = engine.dialect.create_connect_args(make_url(built))
         assert cparams["uri"] is True
-        assert "a%23b" not in cargs[0]
+        assert "a#b" not in make_url(built).query
+        assert cargs[0] == "file:db?mode=memory"
     finally:
         engine.dispose()
 
