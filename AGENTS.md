@@ -66,7 +66,7 @@ uv run hw-genie db-check
 
 ## 開発ルール
 
-- **必須検証**: `uv run --locked ruff check . --fix`、`uv run --locked mypy` と `uv run --locked pytest`。新機能・修正には `src/python/tests` のテスト追加/更新も行う。
+- **必須検証**: `uv run --locked ruff check . --fix`、`uv run --locked mypy` と `uv run --locked pytest src/python/tests/ .github/scripts/tests/ -n auto --dist load`（CIと同じ並列実行）。並列時のみ失敗する場合は同じ対象で `-n auto` を `-n 0` に置換して直列実行し切り分ける。新機能・修正には `src/python/tests` のテスト追加/更新も行う。
 - **依存関係**: Source of Truth は実行依存が `src/python/pyproject.toml` の `dependencies`、開発依存がルート `pyproject.toml` の `dependency-groups`（`dev`）。追加は `uv add --project src/python <pkg>`。更新運用（Dependabot / auto-merge / `uv sync --locked`）は README の「開発環境 > 依存関係の更新」を参照。
 - **ドキュメント同期**: 仕様変更時は `.agents/skills/*/SKILL.md`、`README.md`、必要なら `AGENTS.md` / `docs/api` を同時更新する。DB 変更なら `docs/db/schema.md`、リリースなら `RELEASE_PROCESS.md`。
 - **DB スキーマ変更**: テーブル・カラム・索引を追加・変更したら `core/database.py` の `SCHEMA_VERSION` を +1 する。版は `schema_meta` テーブル（`TURSO_SYNC_URL` 設定時に Turso と同期）に保存され、既存 DB はこの値でマイグレーションの要否を判定するため、上げ忘れると変更が適用されない（詳細は [docs/db/schema.md](docs/db/schema.md#スキーマバージョン)）。

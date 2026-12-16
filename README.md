@@ -280,7 +280,7 @@ hw-genie auth-server
 
 ### 依存関係の更新
 
-依存関係は Dependabot が月次で更新 PR を出します。patch アップデート（`uv` エコシステムのみ）は `.github/workflows/dependabot-auto-merge.yml` が auto-merge を有効化し、CI（Python Checks の `test`）成功後に自動マージされます（リポジトリ設定で **Allow auto-merge** と **main の保護（Rulesets の `Main Protection` 等）／必須チェック `test`** が必要。本リポジトリは設定済み。`github-actions` の更新と minor / major は手動マージ）。`nix` エコシステム（flake.lock）の更新も月次で PR が出ますが、CI に Nix 環境の検証が無いため自動マージ対象外とし、手動で devShell が起動すること（`direnv exec . bash -c 'uv --version'` 等）を確認してマージしてください。`docker` エコシステム（Dockerfile のベースイメージ digest）の更新も月次で PR が出て、Docker イメージビルド CI（PR でも起動）で検証されますが、自動マージ対象外のため手動マージです。マージ後に `git pull` したら `uv sync --locked`（または `make sync`）を 1 回実行してください。
+依存関係は Dependabot が月次で更新 PR を出します。patch アップデート（`uv` エコシステムのみ）は `.github/workflows/dependabot-auto-merge.yml` が auto-merge を有効化し、CI（Python Checks の `test`）成功後に自動マージされます（リポジトリ設定で **Allow auto-merge** と **main の保護（Rulesets の `Main Protection` 等）／必須チェック `test`** が必要。本リポジトリは設定済み。`github-actions` の更新と minor / major は手動マージ）。`nix` エコシステム（flake.lock）の更新も月次で PR が出ますが、CI に Nix 環境の検証が無いため自動マージ対象外とし、手動で devShell が起動すること（`direnv exec . bash -c 'uv --version'` 等）を確認してマージしてください。`docker` エコシステム（Dockerfile のベースイメージ digest）の更新も月次で PR が出て、Docker イメージビルド CI（PR でも起動）で検証されますが、自動マージ対象外のため手動マージです。`python` イメージは semver 更新を ignore して digest のみを追従し、Python 系の更新（builder・distroless・`requires-python` の整合を含む）は手動で行います。マージ後に `git pull` したら `uv sync --locked`（または `make sync`）を 1 回実行してください。
 
 > **⚠️ リポジトリ設定と自動マージの注意**: 設定は **先に** main の保護（Rulesets の `Main Protection` 等）で必須チェック `test` を強制し、**その後に** Allow auto-merge を有効にしてください。Allow auto-merge だけが有効で必須チェックが無い場合は CI を待たずに **即時マージ** される危険があるため、必ずこの順序を守ってください。本リポジトリは Ruleset と Allow auto-merge の両方が **設定済み** です。
 >
