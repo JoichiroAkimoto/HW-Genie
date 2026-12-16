@@ -22,7 +22,7 @@ import sys
 
 IMAGE = "ghcr.io/joichiroakimoto/hw-genie"
 VERSION_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
-PR_REF_RE = re.compile(r"^refs/pull/(\d+)/merge$")
+PR_REF_RE = re.compile(r"^refs/pull/([0-9]+)/merge$")
 
 
 def compute_image_tag(ref_type: str, ref: str, ref_name: str) -> str:

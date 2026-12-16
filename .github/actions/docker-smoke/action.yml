@@ -37,6 +37,11 @@ runs:
           if [ "$STATUS" = "healthy" ]; then
             exit 0
           fi
+          if [ "$STATUS" = "unhealthy" ]; then
+            echo "healthcheck reported unhealthy" >&2
+            docker logs "$NAME" >&2 || true
+            exit 1
+          fi
           if [ "$i" -lt 24 ]; then
             sleep 5
           fi
