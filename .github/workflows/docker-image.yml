@@ -16,6 +16,8 @@ on:
       - '.github/scripts/compute_image_tag.py'
     tags:
       - 'v*'
+  # src/python/** 配下の純粋なソース変更はPython Checksで検証する。Dockerイメージの
+  # ビルドとスモークはmainへのpush・タグ・手動実行で行い、packaging入力は下記pathsでPRでも検証する
   pull_request:
     paths:
       - 'Dockerfile'
@@ -23,8 +25,9 @@ on:
       - '.dockerignore'
       - 'uv.lock'
       - 'pyproject.toml'
+      - 'src/python/pyproject.toml'
+      - 'src/python/LICENSE'
       - 'LICENSE'
-      - 'src/python/**'
       - '.github/workflows/docker-image.yml'
       - '.github/actions/**'
       - '.github/scripts/compute_image_tag.py'
