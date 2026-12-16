@@ -9,11 +9,25 @@ on:
       - '.dockerignore'
       - 'uv.lock'
       - 'pyproject.toml'
+      - 'LICENSE'
       - 'src/python/**'
       - '.github/workflows/docker-image.yml'
+      - '.github/actions/**'
       - '.github/scripts/compute_image_tag.py'
     tags:
       - 'v*'
+  pull_request:
+    paths:
+      - 'Dockerfile'
+      - 'docker-compose.yml'
+      - '.dockerignore'
+      - 'uv.lock'
+      - 'pyproject.toml'
+      - 'LICENSE'
+      - 'src/python/**'
+      - '.github/workflows/docker-image.yml'
+      - '.github/actions/**'
+      - '.github/scripts/compute_image_tag.py'
   workflow_dispatch:
 
 concurrency:
@@ -42,6 +56,7 @@ jobs:
         id: buildx
 
       - name: Login to GHCR
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -70,15 +85,18 @@ jobs:
           load: true
           tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha,scope=main-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=main-${{ matrix.arch }}
+          cache-to: "${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope=main-{0}', matrix.arch) || '' }}"
 
       - name: Smoke test
-        run: docker run --rm "${{ steps.meta.outputs.tags }}" hw-genie --help
+        uses: ./.github/actions/docker-smoke
+        with:
+          image: ${{ steps.meta.outputs.tags }}
 
       # スモークテスト合格後に buildx で push する。この段階で provenance / SBOM
       # の attestation を付与する（build ステップの load では attestation が生成されない）。
       # 再ビルドはビルダーのローカルキャッシュにヒットするため数秒で完了する。
       - name: Push (with provenance & SBOM attestations)
+        if: github.event_name != 'pull_request'
         env:
           BUILDER: ${{ steps.buildx.outputs.name }}
           TAG: ${{ steps.meta.outputs.tags }}
@@ -95,6 +113,7 @@ jobs:
             --push .
 
   merge-manifest:
+    if: github.event_name != 'pull_request'
     needs: [ build ]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -115,6 +134,7 @@ jobs:
       # cancel-in-progress や片方のアーキの Push 失敗時は、suffix タグと統合タグが
       # 一時的に不整合になり得るが、次の成功 run で収束する。
       - name: Merge per-arch images into a multi-arch manifest
+        id: merge
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF: ${{ github.ref }}
@@ -128,4 +148,9 @@ jobs:
             -t "$MERGE_TAG" \
             "${TAGS[1]}" \
             "${TAGS[2]}"
-          docker run --rm "$MERGE_TAG" hw-genie --help
+          echo "merge_tag=$MERGE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test
+        uses: ./.github/actions/docker-smoke
+        with:
+          image: ${{ steps.merge.outputs.merge_tag }}

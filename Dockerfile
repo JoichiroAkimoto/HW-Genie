@@ -1,5 +1,14 @@
+# Python minor version for the package paths below. Bump it together with
+# the builder tag and the builder/runtime Python FROM digests when changing
+# Python versions.
+ARG PYTHON_VERSION=3.13
+
+FROM ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a AS uv-tool
+
 # Stage 1: Build stage
-FROM python:3.13-slim AS builder
+FROM python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS builder
+
+ARG PYTHON_VERSION
 
 WORKDIR /app
 
@@ -14,7 +23,7 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then \
     fi
 
 # Install uv for fast dependency management
-COPY --from=ghcr.io/astral-sh/uv:0.11.7 /uv /usr/local/bin/uv
+COPY --from=uv-tool /uv /usr/local/bin/uv
 
 # 1. Copy only dependency files first to leverage Docker cache
 COPY pyproject.toml uv.lock ./
@@ -34,30 +43,53 @@ COPY src/python/LICENSE ./src/python/
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --system .
 
-# Stage 2: Runtime stage
-FROM python:3.13-slim
+# 5. Prepare the runtime payload: the hw-genie launcher with the
+#    distroless interpreter path, an empty data directory for the runtime
+#    user, and no pip (unused at runtime).
+RUN mkdir -p /opt/launcher /opt/empty-data \
+    && touch /opt/empty-data/.keep \
+    && cp /usr/local/bin/hw-genie /opt/launcher/hw-genie \
+    && sed -i '1s|^#!.*|#!/usr/bin/python3|' /opt/launcher/hw-genie \
+    && sed -n '1p' /opt/launcher/hw-genie | grep -qx '#!/usr/bin/python3' \
+    && chmod +x /opt/launcher/hw-genie \
+    && rm -rf /usr/local/lib/python${PYTHON_VERSION}/site-packages/pip \
+              /usr/local/lib/python${PYTHON_VERSION}/site-packages/pip-*.dist-info
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    tzdata \
-    && rm -rf /var/lib/apt/lists/*
+# Stage 2: Runtime stage
+# The distroless Python base image ships no shell, but it includes the
+# timezone database and CA certificates the app relies on.
+FROM gcr.io/distroless/python3-debian13@sha256:d8a7b1a5a8bacc87574b8e37fafaa834f87acfca20ee2cbeddda6f4c8fa4764d
+
+ARG PYTHON_VERSION
 
 WORKDIR /app
 
-# Copy installed packages from builder
-COPY --from=builder /usr/local/lib/python3.13/site-packages /usr/local/lib/python3.13/site-packages
-COPY --from=builder /usr/local/bin /usr/local/bin
+# Copy installed packages from builder. Debian Python's site module adds
+# the existing dist-packages directory to sys.path at startup, so the
+# packages need no PYTHONPATH entry.
+COPY --from=builder /usr/local/lib/python${PYTHON_VERSION}/site-packages /usr/local/lib/python${PYTHON_VERSION}/dist-packages
+COPY --from=builder /opt/launcher/hw-genie /usr/local/bin/hw-genie
 
 # Copy necessary runtime files
 COPY src/python/hw_genie ./hw_genie
 COPY LICENSE ./LICENSE
 
+# Empty data directory so the nonroot user can create the local DB file.
+COPY --from=builder --chown=nonroot:nonroot /opt/empty-data /app/data
+
+# The base image entrypoint is its Python interpreter; clear it so that
+# CMD (and compose `command:` overrides) run hw-genie directly.
+ENTRYPOINT []
+
 # Set environment variables
 ENV PYTHONUNBUFFERED=1
-# Prefer the copied source at /app/hw_genie over the installed site-packages copy
-# so that PKG_ROOT (used to resolve ./data relative paths) points at /app.
+# Prefer the copied source at /app/hw_genie over the installed copy so
+# that PKG_ROOT (used to resolve ./data relative paths) points at /app.
 ENV PYTHONPATH=/app
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD python -c "import os, urllib.request; port = os.environ.get('HW_GENIE_AUTH_PORT', '8765'); urllib.request.urlopen(f'http://localhost:{port}/health')" || exit 1
+  CMD ["/usr/bin/python3", "-c", "import os, urllib.request; port = os.environ.get('HW_GENIE_AUTH_PORT', '8765'); urllib.request.urlopen(f'http://localhost:{port}/health', timeout=4)"]
+
+USER nonroot
 
 CMD ["hw-genie", "auth-server"]
