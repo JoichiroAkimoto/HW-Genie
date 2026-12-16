@@ -6,7 +6,9 @@ ARG PYTHON_VERSION=3.13
 FROM ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a AS uv-tool
 
 # Stage 1: Build stage
-FROM python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS builder
+# mirror.gcr.io は Docker Hub 公式イメージのミラー。Docker Hub の匿名 pull
+# レート制限/認証エラーを避けるため、同じ digest をミラーから取得する。
+FROM mirror.gcr.io/library/python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS builder
 
 ARG PYTHON_VERSION
 
