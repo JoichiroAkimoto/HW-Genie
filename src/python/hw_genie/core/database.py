@@ -1294,7 +1294,7 @@ def _ensure_sqlite_uri_flag(db_url: str) -> str:
         if not segment:
             continue
         raw_key, eq, raw_value = segment.partition("=")
-        decoded_key = urllib.parse.unquote(raw_key)
+        decoded_key = urllib.parse.unquote_plus(raw_key)
         if decoded_key.lower() == "uri":
             uri_seen += 1
             if uri_seen > 1:
@@ -1307,7 +1307,7 @@ def _ensure_sqlite_uri_flag(db_url: str) -> str:
                     "Unsupported SQLite URI 'uri' parameter with '#' or no "
                     "value; use uri=true or uri=false."
                 )
-            token = urllib.parse.unquote(raw_value).strip().lower()
+            token = urllib.parse.unquote_plus(raw_value).strip().lower()
             if token in _SQLITE_URI_TRUE_TOKENS:
                 uri_tokens.append(True)
             elif token in _SQLITE_URI_FALSE_TOKENS:
@@ -1604,10 +1604,16 @@ def build_database_config(env: Mapping[str, str] | None = None) -> tuple[str, Da
     elif scheme in _LOCAL_SQLITE_SCHEMES and scheme != "sqlite":
         # Local ``sqlite+libsql:///...`` / ``sqlite+turso_sync:///...`` /
         # hostless ``libsql:///...`` input without a remote target uses the
-        # standard local SQLite driver.
-        local_path = _resolve_local_db_path(db_url)
-        local_uri = "/" + local_path.as_posix().lstrip("/")
-        db_url = f"sqlite:///{local_uri}{_url_suffix(parsed_url)}"
+        # standard local SQLite driver. A non-memory ``file:`` URI keeps its
+        # URI form so query parameters (mode/cache/...) are interpreted the
+        # same way as a plain ``sqlite:///file:...`` URL.
+        database_component = _sqlite_database_component(parsed_url)
+        if database_component.startswith("file:"):
+            db_url = f"sqlite://{parsed_url.path or ''}{_url_suffix(parsed_url)}"
+        else:
+            local_path = _resolve_local_db_path(db_url)
+            local_uri = "/" + local_path.as_posix().lstrip("/")
+            db_url = f"sqlite:///{local_uri}{_url_suffix(parsed_url)}"
         scheme = "sqlite"
     elif scheme == "sqlite" and not _is_memory_database_url(db_url) and (
         parsed_url.path or ""

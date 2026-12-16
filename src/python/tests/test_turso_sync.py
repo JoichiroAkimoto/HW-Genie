@@ -3146,3 +3146,32 @@ def test_real_pyturso_replica_adopts_legacy_metadata_and_keeps_db(monkeypatch, t
         Path(f"{db_path}-changes.pre-pyturso.bak").read_text() == "old"
     )
     assert db_path.exists()
+
+
+def test_plain_sqlite_plus_non_memory_file_uri_matches_plain_sqlite():
+    """sqlite+libsql の非メモリ file: URI は sqlite と同じく URI 形式を保持する。"""
+    from sqlalchemy.engine.url import make_url
+
+    raw = "sqlite+libsql:///file:db?mode=file&cache=shared"
+    plain = "sqlite:///file:db?mode=file&cache=shared"
+    built, _ = build_database_config({"DATABASE_URL": raw})
+    plain_built, _ = build_database_config({"DATABASE_URL": plain})
+    assert built == plain_built == raw.replace("sqlite+libsql://", "sqlite://") + "&uri=true"
+
+    engine = create_engine(built)
+    cargs, cparams = engine.dialect.create_connect_args(make_url(built))
+    assert cparams["uri"] is True
+    assert cargs and cargs[0].startswith("file:db?")
+
+
+def test_file_uri_key_decoding_matches_sqlalchemy_unquote_plus():
+    """make_url と同じ unquote_plus でキーを解釈し + と %20 の重複を拒否する。"""
+    with pytest.raises(ValueError, match="Duplicate SQLite URI query parameter"):
+        build_database_config(
+            {"DATABASE_URL": "sqlite:///file:db?name+key=1&name%20key=2"}
+        )
+
+    built, _ = build_database_config(
+        {"DATABASE_URL": "sqlite:///file:db?mode=file&uri=true+"}
+    )
+    assert built == "sqlite:///file:db?mode=file&uri=true"

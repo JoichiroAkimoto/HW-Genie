@@ -1830,6 +1830,7 @@ def _sync_replica(quiet: bool = False) -> bool:
     )
 
     ensure_env_loaded()
+    suffix = ""
 
     try:
         from hw_genie.core.database import (
@@ -1851,6 +1852,16 @@ def _sync_replica(quiet: bool = False) -> bool:
         for engine in engines:
             if sync_engine_once(engine, raise_errors=True, attempts=5):
                 synced = True
+        if synced and not quiet:
+            db_url = os.environ.get("DATABASE_URL", "")
+            # build_database_config と同じ優先順位: リモートURLの DATABASE_URL が
+            # あれば TURSO_SYNC_URL より優先される。
+            if _remote_url_from_database_url(db_url) is not None:
+                source = db_url
+            else:
+                source = os.environ.get("TURSO_SYNC_URL") or db_url
+            label = mask_sensitive(source)
+            suffix = f" ({label})" if label else ""
     except Exception as e:
         if not quiet:
             print(
@@ -1865,15 +1876,6 @@ def _sync_replica(quiet: bool = False) -> bool:
         return True
 
     if not quiet:
-        db_url = os.environ.get("DATABASE_URL", "")
-        # build_database_config と同じ優先順位: リモートURLの DATABASE_URL が
-        # あれば TURSO_SYNC_URL より優先される。
-        if _remote_url_from_database_url(db_url) is not None:
-            source = db_url
-        else:
-            source = os.environ.get("TURSO_SYNC_URL") or db_url
-        label = mask_sensitive(source)
-        suffix = f" ({label})" if label else ""
         print(f"✓ Local replica synced with Turso cloud{suffix}")
     return True
 
