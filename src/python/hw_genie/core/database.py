@@ -2535,11 +2535,12 @@ def _read_version_with_shape_check(
 def _read_schema_version(engine: Engine) -> int | None:
     """Read the stored schema version for ``engine``'s database.
 
-    Local file engines (including a Turso Sync replica) read the row straight
-    from that file: the replica's pull on connect would turn this fast startup
-    check into a network round-trip. Engines without a local file (custom/test
-    engines or direct remote connections, not the configured Turso replicas)
-    use the engine. The shape check (``PRAGMA table_info``) runs on the same
+    Plain local file engines read the row straight from that file. Turso Sync
+    replicas read through the sync engine with automatic pull/push suspended so
+    the startup check stays local without opening the replica via stdlib
+    ``sqlite3`` (mixing SQLite engines can invalidate pyturso's sync WAL).
+    Engines without a local file use the engine. The shape check
+    (``PRAGMA table_info``) runs on the same
     connection as the version read, so the two cannot disagree, and is
     performed whenever the value would trigger a migration (unknown, ``0``, or
     older than ``SCHEMA_VERSION``).
@@ -2568,10 +2569,10 @@ def _read_schema_version(engine: Engine) -> int | None:
     shared = _engine_uses_shared_database(engine)
 
     def _read() -> int | None:
-        if path is not None:
-            # WAL モードのレプリカは read-only URI だと読めないことがあるため
-            # read-write で開く（このクエリは読み取りのみ）。短い timeout で
-            # 開き、競合は retry_on_wal_contention に任せる。
+        if path is not None and not _is_embedded_replica(engine):
+            # WAL モードのプレーン SQLite は read-only URI だと読めないこと
+            # があるため read-write で開く（このクエリは読み取りのみ）。短い
+            # timeout で開き、競合は retry_on_wal_contention に任せる。
             conn = sqlite3.connect(path, timeout=5)
             try:
                 try:
@@ -2595,15 +2596,22 @@ def _read_schema_version(engine: Engine) -> int | None:
             finally:
                 conn.close()
             return raw
-        with engine.connect() as live_conn:
-            return _read_version_with_shape_check(
-                lambda: live_conn.exec_driver_sql(_SCHEMA_VERSION_SELECT).scalar(),
-                lambda: live_conn.exec_driver_sql(
-                    "PRAGMA table_info(schema_meta)"
-                ).all(),
-                engine,
-                source,
-            )
+        # Turso Sync レプリカは pyturso 接続を使う。stdlib sqlite3 で同じ
+        # ファイルを開くと pyturso の同期 WAL 状態と競合し、次回プロセスの
+        # pull が checkpoint エラーになる。自動同期を抑止して接続し、起動時の
+        # 高速チェックをローカル読み取りのまま保つ。
+        with _suspend_on_connect_sync():
+            with engine.connect() as live_conn:
+                return _read_version_with_shape_check(
+                    lambda: live_conn.exec_driver_sql(
+                        _SCHEMA_VERSION_SELECT
+                    ).scalar(),
+                    lambda: live_conn.exec_driver_sql(
+                        "PRAGMA table_info(schema_meta)"
+                    ).all(),
+                    engine,
+                    source,
+                )
 
     return _read_version_via(_read, source=source, shared=shared)
 

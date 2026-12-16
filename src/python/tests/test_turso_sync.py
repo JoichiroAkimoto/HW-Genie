@@ -3225,3 +3225,71 @@ def test_plain_sqlite_plus_file_uri_variants_match_plain_sqlite(uri_case):
         plus_engine.dispose()
         plain_engine.dispose()
     assert plus_connect == plain_connect
+
+
+def test_read_schema_version_for_replica_uses_engine_not_stdlib_sqlite3(
+    monkeypatch, tmp_path
+):
+    """レプリカの版読みは stdlib sqlite3 を使わず同期抑止付きエンジン経由で行う。"""
+    import hw_genie.core.database as db_module
+    from sqlalchemy import text
+
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "false")
+    engine = _real_replica_engine(monkeypatch, tmp_path, "readver.db")
+    try:
+        db_module.schema_meta.create(engine)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO schema_meta(key, value) VALUES('version', :v)"
+                ),
+                {"v": str(db_module.SCHEMA_VERSION)},
+            )
+
+        def fail_sqlite3(*args, **kwargs):
+            raise AssertionError("stdlib sqlite3 must not open a replica")
+
+        monkeypatch.setattr(db_module.sqlite3, "connect", fail_sqlite3)
+        assert db_module._is_embedded_replica(engine) is True
+        assert db_module._read_schema_version(engine) == db_module.SCHEMA_VERSION
+    finally:
+        engine.dispose()
+
+
+def test_read_schema_version_for_replica_suspends_auto_sync_on_read(
+    monkeypatch, tmp_path
+):
+    """レプリカ版読みのエンジン接続中は自動同期がスレッド抑止される。"""
+    import hw_genie.core.database as db_module
+    from sqlalchemy import text
+
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "true")
+    engine = _real_replica_engine(monkeypatch, tmp_path, "readver2.db")
+    try:
+        db_module.schema_meta.create(engine)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO schema_meta(key, value) VALUES('version', :v)"
+                ),
+                {"v": str(db_module.SCHEMA_VERSION)},
+            )
+        seen: list[bool] = []
+        real_suspend = db_module._suspend_on_connect_sync
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def spy_suspend():
+            seen.append(db_module._auto_sync_suppressed())
+            with real_suspend():
+                yield
+            seen.append(db_module._auto_sync_suppressed())
+
+        monkeypatch.setattr(db_module, "_suspend_on_connect_sync", spy_suspend)
+        # _real_replica_engine built its dialect before monkeypatch; no pull is
+        # triggered because _read_schema_version must suppress sync.
+        assert db_module._read_schema_version(engine) == db_module.SCHEMA_VERSION
+        assert seen and seen[0] is False and seen[-1] is False
+    finally:
+        engine.dispose()
