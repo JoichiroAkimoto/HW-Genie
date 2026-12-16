@@ -11,6 +11,9 @@ Usage:
   1 行目: 統合タグ（アーキ suffix なし、例: ghcr.io/...:latest）
   2 行目以降: 各 arch の suffix 付きタグ（例: ghcr.io/...:latest-amd64）
 
+プルリクエストの ref（refs/pull/<番号>/merge）は CI でのローカルビルド
+検証用の pr-<番号> タグを返す。実際の push は workflow 側で除外される。
+
 不正な ref は exit 1 で終了する。
 """
 
@@ -19,6 +22,7 @@ import sys
 
 IMAGE = "ghcr.io/joichiroakimoto/hw-genie"
 VERSION_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+PR_REF_RE = re.compile(r"^refs/pull/(\d+)/merge$")
 
 
 def compute_image_tag(ref_type: str, ref: str, ref_name: str) -> str:
@@ -27,9 +31,12 @@ def compute_image_tag(ref_type: str, ref: str, ref_name: str) -> str:
         if not VERSION_TAG_RE.fullmatch(ref_name):
             raise ValueError(f"Invalid tag '{ref_name}'. Must be in format vX.Y.Z")
         return f"{IMAGE}:{ref_name}"
+    pr_match = PR_REF_RE.match(ref)
+    if pr_match:
+        return f"{IMAGE}:pr-{pr_match.group(1)}"
     if ref == "refs/heads/main":
         return f"{IMAGE}:latest"
-    raise ValueError(f"Image push is only allowed from main or version tags (ref: {ref})")
+    raise ValueError(f"Unsupported ref '{ref}': tags are generated only for main, version tags, and pull requests (pr-<number> tags are for local CI builds; pushing is gated by the workflow)")
 
 
 def main() -> int:

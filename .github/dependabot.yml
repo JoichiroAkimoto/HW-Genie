@@ -31,3 +31,9 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
+
+  # 4. Docker base image check
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "monthly"

@@ -1,0 +1,46 @@
+name: Docker smoke test
+description: Smoke-test a built image (--help, native imports, and healthcheck).
+
+inputs:
+  image:
+    description: Image reference (with tag) to smoke-test
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Smoke test (commands)
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+      run: |
+        docker run --rm "$IMAGE" hw-genie --help
+        docker run --rm "$IMAGE" python3 -c "import libsql_experimental; from zoneinfo import ZoneInfo; ZoneInfo('Asia/Tokyo')"
+
+    - name: Smoke test (healthcheck)
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+      run: |
+        set -euo pipefail
+        NAME="hw-genie-smoke-$$"
+        trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true' EXIT
+        docker run -d --name "$NAME" "$IMAGE"
+        for i in $(seq 1 24); do
+          STATE="$(docker inspect -f '{{.State.Status}}' "$NAME" 2>/dev/null || true)"
+          if [ "$STATE" = "exited" ] || [ "$STATE" = "dead" ]; then
+            echo "container exited before becoming healthy (state: $STATE)" >&2
+            docker logs "$NAME" >&2 || true
+            exit 1
+          fi
+          STATUS="$(docker inspect -f '{{.State.Health.Status}}' "$NAME" 2>/dev/null || true)"
+          if [ "$STATUS" = "healthy" ]; then
+            exit 0
+          fi
+          if [ "$i" -lt 24 ]; then
+            sleep 5
+          fi
+        done
+        echo "healthcheck did not become healthy: state=$STATE health=$STATUS" >&2
+        docker logs "$NAME" >&2 || true
+        exit 1
