@@ -1,10 +1,10 @@
 .PHONY: sync test test-cov lint format docker-build clean clean-logs
 
 test:
-	uv run pytest
+	uv run pytest -n auto --dist load
 
 test-cov:
-	uv run pytest --cov=hw_genie --cov-report=term-missing --cov-report=xml
+	uv run pytest --cov=hw_genie --cov-report=term-missing --cov-report=xml -n auto --dist load
 
 lint:
 	uv run ruff check .

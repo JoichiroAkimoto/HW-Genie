@@ -60,4 +60,4 @@ jobs:
       run: uv run --locked --python 3.13.14 python .github/scripts/generate_cli_reference.py --check
 
     - name: Test with pytest
-      run: uv run --locked pytest src/python/tests/ .github/scripts/tests/ -n auto
+      run: uv run --locked pytest src/python/tests/ .github/scripts/tests/ -n auto --dist load
