@@ -1760,6 +1760,32 @@ def test_sync_replica_failure_masks_token_in_error(monkeypatch, capsys):
     assert "***" in err
 
 
+def test_sync_replica_catches_label_resolution_error(monkeypatch, capsys):
+    """同期成功後のラベル解決 (=_remote_url_from_database_url) の例外も捕捉する。"""
+    import hw_genie.core.database as db
+    from hw_genie import main
+
+    monkeypatch.setattr(db, "ensure_env_loaded", lambda: None)
+    monkeypatch.setenv(
+        "DATABASE_URL", "libsql://host.turso.io/db?auth_token=SECRET"
+    )
+    engine = object()
+    monkeypatch.setattr(db, "get_engine", lambda: engine)
+    monkeypatch.setattr(db, "get_write_engine", lambda: engine)
+    monkeypatch.setattr(db, "sync_engine_once", lambda e, **kw: True)
+
+    def bad_remote_url(_url):
+        raise ValueError("unsupported scheme")
+
+    monkeypatch.setattr(db, "_remote_url_from_database_url", bad_remote_url)
+
+    assert main._sync_replica(quiet=False) is False
+    captured = capsys.readouterr()
+    assert "Sync failed" in captured.err
+    assert "unsupported scheme" in captured.err
+    assert "Local replica synced" not in captured.out
+
+
 def test_summarize_asgard_shop_counts_failures(capsys):
     """Asgard shop summary: purchase errors and routine errors count as failed."""
     from hw_genie.commands.asgard_shop import (

@@ -3175,3 +3175,40 @@ def test_file_uri_key_decoding_matches_sqlalchemy_unquote_plus():
         {"DATABASE_URL": "sqlite:///file:db?mode=file&uri=true+"}
     )
     assert built == "sqlite:///file:db?mode=file&uri=true"
+
+
+@pytest.mark.parametrize(
+    "uri_case",
+    [
+        "file:db?mode=file&cache=shared",
+        "file:./data/db?mode=file",
+        "file:/tmp/db?mode=file",
+        "file:db?uri=false",
+        "file:db?mode=file&uri=1",
+        "file:db?mode=file&uri=TRUE",
+    ],
+)
+def test_plain_sqlite_plus_file_uri_variants_match_plain_sqlite(uri_case):
+    """非メモリ file: URI の各形式が plain sqlite:// と出力・接続引数とも一致する。"""
+    from sqlalchemy.engine.url import make_url
+
+    plus_built, plus_args = build_database_config(
+        {"DATABASE_URL": f"sqlite+libsql:///{uri_case}"}
+    )
+    plain_built, plain_args = build_database_config(
+        {"DATABASE_URL": f"sqlite:///{uri_case}"}
+    )
+    assert plus_built == plain_built
+    assert plus_args == plain_args
+
+    plus_engine = create_engine(plus_built)
+    plain_engine = create_engine(plain_built)
+    try:
+        plus_connect = plus_engine.dialect.create_connect_args(make_url(plus_built))
+        plain_connect = plain_engine.dialect.create_connect_args(
+            make_url(plain_built)
+        )
+    finally:
+        plus_engine.dispose()
+        plain_engine.dispose()
+    assert plus_connect == plain_connect
