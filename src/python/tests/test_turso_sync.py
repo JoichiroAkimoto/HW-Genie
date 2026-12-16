@@ -1,6 +1,5 @@
 import logging
 import os
-import threading
 import urllib.parse
 from pathlib import Path
 from unittest.mock import patch
@@ -83,10 +82,10 @@ def test_turso_sync_config_not_set():
     db_url, connect_args = build_database_config(env)
 
     assert "sqlite:///test_local.db" in str(db_url)
-    # connect_args に sync_url などが含まれていないことを確認
-    assert "sync_url" not in connect_args
+    assert "remote_url" not in connect_args
     assert "auth_token" not in connect_args
-    assert "sync_interval" not in connect_args
+    assert connect_args.get("check_same_thread") is False
+    assert connect_args.get("timeout") == 30
 
 
 def test_turso_sync_config_set():
@@ -99,23 +98,17 @@ def test_turso_sync_config_set():
     }
     db_url, connect_args = build_database_config(env)
 
-    # ./ 付きの相対パスは PKG_ROOT 基準に解決され、sqlite+libsql の絶対パス形式
-    # （4スラッシュ）になる。sync 用パラメータが URL のクエリ文字列に付与されること。
-    url_str = str(db_url)
     from hw_genie.core.database import PKG_ROOT
 
-    expected = f"sqlite+libsql:////{Path(PKG_ROOT).joinpath('test_replica.db').as_posix().lstrip('/')}?"
-    assert url_str.startswith(expected)
-    assert "sqlite+libsql://///" not in url_str
-
-    # TursoReplicaDialect が URL クエリの sync_* を le.connect へ渡すため、
-    # クエリ文字列に正しく含まれていることを確認する。
-    parsed = urllib.parse.urlparse(url_str)
-    q = urllib.parse.parse_qs(parsed.query)
-    assert q["sync_url"] == ["libsql://my-test-db.turso.io"]
-    assert q["auth_token"] == ["my-mock-auth-token"]
-    assert q["sync_interval"] == ["123.45"]
-    assert connect_args.get("check_same_thread") is False
+    expected = (
+        f"sqlite+turso_sync:////"
+        f"{Path(PKG_ROOT).joinpath('test_replica.db').as_posix().lstrip('/')}"
+    )
+    assert db_url == expected
+    assert connect_args == {
+        "remote_url": "https://my-test-db.turso.io",
+        "auth_token": "my-mock-auth-token",
+    }
 
 
 def test_turso_sync_relative_path_resolves_to_pkg_root():
@@ -127,8 +120,11 @@ def test_turso_sync_relative_path_resolves_to_pkg_root():
         "TURSO_SYNC_URL": "libsql://my-test-db.turso.io",
     }
     db_url, _ = build_database_config(env)
-    expected = f"sqlite+libsql:////{Path(PKG_ROOT).joinpath('data/hw_genie.db').as_posix().lstrip('/')}?"
-    assert str(db_url).startswith(expected)
+    expected = (
+        "sqlite+turso_sync:////"
+        f"{Path(PKG_ROOT).joinpath('data/hw_genie.db').as_posix().lstrip('/')}"
+    )
+    assert db_url == expected
 
 
 def test_turso_sync_default_db_path():
@@ -141,41 +137,49 @@ def test_turso_sync_default_db_path():
 
     db_url, connect_args = build_database_config(env)
 
-    # デフォルトの絶対パスが正しく解決されていること（絶対パスは 4 スラッシュ形式）
     resolved = Path(DEFAULT_DB_PATH).absolute()
-    url_str = str(db_url)
-    assert url_str.startswith(f"sqlite+libsql:////{resolved.as_posix().lstrip('/')}?")
-    assert connect_args.get("check_same_thread") is False
+    expected = f"sqlite+turso_sync:////{resolved.as_posix().lstrip('/')}"
+    assert db_url == expected
+    assert connect_args == {
+        "remote_url": "https://my-test-db.turso.io",
+        "auth_token": "my-mock-auth-token",
+    }
 
 
 def test_turso_sync_libsql_url_input():
-    """DATABASE_URL にすでに sqlite+libsql:/// 形式の絶対パスが指定されている場合"""
+    """DATABASE_URL に sqlite+libsql:/// 形式の絶対パスが指定されている場合"""
     env = {
         "TURSO_SYNC_URL": "libsql://my-test-db.turso.io",
         "DATABASE_URL": "sqlite+libsql:////tmp/existing_replica.db",
     }
     db_url, connect_args = build_database_config(env)
 
-    url_str = str(db_url)
-    # 絶対パスは 4 スラッシュ形式のまま維持され、sync パラメータがクエリに付与される
-    assert url_str.startswith("sqlite+libsql:////tmp/existing_replica.db?")
-    assert "sqlite+libsql://///" not in url_str
+    assert db_url == "sqlite+turso_sync:////tmp/existing_replica.db"
+    assert connect_args["remote_url"] == "https://my-test-db.turso.io"
 
 
-def test_turso_sync_invalid_interval():
-    """TURSO_SYNC_INTERVAL に無効な文字列が設定されている場合の動作を検証"""
-    env = {
-        "TURSO_SYNC_URL": "libsql://my-test-db.turso.io",
-        "TURSO_AUTH_TOKEN": "my-mock-auth-token",
-        "TURSO_SYNC_INTERVAL": "not-a-number",
-        "DATABASE_URL": "sqlite:///test_replica.db",
-    }
+def test_turso_sync_invalid_interval(monkeypatch):
+    """不正な TURSO_SYNC_INTERVAL は None を返し、同じ値の警告は1回だけ出す。"""
+    import hw_genie.core.database as db_module
+    from hw_genie.core.database import _parse_sync_interval
+
+    monkeypatch.setattr(db_module, "_invalid_sync_interval_warned", set())
     with patch.object(logging.getLogger("hw_genie.core.database"), "warning") as mock_warn:
-        db_url, connect_args = build_database_config(env)
+        assert _parse_sync_interval("not-a-number") is None
+        assert _parse_sync_interval("not-a-number") is None
 
-    # 無効な interval はクエリに含まれず、警告ログとして報告される
-    url_str = str(db_url)
-    assert "sync_interval" not in url_str
+    mock_warn.assert_called_once()
+
+
+@pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "0", "-1"])
+def test_parse_sync_interval_rejects_non_finite_or_non_positive(monkeypatch, raw):
+    """nan / inf / 0 / 負数は不正値として警告し None を返す。"""
+    import hw_genie.core.database as db_module
+    from hw_genie.core.database import _parse_sync_interval
+
+    monkeypatch.setattr(db_module, "_invalid_sync_interval_warned", set())
+    with patch.object(logging.getLogger("hw_genie.core.database"), "warning") as mock_warn:
+        assert _parse_sync_interval(raw) is None
     mock_warn.assert_called_once()
 
 
@@ -189,10 +193,10 @@ def test_build_database_config_typeddict_keys():
     }
     _, connect_args = build_database_config(env)
 
-    # connect_args には check_same_thread のみ（sync_* は URL クエリへ移動）
-    allowed = {"check_same_thread"}
+    allowed = {"remote_url", "auth_token"}
     assert set(connect_args.keys()) <= allowed
-    assert connect_args["check_same_thread"] is False
+    assert connect_args["remote_url"] == "https://my-test-db.turso.io"
+    assert connect_args["auth_token"] == "my-mock-auth-token"
 
 
 def test_lazy_engine_initialization(monkeypatch):
@@ -258,79 +262,84 @@ def test_get_write_engine_uses_pool_pre_ping(monkeypatch):
     monkeypatch.setattr(database, "_WriteSessionLocal", None)
 
     assert database.get_write_engine() is mock_engine
-    assert called["url"].startswith("sqlite+libsql://dummy.turso.io")
+    assert called["url"].startswith("sqlite+turso_sync:////")
+    assert called["url"].endswith(".write.db")
     assert called["kwargs"]["pool_pre_ping"] is True
 
 
 def test_replica_dialect_forwards_sync_params():
-    """TursoReplicaDialect はローカル URL の sync_* クエリを le.connect へ渡す。"""
+    """TursoReplicaDialect はローカル URL の remote_url/auth_token を Turso Sync へ渡す。"""
     from sqlalchemy.engine.url import make_url
     from hw_genie.core.database import TursoReplicaDialect
 
-    # SQL compilation cache を有効にして SAWarning を抑止する
     assert TursoReplicaDialect.supports_statement_cache is True
 
     dialect = TursoReplicaDialect()
     url = make_url(
-        "sqlite+libsql:////tmp/replica.db"
-        "?sync_url=libsql://db.turso.io"
+        "sqlite+turso_sync:////tmp/replica.db"
+        "?remote_url=https://db.turso.io"
         "&auth_token=secret"
-        "&sync_interval=30"
     )
     cargs, cparams = dialect.create_connect_args(url)
 
     assert cargs[0] == os.path.abspath("/tmp/replica.db")
-    # sync params are forwarded to libsql_experimental.connect as floats/strings
-    assert cparams["sync_url"] == "libsql://db.turso.io"
+    assert cargs[1] == "https://db.turso.io"
     assert cparams["auth_token"] == "secret"
-    assert cparams["sync_interval"] == 30.0
+    assert dialect._replica_mode is True
+    assert dialect._checkout_pull is False
 
 
-def test_replica_dialect_remote_mode_passthrough():
-    """Remote (ws) URL は同期パラメータを受け継がず wss/http 形式で構築される。"""
+def test_replica_dialect_accepts_sync_url_alias_and_checkout_pull():
+    """``sync_url`` エイリアスと ``pull_on_checkout`` フラグを解釈する。"""
     from sqlalchemy.engine.url import make_url
     from hw_genie.core.database import TursoReplicaDialect
 
     dialect = TursoReplicaDialect()
     url = make_url(
-        "sqlite+libsql://user:pass@db.turso.io/my-db"
-        "?auth_token=secret&sync_interval=30"
+        "sqlite+turso_sync:////tmp/replica.db"
+        "?sync_url=libsql://db.turso.io&auth_token=secret&pull_on_checkout=true"
     )
     cargs, cparams = dialect.create_connect_args(url)
-    # remote mode uses http(s) URL scheme, not a local file path
-    assert cargs[0].startswith("http")
-    assert "sync_url" not in cparams
+
+    assert cargs[0] == os.path.abspath("/tmp/replica.db")
+    assert cargs[1] == "libsql://db.turso.io"
+    assert cparams["auth_token"] == "secret"
+    assert dialect._checkout_pull is True
+    assert "pull_on_checkout" not in cparams
 
 
 def test_remote_libsql_branch_extracts_token():
-    """リモート libSQL URL の auth_token が connect_args へ抽出され、secure=true が付与される。"""
+    """リモート URL の DATABASE_URL は隔離レプリカになり、トークンは connect_args へ入る。"""
     env = {
         "DATABASE_URL": "sqlite+libsql://db.turso.io/my-db?auth_token=SECRET123",
     }
     db_url, connect_args = build_database_config(env)
 
-    # auth_token は URL から除去され connect_args へ移動、secure=true が付与される
-    assert "auth_token=SECRET123" not in db_url
-    assert "secure=true" in db_url
-    assert connect_args.get("auth_token") == "SECRET123"
-    assert connect_args.get("check_same_thread") is False
+    assert db_url.endswith("data/hw_genie.remote.db?pull_on_checkout=true")
+    assert "SECRET123" not in db_url
+    assert connect_args == {
+        "remote_url": "https://db.turso.io/my-db",
+        "auth_token": "SECRET123",
+    }
 
 
 def test_remote_libsql_branch_with_turso_sync_url_ignored():
-    """TURSO_SYNC_URL ありでもリモート DATABASE_URL なら replica 化せず接続先はそのまま。"""
+    """リモート DATABASE_URL がある場合、TURSO_SYNC_URL より DATABASE_URL を優先する。"""
     env = {
         "DATABASE_URL": "sqlite+libsql://db.turso.io/my-db?auth_token=SECRET123",
         "TURSO_SYNC_URL": "libsql://other.turso.io",
     }
     db_url, connect_args = build_database_config(env)
 
-    # replica クエリ (sync_url=) は付与されず、remote 接続のまま
-    assert "sync_url=" not in db_url
-    assert connect_args.get("auth_token") == "SECRET123"
+    assert db_url.endswith("data/hw_genie.remote.db?pull_on_checkout=true")
+    assert connect_args == {
+        "remote_url": "https://db.turso.io/my-db",
+        "auth_token": "SECRET123",
+    }
 
 
 def test_relative_local_url_with_turso_sync_becomes_replica():
-    """相対ローカル URL (sqlite://foo.db) + TURSO_SYNC_URL は replica になる（remote と誤判定しない）。"""
+    """相対ローカル URL (sqlite://foo.db) + TURSO_SYNC_URL は replica になる。"""
     env = {
         "DATABASE_URL": "sqlite://foo.db",
         "TURSO_SYNC_URL": "libsql://my-test-db.turso.io",
@@ -338,20 +347,23 @@ def test_relative_local_url_with_turso_sync_becomes_replica():
     }
     db_url, connect_args = build_database_config(env)
 
-    # 相対パスは cwd 配下の replica として sync_url 付きで構築される
-    assert "sync_url=" in db_url
-    assert connect_args.get("check_same_thread") is False
+    assert db_url.startswith("sqlite+turso_sync:////")
+    assert db_url.endswith("foo.db")
+    assert connect_args == {
+        "remote_url": "https://my-test-db.turso.io",
+        "auth_token": "my-mock-auth-token",
+    }
 
 
-def test_remote_url_with_secure_uses_https_in_dialect():
-    """Remote URL に secure=true があればダイアレクトは https を構築する。"""
-    from sqlalchemy.engine.url import make_url
-    from hw_genie.core.database import TursoReplicaDialect
+def test_remote_url_with_userinfo_token_is_extracted():
+    """``libsql://<token>@host`` 形式はユーザー情報をトークンとして抽出する。"""
+    from hw_genie.core.database import _parse_remote_target
 
-    dialect = TursoReplicaDialect()
-    url = make_url("sqlite+libsql://db.turso.io/my-db?auth_token=secret&secure=true")
-    cargs, cparams = dialect.create_connect_args(url)
-    assert cargs[0].startswith("https://")
+    remote_url, token = _parse_remote_target(
+        "https://my-token@my-test-db.turso.io:443?secure=true"
+    )
+    assert remote_url == "https://my-test-db.turso.io:443"
+    assert token == "my-token"
 
 
 def test_mask_sensitive_masks_auth_token():
@@ -418,245 +430,249 @@ def test_windows_drive_path_builds_replica_url():
         "TURSO_AUTH_TOKEN": "my-mock-auth-token",
     }
     db_url, connect_args = build_database_config(env)
-    # 4 スラッシュの絶対パス（ドライブレター付き）はそのまま維持される
-    assert db_url.startswith("sqlite+libsql:////C:/Users/me/data/hw_genie.db?")
-    assert "sync_url=" in db_url
-    assert connect_args.get("check_same_thread") is False
+    assert db_url == "sqlite+turso_sync:////C:/Users/me/data/hw_genie.db"
+    assert connect_args["remote_url"] == "https://my-test-db.turso.io"
+    assert connect_args["auth_token"] == "my-mock-auth-token"
 
 
 def test_create_connect_args_sets_replica_mode_flag():
-    """Replica URL (sync_url 付き) は on_connect で sync() されるようフラグが立つ。"""
+    """Replica URL は replica モードとして扱われ、標準では接続時 pull のみ行う。"""
     from sqlalchemy.engine.url import make_url
 
     from hw_genie.core.database import TursoReplicaDialect
 
     dialect = TursoReplicaDialect()
     url = make_url(
-        "sqlite+libsql:////tmp/replica.db"
-        "?sync_url=libsql://db.turso.io&auth_token=secret"
+        "sqlite+turso_sync:////tmp/replica.db"
+        "?remote_url=https://db.turso.io&auth_token=secret"
     )
     dialect.create_connect_args(url)
     assert dialect._replica_mode is True
+    assert dialect._checkout_pull is False
 
 
-def test_create_connect_args_clears_replica_mode_for_remote():
-    """Remote (ws) URL は replica フラグが立たない。"""
+def test_create_connect_args_sets_checkout_pull_flag():
+    """pull_on_checkout=true は checkout ごとの pull モードとして記録される。"""
     from sqlalchemy.engine.url import make_url
 
     from hw_genie.core.database import TursoReplicaDialect
 
     dialect = TursoReplicaDialect()
-    url = make_url("sqlite+libsql://db.turso.io/my-db?auth_token=secret")
+    url = make_url(
+        "sqlite+turso_sync:////tmp/replica.db"
+        "?remote_url=https://db.turso.io&pull_on_checkout=true"
+    )
     dialect.create_connect_args(url)
-    assert dialect._replica_mode is False
+    assert dialect._replica_mode is True
+    assert dialect._checkout_pull is True
 
 
-class _FakeLibsqlError(Exception):
-    pass
+class _FakeSyncConn:
+    """Fake Turso Sync DBAPI connection recording pull/push/commit calls."""
+
+    def __init__(self, *, pull_error=None, push_error=None):
+        self.calls: list[str] = []
+        self._pull_error = pull_error
+        self._push_error = push_error
+
+    def pull(self) -> bool:
+        self.calls.append("pull")
+        if self._pull_error is not None:
+            raise self._pull_error
+        return False
+
+    def push(self) -> None:
+        self.calls.append("push")
+        if self._push_error is not None:
+            raise self._push_error
+
+    def commit(self) -> None:
+        self.calls.append("commit")
 
 
-def _fake_libsql_module(conn_cls):
-    return type("m", (), {"Connection": conn_cls, "Error": _FakeLibsqlError})()
+class _FakeSyncModule:
+    def __init__(self, conn):
+        self._conn = conn
+        self.connect_calls: list[tuple[tuple, dict]] = []
+
+    def connect(self, *args, **kwargs):
+        self.connect_calls.append((args, kwargs))
+        return self._conn
 
 
-def test_on_connect_syncs_replica_when_enabled(monkeypatch):
-    """replica モードで on_connect が conn.sync() を呼ぶ（デフォルト有効）。"""
+def _fake_dialect(conn, monkeypatch):
     from hw_genie.core.database import TursoReplicaDialect
-
-    calls = []
-
-    class FakeLibsqlConn:
-        def sync(self):
-            calls.append("sync")
-
-    # import_dbapi 経由で Connection 型を差し替え
-    monkeypatch.setattr(
-        TursoReplicaDialect, "import_dbapi",
-        lambda cls: _fake_libsql_module(FakeLibsqlConn),
-    )
-    # super().on_connect() は None を返す想定
-    monkeypatch.setattr(
-        "hw_genie.core.database.SQLiteDialect_libsql.on_connect",
-        lambda self: None,
-    )
 
     dialect = TursoReplicaDialect()
     dialect._replica_mode = True
-    hook = dialect.on_connect()
-    hook(FakeLibsqlConn())
-    assert calls == ["sync"]
+    dialect.dbapi = _FakeSyncModule(conn)
+    return dialect
 
 
-def test_on_connect_skips_sync_when_disabled(monkeypatch):
-    """TURSO_SYNC_ON_CONNECT=false なら sync() は呼ばれない。"""
-    from hw_genie.core.database import TursoReplicaDialect
+def test_connect_pulls_replica_when_enabled(monkeypatch):
+    """replica モードの connect() は pull() を呼ぶ（デフォルト有効）。"""
+    conn = _FakeSyncConn()
+    dialect = _fake_dialect(conn, monkeypatch)
+    monkeypatch.delenv("TURSO_SYNC_ON_CONNECT", raising=False)
 
+    assert dialect.connect() is conn
+    assert conn.calls == ["pull"]
+
+
+def test_connect_skips_pull_when_disabled(monkeypatch):
+    """TURSO_SYNC_ON_CONNECT=false なら connect() の pull() は呼ばれない。"""
     monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "false")
-    calls = []
+    conn = _FakeSyncConn()
+    dialect = _fake_dialect(conn, monkeypatch)
 
-    class FakeLibsqlConn:
-        def sync(self):
-            calls.append("sync")
-
-    monkeypatch.setattr(
-        TursoReplicaDialect, "import_dbapi",
-        lambda cls: _fake_libsql_module(FakeLibsqlConn),
-    )
-    monkeypatch.setattr(
-        "hw_genie.core.database.SQLiteDialect_libsql.on_connect",
-        lambda self: None,
-    )
-
-    dialect = TursoReplicaDialect()
-    dialect._replica_mode = True
-    hook = dialect.on_connect()
-    hook(FakeLibsqlConn())
-    assert calls == []
+    assert dialect.connect() is conn
+    assert conn.calls == []
 
 
-def test_on_connect_skips_sync_for_non_replica(monkeypatch):
-    """replica フラグが無い場合は sync() を呼ばない。"""
-    from hw_genie.core.database import TursoReplicaDialect
+def test_connect_pull_failure_warns_and_continues(monkeypatch, caplog, mock_sleep):
+    """接続時 pull() が全再試行失敗しても例外にせず警告のみ（ベストエフォート）。"""
+    import logging as _logging
 
-    calls = []
+    conn = _FakeSyncConn(pull_error=database.TursoError("network error: timed out"))
+    dialect = _fake_dialect(conn, monkeypatch)
+    monkeypatch.delenv("TURSO_SYNC_ON_CONNECT", raising=False)
 
-    class FakeLibsqlConn:
-        def sync(self):
-            calls.append("sync")
+    with caplog.at_level(_logging.WARNING, logger="hw_genie.core.database"):
+        assert dialect.connect() is conn
 
-    monkeypatch.setattr(
-        TursoReplicaDialect, "import_dbapi",
-        lambda cls: _fake_libsql_module(FakeLibsqlConn),
-    )
-    monkeypatch.setattr(
-        "hw_genie.core.database.SQLiteDialect_libsql.on_connect",
-        lambda self: None,
-    )
+    assert conn.calls == ["pull", "pull", "pull"]
+    assert "pull() failed on connect" in caplog.text
+    assert "network error" in caplog.text
 
-    dialect = TursoReplicaDialect()
-    hook = dialect.on_connect()
-    hook(FakeLibsqlConn())
-    assert calls == []
+
+def test_do_commit_pushes_after_commit(monkeypatch):
+    """do_commit() はローカル commit の後に push() を呼ぶ。"""
+    conn = _FakeSyncConn()
+    dialect = _fake_dialect(conn, monkeypatch)
+    monkeypatch.delenv("TURSO_SYNC_ON_CONNECT", raising=False)
+
+    dialect.do_commit(conn)
+
+    assert conn.calls == ["commit", "push"]
+
+
+def test_do_commit_skips_push_when_sync_disabled(monkeypatch):
+    """TURSO_SYNC_ON_CONNECT=false では commit 後の push() を行わない。"""
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "false")
+    conn = _FakeSyncConn()
+    dialect = _fake_dialect(conn, monkeypatch)
+
+    dialect.do_commit(conn)
+
+    assert conn.calls == ["commit"]
+
+
+def test_do_commit_push_failure_warns_and_continues(monkeypatch, caplog, mock_sleep):
+    """commit 後 push() は1回だけ試行し、失敗しても警告のみで再試行待機しない。"""
+    import logging as _logging
+
+    conn = _FakeSyncConn(push_error=database.TursoError("network error: connection reset"))
+    dialect = _fake_dialect(conn, monkeypatch)
+    monkeypatch.delenv("TURSO_SYNC_ON_CONNECT", raising=False)
+
+    with caplog.at_level(_logging.WARNING, logger="hw_genie.core.database"):
+        dialect.do_commit(conn)
+
+    assert conn.calls == ["commit", "push"]
+    assert mock_sleep.call_count == 0
+    assert "push() failed after commit" in caplog.text
 
 
 def test_connect_serialises_replica_open(monkeypatch):
-    """replica モードの接続オープンは WAL ロックの下で行われる。
-
-    libSQL はローカルファイルを開く際に内部でブロッキング sync を行い WAL に
-    書き込むため、並列スレッドの接続オープン同士が競合する。dialect.connect()
-    が共有ロック (``_wal_io_lock``) を取ることを検証する。
-    """
+    """接続オープンは WAL ロックの下で行われる。"""
     from hw_genie.core import database as db_module
-    from hw_genie.core.database import TursoReplicaDialect
 
     entered = []
-    held_by = []
 
     class LockSpy:
         def __enter__(self):
-            entered.append(threading.current_thread().name)
-            held_by.append(threading.current_thread().name)
+            entered.append(1)
             return self
 
         def __exit__(self, *exc):
-            held_by.clear()
             return False
 
     monkeypatch.setattr(db_module, "_wal_io_lock", LockSpy())
-    dialect = TursoReplicaDialect()
-    monkeypatch.setattr(
-        dialect, "dbapi", type("dbapi", (), {"connect": lambda *a, **k: "conn"})()
-    )
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "false")
+    conn = _FakeSyncConn()
+    dialect = _fake_dialect(conn, monkeypatch)
 
-    dialect._replica_mode = True
-    assert dialect.connect() == "conn"
-    assert len(entered) == 1
-
-    dialect._replica_mode = False
-    dialect.connect()
-    assert len(entered) == 1  # 非 replica (remote/plain sqlite) ではロック不要
+    assert dialect.connect() is conn
+    assert len(entered) >= 1
 
 
 def test_connect_retries_wal_contention(monkeypatch, mock_sleep):
-    """replica モードの接続オープンは WAL 競合をリトライして成功する。
-
-    他プロセスが WAL ライターロックを保持している間は接続オープン自体が
-    ``wal_insert_begin failed`` を送出するため、指数バックオフで再試行する。
-    """
+    """接続オープンは WAL 競合をリトライして成功する。"""
     from hw_genie.core import database as db_module
-    from hw_genie.core.database import TursoReplicaDialect
 
     monkeypatch.setattr(
         db_module,
         "_wal_io_lock",
         type("Lock", (), {"__enter__": lambda s: s, "__exit__": lambda s, *a: False})(),
     )
-    dialect = TursoReplicaDialect()
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "false")
+    conn = _FakeSyncConn()
     calls = {"n": 0}
 
     def flaky_connect(*args, **kwargs):
         calls["n"] += 1
         if calls["n"] < 3:
             raise ValueError("wal_insert_begin failed")
-        return "conn"
+        return conn
 
-    monkeypatch.setattr(dialect, "dbapi", type("dbapi", (), {"connect": flaky_connect})())
-    dialect._replica_mode = True
+    dialect = _fake_dialect(conn, monkeypatch)
+    dialect.dbapi = type("dbapi", (), {"connect": flaky_connect})()
 
-    assert dialect.connect() == "conn"
+    assert dialect.connect() is conn
     assert calls["n"] == 3
     assert mock_sleep.call_count == 2
-
-    # 非 replica モードではリトライせず即座に送出される
-    dialect._replica_mode = False
-    calls["n"] = 0
-    with pytest.raises(ValueError, match="wal_insert_begin failed"):
-        dialect.connect()
-    assert calls["n"] == 1
 
 
 def test_connect_wal_contention_exhausted_reraises(monkeypatch, mock_sleep):
     """接続オープンの WAL 競合が全試行失敗したら最後の例外を再送出する。"""
     from hw_genie.core import database as db_module
-    from hw_genie.core.database import TursoReplicaDialect
 
     monkeypatch.setattr(
         db_module,
         "_wal_io_lock",
         type("Lock", (), {"__enter__": lambda s: s, "__exit__": lambda s, *a: False})(),
     )
-    dialect = TursoReplicaDialect()
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "false")
+    dialect = _fake_dialect(_FakeSyncConn(), monkeypatch)
 
     def always_wal(*args, **kwargs):
         raise ValueError("database is locked")
 
-    monkeypatch.setattr(dialect, "dbapi", type("dbapi", (), {"connect": always_wal})())
-    dialect._replica_mode = True
+    dialect.dbapi = type("dbapi", (), {"connect": always_wal})()
 
     with pytest.raises(ValueError, match="database is locked"):
         dialect.connect()
     assert mock_sleep.call_count == 2
 
 
-def test_connect_non_wal_error_propagates_immediately(monkeypatch, mock_sleep):
-    """接続オープンの非競合エラーは即時送出し再試行しない。"""
+def test_connect_non_transient_error_propagates_immediately(monkeypatch, mock_sleep):
+    """接続オープンの非一時的エラーは即時送出し再試行しない。"""
     from hw_genie.core import database as db_module
-    from hw_genie.core.database import TursoReplicaDialect
 
     monkeypatch.setattr(
         db_module,
         "_wal_io_lock",
         type("Lock", (), {"__enter__": lambda s: s, "__exit__": lambda s, *a: False})(),
     )
-    dialect = TursoReplicaDialect()
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "false")
+    dialect = _fake_dialect(_FakeSyncConn(), monkeypatch)
 
     def boom(*args, **kwargs):
-        raise OSError("connection refused")
+        raise OSError("invalid credentials")
 
-    monkeypatch.setattr(dialect, "dbapi", type("dbapi", (), {"connect": boom})())
-    dialect._replica_mode = True
+    dialect.dbapi = type("dbapi", (), {"connect": boom})()
 
-    with pytest.raises(OSError, match="connection refused"):
+    with pytest.raises(OSError, match="invalid credentials"):
         dialect.connect()
     assert mock_sleep.call_count == 0
 
@@ -677,7 +693,7 @@ def test_build_write_config_falls_back_to_replica_when_remote_off():
 
 
 def test_build_write_config_remote_direct_when_enabled():
-    """TURSO_WRITE_REMOTE=true 時は write 設定がリモート直接接続になる。"""
+    """TURSO_WRITE_REMOTE=true 時は write 設定が隔離ライターレプリカになる。"""
     from hw_genie.core.database import build_write_database_config
 
     env = {
@@ -687,13 +703,13 @@ def test_build_write_config_remote_direct_when_enabled():
         "TURSO_WRITE_REMOTE": "true",
     }
     write_url, write_args = build_write_database_config(env)
-    # リモート直接接続 (sqlite+libsql://host/) になり、sync_url は付かない
-    assert write_url.startswith("sqlite+libsql://my-test-db.turso.io/")
-    assert "sync_url" not in write_url
-    # secure=true を付与して dialect に https (TLS) 接続を強制し、
-    # Turso からの 308 Permanent Redirect を回避する (HW-Genie#xx)
-    assert "secure=true" in write_url
-    assert write_args.get("auth_token") == "my-mock-auth-token"
+    assert write_url.startswith("sqlite+turso_sync:////")
+    assert write_url.endswith("data/hw_genie.write.db")
+    assert "pull_on_checkout" not in write_url
+    assert write_args == {
+        "remote_url": "https://my-test-db.turso.io",
+        "auth_token": "my-mock-auth-token",
+    }
 
 
 def test_get_write_session_local_reuses_read_when_remote_off(monkeypatch):
@@ -739,24 +755,20 @@ def test_get_write_session_local_remote_uses_separate_engine(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "sync_url,expected_netloc",
+    "sync_url,expected_remote",
     [
-        # canonical libsql:// form
-        ("libsql://my-test-db.turso.io", "my-test-db.turso.io"),
-        # already-https form (secure query is stripped/re-appended)
-        ("https://my-test-db.turso.io?secure=true", "my-test-db.turso.io"),
-        # explicit port preserved
-        ("libsql://my-test-db.turso.io:443", "my-test-db.turso.io:443"),
-        # token-in-URL form: userinfo must be preserved
-        ("libsql://my-token@my-test-db.turso.io", "my-token@my-test-db.turso.io"),
+        ("libsql://my-test-db.turso.io", "https://my-test-db.turso.io"),
+        ("https://my-test-db.turso.io?secure=true", "https://my-test-db.turso.io"),
+        ("libsql://my-test-db.turso.io:443", "https://my-test-db.turso.io:443"),
+        ("libsql://my-token@my-test-db.turso.io", "https://my-test-db.turso.io"),
         (
             "https://my-token@my-test-db.turso.io:443?secure=true",
-            "my-token@my-test-db.turso.io:443",
+            "https://my-test-db.turso.io:443",
         ),
     ],
 )
-def test_build_write_config_url_forms(sync_url, expected_netloc):
-    """TURSO_SYNC_URL の各表記で正しいリモート URL が作れる（トークン落ち防止）。"""
+def test_build_write_config_url_forms(sync_url, expected_remote):
+    """TURSO_SYNC_URL の各表記で正しいリモート URL・トークンが作れる。"""
     from hw_genie.core.database import build_write_database_config
 
     env = {
@@ -765,12 +777,18 @@ def test_build_write_config_url_forms(sync_url, expected_netloc):
         "TURSO_AUTH_TOKEN": "my-mock-auth-token",
         "TURSO_WRITE_REMOTE": "true",
     }
-    write_url, _ = build_write_database_config(env)
-    assert write_url == f"sqlite+libsql://{expected_netloc}/?secure=true"
+    write_url, write_args = build_write_database_config(env)
+    assert write_url.startswith("sqlite+turso_sync:////")
+    assert write_url.endswith(".write.db")
+    assert write_args["remote_url"] == expected_remote
+    if "my-token" in sync_url:
+        assert write_args["auth_token"] == "my-token"
+    else:
+        assert write_args["auth_token"] == "my-mock-auth-token"
 
 
 def test_build_database_config_read_remote_returns_write_config():
-    """TURSO_READ_REMOTE=true 時は read 設定もリモート直接接続になる。"""
+    """TURSO_READ_REMOTE=true 時は read/write とも隔離レプリカになる。"""
     from hw_genie.core.database import build_database_config
 
     env = {
@@ -780,12 +798,17 @@ def test_build_database_config_read_remote_returns_write_config():
         "TURSO_READ_REMOTE": "true",
         "TURSO_WRITE_REMOTE": "true",
     }
-    read_url, _ = build_database_config(env)
-    assert read_url == "sqlite+libsql://my-test-db.turso.io/?secure=true"
+    read_url, read_args = build_database_config(env)
+    assert read_url.startswith("sqlite+turso_sync:////")
+    assert read_url.endswith("data/hw_genie.remote.db?pull_on_checkout=true")
+    assert read_args == {
+        "remote_url": "https://my-test-db.turso.io",
+        "auth_token": "my-mock-auth-token",
+    }
 
 
 def test_build_database_config_read_remote_alone_does_not_recurse():
-    """TURSO_READ_REMOTE 単体指定でも相互再帰 (RecursionError) にならない。"""
+    """TURSO_READ_REMOTE 単体指定でも write 設定と一致し、再帰しない。"""
     from hw_genie.core.database import (
         build_database_config,
         build_write_database_config,
@@ -797,20 +820,19 @@ def test_build_database_config_read_remote_alone_does_not_recurse():
         "TURSO_AUTH_TOKEN": "my-mock-auth-token",
         "TURSO_READ_REMOTE": "true",
     }
-    expected = "sqlite+libsql://my-test-db.turso.io/?secure=true"
     read_url, read_args = build_database_config(env)
     write_url, write_args = build_write_database_config(env)
-    # read / write ともリモート直結になる（write エンジンは read エンジンを再利用）
-    assert read_url == expected
-    assert write_url == expected
-    assert read_args.get("auth_token") == "my-mock-auth-token"
-    assert write_args.get("auth_token") == "my-mock-auth-token"
+    assert read_url == write_url
+    assert read_args == write_args
+    assert read_url.endswith("data/hw_genie.remote.db?pull_on_checkout=true")
 
 
-def test_build_database_config_read_remote_without_sync_url_warns(caplog):
+def test_build_database_config_read_remote_without_sync_url_warns(monkeypatch, caplog):
     """TURSO_READ_REMOTE=true だが sync URL 未設定は警告しローカルへフォールバック。"""
+    import hw_genie.core.database as db_module
     from hw_genie.core.database import build_database_config
 
+    monkeypatch.setattr(db_module, "_warned_read_remote_fallback", False)
     env = {
         "DATABASE_URL": "sqlite:///./data/hw_genie.db",
         "TURSO_READ_REMOTE": "true",
@@ -829,39 +851,42 @@ def test_is_wal_contention_markers():
     assert is_wal_contention(ValueError("wal_insert_begin failed"))
     assert is_wal_contention(ValueError("database is locked"))
     assert is_wal_contention(ValueError("SQLITE_BUSY: database is locked (5)"))
+    assert is_wal_contention(ValueError("Database is busy"))
+    assert is_wal_contention(ValueError("database is busy"))
     assert not is_wal_contention(RuntimeError("connection refused"))
     assert not is_wal_contention(ValueError("no such table: accounts"))
 
 
-def test_is_transient_db_error_includes_hrana_stream():
-    """Hrana ストリーム切断（stream not found）は再試行対象として判定される。"""
-    from hw_genie.core.database import is_hrana_stream_error, is_transient_db_error
+def test_is_transient_db_error_includes_sync_transport():
+    """Turso Sync の一時的なネットワークエラーは再試行対象として判定される。"""
+    from hw_genie.core.database import is_sync_transport_error, is_transient_db_error
 
-    assert is_transient_db_error(ValueError("stream not found: 49580f7d:ad779"))
+    message = (
+        "sync engine operation failed: database sync engine error: "
+        "network error: [Errno 61] Connection refused"
+    )
+    assert is_transient_db_error(ValueError(message))
     assert is_transient_db_error(ValueError("wal_insert_begin failed"))
     assert is_transient_db_error(ValueError("database is locked"))
-    assert not is_transient_db_error(RuntimeError("connection refused"))
+    assert is_transient_db_error(ValueError("HTTP status=503 Service Unavailable"))
     assert not is_transient_db_error(ValueError("no such table: accounts"))
-    # Hrana 判定は WAL 競合を包含しない（dispose ゲート用）
-    assert is_hrana_stream_error(ValueError("stream not found: 49580f7d:ad779"))
-    assert not is_hrana_stream_error(ValueError("wal_insert_begin failed"))
-    assert not is_hrana_stream_error(ValueError("database is locked"))
+    assert not is_transient_db_error(ValueError("invalid auth token"))
+    assert is_sync_transport_error(ValueError(message))
+    assert not is_sync_transport_error(ValueError("wal_insert_begin failed"))
 
 
-def test_is_transient_db_error_hrana_variants():
-    """実サーバーが返しうる Hrana 切断系の全形式を捕捉する。"""
+def test_is_transient_db_error_sync_variants():
+    """実クライアントが返しうる通信系メッセージを捕捉する。"""
     from hw_genie.core.database import is_transient_db_error
 
     variants = [
-        'Hrana: api error: status=404 Not Found, body={"error":"stream not found: 49580f7d:ad779"}',
-        "client stream has been closed by the server",
-        "Unexpected empty response from server: ...",
-        "Unexpected multiple responses from server: ...",
-        "StreamClosed",
-        "stream closed",
-        "baton not found - skipping finalize for stream 49580f7d",
-        "connection closed because of a broken pipe",
-        "connection error PROTOCOL_ERROR -- recv_data: stream not found; id=7",
+        "sync engine operation failed: database sync engine error: network error: connection reset",
+        "sync engine operation failed: database sync engine error: network error: timed out",
+        "remote server returned an error: status=502 Bad Gateway",
+        "remote server returned an error: status=504 Gateway Timeout",
+        "HTTP status=429 Too Many Requests",
+        "broken pipe",
+        "connection closed",
     ]
     for v in variants:
         assert is_transient_db_error(ValueError(v)), v
@@ -873,18 +898,15 @@ def test_is_transient_db_error_includes_dns_failure():
 
     assert is_transient_db_error(
         ValueError(
-            "Hrana: `http error: `error trying to connect: dns error: "
-            "failed to lookup address information: Temporary failure in name resolution``"
+            "sync engine operation failed: network error: dns error: "
+            "failed to lookup address information: Temporary failure in name resolution"
         )
     )
     assert is_dns_error(ValueError("Temporary failure in name resolution"))
     assert is_dns_error(ValueError("failed to lookup address information"))
     assert is_dns_error(ValueError("Name or service not known"))
     assert is_dns_error(ValueError("nodename nor servname provided"))
-    # Generic "dns error" alone over-matches and is NOT a marker.
     assert not is_dns_error(ValueError("dns error"))
-    assert not is_dns_error(ValueError("error trying to connect: dns error"))
-    # 設定ミス等の恒久エラーは対象外のまま
     assert not is_transient_db_error(ValueError("no such table: accounts"))
     assert not is_dns_error(ValueError("connection refused"))
 
@@ -905,22 +927,6 @@ def test_retry_on_wal_contention_recovers_from_dns_error(mock_sleep):
     assert len(calls) == 3
 
 
-def test_is_hrana_stream_error_covers_real_client_strings():
-    """libsql クライアントが送出しうる切断系メッセージを捕捉する。"""
-    from hw_genie.core.database import is_hrana_stream_error, is_transient_db_error
-
-    for v in [
-        "connection was not ready",
-        "connection keep-alive timed out",
-        "connection closed",
-        "connection error PROTOCOL_ERROR -- recv_headers: trailers frame was not EOS",
-        "stream error PROTOCOL_ERROR -- recv_headers: trailers frame was not EOS",
-        "no result has been returned",
-    ]:
-        assert is_transient_db_error(ValueError(v)), v
-        assert is_hrana_stream_error(ValueError(v)), v
-
-
 def test_retry_on_transient_db_error_alias(mock_sleep):
     """retry_on_transient_db_error は retry_on_wal_contention のエイリアスとして動作する。"""
     from hw_genie.core.database import (
@@ -935,15 +941,15 @@ def test_retry_on_transient_db_error_alias(mock_sleep):
     def flaky():
         calls["n"] += 1
         if calls["n"] < 2:
-            raise ValueError("stream not found: x:y")
+            raise ValueError("network error: timed out")
         return "ok"
 
     assert retry_on_transient_db_error(flaky, attempts=3) == "ok"
     assert calls["n"] == 2
 
 
-def test_retry_on_wal_contention_recovers_from_hrana_stream(mock_sleep):
-    """Hrana ストリーム切断でも再試行で成功する。"""
+def test_retry_on_wal_contention_recovers_from_sync_transport_error(mock_sleep):
+    """Turso Sync の一時的な通信エラーでも再試行で成功する。"""
     from hw_genie.core.database import retry_on_wal_contention
 
     calls = {"n": 0}
@@ -951,7 +957,7 @@ def test_retry_on_wal_contention_recovers_from_hrana_stream(mock_sleep):
     def flaky():
         calls["n"] += 1
         if calls["n"] < 3:
-            raise ValueError("stream not found: 49580f7d:ad779")
+            raise ValueError("database sync engine error: network error: timed out")
         return "ok"
 
     assert retry_on_wal_contention(flaky, attempts=5) == "ok"
@@ -1040,115 +1046,6 @@ def test_retry_on_wal_contention_sleeps_with_jitter(mock_sleep, monkeypatch):
     assert delays == [1.5, 3.0]
 
 
-def test_on_connect_sync_retries_on_wal_contention(monkeypatch, mock_sleep):
-    """接続時 sync() が WAL 競合で失敗しても再試行して成功する。"""
-    from hw_genie.core.database import TursoReplicaDialect
-
-    calls = []
-
-    class FakeLibsqlConn:
-        def sync(self):
-            calls.append("sync")
-            if len(calls) < 3:
-                raise _FakeLibsqlError("wal_insert_begin failed")
-
-    monkeypatch.setattr(
-        TursoReplicaDialect, "import_dbapi",
-        lambda cls: _fake_libsql_module(FakeLibsqlConn),
-    )
-    monkeypatch.setattr(
-        "hw_genie.core.database.SQLiteDialect_libsql.on_connect",
-        lambda self: None,
-    )
-
-    dialect = TursoReplicaDialect()
-    dialect._replica_mode = True
-    hook = dialect.on_connect()
-    hook(FakeLibsqlConn())
-    assert len(calls) == 3
-
-
-def test_on_connect_sync_warns_after_retries_exhausted(monkeypatch, caplog, mock_sleep):
-    """接続時 sync() が全再試行失敗でも例外にせず警告のみ（ベストエフォート）。"""
-    import logging as _logging
-
-    from hw_genie.core.database import TursoReplicaDialect
-
-    class FakeLibsqlConn:
-        def sync(self):
-            raise _FakeLibsqlError("wal_insert_begin failed")
-
-    monkeypatch.setattr(
-        TursoReplicaDialect, "import_dbapi",
-        lambda cls: _fake_libsql_module(FakeLibsqlConn),
-    )
-    monkeypatch.setattr(
-        "hw_genie.core.database.SQLiteDialect_libsql.on_connect",
-        lambda self: None,
-    )
-
-    with caplog.at_level(_logging.WARNING, logger="hw_genie.core.database"):
-        dialect = TursoReplicaDialect()
-        dialect._replica_mode = True
-        hook = dialect.on_connect()
-        hook(FakeLibsqlConn())
-
-    assert "sync() failed on connect" in caplog.text
-
-
-def test_on_connect_sync_value_error_warns_and_continues(monkeypatch, caplog, mock_sleep):
-    """実ドライバの ValueError も再試行後に警告のみで継続する（connect は失敗させない）。"""
-    import logging as _logging
-
-    from hw_genie.core.database import TursoReplicaDialect
-
-    class FakeLibsqlConn:
-        def sync(self):
-            raise ValueError("wal_insert_begin failed")
-
-    monkeypatch.setattr(
-        TursoReplicaDialect, "import_dbapi",
-        lambda cls: _fake_libsql_module(FakeLibsqlConn),
-    )
-    monkeypatch.setattr(
-        "hw_genie.core.database.SQLiteDialect_libsql.on_connect",
-        lambda self: None,
-    )
-
-    with caplog.at_level(_logging.WARNING, logger="hw_genie.core.database"):
-        dialect = TursoReplicaDialect()
-        dialect._replica_mode = True
-        hook = dialect.on_connect()
-        hook(FakeLibsqlConn())  # 例外なしで戻ること
-
-    assert "sync() failed on connect" in caplog.text
-
-
-def test_on_connect_sync_propagates_unexpected_errors(monkeypatch, mock_sleep):
-    """`libsql.Error` / `ValueError` 以外の想定外例外（`RuntimeError` 等）は警告で握りつぶさず伝播させる。"""
-    from hw_genie.core.database import TursoReplicaDialect
-
-    class FakeLibsqlConn:
-        def sync(self):
-            raise RuntimeError("bug")
-
-    monkeypatch.setattr(
-        TursoReplicaDialect, "import_dbapi",
-        lambda cls: _fake_libsql_module(FakeLibsqlConn),
-    )
-    monkeypatch.setattr(
-        "hw_genie.core.database.SQLiteDialect_libsql.on_connect",
-        lambda self: None,
-    )
-
-    dialect = TursoReplicaDialect()
-    dialect._replica_mode = True
-    hook = dialect.on_connect()
-
-    with pytest.raises(RuntimeError, match="bug"):
-        hook(FakeLibsqlConn())
-
-
 @pytest.mark.skipif(
     getattr(__import__("signal"), "pthread_sigmask", None) is None,
     reason="POSIX-only",
@@ -1222,3 +1119,2177 @@ def test_defer_sigint_noop_off_main_thread():
     th.join(timeout=10)
     assert not th.is_alive()
     assert errors == []
+
+
+def test_remote_database_url_accepts_https_scheme():
+    """https:// の DATABASE_URL も隔離レプリカのリモート URL として扱う。"""
+    env = {"DATABASE_URL": "https://db.turso.io/my-db?auth_token=TOKEN"}
+    db_url, connect_args = build_database_config(env)
+    assert db_url.endswith("data/hw_genie.remote.db?pull_on_checkout=true")
+    assert connect_args == {
+        "remote_url": "https://db.turso.io/my-db",
+        "auth_token": "TOKEN",
+    }
+
+
+def test_parse_remote_target_rejects_non_turso_scheme():
+    """未対応スキームとホスト無し URL は ValueError にする。"""
+    from hw_genie.core.database import _parse_remote_target
+
+    with pytest.raises(ValueError, match="Unsupported"):
+        _parse_remote_target("ftp://db.turso.io")
+    with pytest.raises(ValueError, match="missing a host"):
+        _parse_remote_target("libsql:///local.db")
+
+
+def test_on_checkout_pull_pulls_connection(monkeypatch):
+    """_on_checkout_pull は有効時に DBAPI 接続へ pull() を実行する。"""
+    import hw_genie.core.database as db_module
+
+    monkeypatch.delenv("TURSO_SYNC_ON_CONNECT", raising=False)
+    conn = _FakeSyncConn()
+
+    db_module._on_checkout_pull(conn, None, None)
+    assert conn.calls == ["pull"]
+
+
+def test_on_checkout_pull_skips_when_sync_disabled(monkeypatch):
+    """TURSO_SYNC_ON_CONNECT=false では checkout 時 pull を行わない。"""
+    import hw_genie.core.database as db_module
+
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "false")
+    conn = _FakeSyncConn()
+
+    db_module._on_checkout_pull(conn, None, None)
+    assert conn.calls == []
+
+
+def test_create_runtime_engine_attaches_checkout_pull_listener(monkeypatch):
+    """dialect の checkout_pull 判定に従って engine の checkout イベントを登録する。"""
+    import hw_genie.core.database as db_module
+
+    fake_engine = type(
+        "E", (), {"dialect": type("D", (), {"_checkout_pull": True})()}
+    )()
+    monkeypatch.setattr(
+        db_module, "create_engine", lambda *a, **k: fake_engine
+    )
+    listened: list[tuple] = []
+    monkeypatch.setattr(
+        db_module,
+        "event",
+        type(
+            "E",
+            (),
+            {"listen": staticmethod(lambda eng, name, fn: listened.append((eng, name, fn)))},
+        ),
+    )
+
+    out = db_module._create_runtime_engine(
+        "sqlite+turso_sync:////tmp/r.db", {}, None
+    )
+    assert out is fake_engine
+    assert listened == [(fake_engine, "checkout", db_module._on_checkout_pull)]
+
+    listened.clear()
+    fake_engine.normal = type("D", (), {"_checkout_pull": False})()
+    fake_engine.dialect = fake_engine.normal
+    db_module._create_runtime_engine("sqlite+turso_sync:////tmp/r.db", {}, None)
+    assert listened == []
+
+
+@pytest.mark.parametrize("value", ["true", "1", "yes", "TRUE"])
+def test_pull_on_checkout_variants_attach_checkout_listener(monkeypatch, value):
+    """pull_on_checkout の真偽値表記ゆれでも dialect 判定に従い listener を登録する。"""
+    import hw_genie.core.database as db_module
+    from sqlalchemy.engine.url import make_url as _make_url
+
+    dialect = db_module.TursoReplicaDialect()
+    dialect.create_connect_args(
+        _make_url(
+            "sqlite+turso_sync:////tmp/r.db"
+            f"?remote_url=https://db.turso.io&pull_on_checkout={value}"
+        )
+    )
+    assert dialect._checkout_pull is True
+    fake_engine = type("E", (), {"dialect": dialect})()
+    monkeypatch.setattr(db_module, "create_engine", lambda *a, **k: fake_engine)
+    listened: list[tuple] = []
+    monkeypatch.setattr(
+        db_module,
+        "event",
+        type(
+            "E",
+            (),
+            {"listen": staticmethod(lambda eng, name, fn: listened.append((eng, name, fn)))},
+        ),
+    )
+
+    db_module._create_runtime_engine("sqlite+turso_sync:////tmp/r.db", {}, None)
+
+    assert listened == [(fake_engine, "checkout", db_module._on_checkout_pull)]
+
+
+def test_start_background_sync_starts_daemon_thread(monkeypatch):
+    """interval 指定時、レプリカ engine ごとにデーモンスレッドを1回だけ起動する。"""
+    import hw_genie.core.database as db_module
+    import weakref
+    from sqlalchemy.engine.url import make_url as _make_url
+
+    started: list[dict] = []
+
+    class FakeThread:
+        def __init__(self, *, target, name, daemon):
+            started.append({"target": target, "name": name, "daemon": daemon})
+
+        def start(self) -> None:
+            started[-1]["started"] = True
+
+    monkeypatch.setattr(db_module.threading, "Thread", FakeThread)
+    monkeypatch.setattr(db_module, "_background_sync_state", weakref.WeakKeyDictionary())
+    engine = type("Eng", (), {"url": _make_url("sqlite+turso_sync:////tmp/r.db")})()
+
+    db_module._start_background_sync(engine, 15)
+    db_module._start_background_sync(engine, 15)
+
+    assert len(started) == 1
+    assert started[0]["daemon"] is True
+    assert started[0]["name"] == "hw-genie-replica-sync"
+    assert started[0]["started"] is True
+    stop_event, _thread = db_module._background_sync_state[engine]
+    assert not stop_event.is_set()
+    db_module._stop_background_sync(engine)
+    assert stop_event.is_set()
+    assert engine not in db_module._background_sync_state
+
+
+def test_start_background_sync_requires_interval(monkeypatch):
+    """interval が None ならバックグラウンドスレッドを起動しない。"""
+    import hw_genie.core.database as db_module
+    import weakref
+    from sqlalchemy.engine.url import make_url as _make_url
+
+    monkeypatch.setattr(db_module, "_background_sync_state", weakref.WeakKeyDictionary())
+    engine = type("Eng", (), {"url": _make_url("sqlite+turso_sync:////tmp/r.db")})()
+    monkeypatch.setattr(
+        db_module.threading,
+        "Thread",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("thread started")),
+    )
+    db_module._start_background_sync(engine, None)
+    assert engine not in db_module._background_sync_state
+
+
+def test_background_sync_loop_logs_failure_continues_and_stops(monkeypatch, caplog):
+    """ループは失敗を警告して継続し、stop でスレッド終了する。"""
+    import logging as _logging
+    import time
+    import weakref
+
+    import hw_genie.core.database as db_module
+    from sqlalchemy.engine.url import make_url as _make_url
+
+    monkeypatch.setattr(db_module, "_background_sync_state", weakref.WeakKeyDictionary())
+    engine = type("Eng", (), {"url": _make_url("sqlite+turso_sync:////tmp/r.db")})()
+    calls: list[dict] = []
+
+    def fake_sync(eng, **kwargs):
+        calls.append({"engine": eng, **kwargs})
+        raise RuntimeError("network down")
+
+    monkeypatch.setattr(db_module, "sync_engine_once", fake_sync)
+
+    with caplog.at_level(_logging.WARNING, logger="hw_genie.core.database"):
+        db_module._start_background_sync(engine, 0.01)
+        _stop_event, thread = db_module._background_sync_state[engine]
+        deadline = time.time() + 3
+        while len(calls) < 2 and time.time() < deadline:
+            time.sleep(0.01)
+        db_module._stop_background_sync(engine)
+        assert thread is not None
+        thread.join(2)
+
+    assert len(calls) >= 2
+    assert calls[0]["raise_errors"] is True
+    assert calls[0]["attempts"] == 1
+    assert not thread.is_alive()
+    assert "Background Turso replica sync failed" in caplog.text
+
+
+def test_prepare_local_replica_metadata_backs_up_old_format(tmp_path):
+    """旧 libSQL 形式の -info/-changes を退避し、DB ファイル自体は残す。"""
+    import hw_genie.core.database as db_module
+
+    db_path = tmp_path / "replica.db"
+    db_path.write_bytes(b"db-content")
+    old_info = tmp_path / "replica.db-info"
+    old_info.write_text(
+        '{"hash": 123, "version": 3, "durable_frame_num": 4, "generation": 5}'
+    )
+    old_changes = tmp_path / "replica.db-changes"
+    old_changes.write_text("changes")
+    # 既存バックアップがある場合も上書きしない
+    existing_backup = tmp_path / "replica.db-info.pre-pyturso.bak"
+    existing_backup.write_text("older-backup")
+
+    db_module._prepare_local_replica_metadata(str(db_path))
+
+    assert db_path.read_bytes() == b"db-content"
+    assert not old_info.exists()
+    assert not old_changes.exists()
+    assert existing_backup.read_text() == "older-backup"
+    backups = sorted(tmp_path.glob("*.pre-pyturso.bak*"))
+    assert len(backups) == 3
+    new_info_bak = tmp_path / "replica.db-info.pre-pyturso.bak.1"
+    new_changes_bak = tmp_path / "replica.db-changes.pre-pyturso.bak"
+    assert new_info_bak.exists()
+    assert new_changes_bak.read_text() == "changes"
+
+
+def test_prepare_local_replica_metadata_keeps_pyturso_format(tmp_path):
+    """pyturso 形式 (version が文字列) の -info は変更しない。"""
+    import hw_genie.core.database as db_module
+
+    db_path = tmp_path / "replica.db"
+    db_path.write_bytes(b"db")
+    info = tmp_path / "replica.db-info"
+    info.write_text('{"version": "v1", "client_unique_id": "x"}')
+
+    db_module._prepare_local_replica_metadata(str(db_path))
+
+    assert info.exists()
+    assert info.read_text() == '{"version": "v1", "client_unique_id": "x"}'
+    assert list(tmp_path.glob("*.pre-pyturso.bak*")) == []
+
+
+def test_prepare_local_replica_metadata_ignores_unrelated_json(tmp_path):
+    """旧形式の識別キーを持たない JSON はメタデータとして扱わない。"""
+    import hw_genie.core.database as db_module
+
+    db_path = tmp_path / "replica.db"
+    info = tmp_path / "replica.db-info"
+    info.write_text('{"version": 1, "other": true}')
+
+    db_module._prepare_local_replica_metadata(str(db_path))
+
+    assert info.exists()
+    assert list(tmp_path.glob("*.pre-pyturso.bak*")) == []
+
+
+def test_mask_sensitive_masks_userinfo_and_query_token():
+    """URL userinfo と auth_token クエリの両方をマスクする。"""
+    from hw_genie.core.database import mask_sensitive
+
+    value = "libsql://SECRET_USER@host.turso.io/path?auth_token=SECRET_QUERY"
+    masked = mask_sensitive(value)
+    assert "SECRET_USER" not in masked
+    assert "SECRET_QUERY" not in masked
+    assert masked.startswith("libsql://***@host.turso.io/path?auth_token=***")
+
+
+def test_mask_sensitive_masks_underscore_scheme_userinfo():
+    """_ を含む scheme (sqlite+turso_sync) の userinfo もマスクする。"""
+    from hw_genie.core.database import mask_sensitive
+
+    masked = mask_sensitive("sqlite+turso_sync://user:pass@host/db")
+    assert masked == "sqlite+turso_sync://***@host/db"
+
+
+def test_mask_sensitive_does_not_break_plain_urls():
+    """userinfo を持たない通常 URL・ローカルパスを壊さない。"""
+    from hw_genie.core.database import mask_sensitive
+
+    for value in [
+        "https://host.turso.io/db",
+        "sqlite+turso_sync:////tmp/x.db",
+        "sqlite:///data/hw_genie.db",
+        "no-token-here",
+    ]:
+        assert mask_sensitive(value) == value
+
+
+def test_parse_remote_target_error_does_not_leak_tokens():
+    """不正 URL の例外メッセージに userinfo / クエリトークンを含めない。"""
+    from hw_genie.core.database import _parse_remote_target
+
+    with pytest.raises(ValueError) as exc_scheme:
+        _parse_remote_target("ftp://SECRET_USER@host/db?auth_token=SECRET_QUERY")
+    assert "SECRET_USER" not in str(exc_scheme.value)
+    assert "SECRET_QUERY" not in str(exc_scheme.value)
+
+    with pytest.raises(ValueError) as exc_host:
+        _parse_remote_target("libsql:///local.db?auth_token=SECRET_QUERY")
+    assert "SECRET_QUERY" not in str(exc_host.value)
+
+
+def test_build_write_config_accepts_padded_write_remote():
+    """前後空白付き TURSO_WRITE_REMOTE も true として扱う。"""
+    from hw_genie.core.database import build_write_database_config
+
+    env = {
+        "DATABASE_URL": "sqlite:///./data/hw_genie.db",
+        "TURSO_SYNC_URL": "libsql://my-test-db.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "TURSO_WRITE_REMOTE": " true ",
+    }
+    write_url, write_args = build_write_database_config(env)
+    assert write_url.endswith(".write.db")
+    assert write_args["remote_url"] == "https://my-test-db.turso.io"
+
+
+def test_get_write_engine_accepts_padded_write_remote(monkeypatch):
+    """get_write_engine も前後空白付き TURSO_WRITE_REMOTE で別ライターを作る。"""
+    import hw_genie.core.database as db_module
+
+    monkeypatch.setattr(db_module, "ensure_env_loaded", lambda: None)
+    monkeypatch.setattr(db_module, "_env_loaded", True)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./data/hw_genie.db")
+    monkeypatch.setenv("TURSO_SYNC_URL", "libsql://my-test-db.turso.io")
+    monkeypatch.setenv("TURSO_AUTH_TOKEN", "token")
+    monkeypatch.setenv("TURSO_WRITE_REMOTE", " true ")
+    created_urls: list[str] = []
+
+    def fake_create_engine(url, **kwargs):
+        created_urls.append(url)
+        return object()
+
+    monkeypatch.setattr(db_module, "create_engine", fake_create_engine)
+    monkeypatch.setattr(db_module, "_write_engine", None)
+
+    db_module.get_write_engine()
+
+    assert len(created_urls) == 1
+    assert created_urls[0].endswith(".write.db")
+
+
+def test_prepare_local_replica_metadata_concurrent_processes(tmp_path):
+    """複数プロセスが同時に旧メタデータを処理しても例外なく1組だけ退避する。"""
+    import subprocess
+    import sys
+
+    db_path = tmp_path / "replica.db"
+    db_path.write_bytes(b"db")
+    (tmp_path / "replica.db-info").write_text(
+        '{"hash": 1, "version": 3, "durable_frame_num": 4, "generation": 5}'
+    )
+    (tmp_path / "replica.db-changes").write_text("changes")
+    barrier = tmp_path / "go"
+    code = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "from hw_genie.core.database import _prepare_local_replica_metadata\n"
+        "barrier = Path(sys.argv[2])\n"
+        "deadline = time.time() + 10\n"
+        "while not barrier.exists() and time.time() < deadline:\n"
+        "    time.sleep(0.01)\n"
+        "_prepare_local_replica_metadata(sys.argv[1])\n"
+    )
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", code, str(db_path), str(barrier)],
+            cwd=str(Path(__file__).resolve().parents[3]),
+        )
+        for _ in range(4)
+    ]
+    barrier.write_text("go")
+    for proc in procs:
+        assert proc.wait(timeout=30) == 0
+    assert db_path.read_bytes() == b"db"
+    assert not (tmp_path / "replica.db-info").exists()
+    assert not (tmp_path / "replica.db-changes").exists()
+    assert len(list(tmp_path.glob("replica.db-info.pre-pyturso.bak*"))) == 1
+    assert len(list(tmp_path.glob("replica.db-changes.pre-pyturso.bak*"))) == 1
+
+
+def test_token_masking_filter_preserves_formatted_message():
+    """%s 引数に含まれるトークンもマスクし、前後の文言・引数内容を保持する。"""
+    import hw_genie.core.database as db_module
+
+    record = logging.LogRecord(
+        "hw_genie",
+        logging.WARNING,
+        __file__,
+        1,
+        "connect failed: %s",
+        ("https://user:SECRET_USER@host.turso.io/?auth_token=SECRET_QUERY",),
+        None,
+    )
+    assert db_module.TokenMaskingFilter().filter(record) is True
+    rendered = record.getMessage()
+    assert rendered.startswith("connect failed: https://***@host.turso.io/")
+    assert "SECRET_USER" not in rendered
+    assert "SECRET_QUERY" not in rendered
+    assert "%s" not in rendered
+
+
+def test_parse_remote_target_extracts_userinfo_even_with_query_token():
+    """query token と userinfo 併用時も remote_url から userinfo を除去する。"""
+    from hw_genie.core.database import _parse_remote_target
+
+    remote_url, token = _parse_remote_target(
+        "libsql://SECRET_USER@host.turso.io/path?auth_token=SECRET_QUERY"
+    )
+    assert remote_url == "https://host.turso.io/path"
+    assert token == "SECRET_QUERY"
+    assert "SECRET_USER" not in remote_url
+
+
+def test_background_sync_stops_on_engine_gc(monkeypatch):
+    """engine への強参照を落として GC すると finalizer がスレッドを停止する。"""
+    import gc
+    import weakref
+
+    import hw_genie.core.database as db_module
+    from sqlalchemy.engine.url import make_url as _make_url
+
+    monkeypatch.setattr(db_module, "_background_sync_state", weakref.WeakKeyDictionary())
+
+    class DummyEngine:
+        url = _make_url("sqlite+turso_sync:////tmp/r.db")
+
+    engine = DummyEngine()
+    db_module._start_background_sync(engine, 30)
+    stop_event, thread = db_module._background_sync_state[engine]
+    assert not stop_event.is_set()
+    assert thread is not None
+
+    engine_ref = weakref.ref(engine)
+    del engine
+    gc.collect()
+
+    assert engine_ref() is None
+    assert stop_event.is_set()
+    thread.join(2)
+    assert not thread.is_alive()
+
+
+def test_connect_pull_unexpected_error_propagates(monkeypatch):
+    """pull の想定外例外（RuntimeError 等）は握りつぶさず伝播する。"""
+    conn = _FakeSyncConn(pull_error=RuntimeError("programming bug"))
+    dialect = _fake_dialect(conn, monkeypatch)
+    monkeypatch.delenv("TURSO_SYNC_ON_CONNECT", raising=False)
+
+    with pytest.raises(RuntimeError, match="programming bug"):
+        dialect.connect()
+
+
+def test_do_commit_push_unexpected_error_propagates(monkeypatch):
+    """commit 後 push の想定外例外は握りつぶさず伝播する。"""
+    conn = _FakeSyncConn(push_error=RuntimeError("programming bug"))
+    dialect = _fake_dialect(conn, monkeypatch)
+    monkeypatch.delenv("TURSO_SYNC_ON_CONNECT", raising=False)
+
+    with pytest.raises(RuntimeError, match="programming bug"):
+        dialect.do_commit(conn)
+
+
+def test_connect_missing_pull_method_raises_runtime_error(monkeypatch):
+    """pull メソッド欠落はベストエフォートで隠蔽せず RuntimeError にする。"""
+    class NoPullConn:
+        def push(self):
+            pass
+
+    conn = NoPullConn()
+    dialect = _fake_dialect(conn, monkeypatch)
+    monkeypatch.delenv("TURSO_SYNC_ON_CONNECT", raising=False)
+
+    with pytest.raises(RuntimeError, match="does not expose pull"):
+        dialect.connect()
+
+
+def test_parse_remote_target_http_only_allowed_for_loopback():
+    """http:// はループバックホストのみ許可し、外部ホストは拒否する。"""
+    from hw_genie.core.database import _parse_remote_target
+
+    assert _parse_remote_target("http://localhost:8080")[0] == "http://localhost:8080"
+    assert _parse_remote_target("http://127.0.0.1:8080/db")[0] == "http://127.0.0.1:8080/db"
+    assert _parse_remote_target("http://[::1]:8080/db")[0] == "http://[::1]:8080/db"
+    with pytest.raises(ValueError, match="loopback"):
+        _parse_remote_target("http://remote.example.com")
+    with pytest.raises(ValueError, match="loopback"):
+        _parse_remote_target("http://user:SECRET@remote.example.com?auth_token=TOKEN")
+
+
+def test_build_database_config_rejects_remote_http():
+    """リモート設定で非ループバックの http を拒否する。"""
+    with pytest.raises(ValueError, match="loopback"):
+        build_database_config({"DATABASE_URL": "http://example.com/db"})
+    with pytest.raises(ValueError, match="loopback"):
+        build_database_config({"TURSO_SYNC_URL": "http://example.com"})
+
+
+def test_start_background_sync_not_started_when_sync_disabled(monkeypatch):
+    """TURSO_SYNC_ON_CONNECT=false では interval があっても背景同期を始めない。"""
+    import hw_genie.core.database as db_module
+    import weakref
+    from sqlalchemy.engine.url import make_url as _make_url
+
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "false")
+    monkeypatch.setattr(db_module, "_background_sync_state", weakref.WeakKeyDictionary())
+    engine = type("Eng", (), {"url": _make_url("sqlite+turso_sync:////tmp/r.db")})()
+    monkeypatch.setattr(
+        db_module.threading,
+        "Thread",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("thread started")),
+    )
+    db_module._start_background_sync(engine, 15)
+
+
+def test_background_sync_skips_ticks_when_env_disabled(monkeypatch):
+    """起動後に TURSO_SYNC_ON_CONNECT=false になると以降のティックを実行しない。"""
+    import threading
+    import time
+    import weakref
+
+    import hw_genie.core.database as db_module
+    from sqlalchemy.engine.url import make_url as _make_url
+
+    monkeypatch.setattr(db_module, "_background_sync_state", weakref.WeakKeyDictionary())
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "true")
+    engine = type("Eng", (), {"url": _make_url("sqlite+turso_sync:////tmp/r.db")})()
+    calls: list[object] = []
+    first_called = threading.Event()
+    release_first = threading.Event()
+
+    def fake_sync(eng, **kwargs):
+        calls.append(eng)
+        first_called.set()
+        release_first.wait(3)
+        return True
+
+    monkeypatch.setattr(db_module, "sync_engine_once", fake_sync)
+    db_module._start_background_sync(engine, 0.01)
+    _stop_event, thread = db_module._background_sync_state[engine]
+    try:
+        assert first_called.wait(3)
+        monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "false")
+        release_first.set()
+        # 次のティック判定を数回通過させる（env が false なので再実行されない）。
+        time.sleep(0.1)
+    finally:
+        release_first.set()
+        db_module._stop_background_sync(engine)
+        thread.join(2)
+
+    assert len(calls) == 1
+    assert not thread.is_alive()
+    assert os.environ["TURSO_SYNC_ON_CONNECT"] == "false"
+
+
+def test_plain_sqlite_dot_relative_resolves_to_pkg_root(monkeypatch, tmp_path):
+    """plain SQLite の sqlite:///./... も cwd に依存せず PKG_ROOT 基準で解決する。"""
+    from hw_genie.core.database import PKG_ROOT
+
+    monkeypatch.chdir(tmp_path)
+    db_url, connect_args = build_database_config(
+        {"DATABASE_URL": "sqlite:///./data/hw_genie.db"}
+    )
+    expected_path = Path(PKG_ROOT).joinpath("data/hw_genie.db").absolute()
+    expected = f"sqlite:////{expected_path.as_posix().lstrip('/')}"
+    assert db_url == expected
+    assert connect_args["check_same_thread"] is False
+    assert connect_args["timeout"] == 30
+
+
+def test_start_background_sync_ignores_thread_local_suppression(monkeypatch):
+    """現在スレッドが明示同期で抑止中でも、env が有効なら背景同期を開始する。"""
+    import weakref
+
+    import hw_genie.core.database as db_module
+    from sqlalchemy.engine.url import make_url as _make_url
+
+    monkeypatch.setattr(db_module, "_background_sync_state", weakref.WeakKeyDictionary())
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "true")
+    started: list[dict] = []
+
+    class FakeThread:
+        def __init__(self, *, target, name, daemon):
+            started.append({"name": name, "daemon": daemon})
+
+        def start(self) -> None:
+            pass
+
+    monkeypatch.setattr(db_module.threading, "Thread", FakeThread)
+    engine = type("Eng", (), {"url": _make_url("sqlite+turso_sync:////tmp/r.db")})()
+
+    with db_module._suspend_on_connect_sync():
+        db_module._start_background_sync(engine, 15)
+
+    assert len(started) == 1
+    assert engine in db_module._background_sync_state
+
+
+def test_plain_sqlite_dot_relative_preserves_query(monkeypatch, tmp_path):
+    """plain SQLite の ./ 正規化でも isolation_level 等のクエリを失わない。"""
+    from hw_genie.core.database import PKG_ROOT
+
+    monkeypatch.chdir(tmp_path)
+    db_url, _ = build_database_config(
+        {
+            "DATABASE_URL": (
+                "sqlite:///./data/hw_genie.db"
+                "?isolation_level=IMMEDIATE&cached_statements=120"
+            )
+        }
+    )
+    expected_path = Path(PKG_ROOT).joinpath("data/hw_genie.db").absolute()
+    expected = (
+        f"sqlite:////{expected_path.as_posix().lstrip('/')}"
+        "?isolation_level=IMMEDIATE&cached_statements=120"
+    )
+    assert db_url == expected
+
+
+def test_plain_sqlite_keeps_non_dot_slash_paths_unchanged():
+    """plain SQLite では ./ 以外の3スラッシュパスを変換しない。"""
+    for raw in ["sqlite:///../a.db", "sqlite:///.hidden/a.db"]:
+        db_url, _ = build_database_config({"DATABASE_URL": raw})
+        assert db_url == raw
+
+
+def test_replica_dot_relative_only_rewrites_dot_slash():
+    """Turso Sync レプリカでも /./ のみ PKG_ROOT 化し、../ や .hidden は変換しない。"""
+    from hw_genie.core.database import PKG_ROOT
+
+    dot_slash, _ = build_database_config(
+        {
+            "DATABASE_URL": "sqlite+libsql:///./data/hw_genie.db",
+            "TURSO_SYNC_URL": "libsql://db.turso.io",
+        }
+    )
+    assert dot_slash == (
+        f"sqlite+turso_sync:////"
+        f"{Path(PKG_ROOT).joinpath('data/hw_genie.db').as_posix().lstrip('/')}"
+    )
+
+    for raw, expected in [
+        ("sqlite+libsql:///../a.db", "sqlite+turso_sync:////../a.db"),
+        ("sqlite+libsql:///.hidden/a.db", "sqlite+turso_sync:////.hidden/a.db"),
+    ]:
+        db_url, _ = build_database_config(
+            {"DATABASE_URL": raw, "TURSO_SYNC_URL": "libsql://db.turso.io"}
+        )
+        assert db_url == expected
+
+
+def test_uppercase_scheme_resolves_same_as_lowercase(monkeypatch, tmp_path):
+    """URL スキームの大文字表記でも小文字と同じパス・同期設定になる。"""
+    from hw_genie.core.database import PKG_ROOT
+
+    monkeypatch.chdir(tmp_path)
+    expected_plain = (
+        f"sqlite:////{Path(PKG_ROOT).joinpath('data/hw_genie.db').as_posix().lstrip('/')}"
+    )
+    assert build_database_config({"DATABASE_URL": "SQLITE:///./data/hw_genie.db"})[0] == expected_plain
+    assert build_database_config({"DATABASE_URL": "sqlite:///./data/hw_genie.db"})[0] == expected_plain
+
+    env_upper = {
+        "DATABASE_URL": "SQLITE+LIBSQL:///./data/hw_genie.db",
+        "TURSO_SYNC_URL": "libsql://db.turso.io",
+    }
+    env_lower = {
+        "DATABASE_URL": "sqlite+libsql:///./data/hw_genie.db",
+        "TURSO_SYNC_URL": "libsql://db.turso.io",
+    }
+    assert build_database_config(env_upper) == build_database_config(env_lower)
+
+
+def test_local_sqlite_plus_scheme_preserves_query_without_sync(tmp_path):
+    """sync URL なしの sqlite+libsql ローカル URL 変換でもクエリを保持する。"""
+    db_url, _ = build_database_config(
+        {
+            "DATABASE_URL": (
+                "sqlite+libsql:///./data/hw_genie.db"
+                "?isolation_level=IMMEDIATE&cached_statements=120"
+            )
+        }
+    )
+    assert db_url.endswith(
+        "data/hw_genie.db?isolation_level=IMMEDIATE&cached_statements=120"
+    )
+    assert db_url.startswith("sqlite:////")
+
+
+def test_sync_replica_carries_supported_query_and_warns_unsupported(monkeypatch, caplog):
+    """sync レプリカは対応クエリを引き継ぎ、未対応パラメータは1回だけ警告して捨てる。"""
+    import logging as _logging
+    import hw_genie.core.database as db_module
+
+    monkeypatch.setattr(db_module, "_warned_unsupported_query_params", set())
+    env = {
+        "DATABASE_URL": (
+            "sqlite+libsql:///./data/hw_genie.db"
+            "?isolation_level=IMMEDIATE&bootstrap_if_empty=false&timeout=5"
+        ),
+        "TURSO_SYNC_URL": "libsql://my-test-db.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+    }
+    with caplog.at_level(_logging.WARNING, logger="hw_genie.core.database"):
+        db_url, connect_args = build_database_config(env)
+        # 同じ設定を再構築しても警告は重複しない
+        build_database_config(env)
+
+    parsed = urllib.parse.urlparse(db_url)
+    query = dict(urllib.parse.parse_qsl(parsed.query))
+    assert query["isolation_level"] == "IMMEDIATE"
+    assert query["bootstrap_if_empty"] == "false"
+    assert "timeout" not in query
+    assert caplog.text.count("unsupported DATABASE_URL query parameter 'timeout'") == 1
+    assert connect_args == {
+        "remote_url": "https://my-test-db.turso.io",
+        "auth_token": "token",
+    }
+
+
+def test_sync_replica_carries_query_from_remote_database_url():
+    """リモート DATABASE_URL に付いた対応クエリも隔離レプリカへ引き継ぐ。"""
+    db_url, _ = build_database_config(
+        {
+            "DATABASE_URL": (
+                "https://db.turso.io/my-db"
+                "?auth_token=TOKEN&isolation_level=IMMEDIATE"
+            )
+        }
+    )
+    query = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(db_url).query))
+    assert query["isolation_level"] == "IMMEDIATE"
+    assert query["pull_on_checkout"] == "true"
+    assert "auth_token" not in query
+
+
+def test_memory_sqlite_plain_and_local_scheme_preserved():
+    """メモリDB指定は plain 変換で実ファイルに変わらず :memory: を維持する。"""
+    assert (
+        build_database_config({"DATABASE_URL": "sqlite:///:memory:"})[0]
+        == "sqlite:///:memory:"
+    )
+    assert (
+        build_database_config({"DATABASE_URL": "sqlite+libsql:///:memory:"})[0]
+        == "sqlite:///:memory:"
+    )
+    assert (
+        build_database_config(
+            {"DATABASE_URL": "sqlite+libsql:///:memory:?cache=shared"}
+        )[0]
+        == "sqlite:///:memory:?cache=shared"
+    )
+
+
+def test_memory_sqlite_rejected_for_sync_replica():
+    """Turso Sync レプリカや隔離レプリカでメモリDBは明確にエラーにする。"""
+    with pytest.raises(ValueError, match="In-memory SQLite"):
+        build_database_config(
+            {
+                "DATABASE_URL": "sqlite:///:memory:",
+                "TURSO_SYNC_URL": "libsql://db.turso.io",
+            }
+        )
+    with pytest.raises(ValueError, match="In-memory SQLite"):
+        build_database_config(
+            {
+                "DATABASE_URL": "sqlite+libsql:///:memory:",
+                "TURSO_SYNC_URL": "libsql://db.turso.io",
+                "TURSO_READ_REMOTE": "true",
+            }
+        )
+    with pytest.raises(ValueError, match="In-memory SQLite"):
+        database.build_write_database_config(
+            {
+                "DATABASE_URL": "sqlite:///:memory:",
+                "TURSO_SYNC_URL": "libsql://db.turso.io",
+                "TURSO_WRITE_REMOTE": "true",
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"generation": 5}',
+        '{"version": null, "generation": 5}',
+        '{"version": [1], "generation": 5}',
+        '{"version": true, "generation": 5}',
+    ],
+)
+def test_prepare_local_replica_metadata_requires_numeric_version(tmp_path, payload):
+    """version が数値でない JSON は旧 libSQL メタデータとして退避しない。"""
+    import hw_genie.core.database as db_module
+
+    db_path = tmp_path / "replica.db"
+    info = tmp_path / "replica.db-info"
+    info.write_text(payload)
+
+    db_module._prepare_local_replica_metadata(str(db_path))
+
+    assert info.exists()
+    assert info.read_text() == payload
+    assert list(tmp_path.glob("*.pre-pyturso.bak*")) == []
+
+
+@pytest.mark.parametrize(
+    "database_url",
+    [
+        "sqlite://",
+        "sqlite:///",
+        "sqlite+libsql://",
+        "sqlite+libsql:///",
+    ],
+)
+def test_empty_database_memory_urls_rejected_for_sync_replica(database_url):
+    """空 database のメモリ URL も sync/READ_REMOTE/WRITE_REMOTE で拒否する。"""
+    with pytest.raises(ValueError, match="In-memory SQLite"):
+        build_database_config(
+            {
+                "DATABASE_URL": database_url,
+                "TURSO_SYNC_URL": "libsql://db.turso.io",
+            }
+        )
+    with pytest.raises(ValueError, match="In-memory SQLite"):
+        build_database_config(
+            {
+                "DATABASE_URL": database_url,
+                "TURSO_SYNC_URL": "libsql://db.turso.io",
+                "TURSO_READ_REMOTE": "true",
+            }
+        )
+    with pytest.raises(ValueError, match="In-memory SQLite"):
+        database.build_write_database_config(
+            {
+                "DATABASE_URL": database_url,
+                "TURSO_SYNC_URL": "libsql://db.turso.io",
+                "TURSO_WRITE_REMOTE": "true",
+            }
+        )
+
+
+def test_four_slash_literal_memory_filename_is_not_memory():
+    """sqlite:////:memory: はルート直下の実ファイルとして扱い拒否しない。"""
+    db_url, _ = build_database_config(
+        {
+            "DATABASE_URL": "sqlite:////:memory:",
+            "TURSO_SYNC_URL": "libsql://db.turso.io",
+        }
+    )
+    assert db_url == "sqlite+turso_sync:////:memory:"
+    plain_url, _ = build_database_config({"DATABASE_URL": "sqlite:////:memory:"})
+    assert plain_url == "sqlite:////:memory:"
+
+
+def test_other_sqlite_plus_schemes_preserve_path():
+    """sqlite+pysqlite 等の未対応 sqlite* scheme は別 DB へリダイレクトしない。"""
+    for raw in [
+        "sqlite+pysqlite:////tmp/x.db",
+        "sqlite+aiosqlite:////tmp/x.db",
+    ]:
+        db_url, _ = build_database_config({"DATABASE_URL": raw})
+        assert db_url == raw
+
+
+def test_named_shared_memory_uri_preserves_name_and_compiles_as_uri():
+    """sqlite+libsql の file:memdb1 共有メモリ URI は名前を保持し uri=true が付く。"""
+    from sqlalchemy.engine.url import make_url
+
+    db_url, _ = build_database_config(
+        {
+            "DATABASE_URL": (
+                "sqlite+libsql:///file:memdb1?mode=memory&cache=shared"
+            )
+        }
+    )
+    assert db_url == "sqlite:///file:memdb1?mode=memory&cache=shared&uri=true"
+
+    engine = create_engine(db_url)
+    cargs, cparams = engine.dialect.create_connect_args(make_url(db_url))
+    assert cargs and cargs[0].startswith("file:memdb1?")
+    assert cparams["uri"] is True
+
+
+def test_plain_sqlite_file_uri_gets_uri_true_without_duplication():
+    """plain sqlite の file: URI にも uri=true を補い、既存の uri=true は重複させない。"""
+    raw = "sqlite:///file:memdb1?mode=memory&cache=shared"
+    built, _ = build_database_config({"DATABASE_URL": raw})
+    assert built == "sqlite:///file:memdb1?mode=memory&cache=shared&uri=true"
+
+    already = raw + "&uri=true"
+    assert build_database_config({"DATABASE_URL": already})[0] == already
+    assert (
+        build_database_config(
+            {"DATABASE_URL": "sqlite:///file::memory:?cache=shared"}
+        )[0]
+        == "sqlite:///file::memory:?cache=shared&uri=true"
+    )
+
+
+def test_create_connect_args_disables_bootstrap_by_default_and_preserves_explicit():
+    """pyturso の自動 bootstrap は既定で無効、明示指定は保持する。"""
+    from sqlalchemy.engine.url import make_url
+
+    from hw_genie.core.database import TursoReplicaDialect
+
+    dialect = TursoReplicaDialect()
+    base = "sqlite+turso_sync:////tmp/replica.db?remote_url=https://db.turso.io"
+    _, cparams = dialect.create_connect_args(make_url(base))
+    assert cparams["bootstrap_if_empty"] is False
+
+    _, cparams_true = dialect.create_connect_args(
+        make_url(base + "&bootstrap_if_empty=true")
+    )
+    assert cparams_true["bootstrap_if_empty"] is True
+
+    _, cparams_false = dialect.create_connect_args(
+        make_url(base + "&bootstrap_if_empty=false")
+    )
+    assert cparams_false["bootstrap_if_empty"] is False
+
+
+def test_connect_uses_pull_once_and_bootstrap_disabled(tmp_path, monkeypatch):
+    """既定の接続は bootstrap_if_empty=False を渡し、pull() を1回だけ実行する。"""
+    from sqlalchemy.engine.url import make_url
+
+    conn = _FakeSyncConn()
+    dialect = _fake_dialect(conn, monkeypatch)
+    monkeypatch.delenv("TURSO_SYNC_ON_CONNECT", raising=False)
+    url = make_url(
+        f"sqlite+turso_sync:////{tmp_path}/replica.db"
+        "?remote_url=https://db.turso.io"
+    )
+    cargs, cparams = dialect.create_connect_args(url)
+    assert dialect.connect(*cargs, **cparams) is conn
+
+    assert conn.calls == ["pull"]
+    assert dialect.dbapi.connect_calls[0][1]["bootstrap_if_empty"] is False
+
+
+def test_connect_forces_bootstrap_off_when_sync_disabled(tmp_path, monkeypatch):
+    """自動同期無効時は明示 bootstrap_if_empty=true でもネットワークへ触れない。"""
+    from sqlalchemy.engine.url import make_url
+
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "false")
+    conn = _FakeSyncConn()
+    dialect = _fake_dialect(conn, monkeypatch)
+    url = make_url(
+        f"sqlite+turso_sync:////{tmp_path}/replica.db"
+        "?remote_url=https://db.turso.io&bootstrap_if_empty=true"
+    )
+    cargs, cparams = dialect.create_connect_args(url)
+    dialect.connect(*cargs, **cparams)
+
+    assert conn.calls == []
+    assert dialect.dbapi.connect_calls[0][1]["bootstrap_if_empty"] is False
+
+
+def test_connect_skips_extra_pull_when_explicit_bootstrap_runs(tmp_path, monkeypatch):
+    """明示 bootstrap が空レプリカで実行される場合は追加 pull() を省略する。"""
+    from sqlalchemy.engine.url import make_url
+
+    conn = _FakeSyncConn()
+    dialect = _fake_dialect(conn, monkeypatch)
+    monkeypatch.delenv("TURSO_SYNC_ON_CONNECT", raising=False)
+    base = (
+        f"sqlite+turso_sync:////{tmp_path}/replica.db"
+        "?remote_url=https://db.turso.io&bootstrap_if_empty=true"
+    )
+    cargs, cparams = dialect.create_connect_args(make_url(base))
+    dialect.connect(*cargs, **cparams)
+    assert conn.calls == []
+    assert dialect.dbapi.connect_calls[0][1]["bootstrap_if_empty"] is True
+
+    # 既存の非空ファイルでは bootstrap は走らないため通常どおり pull する
+    existing = tmp_path / "existing.db"
+    existing.write_bytes(b"not empty")
+    conn2 = _FakeSyncConn()
+    dialect2 = _fake_dialect(conn2, monkeypatch)
+    url2 = make_url(
+        f"sqlite+turso_sync:////{existing}"
+        "?remote_url=https://db.turso.io&bootstrap_if_empty=true"
+    )
+    cargs2, cparams2 = dialect2.create_connect_args(url2)
+    dialect2.connect(*cargs2, **cparams2)
+    assert conn2.calls == ["pull"]
+
+
+def test_turso_remote_scheme_requires_exact_allowlist():
+    """sqlite+libsqlx のような前方一致だけの不正schemeは拒否する。"""
+    from hw_genie.core.database import _parse_remote_target, _remote_url_from_database_url
+
+    with pytest.raises(ValueError, match="Unsupported Turso remote URL scheme"):
+        _parse_remote_target("sqlite+libsqlx://host/db")
+    with pytest.raises(ValueError, match="Unsupported sqlite Turso URL scheme"):
+        _remote_url_from_database_url("sqlite+libsqlx://host/db")
+    with pytest.raises(ValueError, match="Unsupported sqlite Turso URL scheme"):
+        build_database_config({"DATABASE_URL": "sqlite+libsqlx://host/db"})
+
+
+def test_hostless_libsql_turso_local_urls_behave_same_with_and_without_sync():
+    """ホスト無し libsql:/// / turso:/// は sync 有無で同じローカル変換になる。"""
+    from hw_genie.core.database import PKG_ROOT
+
+    expected_abs = "sqlite:////foo.db"
+    expected_sync_abs = "sqlite+turso_sync:////foo.db"
+    for scheme in ("libsql", "turso"):
+        plain_url, _ = build_database_config(
+            {"DATABASE_URL": f"{scheme}:///foo.db"}
+        )
+        sync_url, _ = build_database_config(
+            {
+                "DATABASE_URL": f"{scheme}:///foo.db",
+                "TURSO_SYNC_URL": "libsql://db.turso.io",
+            }
+        )
+        assert plain_url == expected_abs
+        assert sync_url == expected_sync_abs
+
+    rel_plain, _ = build_database_config(
+        {"DATABASE_URL": "libsql:///./data/hw_genie.db"}
+    )
+    rel_sync, _ = build_database_config(
+        {
+            "DATABASE_URL": "libsql:///./data/hw_genie.db",
+            "TURSO_SYNC_URL": "libsql://db.turso.io",
+        }
+    )
+    expected = Path(PKG_ROOT).joinpath("data/hw_genie.db").as_posix().lstrip("/")
+    assert rel_plain == f"sqlite:////{expected}"
+    assert rel_sync == f"sqlite+turso_sync:////{expected}"
+
+
+def test_sync_replica_rejects_unsupported_database_url_scheme(caplog):
+    """未対応schemeのDATABASE_URLで既定DBへフォールバックせずValueErrorにする。"""
+    for raw, scheme in [
+        ("postgresql://user:SECRET@host/db", "postgresql"),
+        ("postgresql://user:SECRET@host/", "postgresql"),
+        ("postgresql:", "postgresql"),
+        ("mysql://user:SECRET@host/", "mysql"),
+        ("sqllite:///tmp/x.db", "sqllite"),
+    ]:
+        for env in [
+            {"DATABASE_URL": raw, "TURSO_SYNC_URL": "libsql://db.turso.io"},
+            {
+                "DATABASE_URL": raw,
+                "TURSO_SYNC_URL": "libsql://db.turso.io",
+                "TURSO_READ_REMOTE": "true",
+            },
+        ]:
+            with pytest.raises(
+                ValueError, match=f"Unsupported DATABASE_URL scheme.*{scheme}"
+            ) as exc:
+                build_database_config(env)
+            assert "In-memory SQLite" not in str(exc.value)
+            assert "SECRET" not in str(exc.value)
+        with pytest.raises(
+            ValueError, match=f"Unsupported DATABASE_URL scheme.*{scheme}"
+        ) as exc:
+            database.build_write_database_config(
+                {
+                    "DATABASE_URL": raw,
+                    "TURSO_SYNC_URL": "libsql://db.turso.io",
+                    "TURSO_WRITE_REMOTE": "true",
+                }
+            )
+        assert "In-memory SQLite" not in str(exc.value)
+        assert "SECRET" not in str(exc.value)
+
+
+def test_non_sqlite_plain_scheme_has_no_sqlite_connect_args():
+    """非SQLite schemeのplain設定にはSQLite専用connect_argsを付けない。"""
+    db_url, connect_args = build_database_config(
+        {"DATABASE_URL": "postgresql://host/db"}
+    )
+    assert db_url == "postgresql://host/db"
+    assert connect_args == {}
+
+
+@pytest.mark.parametrize(
+    "mode_value,expected", [("memory", True), ("MEMORY", False), ("Memory", False)]
+)
+def test_memory_engine_and_url_helpers_agree_on_mode_case(
+    tmp_path, mode_value, expected
+):
+    """SQLite は mode=memory を完全一致で扱い、両ヘルパーも一致する。"""
+    from types import SimpleNamespace
+    from sqlalchemy.engine.url import make_url as _make_url
+    from hw_genie.core.database import _is_memory_engine
+
+    raw = f"sqlite:///file:memdb1?mode={mode_value}&cache=shared"
+    built, _ = build_database_config({"DATABASE_URL": raw})
+    url = _make_url(built)
+    assert database._is_memory_database_url(built) is expected
+    assert _is_memory_engine(SimpleNamespace(url=url)) is expected
+
+
+def test_memory_helpers_agree_on_built_config_outputs(monkeypatch, tmp_path):
+    """build_database_config の出力URLでメモリ判定ヘルパー2種が一致する。"""
+    from types import SimpleNamespace
+    from sqlalchemy.engine.url import make_url as _make_url
+    from hw_genie.core.database import _is_memory_engine
+
+    monkeypatch.chdir(tmp_path)
+    cases = [
+        "sqlite://",
+        "sqlite:///",
+        "sqlite:///:memory:",
+        "sqlite:////:memory:",
+        "sqlite:///./data/hw_genie.db",
+        "sqlite://foo.db",
+        "sqlite:///file:memdb1?mode=memory&cache=shared",
+        "sqlite+libsql:///:memory:",
+        "sqlite+pysqlite:////tmp/x.db",
+    ]
+    for raw in cases:
+        built, _ = build_database_config({"DATABASE_URL": raw})
+        url = _make_url(built)
+        assert database._is_memory_database_url(built) == _is_memory_engine(
+            SimpleNamespace(url=url)
+        ), raw
+
+    # 重複 mode は build 側では明示エラーにし、生 URL の判定ヘルパー同士は
+    # どちらも非メモリで一致することを確認する。
+    for raw in [
+        "sqlite:///file:memdb1?mode=file&mode=memory",
+        "sqlite:///file:memdb1?mode=memory&mode=MEMORY",
+    ]:
+        url = _make_url(raw)
+        assert database._is_memory_database_url(raw) is False
+        assert _is_memory_engine(SimpleNamespace(url=url)) is False
+
+
+def test_memory_helpers_agree_on_raw_netloc_only_sqlite_url():
+    """生の sqlite://foo.db でも _is_memory_database_url と _is_memory_engine が一致する。"""
+    from types import SimpleNamespace
+    from sqlalchemy.engine.url import make_url as _make_url
+    from hw_genie.core.database import _is_memory_engine
+
+    for raw in ["sqlite://foo.db", "sqlite://foo.db?mode=memory"]:
+        url = _make_url(raw)
+        assert database._is_memory_database_url(raw) is False
+        assert _is_memory_engine(SimpleNamespace(url=url)) is False
+
+
+def test_plain_sqlite_plus_three_slash_without_dot_is_absolute_literal():
+    """plain sqlite+libsql:///foo.db は README 記載どおりリテラル絶対パスになる。"""
+    for raw, expected in [
+        ("sqlite+libsql:///foo.db", "sqlite:////foo.db"),
+        (
+            "sqlite+libsql:///data/hw_genie.db",
+            "sqlite:////data/hw_genie.db",
+        ),
+        (
+            "sqlite+turso_sync:///data/hw_genie.db",
+            "sqlite:////data/hw_genie.db",
+        ),
+        (
+            "sqlite+turso:///foo.db",
+            "sqlite:////foo.db",
+        ),
+    ]:
+        db_url, _ = build_database_config({"DATABASE_URL": raw})
+        assert db_url == expected
+
+
+def test_file_uri_normalizes_uppercase_uri_param():
+    """URI キーの大文字は小文字 uri=true に正規化する。"""
+    raw = "sqlite:///file:memdb1?mode=memory&URI=true"
+    built, _ = build_database_config({"DATABASE_URL": raw})
+    assert built == "sqlite:///file:memdb1?mode=memory&uri=true"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "sqlite:///file:memdb1?mode=memory&uri=false&uri=false",
+        "sqlite:///file:memdb1?mode=memory&uri=true&uri=false",
+        "sqlite:///file:memdb1?mode=memory&uri=false&uri=banana",
+        "sqlite:///file:memdb1?mode=memory&uri=true&URI=1",
+    ],
+)
+def test_file_uri_duplicate_uri_params_are_rejected(raw):
+    """重複 uri パラメータは SQLAlchemy のタプル bool 化を避けるため明示拒否。"""
+    with pytest.raises(ValueError, match="Duplicate SQLite URI query parameter"):
+        build_database_config({"DATABASE_URL": raw})
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "sqlite:///file:memdb1?mode=memory&uri=false&uri=false",
+        "sqlite:///file:memdb1?mode=memory&uri=true&uri=false",
+        "sqlite:///file:memdb1?mode=memory&uri=false&uri=banana",
+    ],
+)
+def test_duplicate_uri_helpers_match_sqlalchemy_tuple_truthiness(raw):
+    """重複 uri を直接エンジン化した場合も helper が SQLAlchemy の実結果と一致する。"""
+    from types import SimpleNamespace
+    from sqlalchemy.dialects.sqlite import pysqlite
+    from sqlalchemy.engine.url import make_url
+    from hw_genie.core.database import _is_memory_engine, _local_db_file_path
+
+    url = make_url(raw)
+    dialect = pysqlite.SQLiteDialect_pysqlite()
+    _, cparams = dialect.create_connect_args(url)
+    assert cparams["uri"] is True
+    assert database._is_memory_database_url(raw) is True
+    assert _is_memory_engine(SimpleNamespace(url=url)) is True
+    assert _local_db_file_path(SimpleNamespace(url=url)) is None
+
+
+def test_file_uri_preserves_percent_encoded_space():
+    """uri=true 追加時も %20 がドライバーの SQLite URI クエリで保持される。"""
+    from sqlalchemy.engine.url import make_url
+
+    raw = "sqlite:///file:memdb1?mode=memory&name=a%20b"
+    built, _ = build_database_config({"DATABASE_URL": raw})
+    assert built == (
+        "sqlite:///file:memdb1?mode=memory&name=a%2520b&uri=true"
+    )
+    engine = create_engine(built)
+    cargs, cparams = engine.dialect.create_connect_args(make_url(built))
+    assert cparams["uri"] is True
+    assert "name=a%20b" in cargs[0]
+
+
+def test_connect_resets_bootstrap_flag_on_retry(tmp_path, monkeypatch, mock_sleep):
+    """bootstrap 試行が一時エラーで失敗したら再試行でフラグをリセットする。"""
+    from sqlalchemy.engine.url import make_url
+
+    conn = _FakeSyncConn()
+    dialect = _fake_dialect(conn, monkeypatch)
+    monkeypatch.delenv("TURSO_SYNC_ON_CONNECT", raising=False)
+    url = make_url(
+        f"sqlite+turso_sync:////{tmp_path}/replica.db"
+        "?remote_url=https://db.turso.io&bootstrap_if_empty=true"
+    )
+    cargs, cparams = dialect.create_connect_args(url)
+    attempts = {"n": 0}
+
+    class FlakyDbapi:
+        def connect(self, *args, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                Path(cargs[0]).write_bytes(b"partial")
+                raise ValueError("wal_insert_begin failed")
+            return conn
+
+    dialect.dbapi = FlakyDbapi()
+    assert dialect.connect(*cargs, **cparams) is conn
+    assert attempts["n"] == 2
+    assert conn.calls == ["pull"]
+
+
+def test_empty_local_db_file_permission_error_is_not_empty(monkeypatch, caplog):
+    """getsize の PermissionError は空扱いせず警告して False を返す。"""
+    import logging as _logging
+    import hw_genie.core.database as db_module
+
+    def deny(_path):
+        raise PermissionError("locked down")
+
+    monkeypatch.setattr(db_module.os.path, "getsize", deny)
+    with caplog.at_level(_logging.WARNING, logger="hw_genie.core.database"):
+        assert db_module._empty_local_db_file("/tmp/denied.db") is False
+    assert "Could not inspect local replica file" in caplog.text
+
+
+def test_local_db_file_path_none_for_shared_memory_uri():
+    """file:...mode=memory URI は _is_memory_engine と同様 local file path を持たない。"""
+    from hw_genie.core.database import _is_memory_engine, _local_db_file_path
+
+    built, _ = build_database_config(
+        {
+            "DATABASE_URL": (
+                "sqlite:///file:memdb1?mode=memory&cache=shared"
+            )
+        }
+    )
+    engine = create_engine(built)
+    try:
+        assert _is_memory_engine(engine) is True
+        assert _local_db_file_path(engine) is None
+    finally:
+        engine.dispose()
+
+
+def test_isolated_replica_path_always_uses_tag_db_suffix():
+    """隔離レプリカは元の拡張子に関わらず <stem>.remote.db / <stem>.write.db。"""
+    from hw_genie.core.database import (
+        _isolated_replica_path,
+        build_write_database_config,
+    )
+
+    assert _isolated_replica_path(Path("/tmp/my.sqlite"), "remote") == Path(
+        "/tmp/my.remote.db"
+    )
+    assert _isolated_replica_path(Path("/tmp/my"), "write") == Path(
+        "/tmp/my.write.db"
+    )
+
+    read_url, _ = build_database_config(
+        {
+            "DATABASE_URL": "sqlite:///./data/custom.sqlite",
+            "TURSO_SYNC_URL": "libsql://db.turso.io",
+            "TURSO_READ_REMOTE": "true",
+        }
+    )
+    assert read_url.endswith("data/custom.remote.db?pull_on_checkout=true")
+
+    write_url, _ = build_write_database_config(
+        {
+            "DATABASE_URL": "sqlite:///./data/custom.sqlite",
+            "TURSO_SYNC_URL": "libsql://db.turso.io",
+            "TURSO_WRITE_REMOTE": "true",
+        }
+    )
+    assert write_url.endswith("data/custom.write.db")
+
+
+def test_file_uri_query_is_preserved_through_driver_args():
+    """+ / %XX を含む SQLite URI クエリが URI 有効化後もドライバー引数で保たれる。"""
+    from sqlalchemy.engine.url import make_url
+
+    raw = "sqlite:///file:db?mode=memory&vfs=a+b&name=%FF"
+    built, _ = build_database_config({"DATABASE_URL": raw})
+    assert built == (
+        "sqlite:///file:db?mode=memory&vfs=a%2Bb&name=%25FF&uri=true"
+    )
+    engine = create_engine(built)
+    cargs, cparams = engine.dialect.create_connect_args(make_url(built))
+    assert cparams["uri"] is True
+    filename = cargs[0]
+    assert filename.startswith("file:db?")
+    assert set(filename.split("?", 1)[1].split("&")) == {
+        "mode=memory",
+        "vfs=a+b",
+        "name=%FF",
+    }
+
+
+def test_file_uri_bare_query_parameter_is_rejected():
+    """= なしの SQLite URI パラメータは SQLAlchemy で往復できないため明示エラー。"""
+    with pytest.raises(ValueError, match="without '='"):
+        build_database_config(
+            {"DATABASE_URL": "sqlite:///file:db?mode=memory&flag"}
+        )
+
+
+def test_file_uri_duplicate_query_parameter_is_rejected():
+    """重複した SQLite URI パラメータはタプル化で壊れるため明示エラー。"""
+    with pytest.raises(ValueError, match="Duplicate SQLite URI"):
+        build_database_config(
+            {"DATABASE_URL": "sqlite:///file:db?mode=memory&name=a&name=b"}
+        )
+
+
+def test_file_uri_hash_is_preserved_for_sqlite_fragment_semantics():
+    """# は SQLite ではフラグメントなので、クエリ値内の # 以降は無視される。"""
+    from sqlalchemy.engine.url import make_url
+
+    raw = "sqlite:///file:db?mode=memory#frag"
+    built, _ = build_database_config({"DATABASE_URL": raw})
+    assert built == "sqlite:///file:db?mode=memory%23frag&uri=true"
+    engine = create_engine(built)
+    cargs, cparams = engine.dialect.create_connect_args(make_url(built))
+    assert cparams["uri"] is True
+    assert cargs[0] == "file:db?mode=memory#frag"
+    assert database._is_memory_database_url(built) is True
+    assert database._is_memory_engine(engine) is True
+
+    path_hash = "sqlite:///file:db#part?mode=memory"
+    built_path, _ = build_database_config({"DATABASE_URL": path_hash})
+    assert built_path == "sqlite:///file:db#part?mode=memory&uri=true"
+    engine_path = create_engine(built_path)
+    cargs_path, cparams_path = engine_path.dialect.create_connect_args(
+        make_url(built_path)
+    )
+    assert cparams_path["uri"] is True
+    assert cargs_path[0] == "file:db#part?mode=memory"
+    assert database._is_memory_database_url(built_path) is False
+    assert database._is_memory_engine(engine_path) is False
+
+
+def test_file_uri_hash_in_uri_parameter_is_rejected():
+    """uri 値に # を含む SQLAlchemy で解釈不能な指定は明示エラーにする。"""
+    with pytest.raises(ValueError, match="Unsupported SQLite URI 'uri'"):
+        build_database_config(
+            {"DATABASE_URL": "sqlite:///file:db?uri=true#frag"}
+        )
+
+
+def test_sqlite_plus_pysqlite_file_memory_uri_is_normalized():
+    """sqlite+pysqlite の file: memory URI も uri=true を補い実ドライバと一致する。"""
+    from sqlalchemy.engine.url import make_url
+
+    raw = "sqlite+pysqlite:///file:memdb1?mode=memory&cache=shared"
+    built, _ = build_database_config({"DATABASE_URL": raw})
+    assert built == raw + "&uri=true"
+
+    engine = create_engine(built)
+    cargs, cparams = engine.dialect.create_connect_args(make_url(built))
+    assert cargs and cargs[0].startswith("file:memdb1?")
+    assert cparams.get("uri") is True
+
+
+def test_local_db_file_path_resolves_sqlite_file_uris():
+    """file: URI の local path は file: を除いて decode した実パスを返す。"""
+    from sqlalchemy.engine.url import make_url
+    from types import SimpleNamespace
+    from hw_genie.core.database import _local_db_file_path
+
+    cases = [
+        ("sqlite:///file:/tmp/foo.db?uri=true", "/tmp/foo.db"),
+        ("sqlite:///file:///tmp/foo.db?uri=true", "/tmp/foo.db"),
+        ("sqlite:///file://localhost/tmp/foo.db?uri=true", "/tmp/foo.db"),
+        ("sqlite:///file://LOCALHOST/tmp/foo.db?uri=true", "/tmp/foo.db"),
+        ("sqlite:///file://remotehost/tmp/foo.db?uri=true", None),
+        (
+            "sqlite:///file:rel.db?uri=true",
+            os.path.abspath("rel.db"),
+        ),
+        (
+            "sqlite:///file:hash#name.db?uri=true",
+            os.path.abspath("hash"),
+        ),
+        (
+            "sqlite:///file:hash%23name.db?uri=true",
+            os.path.abspath("hash#name.db"),
+        ),
+    ]
+    for raw, expected in cases:
+        engine = SimpleNamespace(url=make_url(raw))
+        assert _local_db_file_path(engine) == expected, raw
+
+
+def test_sqlite_uri_local_path_handles_windows_drive(monkeypatch):
+    """Windows では file: URI の /C:/... から先頭スラッシュを除く。"""
+    import hw_genie.core.database as db_module
+
+    for raw in ("file:///C:/Users/me/db.sqlite", "file:/C:/Users/me/db.sqlite"):
+        assert db_module._sqlite_uri_local_path(raw) == "/C:/Users/me/db.sqlite"
+        monkeypatch.setattr(db_module.os, "name", "nt")
+        try:
+            assert (
+                db_module._sqlite_uri_local_path(raw)
+                == "C:/Users/me/db.sqlite"
+            )
+        finally:
+            monkeypatch.undo()
+
+
+def test_memory_detection_matches_sqlite_fragment_and_mode_semantics():
+    """SQLite の # フラグメントと完全一致 mode=memory にヘルパーが一致する。"""
+    from hw_genie.core.database import _is_memory_engine
+
+    cases = [
+        ("sqlite:///file:memdb?mode=memory#frag", True),
+        ("sqlite:///file:db#part?mode=memory", False),
+        ("sqlite:///file:mode=memory", False),
+        ("sqlite:///file:db?mode=MEMORY", False),
+        ("sqlite:///file:db?mode=memory%23frag", False),
+    ]
+    for raw, expected in cases:
+        built, _ = build_database_config({"DATABASE_URL": raw})
+        engine = create_engine(built)
+        try:
+            assert database._is_memory_database_url(built) is expected, raw
+            assert _is_memory_engine(engine) is expected, raw
+        finally:
+            engine.dispose()
+
+
+def test_sync_replica_url_preserves_hash_in_path_and_query():
+    """同期レプリカでもローカル SQLite URL の # パスとクエリを失わない。"""
+    from hw_genie.core.database import PKG_ROOT, build_write_database_config
+
+    expected_path = (
+        Path(PKG_ROOT).joinpath("data/foo#bar.db").as_posix().lstrip("/")
+    )
+    db_url, connect_args = build_database_config(
+        {
+            "DATABASE_URL": (
+                "sqlite:///./data/foo#bar.db?isolation_level=IMMEDIATE"
+            ),
+            "TURSO_SYNC_URL": "libsql://db.turso.io",
+        }
+    )
+    assert db_url == (
+        f"sqlite+turso_sync:////{expected_path}?isolation_level=IMMEDIATE"
+    )
+    assert connect_args["remote_url"] == "https://db.turso.io"
+
+    plain_path_url, _ = build_database_config(
+        {"DATABASE_URL": "sqlite:///./data/foo#bar.db"}
+    )
+    assert plain_path_url == f"sqlite:////{expected_path}"
+
+    write_url, _ = build_write_database_config(
+        {
+            "DATABASE_URL": "sqlite:///./data/foo#bar.db",
+            "TURSO_SYNC_URL": "libsql://db.turso.io",
+            "TURSO_WRITE_REMOTE": "true",
+        }
+    )
+    assert write_url.endswith("data/foo#bar.write.db")
+
+
+@pytest.mark.parametrize("uri_value", ["", "banana"])
+def test_sqlite_uri_invalid_boolean_value_is_rejected(uri_value):
+    """uri= 空値や非 bool 値は SQLAlchemy asbool 同様に明示エラー。"""
+    with pytest.raises(ValueError, match="Invalid SQLite URI 'uri' value"):
+        build_database_config(
+            {"DATABASE_URL": f"sqlite:///file:db?mode=memory&uri={uri_value}"}
+        )
+
+
+def test_sqlite_uri_false_is_respected_as_literal_filename():
+    """明示 uri=false は尊重し uri=true へ反転させない。"""
+    from sqlalchemy.engine.url import make_url
+
+    raw = "sqlite:///file:db?mode=memory&uri=false"
+    built, _ = build_database_config({"DATABASE_URL": raw})
+    assert built == raw
+    engine = create_engine(built)
+    cargs, cparams = engine.dialect.create_connect_args(make_url(built))
+    assert cparams.get("uri") is False
+    assert cargs == [os.path.abspath("file:db")]
+    assert database._is_memory_database_url(built) is False
+    assert database._is_memory_engine(engine) is False
+
+
+def test_sqlite_uri_encoded_key_true_is_normalized():
+    """%75ri=true のような URL エンコードされた uri キーも小文字 uri=true にする。"""
+    from sqlalchemy.engine.url import make_url
+
+    built, _ = build_database_config(
+        {"DATABASE_URL": "sqlite:///file:db?mode=memory&%75ri=true"}
+    )
+    assert built == "sqlite:///file:db?mode=memory&uri=true"
+    engine = create_engine(built)
+    _, cparams = engine.dialect.create_connect_args(make_url(built))
+    assert cparams["uri"] is True
+
+
+def test_sync_replica_file_uri_resolves_to_actual_local_path(caplog):
+    """同期レプリカでも file: URI は uri=true なら実パスへ解決し uri を警告しない。"""
+
+    db_url, connect_args = build_database_config(
+        {
+            "DATABASE_URL": "sqlite:///file:/tmp/foo.db?uri=true",
+            "TURSO_SYNC_URL": "libsql://db.turso.io",
+        }
+    )
+    assert db_url == "sqlite+turso_sync:////tmp/foo.db"
+    assert connect_args["remote_url"] == "https://db.turso.io"
+    assert "unsupported DATABASE_URL query parameter 'uri'" not in caplog.text
+
+    with pytest.raises(ValueError, match="Unsupported SQLite file URI authority"):
+        build_database_config(
+            {
+                "DATABASE_URL": (
+                    "sqlite:///file://remotehost/tmp/foo.db?uri=true"
+                ),
+                "TURSO_SYNC_URL": "libsql://db.turso.io",
+            }
+        )
+
+
+def test_memory_helpers_match_sqlite_for_file_memory_prefix_and_uri_false():
+    """file::memory: は厳密一致かつ uri 有効時のみメモリとし、uri=false は literal。"""
+    from sqlalchemy.engine.url import make_url
+    from hw_genie.core.database import (
+        _is_memory_engine,
+        _local_db_file_path,
+        _resolve_local_db_path,
+    )
+
+    built_file, _ = build_database_config(
+        {"DATABASE_URL": "sqlite:///file::memory:foo.db"}
+    )
+    engine = create_engine(built_file)
+    cargs, cparams = engine.dialect.create_connect_args(make_url(built_file))
+    assert cparams["uri"] is True
+    assert cargs == ["file::memory:foo.db"]
+    assert database._is_memory_database_url(built_file) is False
+    assert _is_memory_engine(engine) is False
+    expected_path = os.path.abspath(":memory:foo.db")
+    assert _local_db_file_path(engine) == expected_path
+    assert _resolve_local_db_path(built_file) == Path(expected_path)
+
+    raw_false = "sqlite:///file::memory:?uri=false"
+    built_false, _ = build_database_config({"DATABASE_URL": raw_false})
+    assert built_false == raw_false
+    engine_false = create_engine(built_false)
+    cargs_false, cparams_false = engine_false.dialect.create_connect_args(
+        make_url(built_false)
+    )
+    assert cparams_false.get("uri") is False
+    literal_path = os.path.abspath("file::memory:")
+    assert cargs_false == [literal_path]
+    assert database._is_memory_database_url(built_false) is False
+    assert _is_memory_engine(engine_false) is False
+    assert _local_db_file_path(engine_false) == literal_path
+    assert _resolve_local_db_path(built_false) == Path(literal_path)
+
+
+def test_memory_helpers_agree_when_empty_query_param_has_hash():
+    """空値パラメータは URL に残るが SQLAlchemy が落とし、両メモリ helper が一致する。"""
+    from sqlalchemy.engine.url import make_url
+    from hw_genie.core.database import _is_memory_engine
+
+    raw = "sqlite:///file:db?mode=memory&uri=true&a#b="
+    built, _ = build_database_config({"DATABASE_URL": raw})
+    assert built == "sqlite:///file:db?mode=memory&a%23b=&uri=true"
+    engine = create_engine(built)
+    try:
+        assert database._is_memory_database_url(built) is True
+        assert _is_memory_engine(engine) is True
+        cargs, cparams = engine.dialect.create_connect_args(make_url(built))
+        assert cparams["uri"] is True
+        assert "a#b" not in make_url(built).query
+        assert cargs[0] == "file:db?mode=memory"
+    finally:
+        engine.dispose()
+
+
+def test_sync_replica_matches_plain_uri_normalization_and_validation():
+    """同期構成でも plain と同じ uri 正規化・メモリ判定・検証を行う。"""
+    for raw in [
+        "sqlite:///file:memdb1?mode=memory",
+        "sqlite:///file:memdb1?mode=memory&URI=true",
+    ]:
+        plain, _ = build_database_config({"DATABASE_URL": raw})
+        assert "uri=true" in plain
+        with pytest.raises(ValueError, match="In-memory SQLite"):
+            build_database_config(
+                {
+                    "DATABASE_URL": raw,
+                    "TURSO_SYNC_URL": "libsql://db.turso.io",
+                }
+            )
+
+    bad = "sqlite:///file:db?uri=true#frag"
+    with pytest.raises(ValueError, match="Unsupported SQLite URI 'uri'"):
+        build_database_config({"DATABASE_URL": bad})
+    with pytest.raises(ValueError, match="Unsupported SQLite URI 'uri'"):
+        build_database_config(
+            {
+                "DATABASE_URL": bad,
+                "TURSO_SYNC_URL": "libsql://db.turso.io",
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "raw,expected_remote,expected_token",
+    [
+        (
+            "libsql://db.turso.io/?auth_token=secret#frag",
+            "https://db.turso.io",
+            "secret",
+        ),
+        (
+            "https://db.turso.io/api/v2#frag",
+            "https://db.turso.io/api/v2",
+            None,
+        ),
+        ("libsql://db.turso.io#frag", "https://db.turso.io", None),
+    ],
+)
+def test_parse_remote_target_strips_fragment(raw, expected_remote, expected_token):
+    """リモート URL の # フラグメントはトークン・URL から除去する。"""
+    from hw_genie.core.database import _parse_remote_target
+
+    remote, token = _parse_remote_target(raw)
+    assert remote == expected_remote
+    assert token == expected_token
+
+
+@pytest.mark.parametrize(
+    "upper,lower",
+    [
+        ("SQLITE:///foo.db", "sqlite:///foo.db"),
+        ("SQLITE:////tmp/x.db", "sqlite:////tmp/x.db"),
+        ("SQLITE:///:memory:", "sqlite:///:memory:"),
+        (
+            "SQLITE:///file:db?mode=memory",
+            "sqlite:///file:db?mode=memory&uri=true",
+        ),
+    ],
+)
+def test_uppercase_scheme_plain_sqlite_is_normalized_for_create_engine(
+    upper, lower
+):
+    """大文字 SQLITE scheme の plain URL も小文字化し create_engine 可能にする。"""
+    expected, _ = build_database_config({"DATABASE_URL": lower})
+    built, _ = build_database_config({"DATABASE_URL": upper})
+    assert built == expected
+    engine = create_engine(built)
+    assert engine.url.drivername == "sqlite"
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "libsql://token@",
+        "libsql://token@/db",
+        "libsql://:8080",
+        "libsql://token@:8080",
+    ],
+)
+def test_parse_remote_target_rejects_userinfo_or_port_only_without_leak(raw):
+    """userinfo 除去後・ポートのみでホストが無いリモート URL を安全に拒否する。"""
+    from hw_genie.core.database import _parse_remote_target
+
+    with pytest.raises(ValueError, match="Turso remote URL is missing a host") as exc:
+        _parse_remote_target(raw)
+    assert "token" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "libsql://token@host.turso.io:notaport?auth_token=SECRET",
+        "libsql://token@host.turso.io:99999?auth_token=SECRET",
+        "libsql://token@[::1?auth_token=SECRET",
+    ],
+)
+def test_parse_remote_target_rejects_invalid_authority_without_leak(raw):
+    """不正ポート・不正 IPv6 表記は invalid authority として安全に拒否する。"""
+    from hw_genie.core.database import _parse_remote_target
+
+    with pytest.raises(ValueError, match="invalid authority") as exc:
+        _parse_remote_target(raw)
+    assert "SECRET" not in str(exc.value)
+    assert "token" not in str(exc.value)
+
+
+def test_replica_dialect_drops_none_positional_connect_args(monkeypatch):
+    """親 create_connect_args が None を位置引数で返しても str(None) 化しない。"""
+    from sqlalchemy.engine.url import make_url
+    from hw_genie.core.database import TursoReplicaDialect, TursoSyncDialect
+
+    monkeypatch.setattr(
+        TursoSyncDialect,
+        "create_connect_args",
+        lambda self, url: (["/tmp/replica.db", None], {}),
+    )
+    dialect = TursoReplicaDialect()
+    cargs, _ = dialect.create_connect_args(
+        make_url("sqlite+turso_sync:////tmp/replica.db")
+    )
+    assert cargs == [os.path.abspath("/tmp/replica.db")]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["standard", "read_remote", "write_remote", "remote_url"],
+)
+def test_built_config_connects_through_engine_with_remote_url_connect_args(
+    monkeypatch, mode
+):
+    """build_* の (url, connect_args) を実 create_engine→connect まで通し、pull/push を確認する。"""
+    import turso.sync as turso_sync
+
+    monkeypatch.delenv("TURSO_SYNC_ON_CONNECT", raising=False)
+    calls: list[object] = []
+
+    class FakeCursor:
+        description = None
+        rowcount = -1
+
+        def execute(self, sql, *args, **kwargs):
+            calls.append(("execute", sql))
+            return self
+
+        def fetchone(self):
+            return (1,)
+
+        def fetchall(self):
+            return [(1,)]
+
+        def close(self):
+            pass
+
+    class FakeConnection:
+        def cursor(self):
+            return FakeCursor()
+
+        def close(self):
+            calls.append("close")
+
+        def commit(self):
+            calls.append("commit")
+
+        def rollback(self):
+            calls.append("rollback")
+
+        def pull(self):
+            calls.append("pull")
+            return False
+
+        def push(self):
+            calls.append("push")
+
+    def fake_connect(*args, **kwargs):
+        calls.append(("connect", args, kwargs))
+        return FakeConnection()
+
+    monkeypatch.setattr(turso_sync, "connect", fake_connect)
+
+    env = {
+        "DATABASE_URL": "sqlite:///./data/rep.db",
+        "TURSO_SYNC_URL": "libsql://db.turso.io",
+        "TURSO_AUTH_TOKEN": "test-token",
+    }
+    if mode == "standard":
+        db_url, connect_args = build_database_config(env)
+        expected_path = Path(database.PKG_ROOT) / "data/rep.db"
+    elif mode == "read_remote":
+        env["TURSO_READ_REMOTE"] = "true"
+        db_url, connect_args = build_database_config(env)
+        expected_path = Path(database.PKG_ROOT) / "data/rep.remote.db"
+    elif mode == "write_remote":
+        env["TURSO_WRITE_REMOTE"] = "true"
+        db_url, connect_args = database.build_write_database_config(env)
+        expected_path = Path(database.PKG_ROOT) / "data/rep.write.db"
+    else:
+        env = {
+            "DATABASE_URL": "libsql://db.turso.io/my-db?auth_token=test-token",
+            "TURSO_AUTH_TOKEN": "test-token",
+        }
+        db_url, connect_args = build_database_config(env)
+        expected_path = database._isolated_replica_path(
+            Path(database.DEFAULT_DB_PATH), "remote"
+        )
+
+    # Production uses _create_runtime_engine (create_engine + checkout listener).
+    engine = database._create_runtime_engine(db_url, connect_args)
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql("SELECT 1")
+            conn.commit()
+    finally:
+        engine.dispose()
+
+    connect_events = [e for e in calls if isinstance(e, tuple) and e[0] == "connect"]
+    assert len(connect_events) == 1
+    _, cargs, ckwargs = connect_events[0]
+    assert len(cargs) == 1
+    assert all(arg != "None" for arg in cargs)
+    assert cargs[0] == str(expected_path.absolute())
+    expected_remote = (
+        "https://db.turso.io/my-db"
+        if mode == "remote_url"
+        else "https://db.turso.io"
+    )
+    assert ckwargs["remote_url"] == expected_remote
+    assert ckwargs["auth_token"] == "test-token"
+    assert ckwargs["bootstrap_if_empty"] is False
+    assert "pull" in calls
+    assert "commit" in calls
+    assert "push" in calls
+    execute_index = calls.index(("execute", "SELECT 1"))
+    assert calls.index("pull") < execute_index
+    assert calls.index("pull") < calls.index("commit")
+    assert calls.index("commit") < calls.index("push")
+
+
+def test_remote_url_fragments_are_stripped_from_sync_query_params():
+    """TURSO_SYNC_URL / リモート DATABASE_URL の #fragment をクエリ値へ混入させない。"""
+    db_url, _ = build_database_config(
+        {
+            "DATABASE_URL": "sqlite:///./data/hw_genie.db",
+            "TURSO_SYNC_URL": (
+                "libsql://db.turso.io?isolation_level=IMMEDIATE#frag"
+            ),
+        }
+    )
+    assert db_url.endswith("?isolation_level=IMMEDIATE")
+
+    remote_url, connect_args = build_database_config(
+        {
+            "DATABASE_URL": (
+                "libsql://db.turso.io/db?auth_token=TOKEN"
+                "&isolation_level=IMMEDIATE#frag"
+            ),
+        }
+    )
+    assert remote_url.endswith("?isolation_level=IMMEDIATE&pull_on_checkout=true")
+    assert connect_args == {
+        "remote_url": "https://db.turso.io/db",
+        "auth_token": "TOKEN",
+    }
+
+    no_query_url, _ = build_database_config(
+        {
+            "DATABASE_URL": "sqlite:///./data/hw_genie.db",
+            "TURSO_SYNC_URL": (
+                "libsql://db.turso.io#frag?isolation_level=IMMEDIATE"
+            ),
+        }
+    )
+    assert "isolation_level" not in no_query_url
+
+
+def _real_replica_engine(monkeypatch, tmp_path, name="real.db"):
+    """Build a real pyturso sync-replica engine that never touches the network."""
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "false")
+    db_path = tmp_path / name
+    db_url, connect_args = build_database_config(
+        {
+            "DATABASE_URL": f"sqlite:///{db_path}",
+            "TURSO_SYNC_URL": "http://127.0.0.1:9",
+        }
+    )
+    return database._create_runtime_engine(db_url, connect_args)
+
+
+def test_real_pyturso_replica_schema_migrations_and_session_repository(
+    monkeypatch, tmp_path
+):
+    """実 TursoReplicaDialect 上で create_all / light migration / version / repository が動く。"""
+    from sqlalchemy import inspect
+    from sqlalchemy.orm import sessionmaker
+    from hw_genie.core import repository
+
+    engine = _real_replica_engine(monkeypatch, tmp_path)
+    try:
+        database.Base.metadata.create_all(engine)
+        database._apply_light_migrations(engine)
+        database._apply_light_migrations(engine)
+
+        indexes = {
+            idx["name"]: idx
+            for idx in inspect(engine).get_indexes("battle_records")
+        }
+        obs = indexes["uq_battle_records_observation_source_record_id"]
+        assert obs["unique"]
+        with engine.connect() as conn:
+            sql = conn.exec_driver_sql(
+                "SELECT sql FROM sqlite_master WHERE type='index' "
+                "AND name='uq_battle_records_observation_source_record_id'"
+            ).scalar()
+        assert "WHERE source != 'sim'" in sql
+
+        assert database._write_schema_version(engine, database.SCHEMA_VERSION) is True
+        assert database._read_schema_version(engine) == database.SCHEMA_VERSION
+
+        session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+        monkeypatch.setattr(repository, "get_session_local", lambda: session_factory)
+        monkeypatch.setattr(
+            repository, "get_write_session_local", lambda: session_factory
+        )
+        with session_factory() as session:
+            session.add(database.Account(player_id="p1", alias="Alice"))
+            session.commit()
+
+        repo = repository.SessionRepository()
+        assert repo.list_accounts() == ["Alice"]
+        repo.update_config(
+            "Alice",
+            {"status": "active", "headers": {"X-Test": "1"}},
+        )
+        data = repo.get_data("Alice")
+        assert data["status"] == "active"
+        assert data["headers"]["X-Test"] == "1"
+    finally:
+        engine.dispose()
+
+
+def test_real_pyturso_replica_battle_log_begin_and_savepoint(monkeypatch, tmp_path):
+    """実 pyturso 接続で battle_log の BEGIN + SAVEPOINT 部分ロールバックが動作する。"""
+    from sqlalchemy import text
+    from sqlalchemy.orm import Session
+    from hw_genie.core.battle_log import _ensure_driver_transaction
+
+    engine = _real_replica_engine(monkeypatch, tmp_path, "savepoint.db")
+    try:
+        database.Base.metadata.create_all(engine)
+        with Session(engine) as session:
+            dbapi = session.connection().connection.dbapi_connection
+            assert dbapi.in_transaction is False
+            _ensure_driver_transaction(session)
+            assert dbapi.in_transaction is True
+            session.add(database.Account(player_id="p1", alias="A"))
+            session.flush()
+            session.execute(text("SAVEPOINT sp1"))
+            session.add(database.Account(player_id="p2", alias="B"))
+            session.flush()
+            session.execute(text("ROLLBACK TO SAVEPOINT sp1"))
+            session.execute(text("RELEASE SAVEPOINT sp1"))
+            session.commit()
+        with Session(engine) as session:
+            assert [a.player_id for a in session.query(database.Account).all()] == [
+                "p1"
+            ]
+    finally:
+        engine.dispose()
+
+
+def test_real_pyturso_replica_adopts_legacy_metadata_and_keeps_db(monkeypatch, tmp_path):
+    """旧 libSQL メタデータ退避後に実 pyturso で既存 DB を開いてデータを読める。"""
+    import json
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("CREATE TABLE legacy_data (x INTEGER)")
+        conn.execute("INSERT INTO legacy_data VALUES (7)")
+        conn.commit()
+    finally:
+        conn.close()
+    Path(f"{db_path}-info").write_text(
+        json.dumps({"version": 1, "generation": 3})
+    )
+    Path(f"{db_path}-changes").write_text("old")
+
+    engine = _real_replica_engine(monkeypatch, tmp_path, "legacy.db")
+    try:
+        with engine.connect() as live:
+            assert live.exec_driver_sql("SELECT x FROM legacy_data").all() == [(7,)]
+    finally:
+        engine.dispose()
+
+    # 本番接続経路 (TursoReplicaDialect.connect -> _prepare_local_replica_metadata)
+    # が初回接続時に旧メタデータを退避し、DB 本体を保持したまま読み取れる。
+    assert '"generation": 3' in Path(
+        f"{db_path}-info.pre-pyturso.bak"
+    ).read_text()
+    assert Path(f"{db_path}-info.pre-pyturso.bak").exists()
+    assert (
+        Path(f"{db_path}-changes.pre-pyturso.bak").read_text() == "old"
+    )
+    assert db_path.exists()
+
+
+def test_plain_sqlite_plus_non_memory_file_uri_matches_plain_sqlite():
+    """sqlite+libsql の非メモリ file: URI は sqlite と同じく URI 形式を保持する。"""
+    from sqlalchemy.engine.url import make_url
+
+    raw = "sqlite+libsql:///file:db?mode=file&cache=shared"
+    plain = "sqlite:///file:db?mode=file&cache=shared"
+    built, _ = build_database_config({"DATABASE_URL": raw})
+    plain_built, _ = build_database_config({"DATABASE_URL": plain})
+    assert built == plain_built == raw.replace("sqlite+libsql://", "sqlite://") + "&uri=true"
+
+    engine = create_engine(built)
+    cargs, cparams = engine.dialect.create_connect_args(make_url(built))
+    assert cparams["uri"] is True
+    assert cargs and cargs[0].startswith("file:db?")
+
+
+def test_file_uri_key_decoding_matches_sqlalchemy_unquote_plus():
+    """make_url と同じ unquote_plus でキーを解釈し + と %20 の重複を拒否する。"""
+    with pytest.raises(ValueError, match="Duplicate SQLite URI query parameter"):
+        build_database_config(
+            {"DATABASE_URL": "sqlite:///file:db?name+key=1&name%20key=2"}
+        )
+
+    built, _ = build_database_config(
+        {"DATABASE_URL": "sqlite:///file:db?mode=file&uri=true+"}
+    )
+    assert built == "sqlite:///file:db?mode=file&uri=true"
+
+
+@pytest.mark.parametrize(
+    "uri_case",
+    [
+        "file:db?mode=file&cache=shared",
+        "file:./data/db?mode=file",
+        "file:/tmp/db?mode=file",
+        "file:db?uri=false",
+        "file:db?mode=file&uri=1",
+        "file:db?mode=file&uri=TRUE",
+    ],
+)
+def test_plain_sqlite_plus_file_uri_variants_match_plain_sqlite(uri_case):
+    """非メモリ file: URI の各形式が plain sqlite:// と出力・接続引数とも一致する。"""
+    from sqlalchemy.engine.url import make_url
+
+    plus_built, plus_args = build_database_config(
+        {"DATABASE_URL": f"sqlite+libsql:///{uri_case}"}
+    )
+    plain_built, plain_args = build_database_config(
+        {"DATABASE_URL": f"sqlite:///{uri_case}"}
+    )
+    assert plus_built == plain_built
+    assert plus_args == plain_args
+
+    plus_engine = create_engine(plus_built)
+    plain_engine = create_engine(plain_built)
+    try:
+        plus_connect = plus_engine.dialect.create_connect_args(make_url(plus_built))
+        plain_connect = plain_engine.dialect.create_connect_args(
+            make_url(plain_built)
+        )
+    finally:
+        plus_engine.dispose()
+        plain_engine.dispose()
+    assert plus_connect == plain_connect
+
+
+def test_read_schema_version_for_replica_uses_engine_not_stdlib_sqlite3(
+    monkeypatch, tmp_path
+):
+    """レプリカの版読みは stdlib sqlite3 を使わず同期抑止付きエンジン経由で行う。"""
+    import hw_genie.core.database as db_module
+    from sqlalchemy import text
+
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "false")
+    engine = _real_replica_engine(monkeypatch, tmp_path, "readver.db")
+    try:
+        db_module.schema_meta.create(engine)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO schema_meta(key, value) VALUES('version', :v)"
+                ),
+                {"v": str(db_module.SCHEMA_VERSION)},
+            )
+
+        def fail_sqlite3(*args, **kwargs):
+            raise AssertionError("stdlib sqlite3 must not open a replica")
+
+        monkeypatch.setattr(db_module.sqlite3, "connect", fail_sqlite3)
+        assert db_module._is_embedded_replica(engine) is True
+        assert db_module._read_schema_version(engine) == db_module.SCHEMA_VERSION
+    finally:
+        engine.dispose()
+
+
+def test_read_schema_version_for_replica_suspends_auto_sync_on_read(
+    monkeypatch, tmp_path
+):
+    """レプリカ版読みのエンジン接続中は自動同期がスレッド抑止される。"""
+    import hw_genie.core.database as db_module
+    from sqlalchemy import text
+
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "true")
+    engine = _real_replica_engine(monkeypatch, tmp_path, "readver2.db")
+    try:
+        db_module.schema_meta.create(engine)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO schema_meta(key, value) VALUES('version', :v)"
+                ),
+                {"v": str(db_module.SCHEMA_VERSION)},
+            )
+        seen: list[bool] = []
+        real_suspend = db_module._suspend_on_connect_sync
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def spy_suspend():
+            seen.append(db_module._auto_sync_suppressed())
+            with real_suspend():
+                yield
+            seen.append(db_module._auto_sync_suppressed())
+
+        monkeypatch.setattr(db_module, "_suspend_on_connect_sync", spy_suspend)
+        # _real_replica_engine built its dialect before monkeypatch; no pull is
+        # triggered because _read_schema_version must suppress sync.
+        assert db_module._read_schema_version(engine) == db_module.SCHEMA_VERSION
+        assert seen and seen[0] is False and seen[-1] is False
+    finally:
+        engine.dispose()

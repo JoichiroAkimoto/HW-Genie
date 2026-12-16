@@ -15,7 +15,7 @@ runs:
         IMAGE: ${{ inputs.image }}
       run: |
         docker run --rm "$IMAGE" hw-genie --help
-        docker run --rm "$IMAGE" python3 -c "import libsql_experimental; from zoneinfo import ZoneInfo; ZoneInfo('Asia/Tokyo')"
+        docker run --rm "$IMAGE" python3 -c "import turso, turso.sync, turso.sqlalchemy; from zoneinfo import ZoneInfo; ZoneInfo('Asia/Tokyo')"
 
     - name: Smoke test (healthcheck)
       shell: bash

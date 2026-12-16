@@ -22,10 +22,8 @@ from typing import Any, Callable, Iterable, TypeVar
 from .database import (
     RunLog,
     _wal_io_lock,
-    get_engine,
     get_session_local,
     get_write_session_local,
-    is_hrana_stream_error,
     retry_on_transient_db_error,
     retry_on_wal_contention,
 )
@@ -223,32 +221,12 @@ def record_run_log(
 
 
 def _read_with_retry(fn: Callable[[], T]) -> T:
-    """Run a read ``fn``, retrying transient DB errors (Hrana stream death).
+    """Run a read ``fn``, retrying transient DB errors with backoff.
 
-    Mirrors ``SessionRepository._read_with_retry``: on a dead Hrana stream the
-    read pool is disposed so the next checkout opens a fresh connection (a
-    long-idle remote stream cannot be revived in place).
+    Mirrors ``SessionRepository._read_with_retry`` (WAL contention, sync
+    transport failures, and DNS failures are retried).
     """
-
-    def _attempt() -> T:
-        try:
-            return fn()
-        except Exception as exc:
-            if is_hrana_stream_error(exc):
-                logger.warning(
-                    "Transient Hrana stream error on run_logs read; disposing "
-                    "read pool before retry: %s",
-                    exc,
-                )
-                try:
-                    get_engine().pool.dispose()
-                except Exception:
-                    logger.warning(
-                        "Failed to dispose read pool", exc_info=True
-                    )
-            raise
-
-    return retry_on_transient_db_error(_attempt, logger=logger)
+    return retry_on_transient_db_error(fn, logger=logger)
 
 
 def list_run_logs(limit: int = 10) -> list[RunLog]:

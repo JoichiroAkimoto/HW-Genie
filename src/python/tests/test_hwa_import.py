@@ -1004,10 +1004,13 @@ def test_sync_replica_quiet_is_silent_on_success(monkeypatch, capsys):
 
     class Raw:
         def __init__(self) -> None:
-            self.synced = 0
+            self.calls: list[str] = []
 
-        def sync(self) -> None:
-            self.synced += 1
+        def push(self) -> None:
+            self.calls.append("push")
+
+        def pull(self) -> None:
+            self.calls.append("pull")
 
     raw = Raw()
 
@@ -1024,15 +1027,18 @@ def test_sync_replica_quiet_is_silent_on_success(monkeypatch, capsys):
         def connect(self):
             return Conn()
 
-    monkeypatch.setattr(database, "get_engine", lambda: Engine())
+    engine = Engine()
+    monkeypatch.setattr(database, "get_engine", lambda: engine)
+    monkeypatch.setattr(database, "get_write_engine", lambda: engine)
 
     assert cli._sync_replica(quiet=True) is True
-    assert raw.synced == 1
+    assert raw.calls == ["push", "pull"]
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == ""
 
     assert cli._sync_replica(quiet=False) is True
+    assert raw.calls == ["push", "pull", "push", "pull"]
     assert "Local replica synced" in capsys.readouterr().out
 
 
@@ -1046,7 +1052,9 @@ def test_sync_replica_failure_is_stderr_only_when_not_quiet(monkeypatch, capsys)
         def connect(self):
             raise RuntimeError("remote down")
 
-    monkeypatch.setattr(database, "get_engine", lambda: BrokenEngine())
+    engine = BrokenEngine()
+    monkeypatch.setattr(database, "get_engine", lambda: engine)
+    monkeypatch.setattr(database, "get_write_engine", lambda: engine)
 
     assert cli._sync_replica(quiet=True) is False
     captured = capsys.readouterr()

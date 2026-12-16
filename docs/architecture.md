@@ -32,8 +32,8 @@ flowchart LR
     RLOG --> DB
     CLIENT -->|"署名付き POST"| API[("Hero Wars API")]
     DB -->|"DATABASE_URL=sqlite:///…（既定・plain）"| LOCAL[("ローカル SQLite<br/>data/hw_genie.db")]
-    DB <-->|"TURSO_SYNC_URL（Embedded Replica）"| TURSO[("Turso")]
-    DB -.->|"リモート直結: DATABASE_URL=libsql://…<br/>分割: TURSO_WRITE_REMOTE=true（書きのみ primary）"| TURSO
+    DB <-->|"TURSO_SYNC_URL（Turso Sync レプリカ）<br/>リモートURL: 隔離レプリカ"| TURSO[("Turso")]
+    DB -.->|"隔離レプリカ: TURSO_WRITE_REMOTE=true（書き用 <stem>.write.db）<br/>TURSO_READ_REMOTE=true（read/write 用 <stem>.remote.db）"| TURSO
     BROWSER["ブラウザ（Userscript）"] -->|"捕捉したヘッダー"| AUTHSRV["commands/auth_server.py"]
     AUTHSRV --> AUTH["core/auth.py"]
     AUTH --> SESSION
@@ -50,7 +50,7 @@ flowchart LR
 | [core/signing.py][signing] | 送信するバイト列に対するリクエスト署名の計算 | なし |
 | [core/session_manager.py][session_manager] | アカウント単位のヘッダー・設定の保存と読み出し。署名ヘッダーの除去など境界の正規化 | `core/repository.py`, `core/signing.py` |
 | [core/repository.py][repository] | DB アクセス（アカウント設定・Asgard チーム）と一時エラーの再試行 | `core/database.py` |
-| [core/database.py][database] | ORM モデル、engine / session factory の遅延初期化、スキーマ版と migration、Turso との同期 | SQLAlchemy, libSQL |
+| [core/database.py][database] | ORM モデル、engine / session factory の遅延初期化、スキーマ版と migration、Turso との同期 | SQLAlchemy, pyturso |
 | [core/auth.py][auth] | `curl` からのヘッダー抽出、セッション情報の更新、プレイヤー情報の取得 | `core/client.py`, `core/session_manager.py` |
 | [core/battle_log.py][battle_log] | 戦闘ログ・チーム構成の取り込み、正規化、照合統計 | `core/database.py` |
 | [core/hwa_log.py][hwa_log] | HWAssistant スナップショットの取り込み | `core/battle_log.py`, `core/database.py` |
@@ -92,7 +92,7 @@ flowchart LR
 | 戦闘ログ・チーム構成 | `battle_records` / `battle_comparisons` / `team_configs` / `team_config_heroes` | `core/battle_log.py` |
 | スキーマ版 | `schema_meta` | `core/database.py` |
 
-DB の構成、正とレプリカの関係、同期と migration は [DB スキーマ](./db/schema.html) を参照してください。`TURSO_SYNC_URL` 設定下では、`TURSO_WRITE_REMOTE=true` で書きだけ primary に直結（読みはレプリカ）、`TURSO_READ_REMOTE=true` で読み書きとも primary に直結できます（README「Turso Embedded Replicas (Syncs) の利用」を参照）。
+DB の構成、正とレプリカの関係、同期と migration は [DB スキーマ](./db/schema.html) を参照してください。`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL` による Turso Sync レプリカ構成では、`TURSO_WRITE_REMOTE=true` で書きを隔離ライターレプリカ（`<stem>.write.db`、例: `data/hw_genie.write.db`）へ分離できます（ローカル `DATABASE_URL` + `TURSO_SYNC_URL` かつ `TURSO_READ_REMOTE` 無効時のみ）。`TURSO_READ_REMOTE=true` では読み書きとも隔離レプリカ（`<stem>.remote.db`、checkout ごとに pull）を使い、リモート URL 形式の `DATABASE_URL` でも読み書きとも同じ隔離レプリカ `<stem>.remote.db` を共有します（これらの構成では `TURSO_WRITE_REMOTE` は効果を持たず、リモート URL では `TURSO_SYNC_URL` も無視されます。README「Turso Sync レプリカの利用」を参照）。
 
 ## ゲーム API とプロダクト仕様の境界
 

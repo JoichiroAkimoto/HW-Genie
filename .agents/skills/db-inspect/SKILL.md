@@ -8,16 +8,16 @@ description: HW-Genie のデータベース（Turso クラウド / ローカル�
 ## 前提条件
 
 - 本プロジェクトのルートディレクトリにいること
-- `.env` に `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` が設定されていること（通常は既に設定済み）
+- `.env` に `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`、またはリモート URL 形式の `DATABASE_URL` が設定されていること（通常は既に設定済み）
 - **worktree / 新規クローンで動かす場合**: `.env` は `.gitignore` 済みのため checkout に含まれない。main worktree の `.env` へのシンボリックリンクを貼るか、環境変数として注入する（`.env` が存在すると `.env` に記載された `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` が優先されるため、これらを注入で上書きするのは `.env` が無い場合のみ。`.env` に無いキーは注入可能。下記「worktree での準備」）
 
 ## DB 構成
 
 ```
-Turso Cloud (hw-genie-db)  ←→  ローカルレプリカ (data/hw_genie.db)
+Turso Cloud (hw-genie-db)  ←→  ローカルレプリカ
     　　　| 常に最新                     ↑ uv run hw-genie sync で最新化
-    　　　| Turso アカウント所有者のみ
-    　　　└ turso db shell で直接アクセス可能
+    　　　| Turso アカウント所有者のみ       通常: data/hw_genie.db
+    　　　└ turso db shell で直接アクセス可能   隔離: <stem>.remote.db（既定データは data/hw_genie.remote.db。リモートURL DATABASE_URL / TURSO_READ_REMOTE=true）
 ```
 
 | テーブル | 用途 |
@@ -51,16 +51,22 @@ ln -s /path/to/main-worktree/.env .env
 
 ### 1. ローカルレプリカの確認（推奨・全員可能）
 
-`.env` の `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` があれば、Turso CLI のセットアップなしで DB を確認できます。
+`.env` の `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`（またはリモート URL 形式の `DATABASE_URL`）があれば、Turso CLI のセットアップなしで DB を確認できます。
+
+**確認対象のローカル DB ファイル**: 既定のレプリカは `data/hw_genie.db`。リモート URL 形式の `DATABASE_URL` または `TURSO_READ_REMOTE=true` の隔離レプリカは一般には `<stem>.remote.db`（既定の `hw_genie.db` の場合は `data/hw_genie.remote.db`）です（両構成では読み書きとも同じ `remote.db` を共有し、`TURSO_WRITE_REMOTE` は効果を持ちません。リモート URL では `TURSO_SYNC_URL` も無視されます）。`TURSO_WRITE_REMOTE=true` の隔離ライターレプリカは、ローカル `DATABASE_URL` + `TURSO_SYNC_URL` かつ `TURSO_READ_REMOTE` 無効時のみ一般には `<stem>.write.db`（既定の `hw_genie.db` の場合は `data/hw_genie.write.db`）です。`sqlite3` で見る対象を設定に合わせて選んでください（カスタム `DATABASE_URL` の場合は `<stem>` を読み替えてください）:
 
 ```bash
-# 同期してから（TURSO_SYNC_URL 未設定なら何もせず終了）
+# 同期してから（Turso Sync レプリカ engine が無ければ何もせず終了）
 uv run hw-genie sync
 
+# 既定のローカルレプリカ。隔離レプリカ構成では DB=data/hw_genie.remote.db にする
+# （カスタム DATABASE_URL の場合は <stem>.remote.db に読み替える）
+DB=data/hw_genie.db
+
 # sqlite3 で参照
-sqlite3 data/hw_genie.db "SELECT * FROM accounts;"
-sqlite3 data/hw_genie.db ".tables"
-sqlite3 data/hw_genie.db ".schema accounts"
+sqlite3 "$DB" "SELECT * FROM accounts;"
+sqlite3 "$DB" ".tables"
+sqlite3 "$DB" ".schema accounts"
 ```
 
 新規 DB（レプリカ未作成）では `hw-genie sync` はスナップショットを取得するだけで、テーブルを作りません。`schema_meta` が無い場合は、任意の `hw-genie` コマンド（例: `uv run hw-genie auth --list`）を1回実行して `init_db` を通してください。
@@ -78,11 +84,13 @@ turso db shell hw-genie-db "SELECT * FROM account_configs WHERE account_id = 1;"
 
 ### 3. スキーマバージョンの確認と復旧
 
-`schema_meta` の `version` は上記「1.」の `hw-genie sync` でローカルへ取り込みます。`hw-genie sync` は明示 `sync()` を実行し、失敗すると exit code 1 で終了します（on-connect sync の成否に依存しません）。またバージョン判定をスキップして実行されるため、他のコマンドが `SchemaVersionError` で fail closed している状態のうち、**権威値を確認できない／ローカルが古い**場合に限り復旧に使えます（保存値が新しすぎる場合はクライアント更新が必要です）。
+`schema_meta` の `version` は上記「1.」の `hw-genie sync` でローカルへ取り込みます。`hw-genie sync` は明示同期（`push()`→`pull()`）を実行し、失敗すると exit code 1 で終了します（接続時 pull の成否に依存しません）。またバージョン判定をスキップして実行されるため、他のコマンドが `SchemaVersionError` で fail closed している状態のうち、**権威値を確認できない／ローカルが古い**場合に限り復旧に使えます（保存値が新しすぎる場合はクライアント更新が必要です）。
 
 ```bash
-# ローカルスナップショットのバージョン
-sqlite3 data/hw_genie.db "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='version';"
+# ローカルスナップショットのバージョン（隔離レプリカ構成では DB=data/hw_genie.remote.db。
+# カスタム DATABASE_URL の場合は <stem>.remote.db に読み替える）
+DB=data/hw_genie.db
+sqlite3 "$DB" "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='version';"
 
 # 共有 DB（アカウント所有者のみ）
 turso db shell hw-genie-db "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='version';"
@@ -106,18 +114,25 @@ uv run hw-genie db-check
 # 1. 最新の状態に同期（この1コマンドだけ。詳細は上記「1.」）
 uv run hw-genie sync
 
+# 確認対象: 既定 data/hw_genie.db / 隔離レプリカ(TURSO_READ_REMOTE / リモートURL DATABASE_URL)は
+#           一般には <stem>.remote.db（既定データは data/hw_genie.remote.db）
+#           隔離ライター(ローカルDATABASE_URL+TURSO_SYNC_URLでREAD_REMOTE無効かつWRITE_REMOTE=true)は
+#           一般には <stem>.write.db（既定データは data/hw_genie.write.db）
+#           ※ カスタム DATABASE_URL の場合は <stem> を読み替える
+DB=data/hw_genie.db
+
 # 2. スキーマ確認
-sqlite3 data/hw_genie.db ".schema"
+sqlite3 "$DB" ".schema"
 
 # 3. データ確認
-sqlite3 data/hw_genie.db "SELECT * FROM accounts;"
-sqlite3 data/hw_genie.db "SELECT * FROM account_configs;"
+sqlite3 "$DB" "SELECT * FROM accounts;"
+sqlite3 "$DB" "SELECT * FROM account_configs;"
 
 # 4. スキーマバージョン（コードの SCHEMA_VERSION と一致していれば最新）
-sqlite3 data/hw_genie.db "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='version';"
+sqlite3 "$DB" "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='version';"
 ```
 
-`schema_meta` の行が無い、または `schema_meta` テーブル自体が `.tables` に出ない場合は、sync が未了（`--no-sync` や sync 失敗を含む）か、write をリモート直結する構成（`TURSO_WRITE_REMOTE=true`）でレプリカへの反映がまだ済んでいない可能性があります。
+`schema_meta` の行が無い、または `schema_meta` テーブル自体が `.tables` に出ない場合は、sync が未了（`--no-sync` や sync 失敗を含む）か、隔離ライターレプリカ構成（`TURSO_WRITE_REMOTE=true`）で読み取りレプリカへの反映がまだ済んでいない可能性があります。
 まず `uv run hw-genie sync` でレプリカを最新化してください（`sync` はバージョン判定をスキップするため、他のコマンドが `SchemaVersionError` で fail closed していても実行できます）。その後、任意の `hw-genie` コマンド（例: `uv run hw-genie auth --list`）で `init_db` を通します。
 
 この SQL はローカルスナップショットの値です。他端末の更新を見るには先に `hw-genie sync` を実行してください。

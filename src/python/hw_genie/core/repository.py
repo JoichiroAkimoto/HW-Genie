@@ -3,17 +3,14 @@ import json
 import logging
 from collections.abc import Callable
 from typing import Any, TypedDict, TypeVar, cast
-from sqlalchemy import Engine, text
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 from .database import (
     Account,
     AsgardRaidTeam,
     _wal_io_lock,
-    get_engine,
     get_session_local,
-    get_write_engine,
     get_write_session_local,
-    is_hrana_stream_error,
     retry_on_transient_db_error,
     retry_on_wal_contention,
 )
@@ -51,13 +48,13 @@ class AccountData(TypedDict, total=False):
     memo: str
 
 # Process-wide lock serialising every operation that writes into the shared
-# local libSQL Embedded Replica WAL. When running all accounts inside one
-# process (``hw-genie multi`` / bin/hwda / the parallel ``auth --list --fresh``
-# refreshes), multiple threads may try to sync() or write the SAME local file
-# concurrently. SQLite WAL permits only a single writer, so without
+# local Turso Sync replica WAL. When running all accounts inside one process
+# (``hw-genie multi`` / bin/hwda / the parallel ``auth --list --fresh``
+# refreshes), multiple threads may try to pull/push or write the SAME local
+# file concurrently. SQLite WAL permits only a single writer, so without
 # serialisation concurrent writers can raise ``wal_insert_begin failed`` /
 # ``database is locked``. ``_wal_io_lock`` (an RLock, shared with the
-# on-connect ``sync()`` in database.py) guarantees a single writer at a time
+# pull/push helpers in database.py) guarantees a single writer at a time
 # while reads and the network-heavy work stay parallel.
 #
 # NOTE: this lock only serialises threads WITHIN one process. Separate
@@ -119,51 +116,13 @@ T = TypeVar("T")
 
 class SessionRepository:
     def _read_with_retry(self, fn: Callable[[], T]) -> T:
-        """Run a read ``fn``, retrying transient DB errors (Hrana stream death).
+        """Run a read ``fn``, retrying transient DB errors with backoff.
 
-        In remote-direct mode (``TURSO_READ_REMOTE=true``, used by the
-        auth-server container) a long-idle Hrana stream can die between
-        pool_pre_ping and the actual statement. Dispose the read pool on such
-        errors so the next checkout opens a fresh stream. WAL contention and
-        validation errors do not dispose (connections stay healthy).
+        Transient errors are WAL contention, sync transport failures, and DNS
+        failures; validation and other non-transient errors propagate
+        immediately.
         """
-
-        def _attempt() -> T:
-            try:
-                return fn()
-            except Exception as exc:
-                if is_hrana_stream_error(exc):
-                    logger.warning(
-                        "Transient Hrana stream error on read; disposing read "
-                        "pool before retry: %s",
-                        exc,
-                    )
-                    self._dispose_pool(get_engine, "read")
-                raise
-
-        return retry_on_transient_db_error(_attempt, logger=logger)
-
-    def _dispose_pool(self, engine_getter: Callable[[], Engine], label: str) -> None:
-        """Discard pooled connections so the next checkout is fresh.
-
-        A Turso Hrana stream that died while idle cannot be revived in place;
-        reusing the pooled connection would fail again with the same error on
-        the next attempt. Disposing the pool forces SQLAlchemy to open a new
-        connection (new stream) on the next checkout. Best-effort: a failure
-        here must not mask the original error.
-
-        NOTE: in the default configuration (``TURSO_WRITE_REMOTE`` unset) the
-        write engine IS the read engine, so disposing the write pool also
-        empties the shared read pool. Callers must therefore gate this on dead
-        Hrana streams only (WAL contention leaves connections healthy and
-        disposing would re-trigger sync() into the contended WAL).
-        """
-        try:
-            engine = engine_getter()
-            if hasattr(engine, "pool"):
-                engine.pool.dispose()
-        except Exception:
-            logger.warning("Failed to dispose %s pool", label, exc_info=True)
+        return retry_on_transient_db_error(fn, logger=logger)
 
     def get_data(self, account: str) -> AccountData:
         """
@@ -323,32 +282,14 @@ class SessionRepository:
         """
         # The local replica's SQLite WAL only allows a single writer, and OTHER
         # processes sharing the same replica file (auth-server, a concurrently
-        # launched CLI, ...) can transiently hold it. A remote (Turso) write
-        # can additionally fail because the Hrana stream died while idle. Retry
-        # such transient errors with exponential backoff instead of aborting
-        # the run. The lock is taken per attempt (NOT around the whole retry
-        # loop) so that backoff sleeps between attempts do not block other
-        # threads in this process.
-        def _attempt() -> None:
-            try:
-                return self._update_config_locked(account, data)
-            except Exception as exc:
-                # Dispose ONLY on dead Hrana streams. WAL contention
-                # (wal_insert_begin failed / database is locked) leaves the
-                # connection healthy: disposing would discard warm connections
-                # and force a new on-connect sync() into the very WAL that is
-                # already contended, amplifying the problem. Validation errors
-                # are non-transient and need no dispose either.
-                if is_hrana_stream_error(exc):
-                    logger.warning(
-                        "Transient Hrana stream error; disposing write pool "
-                        "before retry: %s",
-                        exc,
-                    )
-                    self._dispose_pool(get_write_engine, "write")
-                raise
-
-        retry_on_wal_contention(_attempt, logger=logger)
+        # launched CLI, ...) can transiently hold it. Sync pulls/pushes can
+        # also fail transiently on network errors. Retry such errors with
+        # exponential backoff instead of aborting the run. The lock is taken
+        # per attempt (NOT around the whole retry loop) so that backoff sleeps
+        # between attempts do not block other threads in this process.
+        retry_on_wal_contention(
+            lambda: self._update_config_locked(account, data), logger=logger
+        )
 
     def update_config_merged(
         self, account: str, key: str, merge: Callable[[Any | None], Any]
@@ -366,48 +307,38 @@ class SessionRepository:
         will replace. WAL contention is retried like ``update_config``.
         """
         def _attempt() -> Any:
-            try:
-                with _wal_io_lock:
-                    with get_write_session_local()() as db:
-                        account_rec = _find_account_by_alias(db, account)
-                        existing: Any = None
-                        if account_rec is not None:
-                            row = db.execute(
-                                text(
-                                    "SELECT config_value FROM account_configs "
-                                    "WHERE account_id = :account_id AND config_key = :config_key"
-                                ),
-                                {"account_id": account_rec.id, "config_key": key},
-                            ).first()
-                            if row is not None and row[0] is not None:
-                                try:
-                                    existing = json.loads(row[0])
-                                except (TypeError, ValueError):
-                                    existing = None
-                        # merge が existing を変異させる（quests の set/ensure は
-                        # 既存 dict に直接キーを足す）ため、比較用に変異前の
-                        # スナップショットを取っておく。変異後は existing と
-                        # new_value が同じオブジェクトになり値比較が無意味に
-                        # なる（書き込みスキップの誤判定）のを防ぐ。
-                        existing_snapshot = copy.deepcopy(existing)
-                        new_value = merge(existing)
-                        if account_rec is None:
-                            raise ValueError(f"Account not found for alias: {account}")
-                        # 値が変わっていなければ書き込みをスキップ（ensure_* が毎回
-                        # 呼ばれても WAL 書き込みが走らないようにする）
-                        if existing_snapshot != new_value:
-                            self._upsert_config(db, account_rec.id, key, new_value)
-                            db.commit()
-                        return new_value
-            except Exception as exc:
-                if is_hrana_stream_error(exc):
-                    logger.warning(
-                        "Transient Hrana stream error; disposing write pool "
-                        "before retry: %s",
-                        exc,
-                    )
-                    self._dispose_pool(get_write_engine, "write")
-                raise
+            with _wal_io_lock:
+                with get_write_session_local()() as db:
+                    account_rec = _find_account_by_alias(db, account)
+                    existing: Any = None
+                    if account_rec is not None:
+                        row = db.execute(
+                            text(
+                                "SELECT config_value FROM account_configs "
+                                "WHERE account_id = :account_id AND config_key = :config_key"
+                            ),
+                            {"account_id": account_rec.id, "config_key": key},
+                        ).first()
+                        if row is not None and row[0] is not None:
+                            try:
+                                existing = json.loads(row[0])
+                            except (TypeError, ValueError):
+                                existing = None
+                    # merge が existing を変異させる（quests の set/ensure は
+                    # 既存 dict に直接キーを足す）ため、比較用に変異前の
+                    # スナップショットを取っておく。変異後は existing と
+                    # new_value が同じオブジェクトになり値比較が無意味に
+                    # なる（書き込みスキップの誤判定）のを防ぐ。
+                    existing_snapshot = copy.deepcopy(existing)
+                    new_value = merge(existing)
+                    if account_rec is None:
+                        raise ValueError(f"Account not found for alias: {account}")
+                    # 値が変わっていなければ書き込みをスキップ（ensure_* が毎回
+                    # 呼ばれても WAL 書き込みが走らないようにする）
+                    if existing_snapshot != new_value:
+                        self._upsert_config(db, account_rec.id, key, new_value)
+                        db.commit()
+                    return new_value
 
         return retry_on_wal_contention(_attempt, logger=logger)
 
@@ -553,79 +484,59 @@ class SessionRepository:
     ) -> dict[str, Any]:
         """Insert or replace one team (unique per account/boss/slot)."""
         def _attempt() -> dict[str, Any]:
-            try:
-                with _wal_io_lock:
-                    with get_write_session_local()() as db:
-                        account_rec = _find_account_by_alias(db, account)
-                        if account_rec is None:
-                            raise ValueError(f"Account not found for alias: {account}")
-                        row = (
-                            db.query(AsgardRaidTeam)
-                            .filter(
-                                AsgardRaidTeam.account_id == account_rec.id,
-                                AsgardRaidTeam.boss == boss,
-                                AsgardRaidTeam.slot == slot,
-                            )
-                            .first()
+            with _wal_io_lock:
+                with get_write_session_local()() as db:
+                    account_rec = _find_account_by_alias(db, account)
+                    if account_rec is None:
+                        raise ValueError(f"Account not found for alias: {account}")
+                    row = (
+                        db.query(AsgardRaidTeam)
+                        .filter(
+                            AsgardRaidTeam.account_id == account_rec.id,
+                            AsgardRaidTeam.boss == boss,
+                            AsgardRaidTeam.slot == slot,
                         )
-                        if row is None:
-                            row = AsgardRaidTeam(
-                                account_id=account_rec.id,
-                                boss=boss,
-                                slot=slot,
-                            )
-                            db.add(row)
-                        row.heroes = list(heroes)
-                        row.pet = pet
-                        row.favor = _favor_to_json(favor)
-                        row.enabled = bool(enabled)
-                        row.memo = memo
-                        db.commit()
-                        return _asgard_team_to_dict(row)
-            except Exception as exc:
-                if is_hrana_stream_error(exc):
-                    logger.warning(
-                        "Transient Hrana stream error; disposing write pool "
-                        "before retry: %s",
-                        exc,
+                        .first()
                     )
-                    self._dispose_pool(get_write_engine, "write")
-                raise
+                    if row is None:
+                        row = AsgardRaidTeam(
+                            account_id=account_rec.id,
+                            boss=boss,
+                            slot=slot,
+                        )
+                        db.add(row)
+                    row.heroes = list(heroes)
+                    row.pet = pet
+                    row.favor = _favor_to_json(favor)
+                    row.enabled = bool(enabled)
+                    row.memo = memo
+                    db.commit()
+                    return _asgard_team_to_dict(row)
 
         return retry_on_wal_contention(_attempt, logger=logger)
 
     def delete_asgard_raid_team(self, account: str, *, boss: str, slot: int) -> bool:
         """Delete one team; returns ``False`` when it did not exist."""
         def _attempt() -> bool:
-            try:
-                with _wal_io_lock:
-                    with get_write_session_local()() as db:
-                        account_rec = _find_account_by_alias(db, account)
-                        if account_rec is None:
-                            return False
-                        row = (
-                            db.query(AsgardRaidTeam)
-                            .filter(
-                                AsgardRaidTeam.account_id == account_rec.id,
-                                AsgardRaidTeam.boss == boss,
-                                AsgardRaidTeam.slot == slot,
-                            )
-                            .first()
+            with _wal_io_lock:
+                with get_write_session_local()() as db:
+                    account_rec = _find_account_by_alias(db, account)
+                    if account_rec is None:
+                        return False
+                    row = (
+                        db.query(AsgardRaidTeam)
+                        .filter(
+                            AsgardRaidTeam.account_id == account_rec.id,
+                            AsgardRaidTeam.boss == boss,
+                            AsgardRaidTeam.slot == slot,
                         )
-                        if row is None:
-                            return False
-                        db.delete(row)
-                        db.commit()
-                        return True
-            except Exception as exc:
-                if is_hrana_stream_error(exc):
-                    logger.warning(
-                        "Transient Hrana stream error; disposing write pool "
-                        "before retry: %s",
-                        exc,
+                        .first()
                     )
-                    self._dispose_pool(get_write_engine, "write")
-                raise
+                    if row is None:
+                        return False
+                    db.delete(row)
+                    db.commit()
+                    return True
 
         return retry_on_wal_contention(_attempt, logger=logger)
 

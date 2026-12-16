@@ -1,8 +1,11 @@
 x-db-env: &db-env
   # SQLite (default): sqlite:////app/data/hw_genie.db
-  # libSQL (Turso): sqlite+libsql://[your-db].turso.io/?auth_token=[your-token]&secure=true
+  # Turso remote URL: libsql://[your-db].turso.io/?auth_token=[your-token]
+  # (uses data/hw_genie.remote.db as an isolated cache with checkout-time pull;
+  #  TURSO_SYNC_URL is ignored for a remote DATABASE_URL. For a local replica
+  #  file, set a local DATABASE_URL path plus TURSO_SYNC_URL.)
   DATABASE_URL: ${DATABASE_URL:-sqlite:////app/data/hw_genie.db}
-  # Turso Embedded Replicas (Syncs): set DATABASE_URL to a local file
+  # Turso Sync replica: set DATABASE_URL to a local file
   # (e.g. sqlite:////app/data/hw_genie.db) and provide the values below to
   # enable local-replica sync. When unset, sync is disabled.
   TURSO_SYNC_URL: ${TURSO_SYNC_URL:-}
@@ -23,13 +26,12 @@ services:
       - "127.0.0.1:8765:8765"
     environment:
       <<: *db-env
-      # 常駐コンテナがローカルレプリカを共有すると、ホスト CLI の書き込みと
-      # WAL 競合 (wal_insert_begin failed) が発生する。auth-server は低頻度
-      # アクセスなので Turso クラウド直結（完全リモート）にし、競合を構造的に
-      # 回避する（TURSO_SYNC_URL 未設定時は警告してローカルファイルモードへ
-      # フォールバックする）。
+      # 常駐コンテナがホスト CLI と同じローカルレプリカを共有すると、WAL 競合
+      # (wal_insert_begin failed) が発生する。auth-server は隔離レプリカ
+      # （data/hw_genie.remote.db）を使い、ホスト CLI のレプリカと分離しつつ
+      # チェックアウトごとに pull して最新状態を読む（TURSO_SYNC_URL 未設定時は
+      # 警告してローカルファイルモードへフォールバックする）。
       TURSO_READ_REMOTE: "true"
-      TURSO_WRITE_REMOTE: "true"
       HW_GENIE_AUTH_PORT: 8765
       HW_GENIE_AUTH_HOST: 0.0.0.0
       # 時刻リロードの境界後待ち時間（空なら Python 側の既定値）
@@ -43,7 +45,7 @@ services:
 
   # Bulk runner: runs a routine for ALL accounts inside a single container
   # process (parallel thread pool). Reuses the same image/build as auth-server,
-  # so the DB (and optional Turso Syncs) is already present.
+  # so the DB (and optional Turso Sync replica) is already present.
   #
   # Examples (run with the service's profile enabled, or `docker compose run`):
   #   docker compose --profile bulk up -d hwda
@@ -61,8 +63,8 @@ services:
     environment:
       <<: *db-env
       # 長時間稼働のためバックグラウンド sync で replica を新鮮に保つ
-      # （短命なホスト CLI では設定しないこと: 接続オープン直後の
-      # バックグラウンド sync が WAL 競合を招く）。
+      # （短命なホスト CLI では設定しないこと: プロセスの間だけ
+      # 定期 pull/push スレッドが動く）。
       TURSO_SYNC_INTERVAL: "30"
       HW_MAX_PARALLEL: ${HW_MAX_PARALLEL:-}
       # run_logs の実行環境識別子（user@host）。compose はホストのシェル環境変数を

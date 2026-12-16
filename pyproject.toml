@@ -76,7 +76,7 @@ disallow_untyped_defs = true
 
 [[tool.mypy.overrides]]
 # py.typed 未同梱のサードパーティモジュール（型スタブが存在しないため無視する）。
-module = ["sqlalchemy_libsql.libsql", "libsql_experimental", "ijson"]
+module = ["ijson"]
 ignore_missing_imports = true
 
 [dependency-groups]

@@ -57,6 +57,10 @@ jobs:
 
       - uses: docker/setup-buildx-action@v4
         id: buildx
+        with:
+          # Docker Hub は匿名 pull にレート制限 (429) を返すことがあるため、
+          # BuildKit イメージは Google の Docker Hub ミラーから取得する。
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
 
       - name: Login to GHCR
         if: github.event_name != 'pull_request'

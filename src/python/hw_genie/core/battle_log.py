@@ -840,8 +840,9 @@ def import_battles(
     The batch runs in one outer transaction. Each battle is inserted inside its
     own SAVEPOINT so a non-transient failure (e.g. ``IntegrityError``) rolls
     back only that battle and the rest of the batch keeps importing. Transient
-    DB errors (WAL contention, dropped streams) are re-raised so
-    ``retry_on_wal_contention`` retries the whole batch with a fresh session.
+    DB errors (WAL contention, sync transport errors, DNS failures) are
+    re-raised so ``retry_on_wal_contention`` retries the whole batch with a
+    fresh session.
     """
     items = list(battles)
 
@@ -1025,7 +1026,7 @@ def bulk_import_battles(
     unique conflict is not fatal: it is confined to a savepoint and the hashes
     are re-resolved, so the batch continues. A ``battle_records`` unique
     conflict aborts the batch and propagates to the caller: it is not
-    transient, so it is not retried. Transient errors (WAL, Hrana, DNS, ...)
+    transient, so it is not retried. Transient errors (WAL, sync transport, DNS, ...)
     are retried by ``retry_on_wal_contention``; each attempt re-reads the
     existing ids, so rows committed by an attempt that failed to report its
     commit are deduplicated instead of inserted twice.
