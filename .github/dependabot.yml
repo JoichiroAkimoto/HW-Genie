@@ -33,8 +33,9 @@ updates:
       interval: "monthly"
 
   # 4. Docker base image check
-  # pythonイメージのsemver更新はrequires-pythonの上限およびランタイム側distrolessの
-  # Python系と不整合になるため無効化し、digest更新のみ追従する
+  # pythonイメージはタグ書換えを伴うsemver更新（major/minor/patch）をignoreし、
+  # タグ不変のdigest更新のみ追従する。semver更新はrequires-pythonの上限および
+  # ランタイム側distrolessのPython系と整合させる必要があるため手動で行う
   - package-ecosystem: "docker"
     directory: "/"
     schedule:

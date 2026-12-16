@@ -1,16 +1,16 @@
 .PHONY: sync test test-cov lint format docker-build clean clean-logs
 
 test:
-	uv run pytest -n auto --dist load
+	uv run --locked pytest src/python/tests/ .github/scripts/tests/ -n auto --dist load
 
 test-cov:
-	uv run pytest --cov=hw_genie --cov-report=term-missing --cov-report=xml -n auto --dist load
+	uv run --locked pytest src/python/tests/ .github/scripts/tests/ --cov=hw_genie --cov-report=term-missing --cov-report=xml -n auto --dist load
 
 lint:
-	uv run ruff check .
+	uv run --locked ruff check .
 
 format:
-	uv run ruff format .
+	uv run --locked ruff format .
 
 # 依存関係の同期（pyproject.toml / uv.lock 更新後・クローン直後に 1 回実行）
 sync:
