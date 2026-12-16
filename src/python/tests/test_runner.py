@@ -1165,7 +1165,8 @@ def test_write_lock_serializes_writes(monkeypatch):
     """Concurrent update_config calls must serialize via the real _wal_io_lock (6c).
 
     ``repository._wal_io_lock`` is the process-wide lock (shared with the
-    on-connect ``sync()``) used by ``update_config`` to serialize writes
+    connect-time ``pull()`` / commit-time ``push()``) used by ``update_config``
+    to serialize writes
     (no concurrent writers -> no "database is locked" / ``wal_insert_begin
     failed``). We replace it with a composing counting lock that delegates to a
     real ``threading.Lock`` and records the max number of simultaneous holders,
@@ -1175,9 +1176,9 @@ def test_write_lock_serializes_writes(monkeypatch):
     from hw_genie.core import database as db_module
     from hw_genie.core import repository
 
-    # The production invariant: update_config and the on-connect sync share the
-    # same process-wide lock (RLock -- reentrant, so a write transaction may
-    # open its own connection whose sync() re-acquires it).
+    # The production invariant: update_config and connect-time pull /
+    # commit-time push share the same process-wide lock (RLock -- reentrant, so
+    # a write transaction may open its own connection whose pull() re-acquires it).
     assert repository._wal_io_lock is db_module._wal_io_lock
     lock = repository._wal_io_lock
     lock.acquire()
@@ -1539,26 +1540,35 @@ def test_format_timestamp_for_display_respects_hwgenie_tz(monkeypatch):
 
 
 def test_cmd_sync_no_turso(monkeypatch, capsys):
-    """sync without TURSO_SYNC_URL should print message and return."""
+    """sync with non-replica engines should print message and return."""
+    import hw_genie.core.database as _db_mod
+
+    monkeypatch.setattr(_db_mod, "ensure_env_loaded", lambda: None)
     monkeypatch.delenv("TURSO_SYNC_URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
     from hw_genie import main
 
     args = type("A", (), {"account": None, "debug": False})()
     main.cmd_sync(args)
     captured = capsys.readouterr()
-    assert "not set" in captured.out
+    assert "not Turso Sync replicas" in captured.out
 
 
 def test_cmd_sync_with_turso(monkeypatch, capsys):
-    """sync with TURSO_SYNC_URL should call sync() on the raw connection."""
+    """sync with TURSO_SYNC_URL should push then pull the raw connection."""
+    import hw_genie.core.database as _db_mod
+
+    monkeypatch.setattr(_db_mod, "ensure_env_loaded", lambda: None)
     monkeypatch.setenv("TURSO_SYNC_URL", "libsql://test.turso.io")
 
-    sync_called = False
+    calls: list[str] = []
 
     class FakeRawConn:
-        def sync(self):
-            nonlocal sync_called
-            sync_called = True
+        def push(self):
+            calls.append("push")
+
+        def pull(self):
+            calls.append("pull")
 
     class FakeConnection:
         def __enter__(self):
@@ -1582,25 +1592,33 @@ def test_cmd_sync_with_turso(monkeypatch, capsys):
         def connect(self):
             return FakeConnection()
 
-    monkeypatch.setattr("hw_genie.core.database.get_engine", lambda: FakeEngine())
+    engine = FakeEngine()
+    monkeypatch.setattr("hw_genie.core.database.get_engine", lambda: engine)
+    monkeypatch.setattr("hw_genie.core.database.get_write_engine", lambda: engine)
 
     from hw_genie import main
 
     args = type("A", (), {"account": None, "debug": False})()
     main.cmd_sync(args)
     captured = capsys.readouterr()
-    assert sync_called
+    assert calls == ["push", "pull"]
     assert "synced" in captured.out.lower()
     assert "test.turso.io" in captured.out
 
 
-def test_cmd_sync_sync_failure(monkeypatch, capsys):
-    """sync should report failure when raw.sync() raises."""
+def test_cmd_sync_sync_failure(monkeypatch, mock_sleep, capsys):
+    """sync should report failure when the replica sync raises."""
+    import hw_genie.core.database as _db_mod
+
+    monkeypatch.setattr(_db_mod, "ensure_env_loaded", lambda: None)
     monkeypatch.setenv("TURSO_SYNC_URL", "libsql://test.turso.io")
 
     class FakeRawConn:
-        def sync(self):
+        def push(self):
             raise RuntimeError("connection refused")
+
+        def pull(self):
+            pass
 
     class FakeConnection:
         def __enter__(self):
@@ -1621,7 +1639,9 @@ def test_cmd_sync_sync_failure(monkeypatch, capsys):
         def connect(self):
             return FakeConnection()
 
-    monkeypatch.setattr("hw_genie.core.database.get_engine", lambda: FakeEngine())
+    engine = FakeEngine()
+    monkeypatch.setattr("hw_genie.core.database.get_engine", lambda: engine)
+    monkeypatch.setattr("hw_genie.core.database.get_write_engine", lambda: engine)
 
     from hw_genie import main
 
@@ -1633,6 +1653,111 @@ def test_cmd_sync_sync_failure(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "Sync failed" in captured.err
     assert "connection refused" in captured.err
+
+
+def test_sync_replica_syncs_isolated_writer_then_reader(monkeypatch, capsys):
+    """隔離ライターレプリカがある場合、writer→reader の順に明示同期する。"""
+    import hw_genie.core.database as db
+    from hw_genie import main
+
+    monkeypatch.setenv("TURSO_SYNC_URL", "libsql://test.turso.io")
+    monkeypatch.setattr(db, "ensure_env_loaded", lambda: None)
+    read_engine = object()
+    write_engine = object()
+    monkeypatch.setattr(db, "get_engine", lambda: read_engine)
+    monkeypatch.setattr(db, "get_write_engine", lambda: write_engine)
+    calls: list[object] = []
+
+    def fake_sync(engine, **kwargs):
+        calls.append(engine)
+        return True
+
+    monkeypatch.setattr(db, "sync_engine_once", fake_sync)
+
+    assert main._sync_replica(quiet=True) is True
+    assert calls == [write_engine, read_engine]
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+
+def test_sync_replica_uses_remote_database_url_without_turso_sync_url(
+    monkeypatch, capsys
+):
+    """リモートURL形式の DATABASE_URL 単独構成でも明示同期でき、トークンを表示しない。"""
+    import hw_genie.core.database as db
+    from hw_genie import main
+
+    monkeypatch.setattr(db, "ensure_env_loaded", lambda: None)
+    monkeypatch.delenv("TURSO_SYNC_URL", raising=False)
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "libsql://user:SECRET_USER@host.turso.io?auth_token=SECRET_QUERY",
+    )
+    engine = object()
+    calls: list[object] = []
+    monkeypatch.setattr(db, "get_engine", lambda: engine)
+    monkeypatch.setattr(db, "get_write_engine", lambda: engine)
+    monkeypatch.setattr(
+        db, "sync_engine_once", lambda e, **kw: calls.append(e) or True
+    )
+
+    assert main._sync_replica(quiet=False) is True
+    assert calls == [engine]
+    out = capsys.readouterr().out
+    assert "SECRET_USER" not in out
+    assert "SECRET_QUERY" not in out
+    assert "host.turso.io" in out
+
+
+def test_sync_replica_displays_remote_database_url_over_turso_sync_url(
+    monkeypatch, capsys
+):
+    """DATABASE_URL がリモートURLなら、未使用の TURSO_SYNC_URL ではなく実使用元を表示する。"""
+    import hw_genie.core.database as db
+    from hw_genie import main
+
+    monkeypatch.setattr(db, "ensure_env_loaded", lambda: None)
+    monkeypatch.setenv(
+        "DATABASE_URL", "libsql://used.turso.io/db?auth_token=SECRET"
+    )
+    monkeypatch.setenv("TURSO_SYNC_URL", "libsql://unused.turso.io")
+    engine = object()
+    monkeypatch.setattr(db, "get_engine", lambda: engine)
+    monkeypatch.setattr(db, "get_write_engine", lambda: engine)
+    monkeypatch.setattr(db, "sync_engine_once", lambda e, **kw: True)
+
+    assert main._sync_replica(quiet=False) is True
+    out = capsys.readouterr().out
+    assert "used.turso.io" in out
+    assert "unused.turso.io" not in out
+    assert "SECRET" not in out
+
+
+def test_sync_replica_failure_masks_token_in_error(monkeypatch, capsys):
+    """同期失敗時の stderr にも URL userinfo / auth_token を漏らさない。"""
+    import hw_genie.core.database as db
+    from hw_genie import main
+
+    monkeypatch.setattr(db, "ensure_env_loaded", lambda: None)
+    monkeypatch.delenv("TURSO_SYNC_URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "libsql://host.turso.io?auth_token=SECRET_QUERY")
+    engine = object()
+    monkeypatch.setattr(db, "get_engine", lambda: engine)
+    monkeypatch.setattr(db, "get_write_engine", lambda: engine)
+
+    def boom(e, **kw):
+        raise RuntimeError(
+            "failed https://user:SECRET_USER@host.turso.io?auth_token=SECRET_QUERY"
+        )
+
+    monkeypatch.setattr(db, "sync_engine_once", boom)
+
+    assert main._sync_replica(quiet=False) is False
+    err = capsys.readouterr().err
+    assert "SECRET_USER" not in err
+    assert "SECRET_QUERY" not in err
+    assert "***" in err
 
 
 def test_summarize_asgard_shop_counts_failures(capsys):

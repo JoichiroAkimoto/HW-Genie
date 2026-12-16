@@ -1823,32 +1823,58 @@ def _sync_replica(quiet: bool = False) -> bool:
     ``battle import`` / ``battle import-hwa`` with ``--no-sync``) can keep
     stdout JSON-clean and report the failure itself on stderr.
     """
-    from hw_genie.core.database import ensure_env_loaded
+    from hw_genie.core.database import (
+        _remote_url_from_database_url,
+        ensure_env_loaded,
+        mask_sensitive,
+    )
 
     ensure_env_loaded()
-    sync_url = os.environ.get("TURSO_SYNC_URL")
-    if not sync_url:
-        if not quiet:
-            print("Nothing to sync: TURSO_SYNC_URL is not set.")
-        return True
 
     try:
-        from hw_genie.core.database import get_engine, sync_engine_once
+        from hw_genie.core.database import (
+            get_engine,
+            get_write_engine,
+            sync_engine_once,
+        )
 
-        engine = get_engine()
-        synced = sync_engine_once(engine, raise_errors=True, attempts=5)
+        read_engine = get_engine()
+        write_engine = get_write_engine()
+        # 隔離ライターレプリカ構成では、書き込み側の未 push 変更を先に
+        # 反映してから読み取りレプリカを pull する。
+        engines = (
+            [write_engine, read_engine]
+            if write_engine is not read_engine
+            else [read_engine]
+        )
+        synced = False
+        for engine in engines:
+            if sync_engine_once(engine, raise_errors=True, attempts=5):
+                synced = True
     except Exception as e:
         if not quiet:
-            print(f"✗ Sync failed: {e}", file=sys.stderr)
+            print(
+                f"✗ Sync failed: {mask_sensitive(str(e))}",
+                file=sys.stderr,
+            )
         return False
 
     if not synced:
         if not quiet:
-            print("Nothing to sync: the read engine is not an embedded replica.")
+            print("Nothing to sync: the engines are not Turso Sync replicas.")
         return True
 
     if not quiet:
-        print(f"✓ Local replica synced with Turso cloud ({sync_url})")
+        db_url = os.environ.get("DATABASE_URL", "")
+        # build_database_config と同じ優先順位: リモートURLの DATABASE_URL が
+        # あれば TURSO_SYNC_URL より優先される。
+        if _remote_url_from_database_url(db_url) is not None:
+            source = db_url
+        else:
+            source = os.environ.get("TURSO_SYNC_URL") or db_url
+        label = mask_sensitive(source)
+        suffix = f" ({label})" if label else ""
+        print(f"✓ Local replica synced with Turso cloud{suffix}")
     return True
 
 
@@ -5745,12 +5771,13 @@ def main(argv: Iterable[str] | None = None) -> None:
         )
         sys.exit(2)
 
-    # The on-connect replica sync reads this flag when a connection is created,
-    # so set it before init_db() opens the engine. Connections already pooled
-    # keep their earlier behaviour; handlers that need a terminal sync also
-    # wrap their writes in ``_suppress_remote_sync``. A dry run writes nothing,
-    # so it keeps the on-connect sync to read a fresh replica (there is no
-    # terminal sync to replace it).
+    # Automatic replica pull/push reads this flag when a connection is opened,
+    # checked out, or committed, so set it before init_db() opens the engine.
+    # Existing pooled connections observe the change on commit/checkout, but the
+    # standard replica's pull-on-connect only runs when a new connection opens.
+    # Handlers that need a terminal sync also wrap their writes in
+    # ``_suppress_remote_sync``. A dry run writes nothing, so it keeps automatic
+    # sync to read a fresh replica (there is no terminal sync to replace it).
     from hw_genie.core.database import ensure_env_loaded
 
     ensure_env_loaded()

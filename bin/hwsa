@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run the FULL routine (hero raid + shop + daily) for ALL registered accounts
 # inside a SINGLE Python process (parallel via a thread pool). Running in one
-# process lets the libSQL Embedded Replica be opened concurrently without the
+# process lets the Turso Sync replica be opened concurrently without the
 # multi-process WAL contention (see issue #47).
 #
 # Output is mirrored to data/logs/hwsa_<timestamp>.log via shell tee.

@@ -58,6 +58,9 @@ def setup_db(tmp_path_factory):
 
                 for _attr in ("_engine", "_SessionLocal", "_write_engine", "_WriteSessionLocal"):
                     setattr(_db, _attr, None)
+                _db._warned_unsupported_query_params.clear()
+                _db._warned_read_remote_fallback = False
+                _db._invalid_sync_interval_warned.clear()
     finally:
         # 除去した TURSO_* 環境変数を元に戻す
         os.environ.update(saved)

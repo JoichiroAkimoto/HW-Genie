@@ -101,7 +101,7 @@ def _print_skips(errors: list[str], limit: int = 10) -> None:
 
 
 def _sync_replica_once() -> bool:
-    """Push local Turso frames once, warning on stderr when it fails.
+    """Sync the local Turso replica once (push then pull), warning on stderr when it fails.
 
     The lazy import of ``main`` avoids a module cycle. Quiet mode keeps stdout
     JSON-clean for ``--json`` callers; this helper owns the failure message so
@@ -127,22 +127,20 @@ def _sync_replica_once() -> bool:
 
 @contextmanager
 def _suppress_remote_sync(enabled: bool) -> Iterator[None]:
-    """Skip the per-connection Turso sync and sync once when the block ends."""
+    """Suppress automatic replica sync on this thread and sync once at the end."""
     if not enabled:
         yield
         return
     from hw_genie.core.database import _suspend_on_connect_sync
 
-    # The shared manager serialises the env save/restore with ``_wal_io_lock``
-    # and keeps the flag off for the terminal sync below (it restores only when
-    # the outer block exits).
+    # _suspend_on_connect_sync uses a thread-local depth count (no env change,
+    # no lock). Run the terminal explicit sync on this thread while the
+    # suppression is still active; sync_engine_once nests the same thread-local
+    # suppression so its connection does not auto-sync a second time.
     with _suspend_on_connect_sync():
         try:
             yield
         finally:
-            # Run the terminal sync while sync-on-connect is still "false":
-            # it opens its own connection, and restoring the env first would
-            # let that connection sync again (block body + terminal = twice).
             _sync_replica_once()
 
 

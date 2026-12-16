@@ -2,8 +2,8 @@
 
 This module powers :mod:`bin.hwda` / :mod:`bin.hwsa` style bulk runs without
 spawning one OS process per account. Running every account's routine inside a
-single Python process means all libSQL connections share one process, so the
-Embedded Replica (local file + Turso Syncs) can be opened concurrently without
+single Python process means all Turso Sync connections share one process, so the
+Turso Sync replica (local file + Turso Sync) can be opened concurrently without
 the ``wal_insert_begin failed`` WAL contention that occurs when multiple
 *separate* processes race to write the same local replica file (see issue #47).
 

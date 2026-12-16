@@ -160,11 +160,11 @@ def test_refresh_all_accounts_empty():
 
 
 def test_wal_writes_share_single_process_lock():
-    """update_config と on-connect の sync は同一のリエントラントロックで直列化される。
+    """update_config と接続時 pull / commit 時 push は同一のリエントラントロックで直列化される。
 
     --fresh の並列更新は複数スレッドが同一ローカルレプリカの WAL に書き込む
     ため、ロックが共有されていないと wal_insert_begin failed が毎回発生する。
-    書き込みパスは接続作成時の sync() を再入するため RLock である必要がある。
+    書き込みパスの commit は commit 時 push() を再入するため RLock である必要がある。
     """
     from hw_genie.core import database as db_module
     from hw_genie.core import repository as repo_module

@@ -1,4 +1,6 @@
+import json
 import logging
+import math
 import os
 import random
 import re
@@ -15,7 +17,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, NotRequired, TypedDict, TypeVar, cast
 import urllib.parse
 from sqlalchemy import create_engine
-from sqlalchemy import util
+from sqlalchemy import event
 from sqlalchemy.engine import Connection, Dialect, Engine, URL
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy import (
@@ -38,13 +40,14 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.schema import CreateIndex
 from sqlalchemy.sql import func
 from sqlalchemy.dialects import registry
-from sqlalchemy_libsql.libsql import SQLiteDialect_libsql
+from turso import Error as TursoError
+from turso.sqlalchemy import TursoSyncDialect
 
 class Base(DeclarativeBase):
     pass
 
-# `TURSO_SYNC_URL` 設定時に Turso と同期される key-value メタデータ。
-# `key='version'` 行にスキーマバージョンを保存する。
+# `TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL` 設定時に Turso と
+# 同期される key-value メタデータ。`key='version'` 行にスキーマバージョンを保存する。
 schema_meta = Table(
     "schema_meta",
     Base.metadata,
@@ -53,49 +56,46 @@ schema_meta = Table(
 )
 
 # Substrings that identify SQLite WAL single-writer contention. When multiple
-# SEPARATE processes share the same libSQL Embedded Replica file (e.g. a
+# SEPARATE processes share the same Turso Sync replica file (e.g. a
 # long-running auth-server plus a CLI command), they race to write the single
-# local WAL. libSQL fails fast with these errors instead of waiting, so the
+# local WAL. SQLite fails fast with these errors instead of waiting, so the
 # call sites retry with exponential backoff.
 _WAL_CONTENTION_MARKERS = (
     "wal_insert_begin failed",
     "database is locked",
+    "database is busy",
 )
 
-# Substrings that identify a dead/closed Turso Hrana stream (the libsql client
-# emits several variants: HTTP 404 "stream not found", server-initiated stream
-# close, closed/broken HTTP connection). All are resolved by opening a fresh
-# connection, so they are retried like WAL contention. Matches are
-# case-insensitive on the lowercased message; keep markers lowercase.
-_HRANA_STREAM_MARKERS = (
-    # Hrana v1/v2 HTTP API: stream unknown to the server (long-idle death)
-    "stream not found",
-    "client stream has been closed by the server",
-    "unexpected empty response from server",
-    "unexpected multiple responses from server",
-    "stream closed",
-    "streamclosed",  # HranaError::StreamClosed variant (e.g. "StreamClosed")
-    "baton not found",
-    "connection closed because of a broken pipe",
-    # HTTP/2 connection death that takes the Hrana stream down with it
-    # (extracted from the libsql client's own message strings)
-    "connection was not ready",
-    "connection keep-alive timed out",
+# Substrings that identify a transient Turso Sync transport failure. The
+# sync engine reports HTTP/network errors (connection refused/reset, timeouts,
+# gateway failures) through its DatabaseError message. These are retried with
+# backoff like WAL contention. Keep markers lowercase; matching is
+# case-insensitive on the lowercased message.
+_SYNC_TRANSPORT_MARKERS = (
+    "network error",
+    "connection refused",
+    "connection reset",
     "connection closed",
-    "no result has been returned",
-    "connection error protocol_error",
-    "stream error protocol_error",
+    "connection timed out",
+    "timed out",
+    "timeout",
+    "broken pipe",
+    "status=429",
+    "status=500",
+    "status=502",
+    "status=503",
+    "status=504",
 )
 
 
-def is_hrana_stream_error(exc: BaseException) -> bool:
-    """True when ``exc`` indicates a dead/closed Turso Hrana stream.
+def is_sync_transport_error(exc: BaseException) -> bool:
+    """True when ``exc`` indicates a transient Turso Sync transport failure.
 
-    A stream that died while idle cannot be revived in place: the pooled
-    connection must be discarded so the next checkout opens a fresh stream.
+    Remote sync requests (pull/push) fail with these errors when the network
+    is temporarily unavailable or the server returns a retryable status.
     """
     msg = str(exc).lower()
-    return any(marker in msg for marker in _HRANA_STREAM_MARKERS)
+    return any(marker in msg for marker in _SYNC_TRANSPORT_MARKERS)
 
 
 # Substrings that identify transient DNS resolution failures (e.g. Docker
@@ -104,8 +104,7 @@ def is_hrana_stream_error(exc: BaseException) -> bool:
 # error; persistent misconfiguration still surfaces after attempts are
 # exhausted. Keep markers lowercase; matches are case-insensitive.
 # NOTE: no generic "dns error" marker — it over-matches unrelated messages
-# (e.g. Hrana "dns error" wrappers are already covered by the specific
-# lookup/resolution strings below).
+# (the specific lookup/resolution strings below are matched instead).
 _DNS_FAILURE_MARKERS = (
     "temporary failure in name resolution",
     "failed to lookup address information",
@@ -124,11 +123,15 @@ def is_transient_db_error(exc: BaseException) -> bool:
     """True when ``exc`` is a transient DB error worth retrying.
 
     Covers SQLite WAL single-writer contention (``wal_insert_begin failed`` /
-    ``database is locked``), Turso Hrana stream death (``stream not
-    found`` / server-initiated closes), and transient DNS resolution
-    failures. All are resolved by retrying with a fresh connection.
+    ``database is locked``), transient Turso Sync transport failures
+    (network errors / retryable HTTP statuses), and transient DNS resolution
+    failures. All are resolved by retrying the operation.
     """
-    return is_wal_contention(exc) or is_hrana_stream_error(exc) or is_dns_error(exc)
+    return (
+        is_wal_contention(exc)
+        or is_sync_transport_error(exc)
+        or is_dns_error(exc)
+    )
 
 
 def is_wal_contention(exc: BaseException) -> bool:
@@ -142,7 +145,7 @@ def defer_sigint() -> Iterator[None]:
     """Defer SIGINT delivery across blocking native (Rust) DB calls.
 
     CPython runs signal handlers on the main thread only, so a SIGINT that
-    arrives while the main thread is inside the libsql/Turso Rust extension
+    arrives while the main thread is inside the Turso (Rust) native extension
     makes pyo3 ``unwrap()`` a ``PyErr(KeyboardInterrupt)`` and the process
     dies with ``pyo3_runtime.PanicException`` instead of a clean
     ``KeyboardInterrupt``. Blocking SIGINT for the duration of the native
@@ -195,13 +198,14 @@ def retry_on_wal_contention(
     NOTE: the name is historical — this helper no longer retries only WAL
     contention. It retries any transient DB error: WAL single-writer
     contention (``wal_insert_begin failed`` / ``database is locked``),
-    Turso Hrana stream death (``stream not found`` / server-initiated
-    closes), and transient DNS resolution failures (``temporary failure in
-    name resolution`` / ``name or service not known`` / ...). Backoff is ``base_delay * 2 ** (attempt - 1)`` with random
-    jitter (0.5x-1.5x) so multiple processes sharing the replica do not
-    retry in lockstep and re-collide. Non-transient exceptions propagate
-    immediately; the last exception is re-raised when all attempts are
-    exhausted. Returns ``fn()``'s value on success.
+    transient Turso Sync transport failures (network errors / retryable HTTP
+    statuses), and transient DNS resolution failures (``temporary failure in
+    name resolution`` / ``name or service not known`` / ...). Backoff is
+    ``base_delay * 2 ** (attempt - 1)`` with random jitter (0.5x-1.5x) so
+    multiple processes sharing the replica do not retry in lockstep and
+    re-collide. Non-transient exceptions propagate immediately; the last
+    exception is re-raised when all attempts are exhausted. Returns ``fn()``'s
+    value on success.
 
     Each attempt runs under :func:`defer_sigint` so a Ctrl+C landing inside
     the native driver is delivered as a clean ``KeyboardInterrupt`` after
@@ -233,215 +237,360 @@ def retry_on_wal_contention(
 # any transient DB error, not just WAL contention).
 retry_on_transient_db_error = retry_on_wal_contention
 
-# Reentrant lock serialising every operation that WRITES frames into the
-# shared local replica WAL: the on-connect ``sync()`` (see
-# ``TursoReplicaDialect.on_connect``) and the ``update_config`` write
+# Reentrant lock serialising every operation that WRITES into the shared local
+# replica WAL: the on-connect/on-checkout ``pull()``, the post-commit
+# ``push()`` (see ``TursoReplicaDialect``), and the ``update_config`` write
 # transaction. Without it, threads inside ONE process (``auth --list --fresh``
 # refreshes accounts in parallel, ``hw-genie multi`` runs accounts in a thread
 # pool) race each other for the single WAL writer and raise
 # ``wal_insert_begin failed``. RLock so the write path may re-enter it while
-# opening its own connection (whose on-connect sync() also needs the lock).
+# opening its own connection (whose on-connect pull also needs the lock).
 _wal_io_lock = threading.RLock()
 
-# ``create_connect_args`` records here whether the engine URL opens the local
-# file as a Turso embedded replica (i.e. carries a ``sync_url``). ``on_connect``
-# consults it to decide whether to force an explicit ``sync()``. A plain
-# instance attribute (NOT threading.local) is used: SQLAlchemy may build the
-# connect args once (e.g. on the main thread at engine creation) and reuse them
-# for every connection, so a per-thread flag would be unset in worker threads
-# and their connections would never sync explicitly -- libSQL then performs an
-# implicit lazy sync at the first statement, outside our process-wide WAL lock,
-# racing other threads' writes and raising ``wal_insert_begin failed``.
+def _run_sync_method(
+    conn: Any,
+    method_name: str,
+    *,
+    attempts: int = 3,
+    base_delay: float = 0.25,
+) -> Any:
+    """Call ``conn.<method_name>()`` under the WAL lock with retries.
+
+    A Turso Sync replica connection exposes ``pull()`` and ``push()``, both of
+    which write into the local file's WAL/sync metadata. Serialise each attempt
+    with the process-wide lock (so parallel threads share one writer) and
+    retry the remaining cross-process WAL contention / transient transport
+    errors with backoff.
+    """
+    method = getattr(conn, method_name, None)
+    if not callable(method):
+        raise RuntimeError(
+            f"the Turso Sync connection does not expose {method_name}()"
+        )
+
+    def _call() -> Any:
+        with _wal_io_lock:
+            return method()
+
+    return retry_on_wal_contention(
+        _call, attempts=attempts, base_delay=base_delay, logger=logger
+    )
 
 
-class TursoReplicaDialect(SQLiteDialect_libsql):
-    """libSQL dialect with Embedded Replica (Syncs) support for local files.
+# Expected driver/transport exceptions for best-effort replica sync. pyturso
+# `pull()`/`push()` route driver failures through `_run_op` and surface mapped
+# `turso.lib.Error` subclasses (with OSError/ValueError for Python-side
+# transport issues). Programming errors (RuntimeError from a missing sync
+# method, TypeError, AttributeError...) must propagate instead of leaving every
+# commit silently unpushed.
+_BEST_EFFORT_SYNC_ERRORS: tuple[type[BaseException], ...] = (
+    TursoError,
+    OSError,
+    ValueError,
+)
 
-    ``sqlalchemy-libsql`` 0.2.0's stock dialect drops ``sync_url`` /
-    ``auth_token`` / ``sync_interval`` when the URL points at a local file
-    (it only forwards them in remote/ws mode), so the replica never syncs and
-    opens in plain "File mode". This subclass re-reads those parameters from the
-    URL query string and passes them straight to ``libsql_experimental.connect``,
-    which *does* support embedded replicas.
+
+def _pull_best_effort(conn: Any, *, label: str) -> bool:
+    """Pull remote changes into a replica connection, logging failures.
+
+    The local snapshot stays usable when a pull fails (offline/network error),
+    so callers continue with cached data and retry on the next connection.
+    Unexpected programming errors propagate.
+    """
+    try:
+        _run_sync_method(conn, "pull")
+    except _BEST_EFFORT_SYNC_ERRORS:
+        logger.warning(
+            "Turso replica pull() failed %s; continuing with locally cached data.",
+            label,
+            exc_info=True,
+        )
+        return False
+    return True
+
+
+def _push_after_commit(conn: Any) -> bool:
+    """Push pending local changes after a commit, logging failures.
+
+    Writes commit to the local replica first. The commit-time push is a single
+    best-effort attempt (no retry sleep while the caller may hold the WAL
+    lock); a failed push leaves the change pending locally and the next commit,
+    explicit sync, or background sync sends it to the remote. Unexpected
+    programming errors propagate.
+    """
+    try:
+        _run_sync_method(conn, "push", attempts=1)
+    except _BEST_EFFORT_SYNC_ERRORS:
+        logger.warning(
+            "Turso replica push() failed after commit; local changes remain "
+            "pending until the next successful push.",
+            exc_info=True,
+        )
+        return False
+    return True
+
+
+def _unique_backup_path(path: Path) -> Path:
+    """Return a non-existing sibling backup path for ``path``."""
+    candidate = path.with_name(f"{path.name}.pre-pyturso.bak")
+    counter = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.pre-pyturso.bak.{counter}")
+        counter += 1
+    return candidate
+
+
+@contextmanager
+def _interprocess_file_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire an exclusive cross-process lock via ``lock_path``."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl_module: Any = None
+    msvcrt_module: Any = None
+    locked = False
+    try:
+        try:
+            import fcntl as fcntl_module
+        except ImportError:
+            fcntl_module = None
+        if fcntl_module is not None:
+            fcntl_module.flock(fd, fcntl_module.LOCK_EX)
+            locked = True
+        else:
+            try:
+                import msvcrt as msvcrt_module
+            except ImportError:
+                msvcrt_module = None
+            if msvcrt_module is not None:
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt_module.locking(fd, msvcrt_module.LK_LOCK, 1)
+                locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                if fcntl_module is not None:
+                    fcntl_module.flock(fd, fcntl_module.LOCK_UN)
+                elif msvcrt_module is not None:
+                    msvcrt_module.locking(fd, msvcrt_module.LK_UNLCK, 1)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def _inspect_replica_metadata(info_path: Path) -> str | None:
+    """Classify replica metadata: ``pyturso`` / ``libsql`` / ``unknown`` / None."""
+    if not info_path.exists():
+        return None
+    try:
+        data = json.loads(info_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "unknown"
+    if not isinstance(data, dict):
+        return "unknown"
+    version = data.get("version")
+    if isinstance(version, str):
+        return "pyturso"
+    if (
+        isinstance(version, (int, float))
+        and not isinstance(version, bool)
+        and ("generation" in data or "durable_frame_num" in data)
+    ):
+        return "libsql"
+    return "unknown"
+
+
+def _prepare_local_replica_metadata(path: object) -> None:
+    """Move incompatible libSQL replica metadata aside before Turso Sync opens it.
+
+    A local replica file created by the previous libSQL driver has a
+    ``<db>-info`` sidecar whose ``version`` field is numeric and which also
+    contains ``generation`` or ``durable_frame_num``, while pyturso requires
+    ``version`` to be a string. Leave valid pyturso metadata alone; for that
+    old format rename the metadata sidecars to ``*.pre-pyturso.bak`` under an
+    inter-process file lock so concurrent starts see a consistent state. The
+    local database file is kept intact and Turso Sync initializes fresh sync
+    metadata (and pulls remote changes) on the next connection.
+    """
+    if not isinstance(path, str) or not path or path == ":memory:":
+        return
+    info_path = Path(f"{path}-info")
+    changes_path = Path(f"{path}-changes")
+    kind = _inspect_replica_metadata(info_path)
+    if kind in ("pyturso", "unknown"):
+        return
+    if kind is None and not changes_path.exists():
+        return
+    lock_path = Path(f"{path}-info.lock")
+    try:
+        with _interprocess_file_lock(lock_path):
+            kind = _inspect_replica_metadata(info_path)
+            if kind == "pyturso" or kind == "unknown":
+                return
+            if kind is None and not changes_path.exists():
+                return
+            for suffix in ("-info", "-changes"):
+                source = Path(f"{path}{suffix}")
+                if not source.exists():
+                    continue
+                backup = _unique_backup_path(source)
+                try:
+                    source.replace(backup)
+                except FileNotFoundError:
+                    continue
+                logger.warning(
+                    "Renamed incompatible libSQL replica metadata %s -> %s; "
+                    "Turso Sync will initialize fresh sync metadata.",
+                    source,
+                    backup,
+                )
+    except OSError:
+        logger.warning(
+            "Could not prepare legacy replica metadata for %s; leaving it in place.",
+            path,
+            exc_info=True,
+        )
+
+
+class TursoReplicaDialect(TursoSyncDialect):
+    """Turso Sync dialect for local replicas with explicit pull/push control.
+
+    Pyturso opens a local file and syncs with the remote through explicit
+    ``pull()``/``push()`` calls. This dialect wires those into the SQLAlchemy
+    lifecycle:
+
+    - pyturso's implicit bootstrap-on-empty is disabled by default so opening a
+      connection never touches the network when automatic sync is off; the
+      connection-time ``pull()`` initializes an empty replica instead. An
+      explicit ``bootstrap_if_empty=true`` query parameter is kept only while
+      automatic sync is enabled; with ``TURSO_SYNC_ON_CONNECT=false`` (or
+      thread-local sync suppression) it is forced off to avoid network access;
+    - new connections pull once before use (unless ``TURSO_SYNC_ON_CONNECT``
+      is false or the URL opts into per-checkout pulls via
+      ``pull_on_checkout=true``);
+    - ``commit()`` pushes the committed local changes to the remote;
+    - connection open is serialised and retried on transient errors.
+
+    ``pull_on_checkout=true`` is used by remote-isolated engines (the
+    ``TURSO_READ_REMOTE`` / remote ``DATABASE_URL`` modes). Their pool
+    connections are refreshed on every checkout so reads stay as fresh as a
+    direct remote query without losing the local replica cache.
     """
 
-    # Enable SQLAlchemy's SQL compilation cache for this dialect (libSQL is
-    # safe to cache statements). Silences the "will not make use of SQL
-    # compilation caching" SAWarning emitted on every connection.
     supports_statement_cache = True
+    _replica_mode = False
+    _checkout_pull = False
 
     @classmethod
     def import_dbapi(cls) -> Any:
-        import libsql_experimental as libsql
+        import turso.sync
 
-        return libsql
-
-    def on_connect(self) -> Callable[[Any], None]:
-        """Force a blocking ``sync()`` on every replica connection.
-
-        libSQL's background sync (``sync_interval``) only runs while the
-        process is alive, so a short-lived CLI command (e.g. ``auth --list``)
-        may query its local replica *before* any background pull completes,
-        returning stale data even though the remote was updated from another
-        client. Forcing an explicit ``sync()`` on connect guarantees the
-        replica is up to date before any statement runs.
-
-        This can be disabled by setting ``TURSO_SYNC_ON_CONNECT=false`` (the
-        always-on container auth-server relies on ``sync_interval`` instead).
-        """
-        super_on_connect = super().on_connect()
-        libsql = self.import_dbapi()
-
-        def connect(conn: Any) -> None:
-            if super_on_connect is not None:
-                super_on_connect(conn)
-            # Only sync a real Turso replica connection that was opened with a
-            # sync_url (tracked via the per-thread flag set in
-            # create_connect_args). Remote (ws) connections and plain local
-            # sqlite connections are skipped.
-            if isinstance(conn, libsql.Connection) and getattr(self, "_replica_mode", False):
-                if os.environ.get("TURSO_SYNC_ON_CONNECT", "true").lower() != "false":
-                    try:
-                        # sync() writes frames into the shared local WAL, so
-                        # concurrent syncs/writes (even within this process,
-                        # e.g. the parallel --fresh refreshes) can transiently
-                        # fail with ``wal_insert_begin failed``. Serialise each
-                        # attempt with the shared lock, then retry the remaining
-                        # cross-process races a few times. The lock is taken per
-                        # attempt so backoff sleeps don't block other threads.
-                        def _sync(conn: Any = conn) -> None:
-                            with _wal_io_lock:
-                                conn.sync()
-
-                        retry_on_wal_contention(
-                            _sync, attempts=3, base_delay=0.25, logger=logger
-                        )
-                    except (libsql.Error, ValueError):  # pragma: no cover - best-effort
-                        logger.warning(
-                            "Turso replica sync() failed on connect; "
-                            "continuing with locally cached data.",
-                            exc_info=True,
-                        )
-
-        return connect
-
-    def connect(self, *cargs: Any, **cparams: Any) -> Any:
-        """Open a DBAPI connection (the pool's default creator).
-
-        Opening a replica file performs an internal blocking sync that writes
-        WAL frames. Serialise the open with the other WAL-writing operations
-        (on-connect ``sync()``, ``update_config``) so that connections opened
-        from parallel threads cannot race them (``wal_insert_begin failed``).
-        """
-        if getattr(self, "_replica_mode", False):
-
-            def _open(cargs: Any = cargs, cparams: Any = cparams) -> Any:
-                with _wal_io_lock:
-                    return super(TursoReplicaDialect, self).connect(*cargs, **cparams)
-
-            # 他プロセス (常駐 auth-server / hwda 等) が WAL ライターロックを
-            # 保持していると接続オープン自体が wal_insert_begin failed を
-            # 送出するため、リトライする (プロセス内競合はロックで直列化済み)。
-            return retry_on_wal_contention(
-                _open,
-                attempts=3,
-                base_delay=0.25,
-                logger=logger,
-            )
-        return super().connect(*cargs, **cparams)
+        return turso.sync
 
     def create_connect_args(self, url: URL) -> tuple[list[Any], dict[str, Any]]:
-        pysqlite_args = (
-            ("uri", bool),
-            ("timeout", float),
-            ("isolation_level", str),
-            ("detect_types", int),
-            ("check_same_thread", bool),
-            ("cached_statements", int),
-            ("secure", bool),
+        query = {k: str(v) for k, v in dict(url.query).items()}
+        checkout_pull = query.pop("pull_on_checkout", "false").lower() in (
+            "true",
+            "1",
+            "yes",
         )
-        opts = dict(url.query)
-        connect_args: dict[str, Any] = {}
-        for key, type_ in pysqlite_args:
-            util.coerce_kw_type(opts, key, type_, dest=connect_args)
+        modified = url.set(query=query)
+        cargs, cparams = super().create_connect_args(modified)
+        cargs_list = [str(arg) for arg in cargs if arg is not None]
+        path = cargs_list[0] if cargs_list else None
+        if (
+            path is not None
+            and path != ":memory:"
+            and not os.path.isabs(path)
+        ):
+            cargs_list[0] = os.path.abspath(path)
+        cparams = dict(cparams)
+        # Pyturso defaults bootstrap_if_empty=True, which would access the
+        # network during connect() even when automatic sync is disabled. The
+        # explicit pull-on-connect/checkout path initializes an empty replica
+        # instead. An explicit bootstrap_if_empty=true is kept only while
+        # automatic sync is enabled; connect() forces it off when sync is
+        # disabled or suppressed on the current thread.
+        if "bootstrap_if_empty" not in cparams:
+            cparams["bootstrap_if_empty"] = False
+        self._replica_mode = True
+        self._checkout_pull = checkout_pull
+        return cargs_list, cparams
 
-        # Reset replica flag; it is only set below when a sync_url is attached.
-        self._replica_mode = False
+    def connect(self, *cargs: Any, **cparams: Any) -> Any:
+        """Open a DBAPI connection, serialised and retried on transient errors."""
+        sync_enabled = self._replica_mode and _sync_on_connect_enabled()
+        connect_params = dict(cparams)
+        if self._replica_mode and not sync_enabled:
+            # With automatic sync off/ suppressed, never let pyturso's
+            # bootstrap-on-empty touch the network while opening an empty file.
+            connect_params["bootstrap_if_empty"] = False
+        bootstrap_requested = bool(connect_params.get("bootstrap_if_empty", False))
+        bootstrapped_empty = False
 
-        if url.host:
-            # Remote (ws/wss) mode: keep stock behaviour.
-            connect_args["uri"] = True
-            filtered = {
-                k: v for k, v in opts.items() if k not in dict(pysqlite_args)
-            }
-            query_str = urllib.parse.urlencode(sorted(filtered.items()))
-            secure = connect_args.pop("secure", False)
-            scheme = "https" if secure else "http"
-            netloc = url.host
-            if url.port:
-                netloc += f":{url.port}"
-            connect_url = urllib.parse.urlunsplit(
-                (scheme, netloc, url.database or "", query_str, "")
-            )
-            return ([connect_url], connect_args)
+        def _open() -> Any:
+            nonlocal bootstrapped_empty
+            bootstrapped_empty = False
+            with _wal_io_lock:
+                bootstrap_this_attempt = False
+                if cargs:
+                    _prepare_local_replica_metadata(cargs[0])
+                    if bootstrap_requested and _empty_local_db_file(cargs[0]):
+                        bootstrap_this_attempt = True
+                conn = super(TursoReplicaDialect, self).connect(
+                    *cargs, **connect_params
+                )
+                bootstrapped_empty = bootstrap_this_attempt
+                return conn
 
-        # Local file: open as an embedded replica and forward sync params.
-        database = url.database or ":memory:"
-        if database != ":memory:":
-            database = os.path.abspath(database)
-        connect_url = database
+        conn = retry_on_wal_contention(
+            _open, attempts=3, base_delay=0.25, logger=logger
+        )
+        if (
+            self._replica_mode
+            and not self._checkout_pull
+            and sync_enabled
+            and not bootstrapped_empty
+        ):
+            _pull_best_effort(conn, label="on connect")
+        return conn
 
-        sync_url = opts.get("sync_url")
-        if sync_url:
-            connect_args["sync_url"] = sync_url
-            self._replica_mode = True
-            auth_token = opts.get("auth_token")
-            if auth_token:
-                connect_args["auth_token"] = auth_token
-            sync_interval = opts.get("sync_interval")
-            if sync_interval:
-                try:
-                    connect_args["sync_interval"] = float(cast(Any, sync_interval))
-                except (ValueError, TypeError):
-                    logger.warning(
-                        "Invalid sync_interval=%r ignored; using libSQL default.",
-                        sync_interval,
-                    )
-
-        connect_args.setdefault("check_same_thread", False)
-        return ([connect_url], connect_args)
+    def do_commit(self, dbapi_connection: Any) -> None:
+        """Commit locally, then push the committed changes to the remote."""
+        super().do_commit(dbapi_connection)
+        if self._replica_mode and _sync_on_connect_enabled():
+            _push_after_commit(dbapi_connection)
 
 
-# Override the stock ``sqlite.libsql`` dialect so that ANY ``sqlite+libsql://``
-# URL (including the one built by build_database_config) gains replica support.
-registry.register("sqlite.libsql", __name__, "TursoReplicaDialect")
+# Register our lifecycle-aware dialect for the Turso Sync scheme. Programmatic
+# registration takes precedence over the stock pyturso entry point.
+registry.register("sqlite.turso_sync", __name__, "TursoReplicaDialect")
 
 
 # Matches an auth_token (or authToken) query parameter anywhere in a logged
 # string (e.g. a SQLAlchemy connection URL) so it can be masked. Tokens are
 # long base64url/JWT-like strings with no whitespace or '&'.
 _TOKEN_RE = re.compile(r"(auth_token=|authToken=)\S+", re.IGNORECASE)
+_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
 
 
 def mask_sensitive(value: str) -> str:
-    """Mask auth_token / authToken values in a string (e.g. a DB URL)."""
+    """Mask auth_token/authToken query params and URL userinfo in a string."""
     if not value:
         return value
-    return _TOKEN_RE.sub(r"\1***", value)
+    masked = _USERINFO_RE.sub(r"\1***@", value)
+    return _TOKEN_RE.sub(r"\1***", masked)
 
 
 class TokenMaskingFilter(logging.Filter):
-    """Redacts auth_token / authToken query params from any log record.
-
-    The Turso auth token is embedded in the SQLAlchemy connection URL (query
-    string). SQLAlchemy may log the URL on connect errors / debug, so this
-    filter masks the token before it reaches the handler output.
-    """
+    """Redacts Turso auth tokens (query params and URL userinfo) from logs."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         msg = record.getMessage()
-        if "auth" in msg.lower() and _TOKEN_RE.search(msg):
-            record.msg = mask_sensitive(str(record.msg))
+        if _TOKEN_RE.search(msg) or _USERINFO_RE.search(msg):
+            record.msg = mask_sensitive(msg)
             record.args = None
         return True
 
@@ -804,240 +953,734 @@ logger = logging.getLogger(__name__)
 class DatabaseConfig(TypedDict):
     """SQLAlchemy connect_args produced by ``build_database_config``.
 
-    Turso Syncs-specific keys are optional and only present when
-    ``TURSO_SYNC_URL`` is configured.
+    Turso Sync replica engines carry ``remote_url`` and optionally
+    ``auth_token``; plain local SQLite engines carry ``check_same_thread`` and
+    ``timeout``.
     """
 
-    sync_url: NotRequired[str]
+    remote_url: NotRequired[str]
     auth_token: NotRequired[str]
-    sync_interval: NotRequired[float]
-    check_same_thread: bool
+    check_same_thread: NotRequired[bool]
     timeout: NotRequired[int]
 
 
-def build_database_config(env: Mapping[str, str] | None = None) -> tuple[str, DatabaseConfig]:
+def _env_true(env: Mapping[str, str], key: str) -> bool:
+    return env.get(key, "false").strip().lower() == "true"
+
+
+_URL_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+._-]*):(.*)$", re.DOTALL)
+
+
+def _normalize_url_scheme(url: str) -> str:
+    """Lowercase the URL scheme so SQLAlchemy can resolve the dialect."""
+    match = _URL_SCHEME_RE.match(url)
+    if not match:
+        return url
+    scheme = match.group(1)
+    if scheme == scheme.lower():
+        return url
+    return f"{scheme.lower()}:{match.group(2)}"
+_SQLITE_PLUS_SCHEMES = frozenset(
+    {"sqlite+libsql", "sqlite+turso_sync", "sqlite+turso"}
+)
+_LOCAL_SQLITE_SCHEMES = _SQLITE_PLUS_SCHEMES | frozenset(
+    {"sqlite", "libsql", "turso"}
+)
+_REMOTE_URL_SCHEMES = frozenset({"http", "https", "libsql", "turso"}) | (
+    _SQLITE_PLUS_SCHEMES
+)
+_SYNC_REPLICA_QUERY_PARAMS = frozenset(
+    {
+        "isolation_level",
+        "experimental_features",
+        "client_name",
+        "long_poll_timeout_ms",
+        "bootstrap_if_empty",
+    }
+)
+_CONSUMED_REMOTE_QUERY_PARAMS = frozenset({"auth_token", "authToken", "secure"})
+
+
+def _parse_url_parts(url: str) -> urllib.parse.ParseResult:
+    """Parse a DB URL with SQLAlchemy semantics (``#`` is not a fragment).
+
+    Allows ``_`` in schemes (e.g. ``sqlite+turso_sync``) and splits the query
+    at the first ``?`` only, matching ``sqlalchemy.engine.url.make_url``.
     """
-    Build the database connection URL and SQLAlchemy connect_args.
+    match = _URL_SCHEME_RE.match(url)
+    if not match:
+        return urllib.parse.urlparse(url)
+    scheme = match.group(1).lower()
+    rest = match.group(2)
+    if "?" in rest:
+        before_query, query = rest.split("?", 1)
+    else:
+        before_query, query = rest, ""
+    if before_query.startswith("//"):
+        after = before_query[2:]
+        if "/" in after:
+            netloc, path_after = after.split("/", 1)
+            path = "/" + path_after
+        else:
+            netloc, path = after, ""
+    else:
+        netloc, path = "", before_query
+    return urllib.parse.ParseResult(scheme, netloc, path, "", query, "")
+
+
+def _url_suffix(parsed: urllib.parse.ParseResult) -> str:
+    """Return the params/query/fragment suffix of a parsed URL."""
+    suffix = ""
+    if parsed.params:
+        suffix += f";{parsed.params}"
+    if parsed.query:
+        suffix += f"?{parsed.query}"
+    if parsed.fragment:
+        suffix += f"#{parsed.fragment}"
+    return suffix
+
+
+_warned_unsupported_query_params: set[tuple[str, str]] = set()
+_warned_read_remote_fallback = False
+
+
+def _collect_sync_query_params(
+    raw_url: str,
+    *,
+    source: str,
+    consumed: frozenset[str] = frozenset(),
+    strip_fragment: bool = False,
+) -> dict[str, str]:
+    """Extract supported sync query params; warn once about unsupported ones.
+
+    ``strip_fragment`` is enabled for remote URL forms (``TURSO_SYNC_URL`` and
+    a host-bearing ``DATABASE_URL``) where ``#`` starts a URL fragment. Local
+    SQLite URLs keep ``#`` as part of the path/query per SQLAlchemy semantics.
+    """
+    if strip_fragment:
+        raw_url = raw_url.split("#", 1)[0]
+    parsed = _parse_url_parts(raw_url)
+    params: dict[str, str] = {}
+    for key, value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+        if key in _SYNC_REPLICA_QUERY_PARAMS:
+            params[key] = value
+        elif key in consumed:
+            continue
+        else:
+            marker = (source, key)
+            with _warn_lock:
+                should_warn = marker not in _warned_unsupported_query_params
+                if should_warn:
+                    _warned_unsupported_query_params.add(marker)
+            if should_warn:
+                logger.warning(
+                    "Ignoring unsupported %s query parameter %r for Turso Sync replica.",
+                    source,
+                    key,
+                )
+    return params
+
+
+_warn_lock = threading.Lock()
+_invalid_sync_interval_warned: set[str] = set()
+
+
+def _parse_sync_interval(raw: str | None) -> float | None:
+    """Parse ``TURSO_SYNC_INTERVAL`` (seconds); warn and return None if invalid."""
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = float("nan")
+    if not math.isfinite(value) or value <= 0:
+        # 同じ不正値の警告をプロセス内で1回に抑える（read/write engine 構築時など）。
+        with _warn_lock:
+            should_warn = raw not in _invalid_sync_interval_warned
+            if should_warn:
+                _invalid_sync_interval_warned.add(raw)
+        if should_warn:
+            logger.warning(
+                "Invalid TURSO_SYNC_INTERVAL=%r ignored; background sync disabled.",
+                raw,
+            )
+        return None
+    return value
+
+
+def _parse_remote_target(raw_url: str) -> tuple[str, str | None]:
+    """Return ``(remote_url, token)`` from a Turso URL string.
+
+    Accepts ``libsql://`` / ``turso://`` / ``https://`` / ``http://`` and
+    ``sqlite+libsql://`` remote URL forms. The returned URL is https except
+    for an explicit ``http://`` URL whose host is loopback (localhost /
+    127.0.0.1 / ::1); non-loopback http is rejected. Query parameters
+    ``auth_token`` / ``authToken`` and URL userinfo
+    (``libsql://<token>@host``) are extracted as the token; ``secure=true`` and
+    other URL query parameters are dropped because Turso Sync takes the remote
+    endpoint and token separately.
+    """
+    # Remote URLs follow normal URL semantics where ``#`` begins a fragment.
+    raw_without_fragment = raw_url.split("#", 1)[0]
+    parsed = _parse_url_parts(raw_without_fragment)
+    scheme = parsed.scheme.lower()
+    query = urllib.parse.parse_qs(parsed.query)
+    token_values = query.get("auth_token") or query.get("authToken")
+    token = token_values[0] if token_values else None
+
+    if scheme == "https":
+        remote_scheme = "https"
+    elif scheme == "http":
+        # トークンを平文送信しないよう、ループバック以外の http は拒否する。
+        if (parsed.hostname or "").lower() not in {
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        }:
+            raise ValueError(
+                "http:// Turso remote URLs are only allowed for loopback hosts; "
+                "use https://"
+            )
+        remote_scheme = "http"
+    elif scheme in _REMOTE_URL_SCHEMES:
+        remote_scheme = "https"
+    else:
+        # URL にトークンが含まれ得るため、例外メッセージへ生 URL を出さない。
+        raise ValueError(
+            f"Unsupported Turso remote URL scheme: {scheme or '<empty>'}"
+        )
+
+    netloc = parsed.netloc
+    if not netloc:
+        # ホストのユーザー情報にもトークンが含まれ得るため最低限の情報だけ出す。
+        raise ValueError(
+            f"Turso remote URL is missing a host (scheme: {scheme})"
+        )
+    if "@" in netloc:
+        userinfo, netloc = netloc.rsplit("@", 1)
+        if not token:
+            token = urllib.parse.unquote(userinfo.split(":", 1)[0])
+    try:
+        authority = urllib.parse.urlsplit(f"{remote_scheme}://{netloc}")
+        hostname = authority.hostname
+        _ = authority.port
+    except ValueError:
+        raise ValueError(
+            f"Turso remote URL has an invalid authority (scheme: {scheme})"
+        ) from None
+    if not hostname:
+        raise ValueError(
+            f"Turso remote URL is missing a host (scheme: {scheme})"
+        )
+    path = parsed.path.rstrip("/")
+    remote_url = urllib.parse.urlunsplit((remote_scheme, netloc, path, "", ""))
+    return remote_url, token
+
+
+def _remote_url_from_database_url(db_url: str) -> tuple[str, str | None] | None:
+    """Return remote URL/token when ``db_url`` is a host-bearing Turso URL."""
+    parsed = _parse_url_parts(db_url)
+    scheme = parsed.scheme.lower()
+    if scheme.startswith(("sqlite+libsql", "sqlite+turso")) and (
+        scheme not in _SQLITE_PLUS_SCHEMES
+    ):
+        raise ValueError(f"Unsupported sqlite Turso URL scheme: {scheme}")
+    if not parsed.netloc:
+        return None
+    if scheme in _REMOTE_URL_SCHEMES:
+        return _parse_remote_target(db_url)
+    return None
+
+
+def _sqlite_database_component(parsed: urllib.parse.ParseResult) -> str:
+    """Return the SQLAlchemy SQLite database component for a parsed URL."""
+    path = parsed.path or ""
+    if path.startswith("/"):
+        return path[1:]
+    return path
+
+
+_SQLITE_URI_TRUE_TOKENS = frozenset({"true", "yes", "on", "y", "t", "1"})
+_SQLITE_URI_FALSE_TOKENS = frozenset({"false", "no", "off", "n", "f", "0"})
+_PYSQLITE_CONNECT_ARG_KEYS = frozenset(
+    {
+        "uri",
+        "timeout",
+        "isolation_level",
+        "detect_types",
+        "check_same_thread",
+        "cached_statements",
+    }
+)
+
+
+def _sqlite_uri_enabled_query_pairs(
+    pairs: Sequence[tuple[str, str]],
+) -> bool:
+    """True when the SQLite URL query enables ``uri`` (SQLAlchemy bool token).
+
+    A duplicate ``uri`` key is stored as a tuple by ``make_url`` and SQLAlchemy
+    coerces any non-empty tuple with ``bool(tuple)`` (truthy), so duplicates
+    are treated as enabled here as well.
+    """
+    values = [value for key, value in pairs if key == "uri"]
+    if not values:
+        return False
+    if len(values) > 1:
+        return True
+    value = urllib.parse.unquote(values[0]).strip().lower()
+    return value in _SQLITE_URI_TRUE_TOKENS
+
+
+def _sqlite_query_mode_is_memory(
+    pairs: Sequence[tuple[str, str]],
+) -> bool:
+    """Whether the effective SQLite URI query selects ``mode=memory``.
+
+    SQLAlchemy's pysqlite dialect rebuilds the SQLite URI query from decoded
+    values, sorted by key, and SQLite treats the first ``#`` as the fragment
+    boundary. Reproduce that effective query before checking the exact
+    case-sensitive ``mode=memory`` value.
+    """
+    grouped: dict[str, list[str]] = {}
+    for key, value in pairs:
+        if key in _PYSQLITE_CONNECT_ARG_KEYS:
+            continue
+        grouped.setdefault(key, []).append(value)
+    rendered: list[str] = []
+    for key in sorted(grouped):
+        values = grouped[key]
+        value = str(tuple(values)) if len(values) > 1 else values[0]
+        rendered.append(f"{key}={value}")
+    effective = "&".join(rendered).split("#", 1)[0]
+    for segment in effective.split("&"):
+        key, sep, value = segment.partition("=")
+        if key == "mode" and sep:
+            if len(grouped.get("mode", [])) != 1:
+                return False
+            return urllib.parse.unquote(value) == "memory"
+    return False
+
+
+def _ensure_sqlite_uri_flag(db_url: str) -> str:
+    """Add ``uri=true`` for SQLite ``file:`` database URLs when missing.
+
+    SQLAlchemy's pysqlite dialect only interprets ``file:...?mode=memory`` as
+    a SQLite URI (and passes the query string to sqlite3) when the URL carries
+    ``uri=true``; without it the URI is treated as an ordinary file name.
+
+    The SQLAlchemy URL query is decoded when ``make_url`` parses it and emitted
+    without percent-encoding again by the pysqlite dialect. To make the final
+    SQLite URI query reach sqlite3 unchanged (``+``, ``%XX``, ``#``, etc.), the
+    raw SQLite query components are encoded for the SQLAlchemy URL layer. Bare
+    query segments without ``=`` and duplicate keys are rejected because
+    SQLAlchemy's mapping cannot round-trip them safely.
+    """
+    db_url = _normalize_url_scheme(db_url)
+    parsed = _parse_url_parts(db_url)
+    database = _sqlite_database_component(parsed)
+    if not database.startswith("file:"):
+        return db_url
+    if "?" in db_url:
+        prefix, raw_query = db_url.split("?", 1)
+    else:
+        prefix, raw_query = db_url, ""
+    raw_segments = raw_query.split("&") if raw_query else []
+    encoded_segments: list[str] = []
+    seen_keys: set[str] = set()
+    uri_tokens: list[bool] = []
+    uri_seen = 0
+    for segment in raw_segments:
+        if not segment:
+            continue
+        raw_key, eq, raw_value = segment.partition("=")
+        decoded_key = urllib.parse.unquote(raw_key)
+        if decoded_key.lower() == "uri":
+            uri_seen += 1
+            if uri_seen > 1:
+                raise ValueError(
+                    "Duplicate SQLite URI query parameter: 'uri' is not "
+                    "supported."
+                )
+            if "#" in raw_value or not eq:
+                raise ValueError(
+                    "Unsupported SQLite URI 'uri' parameter with '#' or no "
+                    "value; use uri=true or uri=false."
+                )
+            token = urllib.parse.unquote(raw_value).strip().lower()
+            if token in _SQLITE_URI_TRUE_TOKENS:
+                uri_tokens.append(True)
+            elif token in _SQLITE_URI_FALSE_TOKENS:
+                uri_tokens.append(False)
+            else:
+                raise ValueError(
+                    f"Invalid SQLite URI 'uri' value {raw_value!r}; "
+                    "use uri=true or uri=false."
+                )
+            continue
+        if not eq:
+            raise ValueError(
+                "Unsupported SQLite URI query parameter without '=': "
+                f"{decoded_key!r}; use key=value."
+            )
+        if decoded_key in seen_keys:
+            raise ValueError(
+                "Duplicate SQLite URI query parameter: "
+                f"{decoded_key!r} is not supported."
+            )
+        seen_keys.add(decoded_key)
+        encoded_key = urllib.parse.quote_plus(raw_key, safe="")
+        encoded_value = urllib.parse.quote_plus(raw_value, safe="")
+        encoded_segments.append(f"{encoded_key}={encoded_value}")
+    if uri_tokens and not any(uri_tokens):
+        # Explicit uri=false disables SQLite URI parsing; keep it as-is so
+        # the pysqlite dialect opens the literal filename instead of a URI.
+        return db_url
+    encoded_segments.append("uri=true")
+    return f"{prefix}?{'&'.join(encoded_segments)}"
+
+
+def _empty_local_db_file(path: str) -> bool:
+    """True when ``path`` does not exist yet or is a zero-byte file."""
+    if path == ":memory:":
+        return True
+    try:
+        return os.path.getsize(path) == 0
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        logger.warning(
+            "Could not inspect local replica file %s (%s); assuming non-empty.",
+            path,
+            exc,
+        )
+        return False
+
+
+def _is_memory_database_url(
+    db_url: str, *, assume_uri_if_missing: bool = False
+) -> bool:
+    """True for SQLite in-memory database URLs (``:memory:`` / shared memory).
+
+    Mirrors ``_is_memory_engine`` using the SQLAlchemy database component:
+    ``sqlite://`` / ``sqlite:///`` / ``sqlite:///:memory:`` and
+    ``file::memory:`` / ``mode=memory`` URLs are memory, while the four-slash
+    ``sqlite:////:memory:`` is the literal absolute file ``/:memory:``.
+    Netloc-only ``sqlite://foo.db`` is treated as a relative file path here
+    (plain config normalizes it to an explicit file URL) even though SQLAlchemy
+    alone parses its database component as ``None``.
+
+    ``assume_uri_if_missing`` is for ``build_database_config`` before it adds
+    the ``uri=true`` query flag; explicit ``uri=false`` still disables URI
+    interpretation.
+    """
+    parsed = _parse_url_parts(db_url)
+    database = _sqlite_database_component(parsed)
+    if not database and parsed.netloc and not (parsed.path or ""):
+        database = parsed.netloc
+    if not database or database == ":memory:":
+        return True
+    if not database.startswith("file:"):
+        return False
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=False)
+    has_uri = any(key == "uri" for key, _ in pairs)
+    if has_uri:
+        if not _sqlite_uri_enabled_query_pairs(pairs):
+            return False
+    elif not assume_uri_if_missing:
+        return False
+    path_is_memory = _sqlite_uri_local_path(database) == ":memory:"
+    if "#" in database:
+        return path_is_memory
+    if path_is_memory:
+        return True
+    return _sqlite_query_mode_is_memory(pairs)
+
+
+def _resolve_local_db_path(db_url: str) -> Path:
+    """Resolve the local database file path from ``DATABASE_URL``."""
+    parsed = _parse_url_parts(db_url)
+    scheme = parsed.scheme.lower()
+    if scheme not in _LOCAL_SQLITE_SCHEMES:
+        # URL にトークンが含まれ得るため、scheme 名だけを出す。
+        raise ValueError(
+            "Unsupported DATABASE_URL scheme for Turso Sync replica: "
+            f"{scheme or '<empty>'}"
+        )
+    db_url = _ensure_sqlite_uri_flag(db_url)
+    parsed = _parse_url_parts(db_url)
+    if _is_memory_database_url(db_url):
+        raise ValueError(
+            "In-memory SQLite DATABASE_URL cannot be used as a Turso Sync replica; "
+            "use a local file path."
+        )
+    database = _sqlite_database_component(parsed)
+    if database.startswith("file:"):
+        pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if not _sqlite_uri_enabled_query_pairs(pairs):
+            return Path(database).absolute()
+        uri_path = _sqlite_uri_local_path(database)
+        if uri_path is None:
+            raise ValueError(
+                "Unsupported SQLite file URI authority for Turso Sync replica; "
+                "use a local file path."
+            )
+        return Path(uri_path).absolute()
+    path_str = parsed.path or ""
+    if path_str.startswith("/./"):
+        # ``./`` 付き相対パスはプロジェクトルート (PKG_ROOT) 基準。
+        local_path = Path(PKG_ROOT) / path_str[3:].lstrip("/")
+    elif path_str:
+        local_path = Path(path_str)
+    elif parsed.netloc:
+        # ``sqlite://foo.db`` のような相対指定はホスト部がパスになる。
+        local_path = Path(parsed.netloc)
+    else:
+        local_path = Path(DEFAULT_DB_PATH)
+    return local_path.absolute()
+
+
+def _isolated_replica_path(base: Path, tag: str) -> Path:
+    """Return a sibling replica path as ``<stem>.<tag>.db``.
+
+    Examples: ``hw_genie.db`` -> ``hw_genie.remote.db``;
+    ``my.sqlite`` -> ``my.remote.db``; extensionless ``my`` -> ``my.remote.db``.
+    """
+    return base.with_name(f"{base.stem}.{tag}.db")
+
+
+def _build_sync_replica_config(
+    local_path: Path,
+    remote_url: str,
+    auth_token: str | None,
+    *,
+    pull_on_checkout: bool,
+    extra_query: Mapping[str, str] | None = None,
+) -> tuple[str, DatabaseConfig]:
+    """Build the ``sqlite+turso_sync`` URL and Turso Sync connect args."""
+    local_uri = "/" + local_path.as_posix().lstrip("/")
+    db_url = f"sqlite+turso_sync:///{local_uri}"
+    query = dict(extra_query or {})
+    if pull_on_checkout:
+        query["pull_on_checkout"] = "true"
+    if query:
+        db_url += f"?{urllib.parse.urlencode(query)}"
+    connect_args: dict[str, Any] = {"remote_url": remote_url}
+    if auth_token:
+        connect_args["auth_token"] = auth_token
+    return db_url, cast(DatabaseConfig, connect_args)
+
+
+def _replica_query_params(
+    db_url: str, sync_url: str | None
+) -> dict[str, str]:
+    """Collect supported query params from DATABASE_URL and TURSO_SYNC_URL."""
+    extra: dict[str, str] = {}
+    if sync_url:
+        extra.update(
+            _collect_sync_query_params(
+                sync_url,
+                source="TURSO_SYNC_URL",
+                consumed=_CONSUMED_REMOTE_QUERY_PARAMS,
+                strip_fragment=True,
+            )
+        )
+    extra.update(
+        _collect_sync_query_params(
+            db_url,
+            source="DATABASE_URL",
+            consumed=frozenset({"uri"}),
+        )
+    )
+    return extra
+
+
+def build_database_config(env: Mapping[str, str] | None = None) -> tuple[str, DatabaseConfig]:
+    """Build the database connection URL and SQLAlchemy connect_args.
 
     Reads the relevant environment variables (or ``os.environ`` when ``env`` is
     omitted, loading ``.env`` on first use) and resolves the final ``db_url`` /
-    ``connect_args`` pair. Passing an explicit ``env`` mapping keeps the call
-    side-effect free and safe to use from tests instead of ``os.environ``.
+    ``connect_args`` pair. Passing an explicit ``env`` mapping avoids reading or
+    mutating ``os.environ`` (it may still update process-local warning-dedupe
+    state so repeated configuration builds warn once).
 
-    Turso Embedded Replicas (Syncs) are enabled by setting ``TURSO_SYNC_URL``.
-    In that mode the local SQLite file (from ``DATABASE_URL``) becomes a replica
-    that is synchronised with the remote database.
+    Modes:
 
-    Returns:
-        tuple: ``(db_url, connect_args)``.
+    - Plain local SQLite (default): ``DATABASE_URL`` is a local ``sqlite://``
+      URL and ``TURSO_SYNC_URL`` is unset.
+    - Turso Sync replica: set ``TURSO_SYNC_URL`` (with ``TURSO_AUTH_TOKEN``)
+      and a local ``DATABASE_URL`` path. The local file is a replica that pulls
+      on connect and pushes after commit.
+    - Remote-only config: a remote ``DATABASE_URL`` (``sqlite+libsql://host``
+      or ``libsql://host``) also runs as a sync replica using an isolated local
+      cache file (``data/hw_genie.remote.db``) that pulls on every checkout.
+    - ``TURSO_READ_REMOTE=true``: reads use an isolated replica file
+      (``<stem>.remote.db``) with pull-on-checkout and no sharing with the main
+      local replica file, avoiding cross-process WAL contention while keeping
+      remote reads fresh.
     """
     if env is None:
         ensure_env_loaded()
         env = os.environ
 
-    # 環境変数 DATABASE_URL で接続先を切り替え可能に
-    db_url = env.get("DATABASE_URL", DEFAULT_DB_URL)
+    db_url = _normalize_url_scheme(env.get("DATABASE_URL", DEFAULT_DB_URL))
+    sync_url = env.get("TURSO_SYNC_URL")
+    auth_token = env.get("TURSO_AUTH_TOKEN")
 
-    # 接続時の引数
-    connect_args: dict[str, Any] = {}
-
-    turso_sync_url = env.get("TURSO_SYNC_URL")
-    turso_auth_token = env.get("TURSO_AUTH_TOKEN")
-    turso_sync_interval = env.get("TURSO_SYNC_INTERVAL")
-
-    # A remote libSQL URL (e.g. sqlite+libsql://host/db) cannot be turned into a
-    # local embedded replica, so TURSO_SYNC_URL is ignored in that case and the
-    # remote connection is used as-is.
-    # A relative local URL like ``sqlite://foo.db`` parses with hostname="foo.db"
-    # but an empty path; a real remote libSQL URL always carries a non-empty db
-    # path, so require both hostname AND path to avoid misclassifying relatives.
-    _parsed = urllib.parse.urlparse(db_url)
-    is_remote_libsql = bool(
-        turso_sync_url
-        and ("libsql" in db_url)
-        and _parsed.hostname
-        and _parsed.path
-    )
-    del _parsed
-
-    if env.get("TURSO_READ_REMOTE", "false").lower() == "true":
-        if not turso_sync_url:
-            # 設定漏れ: read remote を希望しているのに sync URL が無い。
-            # サイレントにローカル replica へフォールバックせず警告する。
-            logger.warning(
-                "TURSO_READ_REMOTE=true but TURSO_SYNC_URL is not set; "
-                "falling back to local file mode."
-            )
-        else:
-            # Read directly from the remote Turso primary instead of a local
-            # embedded replica. This avoids wal_insert_begin failed contention
-            # that occurs when multiple parallel hw-genie processes each open the
-            # SAME local replica file and race to write its WAL during sync().
-            # Reads stay fresh because they hit the primary directly. Pair with
-            # TURSO_WRITE_REMOTE=true for a fully remote (no local file) setup.
-            #
-            # NOTE: built inline (not via build_write_database_config) so that
-            # TURSO_READ_REMOTE=true without TURSO_WRITE_REMOTE does not recurse
-            # infinitely (build_write_database_config's fallback re-enters this
-            # function). In that case writes also go remote because the write
-            # engine reuses the (remote) read engine.
-            return _build_remote_libsql_url(env)
-
-    if turso_sync_url and not is_remote_libsql:
-        # Determine the local database file path to act as the replica.
-        # Use pathlib for OS-agnostic, robust path normalisation.
-        if db_url.startswith(("sqlite+libsql:///", "sqlite:///")):
-            parsed = urllib.parse.urlparse(db_url)
-            # urlparse keeps the URL's leading "/" (the authority delimiter of
-            # the sqlite:/// scheme) in the path. A leading "./" marks a path
-            # *relative to the project root* (PKG_ROOT): this lets the same
-            # .env work both inside the Docker container (PKG_ROOT=/app ->
-            # /app/data) and on a host machine (PKG_ROOT=<repo root> ->
-            # <repo>/data). Any other (absolute) path is used verbatim; an
-            # explicit absolute path may also use the 4-slash form
-            # (sqlite+libsql:////abs/path).
-            path_str = parsed.path or "."
-            if path_str.startswith("/."):
-                local_path = Path(PKG_ROOT) / path_str[2:].lstrip("/")
-            else:
-                local_path = Path(path_str)
-        elif "libsql" in db_url or "sqlite" in db_url:
-            # Triple-slash でないローカル/相対指定 (例: sqlite+libsql://my.db,
-            # sqlite://my.db) の場合はユーザー指定のパスを尊重し、DEFAULT で
-            # 上書きしてデータ場所が意図せず変わるのを防ぐ。
-            parsed = urllib.parse.urlparse(db_url)
-            local_path = Path(parsed.path or DEFAULT_DB_PATH)
-        else:
-            local_path = Path(DEFAULT_DB_PATH)
-
-        # Normalise to an absolute path. Use absolute() (not resolve()) so that
-        # symlink-based paths like /tmp stay as the user specified, while still
-        # resolving relative-to-cwd paths. Handles Windows drive paths too.
-        local_path = local_path.absolute()
-
-        # Build a libSQL Embedded Replica URL pointing at the LOCAL file.
-        # The TursoReplicaDialect (registered for ``sqlite.libsql``) reads the
-        # sync_url/auth_token/sync_interval query parameters and forwards them to
-        # libsql_experimental.connect so the local file is opened as a synced
-        # replica rather than a plain "File mode" database.
-        # Normalise to exactly one leading slash so absolute paths render as
-        # "sqlite+libsql:////abs/path" (4 slashes) and relative paths as
-        # "sqlite+libsql:///rel/path" (3 slashes).
-        local_uri = "/" + local_path.as_posix().lstrip("/")
-        query = {"sync_url": turso_sync_url}
-        if turso_auth_token:
-            query["auth_token"] = turso_auth_token
-        if turso_sync_interval:
-            try:
-                query["sync_interval"] = str(float(turso_sync_interval))
-            except (ValueError, TypeError):
-                logger.warning(
-                    "Invalid TURSO_SYNC_INTERVAL=%r ignored; falling back to the "
-                    "default sync interval.",
-                    turso_sync_interval,
-                )
-        db_url = (
-            f"sqlite+libsql:///{local_uri}?"
-            f"{urllib.parse.urlencode(query)}"
+    remote_from_db_url = _remote_url_from_database_url(db_url)
+    if remote_from_db_url is not None:
+        remote_url, url_token = remote_from_db_url
+        token = url_token or auth_token
+        local_path = _isolated_replica_path(Path(DEFAULT_DB_PATH), "remote")
+        extra_query = _collect_sync_query_params(
+            db_url,
+            source="DATABASE_URL",
+            consumed=_CONSUMED_REMOTE_QUERY_PARAMS,
+            strip_fragment=True,
         )
+        return _build_sync_replica_config(
+            local_path,
+            remote_url,
+            token,
+            pull_on_checkout=True,
+            extra_query=extra_query,
+        )
+
+    if _env_true(env, "TURSO_READ_REMOTE"):
+        if not sync_url:
+            global _warned_read_remote_fallback
+            with _warn_lock:
+                should_warn = not _warned_read_remote_fallback
+                if should_warn:
+                    _warned_read_remote_fallback = True
+            if should_warn:
+                logger.warning(
+                    "TURSO_READ_REMOTE=true but TURSO_SYNC_URL is not set; "
+                    "falling back to local file mode."
+                )
+        else:
+            remote_url, url_token = _parse_remote_target(sync_url)
+            token = url_token or auth_token
+            local_path = _isolated_replica_path(
+                _resolve_local_db_path(db_url), "remote"
+            )
+            return _build_sync_replica_config(
+                local_path,
+                remote_url,
+                token,
+                pull_on_checkout=True,
+                extra_query=_replica_query_params(db_url, sync_url),
+            )
+
+    if sync_url:
+        remote_url, url_token = _parse_remote_target(sync_url)
+        token = url_token or auth_token
+        local_path = _resolve_local_db_path(db_url)
+        return _build_sync_replica_config(
+            local_path,
+            remote_url,
+            token,
+            pull_on_checkout=False,
+            extra_query=_replica_query_params(db_url, sync_url),
+        )
+
+    connect_args: dict[str, Any] = {}
+    parsed_url = _parse_url_parts(db_url)
+    scheme = parsed_url.scheme.lower()
+    if (
+        scheme in _LOCAL_SQLITE_SCHEMES
+        and scheme != "sqlite"
+        and _is_memory_database_url(db_url, assume_uri_if_missing=True)
+    ):
+        # Local ``sqlite+libsql:///:memory:`` / shared-memory URI etc. without a
+        # remote target becomes standard SQLite while preserving its path and
+        # query string (``file:memdb1?mode=memory`` must keep its name).
+        path = parsed_url.path or ""
+        if path:
+            db_url = f"sqlite://{path}{_url_suffix(parsed_url)}"
+        else:
+            db_url = f"sqlite:///:memory:{_url_suffix(parsed_url)}"
+        scheme = "sqlite"
+    elif scheme in _LOCAL_SQLITE_SCHEMES and scheme != "sqlite":
+        # Local ``sqlite+libsql:///...`` / ``sqlite+turso_sync:///...`` /
+        # hostless ``libsql:///...`` input without a remote target uses the
+        # standard local SQLite driver.
+        local_path = _resolve_local_db_path(db_url)
+        local_uri = "/" + local_path.as_posix().lstrip("/")
+        db_url = f"sqlite:///{local_uri}{_url_suffix(parsed_url)}"
+        scheme = "sqlite"
+    elif scheme == "sqlite" and not _is_memory_database_url(db_url) and (
+        parsed_url.path or ""
+    ).startswith("/./"):
+        # ``sqlite:///./data/...`` の ``./`` 相対パスは PKG_ROOT 基準。
+        # 明示されたクエリ/フラグメント（isolation_level 等）は保持する。
+        local_path = _resolve_local_db_path(db_url)
+        local_uri = "/" + local_path.as_posix().lstrip("/")
+        db_url = f"sqlite:///{local_uri}{_url_suffix(parsed_url)}"
+    elif (
+        scheme == "sqlite"
+        and not _is_memory_database_url(db_url)
+        and parsed_url.netloc
+        and not (parsed_url.path or "")
+    ):
+        # ``sqlite://foo.db`` は SQLAlchemy 単体では database=None（memory）に
+        # なるため、レプリカ側と同じ cwd 相対ファイルとして明示 URL に直す。
+        local_path = _resolve_local_db_path(db_url)
+        local_uri = "/" + local_path.as_posix().lstrip("/")
+        db_url = f"sqlite:///{local_uri}{_url_suffix(parsed_url)}"
+    if scheme == "sqlite" or scheme.startswith("sqlite+"):
         connect_args["check_same_thread"] = False
-
-    elif "libsql" in db_url:
-        # URLに認証トークンが含まれている場合、sqlalchemy-libsql のバグ/制限を回避するため、
-        # クエリ文字列からトークンを抽出して connect_args["auth_token"] に設定する
-        parsed = urllib.parse.urlparse(db_url)
-        query_params = urllib.parse.parse_qs(parsed.query)
-
-        token = None
-        if "auth_token" in query_params:
-            token = query_params["auth_token"][0]
-        elif "authToken" in query_params:
-            token = query_params["authToken"][0]
-
-        if token:
-            connect_args["auth_token"] = token
-
-            # クエリパラメータからトークンを除去し、重複エラーを防ぐ
-            new_query_params = {k: v for k, v in query_params.items() if k not in ("auth_token", "authToken")}
-            # secure=true がない場合は付加して強制的に SSL 接続にする（308 リダイレクト回避）
-            if "secure" not in new_query_params:
-                new_query_params["secure"] = ["true"]
-
-            new_query = urllib.parse.urlencode(new_query_params, doseq=True)
-            # 末尾スラッシュ付きのパスにしてパースエラーを防ぐ
-            path = parsed.path if parsed.path else "/"
-            db_url = urllib.parse.urlunparse(parsed._replace(path=path, query=new_query))
-
-    elif "sqlite" in db_url:
-        # ローカル SQLite の場合は書き込みロックを防止する設定を付与
-        connect_args["check_same_thread"] = False
-        connect_args["timeout"] = 30  # 30秒まで待機（並列アクセス対策）
-
-    # libsql ブランチで check_same_thread が未設定の場合の安全なデフォルトを保証。
-    # TypedDict の必須キー check_same_thread を常に満たすため。
-    connect_args.setdefault("check_same_thread", False)
-
-
+        connect_args["timeout"] = 30
+        db_url = _ensure_sqlite_uri_flag(db_url)
     return db_url, cast(DatabaseConfig, connect_args)
 
 
-def _build_remote_libsql_url(
+def _build_write_config(
     env: Mapping[str, str],
+    read_config: tuple[str, DatabaseConfig],
 ) -> tuple[str, DatabaseConfig]:
-    """Build a direct remote libSQL connection URL from ``TURSO_SYNC_URL``.
+    """Build the write config, reusing an already-built read config."""
+    sync_url = env.get("TURSO_SYNC_URL")
+    if not sync_url or not _env_true(env, "TURSO_WRITE_REMOTE"):
+        return read_config
+    db_url = _normalize_url_scheme(env.get("DATABASE_URL", DEFAULT_DB_URL))
+    if _env_true(env, "TURSO_READ_REMOTE") or _remote_url_from_database_url(
+        db_url
+    ) is not None:
+        return read_config
 
-    ``TURSO_SYNC_URL`` may be expressed either as:
-      - libsql://host            (canonical form, per AGENTS.md)
-      - https://host(?secure=...)  (already https; the ?secure=true query is
-        just stripped and re-appended as a dialect hint)
-    In every case we end up with an https remote connection so the dialect uses
-    TLS instead of defaulting to http://, which triggers a 308 Permanent
-    Redirect from Turso. The full netloc (user:pass@host:port) is preserved so
-    that token-in-URL forms (e.g. libsql://<token>@host) are not dropped.
-    """
-    turso_sync_url = env.get("TURSO_SYNC_URL")
-    turso_auth_token = env.get("TURSO_AUTH_TOKEN")
-    if not turso_sync_url:
-        raise ValueError("TURSO_SYNC_URL is required")
-    parsed = urllib.parse.urlparse(turso_sync_url)
-    netloc = parsed.netloc or turso_sync_url
-    # urlparse on a non-standard scheme (libsql://) may leave the scheme in
-    # netloc; strip a stray "libsql://" prefix so only host[:port] (and any
-    # userinfo) remains. userinfo (token@host) is preserved as-is.
-    if netloc.startswith("libsql://"):
-        netloc = netloc[len("libsql://"):]
-    remote_url = f"sqlite+libsql://{netloc}/?secure=true"
-    connect_args: DatabaseConfig = {"check_same_thread": False}
-    if turso_auth_token:
-        connect_args["auth_token"] = turso_auth_token
-    return remote_url, connect_args
+    remote_url, url_token = _parse_remote_target(sync_url)
+    token = url_token or env.get("TURSO_AUTH_TOKEN")
+    writer_path = _isolated_replica_path(
+        _resolve_local_db_path(db_url), "write"
+    )
+    return _build_sync_replica_config(
+        writer_path,
+        remote_url,
+        token,
+        pull_on_checkout=False,
+        extra_query=_replica_query_params(db_url, sync_url),
+    )
 
 
 def build_write_database_config(env: Mapping[str, str] | None = None) -> tuple[str, DatabaseConfig]:
     """Build the DB config used for WRITE operations.
 
-    When ``TURSO_WRITE_REMOTE=true`` (and ``TURSO_SYNC_URL`` is configured),
-    writes go **directly to the remote Turso primary** instead of through the
-    local embedded replica. This avoids replica-vs-replica write conflicts when
-    the same database is written from multiple machines (e.g. Windows writes,
-    Mac reads): every writer talks straight to the single primary, and readers
-    pull the latest via their replica's ``sync()``.
-
-    With the flag off (default), writes use the same replica config as reads
-    (backwards compatible).
+    With ``TURSO_WRITE_REMOTE=true``, a local ``DATABASE_URL`` and a sync URL
+    (and without ``TURSO_READ_REMOTE=true``), writes go through an isolated
+    writer replica file (``<stem>.write.db``, e.g.
+    ``data/hw_genie.write.db``) that pushes every commit to the remote.
+    ``TURSO_READ_REMOTE=true`` or a remote ``DATABASE_URL`` already gives the
+    read engine an isolated replica file, so writes share that engine instead
+    (``TURSO_WRITE_REMOTE`` has no effect in those modes, and for a remote
+    ``DATABASE_URL`` ``TURSO_SYNC_URL`` is ignored too). Other cases reuse the
+    standard read config.
     """
     if env is None:
         ensure_env_loaded()
         env = os.environ
-
-    if (
-        env.get("TURSO_WRITE_REMOTE", "false").lower() == "true"
-        and env.get("TURSO_SYNC_URL")
-    ):
-        return _build_remote_libsql_url(env)
-
-    # Fall back to the standard (replica) config for writes.
-    return build_database_config(env)
+    read_config = build_database_config(env)
+    return _build_write_config(env, read_config)
 
 
 # Module-level cache for the lazily-initialised engine / session factory.
@@ -1054,6 +1697,93 @@ _SessionLocal: sessionmaker[Session] | None = None
 _write_engine: Engine | None = None
 _WriteSessionLocal: sessionmaker[Session] | None = None
 _init_lock = threading.RLock()
+_background_sync_state: weakref.WeakKeyDictionary[
+    Engine, tuple[threading.Event, threading.Thread | None]
+] = weakref.WeakKeyDictionary()
+_background_sync_lock = threading.Lock()
+
+
+def _on_checkout_pull(
+    dbapi_connection: Any, connection_record: Any, connection_proxy: Any
+) -> None:
+    """Refresh a pull-on-checkout replica connection before it is used."""
+    if not _sync_on_connect_enabled():
+        return
+    _pull_best_effort(dbapi_connection, label="on checkout")
+
+
+def _stop_background_sync(engine: Engine) -> None:
+    """Stop the background sync thread associated with ``engine`` (if any)."""
+    with _background_sync_lock:
+        state = _background_sync_state.pop(engine, None)
+    if state is not None:
+        state[0].set()
+
+
+def _start_background_sync(engine: Engine, interval: float | None) -> None:
+    """Start a daemon thread that pushes/pulls a replica every sync interval.
+
+    ``TURSO_SYNC_INTERVAL`` is only useful for long-lived processes (e.g. the
+    bulk runner containers); short-lived CLI commands rely on the on-connect
+    pull. Automatic sync respects ``TURSO_SYNC_ON_CONNECT=false`` at start and
+    before every tick. The thread holds only a weak reference to ``engine`` and
+    is stopped when the engine is garbage-collected or ``_stop_background_sync``
+    is called.
+    """
+    if (
+        interval is None
+        or not _is_embedded_replica(engine)
+        or not _env_auto_sync_enabled()
+    ):
+        return
+    with _background_sync_lock:
+        if engine in _background_sync_state:
+            return
+        stop_event = threading.Event()
+        _background_sync_state[engine] = (stop_event, None)
+    engine_ref = weakref.ref(engine)
+    weakref.finalize(engine, stop_event.set)
+
+    def _loop() -> None:
+        while not stop_event.wait(interval):
+            if not _env_auto_sync_enabled():
+                continue
+            current = engine_ref()
+            if current is None:
+                break
+            try:
+                sync_engine_once(current, attempts=1, raise_errors=True)
+            except Exception:
+                logger.warning("Background Turso replica sync failed", exc_info=True)
+            finally:
+                # Drop the strong reference before waiting again so the engine
+                # can be garbage-collected and its finalizer can stop the thread.
+                current = None
+
+    thread = threading.Thread(
+        target=_loop, name="hw-genie-replica-sync", daemon=True
+    )
+    with _background_sync_lock:
+        if _background_sync_state.get(engine, (None, None))[0] is stop_event:
+            _background_sync_state[engine] = (stop_event, thread)
+    thread.start()
+
+
+def _create_runtime_engine(
+    db_url: str,
+    connect_args: DatabaseConfig,
+    sync_interval: float | None = None,
+) -> Engine:
+    # pool_pre_ping: チェックアウト前に疎通確認し、死んだコネクションを自動破棄して
+    # 新規接続に切り替える。
+    engine = create_engine(
+        db_url, connect_args=connect_args, pool_pre_ping=True
+    )
+    dialect = getattr(engine, "dialect", None)
+    if getattr(dialect, "_checkout_pull", False):
+        event.listen(engine, "checkout", _on_checkout_pull)
+    _start_background_sync(engine, sync_interval)
+    return engine
 
 
 def get_engine() -> Engine:
@@ -1063,12 +1793,11 @@ def get_engine() -> Engine:
         with _init_lock:
             if _engine is None:
                 db_url, connect_args = build_database_config()
-                # pool_pre_ping: チェックアウト前に疎通確認し、死んだコネクション
-                # （例: Turso 側でアイドル切断された Hrana ストリーム）を自動破棄して
-                # 新規接続に切り替える。これがないと remote モードで
-                # "stream not found" (ValueError) が再発する。
-                _engine = create_engine(
-                    db_url, connect_args=connect_args, pool_pre_ping=True
+                sync_interval = _parse_sync_interval(
+                    os.environ.get("TURSO_SYNC_INTERVAL")
+                )
+                _engine = _create_runtime_engine(
+                    db_url, connect_args, sync_interval
                 )
     return _engine
 
@@ -1096,16 +1825,25 @@ def get_write_engine() -> Engine:
             if _write_engine is None:
                 ensure_env_loaded()
                 env = os.environ
-                if env.get("TURSO_WRITE_REMOTE", "false").lower() != "true":
+                if not _env_true(env, "TURSO_WRITE_REMOTE"):
                     # No remote writes configured: reuse the (replica) read engine.
                     _write_engine = get_engine()
                 else:
-                    db_url, connect_args = build_write_database_config()
-                    # get_engine と同じ理由で pool_pre_ping=True（リモート Hrana
-                    # ストリームのアイドル切断対策）
-                    _write_engine = create_engine(
-                        db_url, connect_args=connect_args, pool_pre_ping=True
+                    read_url, read_args = build_database_config()
+                    db_url, connect_args = _build_write_config(
+                        env, (read_url, read_args)
                     )
+                    if db_url == read_url and connect_args == read_args:
+                        # TURSO_READ_REMOTE / remote DATABASE_URL already uses an
+                        # isolated replica; share the read engine for writes too.
+                        _write_engine = get_engine()
+                    else:
+                        sync_interval = _parse_sync_interval(
+                            os.environ.get("TURSO_SYNC_INTERVAL")
+                        )
+                        _write_engine = _create_runtime_engine(
+                            db_url, connect_args, sync_interval
+                        )
     return _write_engine
 
 
@@ -1146,8 +1884,9 @@ class SchemaVersionError(RuntimeError):
         self.hint = hint
 
 
-# ``schema_meta`` に保存するスキーマバージョン。``TURSO_SYNC_URL`` 設定時は
-# Turso と同期される。索引・列を追加・変更したら必ず +1 する。``init_db`` は
+# ``schema_meta`` に保存するスキーマバージョン。``TURSO_SYNC_URL`` または
+# リモート URL 形式の ``DATABASE_URL`` 設定時は Turso と同期される。
+# 索引・列を追加・変更したら必ず +1 する。``init_db`` は
 # 起動時にまずメモリ DB 以外の各 engine のローカル値を読み、すべて一致して
 # いれば ``create_all`` と ``_apply_light_migrations`` をスキップする。
 SCHEMA_VERSION = 2
@@ -1359,24 +2098,67 @@ def _ensure_ddl_transaction(conn: Connection) -> None:
         conn.exec_driver_sql("BEGIN")
 
 
+def _sqlite_uri_local_path(database: str) -> str | None:
+    """Extract a local filesystem path from a SQLite ``file:`` URI name.
+
+    SQLite ends the URI at the first ``#`` (fragment) before percent-decoding,
+    so ``hash#name.db`` opens ``hash`` while ``hash%23name.db`` opens
+    ``hash#name.db``.
+    """
+    rest = database[len("file:") :]
+    if rest.startswith("//"):
+        after = rest[2:]
+        if "/" in after:
+            authority_part, path_part = after.split("/", 1)
+            path_part = "/" + path_part
+        else:
+            authority_part, path_part = after, ""
+    else:
+        authority_part, path_part = "", rest
+    authority = urllib.parse.unquote(authority_part).lower()
+    if authority and authority != "localhost":
+        return None
+    path_part = path_part.split("#", 1)[0]
+    path = urllib.parse.unquote(path_part)
+    if not path:
+        return None
+    if os.name == "nt" and re.match(r"^/[A-Za-z]:", path):
+        path = path[1:]
+    return path
+
+
 def _local_db_file_path(engine: Engine) -> str | None:
     """Return the absolute path of the engine's local DB file.
 
-    ``None`` for remote (host-bearing) libSQL connections, in-memory
-    databases, and objects that do not expose a SQLAlchemy URL. Local file
-    engines (plain SQLite and Turso embedded replicas) read and sync that
-    file.
+    ``None`` for in-memory databases, non-SQLite engines, and objects that do
+    not expose a SQLAlchemy URL. Local file engines (plain SQLite and Turso
+    Sync replicas) read and sync that file.
     """
     url = getattr(engine, "url", None)
     if url is None:
         return None
     if not url.drivername.startswith(("sqlite", "libsql")):
         return None
+    if _is_memory_engine(engine):
+        return None
     if url.host:
         return None
     database = url.database
     if not database or database == ":memory:":
         return None
+    if database.startswith("file:"):
+        uri_pairs: list[tuple[str, str]] = []
+        for key, value in url.query.items():
+            if isinstance(value, (tuple, list)):
+                uri_pairs.extend((key, str(item)) for item in value)
+            else:
+                uri_pairs.append((key, str(value)))
+        if not _sqlite_uri_enabled_query_pairs(uri_pairs):
+            return os.path.abspath(database)
+        path = _sqlite_uri_local_path(database)
+        if path is None:
+            return None
+        return os.path.abspath(path)
     return os.path.abspath(database)
 
 
@@ -1386,19 +2168,34 @@ def _is_memory_engine(engine: Engine) -> bool:
     The check is made on the URL's database component, so a file whose path
     merely contains ``:memory:`` is not misclassified. An absent database
     component (``sqlite://``), ``:memory:``, and URI filenames that select
-    shared memory (``file:...?mode=memory``) are all in-memory.
+    shared memory (``file:...?mode=memory&uri=true``) are all in-memory.
     """
     url = getattr(engine, "url", None)
     if url is None:
         return False
     database = url.database or ""
-    if not database or database == ":memory:":
-        return True
-    if database.startswith("file::memory:"):
+    if not database:
+        # ``sqlite://foo.db`` has database=None and host="foo.db"; treat a
+        # host-bearing URL as a file path, not as in-memory.
+        return not getattr(url, "host", None)
+    if database == ":memory:":
         return True
     if not database.startswith("file:"):
         return False
-    return "mode=memory" in database or url.query.get("mode") == "memory"
+    pairs: list[tuple[str, str]] = []
+    for key, value in url.query.items():
+        if isinstance(value, (tuple, list)):
+            pairs.extend((key, str(item)) for item in value)
+        else:
+            pairs.append((key, str(value)))
+    if not _sqlite_uri_enabled_query_pairs(pairs):
+        return False
+    path_is_memory = _sqlite_uri_local_path(database) == ":memory:"
+    if "#" in database:
+        return path_is_memory
+    if path_is_memory:
+        return True
+    return _sqlite_query_mode_is_memory(pairs)
 
 
 def _ensure_local_db_directory(engine: Engine) -> None:
@@ -1730,10 +2527,11 @@ def _read_version_with_shape_check(
 def _read_schema_version(engine: Engine) -> int | None:
     """Read the stored schema version for ``engine``'s database.
 
-    Local file engines (including a Turso embedded replica) read the row
-    straight from that file: the replica's on-connect ``sync()`` would turn
-    this fast startup check into a network round-trip. Remote connections use
-    the engine. The shape check (``PRAGMA table_info``) runs on the same
+    Local file engines (including a Turso Sync replica) read the row straight
+    from that file: the replica's pull on connect would turn this fast startup
+    check into a network round-trip. Engines without a local file (custom/test
+    engines or direct remote connections, not the configured Turso replicas)
+    use the engine. The shape check (``PRAGMA table_info``) runs on the same
     connection as the version read, so the two cannot disagree, and is
     performed whenever the value would trigger a migration (unknown, ``0``, or
     older than ``SCHEMA_VERSION``).
@@ -1741,16 +2539,16 @@ def _read_schema_version(engine: Engine) -> int | None:
     The value is read with ``CAST(... AS INTEGER)``, so a non-numeric stored
     value reads as ``0`` and triggers migrations. Returns ``0`` when the
     table or row is absent. A missing local file is ``0`` for plain SQLite
-    (the next migration creates it) but ``None`` for an embedded replica: the
-    replica must be created by ``sync()`` first, so its shared schema is not
-    known yet. Returns ``None`` when the value cannot be determined at all
+    (the next migration creates it) but ``None`` for a Turso Sync replica: the
+    replica must be created by a pull first, so its shared schema is not known
+    yet. Returns ``None`` when the value cannot be determined at all
     (e.g. the read failed), which is distinct from a known version of ``0``.
     """
     path = _local_db_file_path(engine)
     if path is not None and not os.path.exists(path):
         if _is_embedded_replica(engine):
             logger.debug(
-                "Embedded replica %s has not been created yet; sync it before "
+                "Turso Sync replica %s has not been created yet; sync it before "
                 "reading its schema version.",
                 path,
             )
@@ -1802,23 +2600,42 @@ def _read_schema_version(engine: Engine) -> int | None:
     return _read_version_via(_read, source=source, shared=shared)
 
 
+_auto_sync_thread_state = threading.local()
+
+
+def _auto_sync_suppressed() -> bool:
+    """True while the current thread is inside ``_suspend_on_connect_sync``."""
+    return getattr(_auto_sync_thread_state, "suspend_depth", 0) > 0
+
+
+def _env_auto_sync_enabled() -> bool:
+    """Env setting for automatic sync (``TURSO_SYNC_ON_CONNECT``)."""
+    return os.environ.get("TURSO_SYNC_ON_CONNECT", "true").strip().lower() != "false"
+
+
 def _sync_on_connect_enabled() -> bool:
-    """True unless ``TURSO_SYNC_ON_CONNECT=false`` (the ``--no-sync`` mode)."""
-    return os.environ.get("TURSO_SYNC_ON_CONNECT", "true").lower() != "false"
+    """True unless auto sync is disabled in the env or suppressed on this thread."""
+    if _auto_sync_suppressed():
+        return False
+    return _env_auto_sync_enabled()
 
 
 def _is_embedded_replica(engine: Engine) -> bool:
-    """True for a local libSQL embedded replica (``sync_url`` and no host)."""
+    """True for a local Turso Sync replica engine (no host)."""
     url = getattr(engine, "url", None)
     if url is None:
         return False
-    return not url.host and bool(url.query.get("sync_url"))
+    if getattr(url, "host", None):
+        return False
+    return getattr(url, "drivername", "") == "sqlite+turso_sync" or bool(
+        url.query.get("remote_url") or url.query.get("sync_url")
+    )
 
 
 def _engine_uses_shared_database(engine: Engine) -> bool:
     """True when ``engine``'s schema is owned by a shared/replica database.
 
-    A remote engine and an embedded replica both mirror a shared Turso
+    A non-local engine and a Turso Sync replica both mirror a shared Turso
     database, so a broken ``schema_meta`` must be repaired there and pulled
     with ``hw-genie sync``. A plain local file has no shared owner and is
     restored or recreated instead.
@@ -1828,60 +2645,39 @@ def _engine_uses_shared_database(engine: Engine) -> bool:
     return _local_db_file_path(engine) is None or _is_embedded_replica(engine)
 
 
-_on_connect_sync_suspend_depth = 0
-_on_connect_sync_suspended_previous: str | None = None
-
-
 @contextmanager
 def _suspend_on_connect_sync() -> Iterator[None]:
-    """Disable the dialect's on-connect sync for the duration of an explicit sync.
+    """Suppress automatic replica sync on the current thread only.
 
-    An explicit ``sync()`` already pulls the snapshot once; keeping the
-    on-connect sync enabled would make ``engine.connect()`` pull it a second
-    time. The flag is process-global, so entry/exit is reference-counted under
-    :data:`_wal_io_lock`: the first entrant remembers the previous value and
-    sets ``false``, nested or concurrent entrants only bump the depth, and the
-    last exit restores the remembered value. Without the count, an inner exit
-    would re-enable sync while an outer explicit sync is still running. The
-    lock is only held for the switch: the caller's body (including retry
-    backoff sleeps) runs unlocked so other threads are not blocked.
+    An explicit ``sync_engine_once`` already pushes and pulls the snapshot;
+    keeping automatic pull-on-connect/checkout or push-after-commit enabled on
+    the connection it opens would sync twice. The suppression is thread-local
+    (reference-counted for nested calls) so background sync threads or other
+    workers can still pull/push their own connections. Other threads see the
+    user's ``TURSO_SYNC_ON_CONNECT`` setting unchanged.
     """
-    global _on_connect_sync_suspend_depth, _on_connect_sync_suspended_previous
-    with _wal_io_lock:
-        if _on_connect_sync_suspend_depth == 0:
-            _on_connect_sync_suspended_previous = os.environ.get(
-                "TURSO_SYNC_ON_CONNECT"
-            )
-            os.environ["TURSO_SYNC_ON_CONNECT"] = "false"
-        _on_connect_sync_suspend_depth += 1
+    depth = getattr(_auto_sync_thread_state, "suspend_depth", 0)
+    _auto_sync_thread_state.suspend_depth = depth + 1
     try:
         yield
     finally:
-        with _wal_io_lock:
-            _on_connect_sync_suspend_depth -= 1
-            if _on_connect_sync_suspend_depth == 0:
-                previous = _on_connect_sync_suspended_previous
-                _on_connect_sync_suspended_previous = None
-                if previous is None:
-                    os.environ.pop("TURSO_SYNC_ON_CONNECT", None)
-                else:
-                    os.environ["TURSO_SYNC_ON_CONNECT"] = previous
+        _auto_sync_thread_state.suspend_depth = depth
 
 
 def sync_engine_once(
     engine: Engine, *, raise_errors: bool = False, attempts: int = 3
 ) -> bool:
-    """Sync ``engine``'s embedded replica once and report whether it succeeded.
+    """Push local changes and pull remote changes once for a replica engine.
 
     A non-replica engine with a SQLAlchemy URL returns ``False`` before opening
-    a connection (nothing to sync). For an embedded replica the snapshot is
-    refreshed with exactly one explicit ``sync()`` on a connection; the
-    dialect's on-connect sync is suspended for the call so a single invocation
-    cannot pull twice. The return value therefore reflects whether this sync
-    succeeded. A failure is logged as a warning and returns ``False``;
-    ``raise_errors=True`` re-raises it so a CLI caller can print the underlying
-    cause. ``attempts`` controls the transient-error retry count (``hw-genie
-    sync`` uses more attempts than the startup check).
+    a connection (nothing to sync). For a Turso Sync replica the explicit sync
+    runs exactly one ``push()`` followed by one ``pull()`` on a connection;
+    automatic pull-on-connect/checkout and push-after-commit are suspended for
+    the call so a single invocation cannot sync twice. The return value
+    reflects whether this sync succeeded. A failure is logged as a warning and
+    returns ``False``; ``raise_errors=True`` re-raises it so a CLI caller can
+    print the underlying cause. ``attempts`` controls the transient-error retry
+    count (``hw-genie sync`` uses more attempts than the startup check).
     """
     if getattr(engine, "url", None) is not None and not _is_embedded_replica(engine):
         return False
@@ -1890,16 +2686,18 @@ def sync_engine_once(
         with _suspend_on_connect_sync():
             with engine.connect() as conn:
                 raw = conn.connection.dbapi_connection
-                sync = getattr(raw, "sync", None)
-                if sync is None:
-                    raise RuntimeError(
-                        "the libSQL connection does not expose sync(); the replica "
-                        "snapshot cannot be refreshed"
-                    )
-                # WAL への書き込みはプロセス内の他の書き込みと直列化する。
-                # ロックはこの試行内だけ保持し、再試行のバックオフ中は解放する。
-                with _wal_io_lock:
-                    sync()
+                for method_name in ("push", "pull"):
+                    method = getattr(raw, method_name, None)
+                    if not callable(method):
+                        raise RuntimeError(
+                            "the Turso Sync connection does not expose "
+                            f"{method_name}(); the replica snapshot cannot be "
+                            "synchronised"
+                        )
+                    # WAL への書き込みはプロセス内の他の書き込みと直列化する。
+                    # ロックはこの試行内だけ保持し、再試行のバックオフ中は解放する。
+                    with _wal_io_lock:
+                        method()
 
     try:
         retry_on_wal_contention(
@@ -1918,12 +2716,12 @@ def sync_engine_once(
 
 
 def _sync_replica_for_version_check(engine: Engine) -> bool:
-    """Sync an embedded replica before the authoritative version is read.
+    """Sync a replica before the authoritative version is read.
 
     A replica's local snapshot can lag behind the primary, and the local
-    version is what decides whether migrations run. Pulling once per engine
+    version is what decides whether migrations run. Syncing once per engine
     here keeps the authoritative read from using a stale snapshot. Plain local
-    files and remote (host-bearing) connections have nothing to sync.
+    files and non-replica engines have nothing to sync.
 
     ``TURSO_SYNC_ON_CONNECT=false`` (``--no-sync``) is the explicit
     local-first mode: no sync is performed and the authoritative value is not
@@ -1952,16 +2750,19 @@ def _read_schema_version_via_engine(engine: Engine) -> int | None:
     """Read ``engine``'s stored schema version through a live connection.
 
     ``_read_schema_version`` reads a local file directly for the startup fast
-    path; this helper always goes through the engine (a network read for a
-    remote primary, a pooled connection for a local file). It is used to
-    re-read the authoritative value when the first read returned ``None``,
-    and performs the shape check on the same connection whenever the version
-    would trigger a migration (unknown, 0, or older than ``SCHEMA_VERSION``).
+    path; this helper always goes through the engine (a pooled connection for
+    a local file, or a live/network connection for custom engines without a
+    local file). It is used to re-read the authoritative value when the first
+    read returned ``None``, and performs the shape check on the same
+    connection whenever the version would trigger a migration (unknown, 0, or
+    older than ``SCHEMA_VERSION``).
 
     Returns ``0`` when the table/row is absent and ``None`` when the value
-    cannot be determined. A remote call whose value stays unknown is a
-    fail-closed error in :func:`init_db`, because migrating a remote primary
-    without knowing its version could apply DDL to a newer schema.
+    cannot be determined. A live read whose value stays unknown is a
+    fail-closed error in :func:`init_db` for engines without a local file or
+    for Turso Sync replicas, because migrating a shared schema without knowing
+    its version could apply DDL to a newer schema. A plain local file falls
+    back to its local snapshot.
     """
     source = _describe_engine(engine)
 
@@ -1984,8 +2785,9 @@ def _read_schema_version_via_engine(engine: Engine) -> int | None:
 def _write_schema_version(engine: Engine, version: int) -> bool:
     """Persist ``version`` monotonically to ``schema_meta``; return success.
 
-    The row is written with a plain DML upsert, so an embedded replica forwards
-    it to the Turso primary and other machines pick it up on their next sync.
+    The row is written with a plain DML upsert; a Turso Sync replica pushes it
+    to the Turso primary on commit and other machines pick it up on their next
+    pull.
     The upsert only raises the stored value (a NULL value counts as ``0``), so
     an older client cannot roll a newer schema version back. Returns ``True``
     when the value was stored and ``False`` on failure. The next start must
@@ -1998,8 +2800,8 @@ def _write_schema_version(engine: Engine, version: int) -> bool:
             conn.exec_driver_sql(_SCHEMA_VERSION_UPSERT, (str(int(version)),))
 
     def _write_maybe_locked() -> None:
-        # ローカルファイル（レプリカ含む）だけが共有 WAL を持つ。リモート
-        # 直結の write engine はプロセス内ロックを必要としない。
+        # ローカルファイル（通常レプリカ・隔離ライターレプリカを含む）は
+        # 共有 WAL を持つためプロセス内ロックで直列化する。
         if _local_db_file_path(engine) is not None:
             with _wal_io_lock:
                 _write()
@@ -2279,17 +3081,18 @@ def _shared_schema_unverified(
         f"Cannot verify the shared schema version: {reason}",
         hint=hint
         or (
-            "The embedded replica may be stale, so the shared schema cannot be "
+            "The Turso Sync replica may be stale, so the shared schema cannot be "
             "confirmed. Check your network, run `hw-genie sync`, then restart."
         ),
     )
 
 
 def init_db(enforce_version: bool = True) -> None:
-    # Ensure the schema exists on the read engine (a local snapshot or a remote
-    # connection) and on the write engine when ``TURSO_WRITE_REMOTE=true``
-    # connects to the primary directly. In-memory databases always receive the
-    # full schema; persisted engines are migrated according to the version
+    # Ensure the schema exists on the read engine (a local snapshot or an
+    # isolated replica) and on the isolated writer replica when
+    # ``TURSO_WRITE_REMOTE=true`` (its commit pushes to the Turso primary and
+    # the read replica pulls afterwards). In-memory databases always receive
+    # the full schema; persisted engines are migrated according to the version
     # stored in ``schema_meta``.
     read_engine = get_engine()
     write_engine = get_write_engine()
@@ -2377,9 +3180,10 @@ def init_db(enforce_version: bool = True) -> None:
     for eng, version in versions.items():
         _raise_if_newer(eng, version)
 
-    # The authoritative value is the write engine's stored version when it is
-    # distinct (it talks to the primary directly), else the read engine's.
-    # Reuse the value read above: each engine is read once on the normal path.
+    # The authoritative value is the isolated writer replica's stored version
+    # when the write engine is distinct (its commit pushes to the primary),
+    # else the read engine's. Reuse the value read above: each engine is read
+    # once on the normal path.
     # Only that engine is synced before the check; other replicas are refreshed
     # after the write below.
     version_engine = write_engine if write_engine is not read_engine else read_engine
@@ -2396,7 +3200,7 @@ def init_db(enforce_version: bool = True) -> None:
             # (``already exists`` / ``duplicate column``), so stop instead.
             if not _sync_on_connect_enabled():
                 raise _shared_schema_unverified(
-                    "sync is disabled (--no-sync) and the embedded replica at "
+                    "sync is disabled (--no-sync) and the Turso Sync replica at "
                     f"{_describe_engine(version_engine)} is not at schema "
                     f"version {SCHEMA_VERSION}.",
                     hint=(
@@ -2405,7 +3209,7 @@ def init_db(enforce_version: bool = True) -> None:
                     ),
                 )
             raise _shared_schema_unverified(
-                f"the embedded replica at {_describe_engine(version_engine)} "
+                f"the Turso Sync replica at {_describe_engine(version_engine)} "
                 "could not be synced before the schema version was checked."
             )
 
@@ -2444,14 +3248,20 @@ def init_db(enforce_version: bool = True) -> None:
     # may have succeeded even when the first read returned ``None``.
     versions[version_engine] = authoritative
 
-    # A distinct remote write engine is migrated alone; the read replica picks
-    # the schema up from the post-write sync or must already be current. A
-    # stale replica is never migrated locally: without sync there is no way to
-    # know the shared schema, so the command fails closed instead.
-    remote_write_engine = (
-        version_engine is not read_engine and not version_engine_has_local_file
+    # A distinct write engine (the isolated writer replica in configured Turso
+    # setups) is migrated alone; the read replica picks the schema up from the
+    # post-write sync or must already be current. A stale replica is never migrated
+    # locally: without sync there is no way to know the shared schema, so the
+    # command fails closed instead.
+    isolated_write_engine = (
+        write_engine is not read_engine
+        and version_engine is write_engine
+        and (
+            _local_db_file_path(write_engine) is None
+            or _is_embedded_replica(write_engine)
+        )
     )
-    if remote_write_engine:
+    if isolated_write_engine:
         migrate_engines = (
             [version_engine]
             if versions.get(version_engine) != SCHEMA_VERSION
@@ -2466,7 +3276,7 @@ def init_db(enforce_version: bool = True) -> None:
         ]
         if stale_replicas and not _sync_on_connect_enabled():
             raise _shared_schema_unverified(
-                "sync is disabled (--no-sync) and the embedded replica at "
+                "sync is disabled (--no-sync) and the Turso Sync replica at "
                 f"{_describe_engine(stale_replicas[0])} is not at schema "
                 f"version {SCHEMA_VERSION}.",
                 hint=(
@@ -2500,7 +3310,9 @@ def init_db(enforce_version: bool = True) -> None:
     # device may have upgraded the stored version since the read above.
     for eng in migrate_engines:
         current = _read_schema_version(eng)
-        if current is None and _local_db_file_path(eng) is None:
+        if current is None and (
+            _local_db_file_path(eng) is None or _is_embedded_replica(eng)
+        ):
             # A remote engine must never receive DDL while its version is
             # unknown. Re-read once through the live connection, then fail
             # closed rather than guessing.
@@ -2509,12 +3321,14 @@ def init_db(enforce_version: bool = True) -> None:
                 versions[eng] = current
             else:
                 raise SchemaVersionError(
-                    "Cannot read the schema version of the remote database at "
-                    f"{_describe_engine(eng)}; refusing to apply migrations "
-                    "without knowing its version.",
+                    "Cannot read the schema version of the database at "
+                    f"{_describe_engine(eng)} (Turso Sync replica or remote "
+                    "database); refusing to apply migrations without knowing "
+                    "its version.",
                     hint=(
-                        "Check the connection to the database, then retry. If "
-                        "the database is reachable, repair schema_meta (see "
+                        "Check the network connection and the database "
+                        "availability, then retry. If the shared database is "
+                        "reachable, repair schema_meta (see "
                         "docs/db/schema.md#スキーマバージョン)."
                     ),
                 )
@@ -2534,8 +3348,9 @@ def init_db(enforce_version: bool = True) -> None:
 
     # 成功後にのみバージョンを書く（途中失敗なら次回また実行される）。
     # 権威値が既に SCHEMA_VERSION なら UPSERT は no-op なので呼ばない。
-    # 別 write engine がある場合はそちら（primary 直結）に書き、レプリカの
-    # write を避ける。同一なら read engine に書く。
+    # 別 write engine（隔離ライターレプリカ）がある場合はそちらに書き、
+    # commit 時 push 後に読み取りレプリカが pull で追随する。同一なら read
+    # engine に書く。
     version_written = True
     if authoritative is None or authoritative < SCHEMA_VERSION:
         version_written = _write_schema_version(version_engine, SCHEMA_VERSION)
@@ -2547,21 +3362,22 @@ def init_db(enforce_version: bool = True) -> None:
             "start runs the migrations again."
         )
 
-    # The version now lives on the authoritative engine (a remote write engine
-    # when TURSO_WRITE_REMOTE=true). Pull it into every other local replica
-    # once so the next start takes the fast path instead of reading the
-    # authority and running the idempotent migrations again. A remote write
-    # config must confirm the replica actually caught up: a stale read replica
-    # is a fail-closed error so the next command cannot run against it.
+    # The version now lives on the authoritative engine (an isolated writer
+    # replica when TURSO_WRITE_REMOTE=true; its commit pushes to the primary).
+    # Pull it into every other local replica once so the next start takes the
+    # fast path instead of reading the authority and running the idempotent
+    # migrations again. An isolated writer config must confirm the read replica
+    # actually caught up: a stale read replica is a fail-closed error so the
+    # next command cannot run against it.
     if not _sync_on_connect_enabled():
         return
     for eng in non_memory_engines:
         if eng is version_engine or not _is_embedded_replica(eng):
             continue
         if not sync_engine_once(eng):
-            if remote_write_engine:
+            if isolated_write_engine:
                 raise _shared_schema_unverified(
-                    f"the embedded replica at {_describe_engine(eng)} could "
+                    f"the Turso Sync replica at {_describe_engine(eng)} could "
                     "not be synced after the schema version was written."
                 )
             logger.warning(
@@ -2573,10 +3389,10 @@ def init_db(enforce_version: bool = True) -> None:
         _raise_if_newer(eng, synced_version)
         if synced_version is None:
             reason = (
-                "the schema version of the embedded replica at "
+                "the schema version of the Turso Sync replica at "
                 f"{_describe_engine(eng)} cannot be read after syncing."
             )
-            if remote_write_engine:
+            if isolated_write_engine:
                 raise _shared_schema_unverified(reason)
             logger.warning(
                 "Cannot read the schema version of the local replica %s after "
@@ -2586,9 +3402,9 @@ def init_db(enforce_version: bool = True) -> None:
             )
             continue
         if synced_version != SCHEMA_VERSION:
-            if remote_write_engine:
+            if isolated_write_engine:
                 raise _shared_schema_unverified(
-                    f"the embedded replica at {_describe_engine(eng)} still "
+                    f"the Turso Sync replica at {_describe_engine(eng)} still "
                     f"reports schema version {synced_version} after syncing."
                 )
             logger.warning(
@@ -2608,13 +3424,15 @@ _last_replica_sync = 0.0
 
 
 def sync_replica() -> None:
-    """Force the embedded Turso replica to re-sync before the next read.
+    """Force the Turso Sync replica to re-pull before the next read.
 
-    ``TURSO_SYNC_ON_CONNECT`` only syncs when a *new* DBAPI connection is
-    created. Long-lived processes (multi-account workers, live ToE sweeps) reuse
-    pooled connections and therefore keep reading the snapshot from process
-    start. Disposing the pool makes the next checkout open a fresh connection,
-    which triggers the on-connect ``sync()`` in :class:`TursoReplicaDialect`.
+    Standard replicas pull when a new DBAPI connection is created; long-lived
+    processes (multi-account workers, live ToE sweeps) reuse pooled connections
+    and therefore keep reading the snapshot from process start, so disposing
+    the pool forces the next checkout to open a fresh connection and pull.
+    Pull-on-checkout engines (``TURSO_READ_REMOTE=true`` / remote
+    ``DATABASE_URL``) already pull on every checkout, so disposing is harmless
+    but unnecessary for them.
 
     Rate-limited to at most one dispose/sync per
     :data:`_REPLICA_SYNC_INTERVAL` seconds (30s) per process, so parallel
@@ -2628,6 +3446,8 @@ def sync_replica() -> None:
         return
     try:
         with _init_lock:
+            if _engine is None:
+                return
             _last_replica_sync = now
             _engine.dispose()
     except Exception:  # pragma: no cover - best-effort

@@ -166,7 +166,7 @@ docker compose logs -f
 
 #### コンテナ内での全アカウント一括実行（並列）
 
-`hwda` / `hwsa` 相当の処理は、1 つのコンテナプロセス内で全アカウントを並列（スレッドプール）実行する `hw-genie multi <mode>` コマンドで行います。プロセス内並列のため、libSQL の Embedded Replica（ローカルファイル + Turso Syncs）をそのまま共有でき、`wal_insert_begin failed` の WAL 競合を回避できます（issue #47 の「案 E」）。
+`hwda` / `hwsa` 相当の処理は、1 つのコンテナプロセス内で全アカウントを並列（スレッドプール）実行する `hw-genie multi <mode>` コマンドで行います。プロセス内並列のため、Turso Sync レプリカ（ローカルファイル + Turso Sync）をそのまま共有でき、`wal_insert_begin failed` の WAL 競合を回避できます（issue #47 の「案 E」）。
 
 ```bash
 docker compose --profile bulk up -d hwda
@@ -183,29 +183,27 @@ bin/hwsa
 - `--quiet`: 進捗・ステップログを抑止します（結果サマリーとエラーは表示します。`--debug` を同時指定した場合は quiet は無効になります）。同時実行数は環境変数 `HW_MAX_PARALLEL` で制限できます（0 / 未設定 = アカウント数 = 事実上無制限）。
 - `--json` 対応（単体コマンドのみ。`multi` 配下は対応しません）: `auth --list` / `--list-names`、`log ls` / `log show`、`db-check`、`arena status` / `arena top`、`quests`、`chat`、`power-tournament`、`gift status`、`inventory`。失敗アカウントがある場合はサマリー後に再実行コマンドを表示します。
 
-### libSQL (Turso) の利用
+### Turso の利用
 
-libSQL (Turso) を使用する場合は、環境変数 `DATABASE_URL` を指定します。設定項目の全文は [.env.example](.env.example) を参照してください（コピーして `.env` を作成します）。
-
-```bash
-export DATABASE_URL="sqlite+libsql://[your-db].turso.io?auth_token=[your-token]"
-```
-
-Docker を使用してローカルに libSQL サーバー (`sqld`) を起動し、接続テストもできます:
+Turso を使用する場合は、環境変数 `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`（ローカルレプリカ同期）またはリモート URL 形式の `DATABASE_URL` を指定します（pyturso ドライバの Turso Sync を使用します）。設定項目の全文は [.env.example](.env.example) を参照してください（コピーして `.env` を作成します）。
 
 ```bash
-docker run -d -p 8080:8080 -p 5001:5001 ghcr.io/tursodatabase/libsql-server:latest
-export DATABASE_URL="libsql://localhost:8080"
-uv run hw-genie --help
+# ローカルファイル (data/hw_genie.db) を Turso Sync レプリカとして使う
+export TURSO_SYNC_URL="libsql://[your-db].turso.io"
+export TURSO_AUTH_TOKEN="[your-token]"
+# またはリモート URL だけを指定（隔離レプリカ data/hw_genie.remote.db を checkout ごとに pull）
+export DATABASE_URL="libsql://[your-db].turso.io?auth_token=[your-token]"
 ```
+
+入力 URL は `libsql://` / `turso://` / `https://` / `http://`（`http://` は `localhost` / `127.0.0.1` / `::1` のループバックホストのみ。それ以外はトークン漏洩防止のため拒否）と `sqlite+libsql://` 形式を受け付けます（`auth_token` / `authToken` クエリや `<token>@host` ユーザー情報のトークンは `connect_args` へ分離します）。ローカルの `DATABASE_URL` は `sqlite:///./data/hw_genie.db` のほか、`sqlite+libsql:///` / `sqlite+turso_sync:///` 形式も受け付けます。
 
 #### 明示的同期
 
-`uv run hw-genie sync` で、ローカルレプリカを Turso クラウドと明示的に同期できます。`TURSO_SYNC_URL` 未設定時は何もせず終了します。明示 `sync()` が失敗した場合は **exit code 1** を返します。
+`uv run hw-genie sync` で、ローカルレプリカの変更を Turso クラウドへ push し、リモートの変更を pull します。同期対象の Turso Sync レプリカ engine がない場合（plain local SQLite のみ等）は何もせず終了します。明示同期が失敗した場合は **exit code 1** を返します。
 
 `sync` はスキーマバージョン判定をスキップして実行されるため、他のコマンドが `SchemaVersionError` で fail closed している状態のうち、**権威値を確認できない／ローカルスナップショットが古い**場合の復旧手段として使えます。sync 成功後は通常のコマンドを再実行してください。保存値が `SCHEMA_VERSION` より新しすぎる場合はクライアントが古いため、sync では復旧せず HW-Genie の更新が必要です。
 
-スキーマ更新後に `TURSO_SYNC_ON_CONNECT=false`（`--no-sync`）を使うと、レプリカが `SCHEMA_VERSION` に追従できず **fail closed（`SchemaVersionError`、exit code 1）** になることがあります。その場合は先に `uv run hw-genie sync` でレプリカを最新化してください。`SCHEMA_VERSION` を下げた（ダウングレード）場合も通常起動は fail closed になりますが、`sync` 自体はバージョン判定をスキップして実行できるため、対象 DB の `schema_meta.version` を下げた後に `uv run hw-genie sync` を実行して復旧できます。レプリカ構成（`TURSO_SYNC_URL`）では**共有 DB（Turso）側**の版を下げてください（ローカルレプリカだけを下げても `sync` で戻ります）。ローカル専用 DB の場合は `data/hw_genie.db` を直接下げます。
+スキーマ更新後に `TURSO_SYNC_ON_CONNECT=false`（`--no-sync`）を使うと、レプリカが `SCHEMA_VERSION` に追従できず **fail closed（`SchemaVersionError`、exit code 1）** になることがあります。その場合は先に `uv run hw-genie sync` でレプリカを最新化してください。`SCHEMA_VERSION` を下げた（ダウングレード）場合も通常起動は fail closed になりますが、`sync` 自体はバージョン判定をスキップして実行できるため、対象 DB の `schema_meta.version` を下げた後に `uv run hw-genie sync` を実行して復旧できます。レプリカ構成（`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL`）では**共有 DB（Turso）側**の版を下げてください（ローカルレプリカだけを下げても `sync` で戻ります）。ローカル専用 DB の場合は `data/hw_genie.db` を直接下げます。
 
 #### 実行ログの確認
 
@@ -218,16 +216,18 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 
 保持日数は `HW_LOG_KEEP_DAYS`（デフォルト 7 日、`0` で無効化）です。各レコードには実行環境識別子（`ユーザー名@ホスト名`）が自動記録され、Turso 同期で混在する複数環境の実行を切り分けられます（`log ls` の最終列・`log show` の `Host:` 行で確認）。識別子は `HWGENIE_HOST`（明示指定）が最優先で、Docker 実行時はホストのシェル環境変数が Compose 補間で自動反映されるため `.env` の設定は不要です（WSL・Mac・Linux は `USER` / `HOSTNAME`、ネイティブ Windows は `USERNAME` / `COMPUTERNAME` が自動反映。ホスト名は bash 実行時のみで、zsh 等では `HOSTNAME` が環境変数にならないため `.env` の `HWGENIE_HOST` 指定を推奨）。ユーザー名は `HWGENIE_USER` → `HWGENIE_USER_UNIX` → `USER` → `USERNAME` → `getpass.getuser()`、ホスト名は `HWGENIE_MACHINE` → `HWGENIE_MACHINE_UNIX` → `COMPUTERNAME` → `HOSTNAME` → `socket.gethostname()` の順で取得します（取得できない場合は `unknown` にフォールバック）。[docs/db/schema.md の `run_logs`](docs/db/schema.md#run_logs) の通り、`log_file` 列にはラッパーが `HWGENIE_LOG_FILE` を export した場合のみファイルパスが記録されます（現行は `bin/hwda` / `bin/hwsa`。CLI 直実行・Docker では `NULL`）。
 
-#### Turso Embedded Replicas (Syncs) の利用
+#### Turso Sync レプリカの利用
 
-`TURSO_SYNC_URL` を設定すると、ローカルの SQLite ファイルをリモート DB の **Embedded Replica (同期レプリカ)** として動作させられます。ローカルファイルへの読み書きは高速で、バックグラウンドでリモートと自動同期されます。設定例（`DATABASE_URL` / `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` / `TURSO_SYNC_ON_CONNECT` / `TURSO_WRITE_REMOTE` 等と各項目の説明）は [.env.example](.env.example) を参照してください。設定例の補足として、運用上の注意点は次のとおりです:
+`TURSO_SYNC_URL` を設定すると、ローカルの SQLite ファイルをリモート DB の **Turso Sync レプリカ**として動作させられます。接続時にリモートの変更を pull し、commit 時にローカルの変更を push します。設定例（`DATABASE_URL` / `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` / `TURSO_SYNC_ON_CONNECT` / `TURSO_WRITE_REMOTE` 等と各項目の説明）は [.env.example](.env.example) を参照してください。設定例の補足として、運用上の注意点は次のとおりです:
 
-- `TURSO_SYNC_INTERVAL` は設定しないこと: 設定すると libSQL が接続オープン直後にバックグラウンド sync を走らせ、複数接続を並列に使うコマンド（`auth --list --fresh` 等）で WAL 競合を毎回招きます（新鮮さは接続時 sync が担保します）。長時間稼働の hwda/hwsa コンテナ用にのみ docker-compose.yml で個別指定しています。
-- 接続時同期 (`TURSO_SYNC_ON_CONNECT=true`、既定) では、レプリカ接続のたびに `conn.sync()` をブロック実行し、必ず最新状態を読み込みます。バックグラウンド同期 (`sync_interval`) はプロセスが生存している間しか動きません。
-- 書き込みはリモート直接 (`TURSO_WRITE_REMOTE=true`): `SessionRepository` の書き込み系メソッド（`update_config` 等）はローカルレプリカではなくリモートプライマリへ直接書き込みます。読み取りは引き続きローカルレプリカ（`TURSO_SYNC_ON_CONNECT` で最新化）を使用するため、端末間で一貫性が保たれます。未設定時は読み書きともレプリカ経由で動作します。
-- WAL 競合の自動リトライ: 同一プロセス内では接続時 `sync()` と書き込みトランザクションが共有ロック（RLock）で直列化され、プロセス間の競合のみ指数バックオフ付きで自動リトライされます（非競合エラーは即時失敗）。頻発する場合は `TURSO_READ_REMOTE=true` と `TURSO_WRITE_REMOTE=true` を併用した完全リモート構成（ローカルファイル不使用）に切り替えることで構造的に回避できます。
-- パス解決: `DATABASE_URL` のローカルファイルパスは、`sqlite+libsql:///./data/hw_genie.db`（`./` 付き相対・推奨）が `PKG_ROOT/data/hw_genie.db`、`sqlite+libsql:////abs/path.db`（4スラッシュ）がそのまま絶対パス、`sqlite+libsql:///data/hw_genie.db`（3スラッシュ、`./` なし）がリテラル絶対パス `/data/...` として解決されます。`./` 付き相対パスはコンテナ(/app/data)とホスト(リポジトリの data/)で同じ .env が使えます。
-- 実装メモ: `sqlalchemy-libsql` 0.2.0 の標準ダイアレクトはローカルファイル時に `sync_url` 等を破棄してしまうため、`hw_genie/core/database.py` の `TursoReplicaDialect` がこれらを `libsql_experimental.connect` へ転送します。`sqlite+libsql://` スキームをそのまま利用できます。
+- `TURSO_SYNC_INTERVAL` は長時間稼働のプロセス用です: 設定するとバックグラウンドスレッドが一定間隔で push/pull します。短命な CLI コマンドでは不要です（新鮮さは接続時 pull と commit 時 push が担保します）。長時間稼働の hwda/hwsa コンテナ用にのみ docker-compose.yml で個別指定しています。
+- 自動同期 (`TURSO_SYNC_ON_CONNECT=true`、既定) では、レプリカ接続のたびに `pull()` をブロック実行し、commit のたびに `push()` を実行します。`false` にすると自動の pull/push を止めますが、明示 `hw-genie sync` は実行できます。
+- 書き込みの隔離 (`TURSO_WRITE_REMOTE=true`): ローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成で `TURSO_READ_REMOTE` が無効な場合のみ、`SessionRepository` の書き込み系メソッド（`update_config` 等）は読み取り用レプリカとは別の隔離ライターレプリカ（`<stem>.write.db`、例: `data/hw_genie.write.db`）を使い、commit のたびに push します。読み取りは引き続きローカルレプリカ（`TURSO_SYNC_ON_CONNECT` で最新化）を使用します。`TURSO_READ_REMOTE=true` 併用時およびリモート URL 形式の `DATABASE_URL` 構成では読み書きとも隔離レプリカ `<stem>.remote.db` を共有し、`TURSO_WRITE_REMOTE` は効果を持ちません（リモート URL では `TURSO_SYNC_URL` も無視されます）。`TURSO_WRITE_REMOTE` 未設定時は読み書きとも同じレプリカ経由で動作します。
+- WAL 競合の自動リトライ: 同一プロセス内では接続時 pull / commit 時 push と書き込みトランザクションが共有ロック（RLock）で直列化され、プロセス間の競合のみ指数バックオフ付きで自動リトライされます（非競合エラーは即時失敗）。頻発する場合は `TURSO_READ_REMOTE=true` の隔離レプリカ構成（`<stem>.remote.db` を使い、チェックアウトごとに pull、ホスト CLI のレプリカとは別ファイル）に切り替えることで構造的に回避できます。
+- パス解決: plain SQLite（`TURSO_SYNC_URL` なしの `sqlite://`）では、`sqlite:///./data/hw_genie.db`（`./` 付き相対・推奨）が `PKG_ROOT/data/hw_genie.db`、`sqlite:////abs/path.db`（4スラッシュ）が絶対パス、それ以外の3スラッシュ（例: `sqlite:///foo.db`）は SQLAlchemy/SQLite の標準どおり cwd 相対です（`./` 以外の `../` や `.hidden` は PKG_ROOT に変換せず、クエリパラメータは保持します）。一方、plain でも `sqlite+libsql:///` / `sqlite+turso_sync:///` / `sqlite+turso:///` および hostless の `libsql:///` / `turso:///` は Turso 系ローカル URL として同じ規則で解決されます: `./` 付きは `PKG_ROOT` 基準、4スラッシュは絶対パス、`./` なしの3スラッシュ（例: `sqlite+libsql:///foo.db` / `sqlite+libsql:///data/hw_genie.db`）はリテラル絶対パス `/foo.db` / `/data/...` です（`../` や `.hidden` も PKG_ROOT に変換しません）。Turso Sync レプリカ（`TURSO_SYNC_URL` あり）も同じ規則で、`sqlite+libsql:///./data/hw_genie.db` / `sqlite:///./data/hw_genie.db`（`./` 付き）が `PKG_ROOT/data/hw_genie.db`、4スラッシュが絶対パス、`./` なしの3スラッシュはリテラル絶対パスとして解決されます。`./` 付き相対パスはコンテナ(/app/data)とホスト(リポジトリの data/)で同じ .env が使えます。
+- リモート URL のみ指定する構成: `DATABASE_URL=libsql://...` の場合は `data/hw_genie.remote.db` を隔離レプリカとして使い、チェックアウトごとに pull します。
+- 既存レプリカのメタデータ移行: `<db>-info` が数値 `version` を持ち、かつ `generation` または `durable_frame_num` を持つ旧 libSQL 形式の場合、初回接続時に `<db>-info` / `<db>-changes` を `*.pre-pyturso.bak` へ退避し、DB ファイルを維持したまま pyturso の同期メタデータを再初期化してクラウドから pull します。
+- 実装メモ: `hw_genie/core/database.py` の `TursoReplicaDialect` が pyturso の `TursoSyncDialect` を拡張し、接続時 pull・commit 時 push・隔離レプリカの checkout 時 pull を担います。`sqlite+turso_sync://` スキームを内部的に使用します。
 
 ### 表示・運用の環境変数
 
@@ -263,7 +263,7 @@ hw-genie auth-server
 
 **ポート変更**: 環境変数 `HW_GENIE_AUTH_PORT` で変更可能（デフォルト: 8765。例: `HW_GENIE_AUTH_PORT=9000 hw-genie auth-server`）
 
-**起動方法の使い分け**: 認証サーバーはホスト直接実行（`hw-genie auth-server`）と Docker 実行（`docker compose up -d auth-server`）のどちらでも起動できます。キャプチャ機能に違いはありません。ホスト直接実行はローカルでの一時利用・開発時（ローカルレプリカをそのまま使用）に、Docker 実行は常駐・長時間運用に向きます（コンテナ内では完全リモート構成（`TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE=true`）になり、ホスト CLI との WAL 競合を構造的に回避できます）。常駐させる場合は Docker 実行がおすすめです。
+**起動方法の使い分け**: 認証サーバーはホスト直接実行（`hw-genie auth-server`）と Docker 実行（`docker compose up -d auth-server`）のどちらでも起動できます。キャプチャ機能に違いはありません。ホスト直接実行はローカルでの一時利用・開発時（ローカルレプリカをそのまま使用）に、Docker 実行は常駐・長時間運用に向きます（コンテナ内では隔離レプリカ構成（`TURSO_READ_REMOTE=true`、`<stem>.remote.db`。既定データは `data/hw_genie.remote.db`）になり、ホスト CLI のレプリカとの WAL 競合を構造的に回避できます）。常駐させる場合は Docker 実行がおすすめです。
 
 **管理画面**: 認証サーバーの `http://127.0.0.1:8765/ui` でアカウント一覧（セッションは表示しません）と実行履歴（`run_logs`。行をクリックするとログ全文）を閲覧できます（読み取り専用で、設定変更はできません）。画面と API（`/api/ui/*`）はループバック接続のみ許可されるため、ホスト直接実行では利用できますが、Docker 公開ポート経由では接続元がブリッジのゲートウェイ IP と判定されて 403 になります（Docker 常駐時はホスト上の CLI / DB で確認してください）。
 
@@ -315,7 +315,7 @@ HW-Genie の開発を継続・改善するために、[GitHub Sponsors](https://
 <details>
 <summary><strong>Q. 複数端末から同じ DB を使いたい</strong></summary>
 
-各端末で同じ Turso リモート URL を `DATABASE_URL`（例: `sqlite+libsql://[your-db].turso.io?auth_token=...`）に指定すれば、そのまま共有できます（デフォルト構成が Turso リモート直結のため追加設定は不要）。ローカルファイルをキャッシュとして高速化したい場合のみ Embedded Replicas（`TURSO_SYNC_URL`）を設定してください。詳細は「libSQL (Turso) の利用」を参照してください。
+各端末で同じ Turso リモート URL を `DATABASE_URL`（例: `libsql://[your-db].turso.io?auth_token=...`）に指定すれば、そのまま共有できます（各端末で隔離レプリカ `data/hw_genie.remote.db` を checkout ごとに pull して使います）。ローカルファイルをキャッシュとして高速化したい場合は `TURSO_SYNC_URL`（Turso Sync レプリカ）を設定してください。詳細は「Turso の利用」を参照してください。
 </details>
 
 ## 免責事項

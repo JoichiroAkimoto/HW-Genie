@@ -1459,13 +1459,14 @@ def test_no_sync_defers_replica_sync_to_the_end(monkeypatch):
     _create_account()
     client = FakeClient(_detail(_replay()))
     syncs: list[bool] = []
-    seen_env: list[str | None] = []
+    seen_enabled: list[bool] = []
+    from hw_genie.core import database as db_module
 
     class EnvOracle:
         engine_name = "env-oracle"
 
         def calc(self, battle):
-            seen_env.append(os.environ.get("TURSO_SYNC_ON_CONNECT"))
+            seen_enabled.append(db_module._sync_on_connect_enabled())
             return BattleEstimate(win=True, stars=3, progress=[])
 
     monkeypatch.setattr(
@@ -1478,14 +1479,14 @@ def test_no_sync_defers_replica_sync_to_the_end(monkeypatch):
         client, "Alice", battle_type="arena", oracle=EnvOracle(), no_sync=False
     )
     assert syncs == []
-    assert seen_env == ["true"]
+    assert seen_enabled == [True]
 
     run_battle_simulate(
         client, "Alice", battle_type="arena", oracle=EnvOracle(), no_sync=True
     )
-    # The per-connection sync is off while the writes happen and runs once at
-    # the end of the block.
-    assert seen_env == ["true", "false"]
+    # Auto sync is suppressed for this thread while the writes happen and the
+    # terminal sync runs once at the end of the block.
+    assert seen_enabled == [True, False]
     assert syncs == [True]
     assert os.environ["TURSO_SYNC_ON_CONNECT"] == "true"
 

@@ -12,15 +12,9 @@ ARG PYTHON_VERSION
 
 WORKDIR /app
 
-# Install build tools for native extensions only on arm64
-# (libsql-experimental 0.0.55 has manylinux x86_64 wheels but no aarch64 wheels)
-ARG TARGETARCH
-RUN if [ "$TARGETARCH" = "arm64" ]; then \
-        apt-get update && apt-get install -y --no-install-recommends \
-            build-essential \
-            cmake \
-        && rm -rf /var/lib/apt/lists/*; \
-    fi
+# binutils provides strip for shrinking the native extensions copied below
+RUN apt-get update && apt-get install -y --no-install-recommends binutils \
+    && rm -rf /var/lib/apt/lists/*
 
 # Install uv for fast dependency management
 COPY --from=uv-tool /uv /usr/local/bin/uv
@@ -44,14 +38,16 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --system .
 
 # 5. Prepare the runtime payload: the hw-genie launcher with the
-#    distroless interpreter path, an empty data directory for the runtime
-#    user, and no pip (unused at runtime).
+#    distroless interpreter path, stripped native extensions, an empty data
+#    directory for the runtime user, and no pip (unused at runtime).
 RUN mkdir -p /opt/launcher /opt/empty-data \
     && touch /opt/empty-data/.keep \
     && cp /usr/local/bin/hw-genie /opt/launcher/hw-genie \
     && sed -i '1s|^#!.*|#!/usr/bin/python3|' /opt/launcher/hw-genie \
     && sed -n '1p' /opt/launcher/hw-genie | grep -qx '#!/usr/bin/python3' \
     && chmod +x /opt/launcher/hw-genie \
+    && find /usr/local/lib/python${PYTHON_VERSION}/site-packages \
+         -name '*.so' -exec strip --strip-unneeded {} + \
     && rm -rf /usr/local/lib/python${PYTHON_VERSION}/site-packages/pip \
               /usr/local/lib/python${PYTHON_VERSION}/site-packages/pip-*.dist-info
 

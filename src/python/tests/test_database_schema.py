@@ -60,15 +60,19 @@ def _make_versioned_engine(tmp_path, name: str, version: int):
 
 
 def _make_syncable_engine(tmp_path, name: str, sync):
-    """Build a real SQLAlchemy engine whose DBAPI connection exposes ``sync``.
+    """Build a real SQLAlchemy engine whose DBAPI connection exposes push/pull.
 
-    ``sync`` is a zero-arg callable run by the explicit replica sync. The engine
-    starts with an empty pool so tests exercise a fresh connection.
+    ``sync`` is a zero-arg callable run by each explicit replica sync step
+    (push then pull). The engine starts with an empty pool so tests exercise a
+    fresh connection.
     """
     db_path = tmp_path / name
 
     class SyncableConnection(sqlite3.Connection):
-        def sync(self) -> None:
+        def push(self) -> None:
+            sync()
+
+        def pull(self) -> None:
             sync()
 
     return _track(
@@ -266,8 +270,8 @@ def test_init_db_fast_path_skips_authoritative_read_and_sync(
     """ローカル一致の高速パスでは権威値の読み取りも replica sync もしない。
 
     レプリカのローカル値が一致していれば、primary が新しい版に上がっていても
-    検出されない（on-connect sync で新スキーマを引き込む窓がある）。remote
-    engine の読み取り値が既知の場合は高速パスで確認する
+    検出されない（接続時 pull で新スキーマを引き込む窓がある）。ローカル
+    ファイルを持たない engine の読み取り値が既知の場合は高速パスで確認する
     （``test_init_db_detects_newer_remote_write_version``）。
     """
     from hw_genie.core.database import SCHEMA_VERSION, init_db
@@ -759,7 +763,9 @@ def test_is_memory_engine_checks_database_component():
     )
     empty_database = SimpleNamespace(url=make_url("sqlite://"))
     shared_memory = SimpleNamespace(
-        url=make_url("sqlite:///file:memdb1?mode=memory&cache=shared")
+        url=make_url(
+            "sqlite:///file:memdb1?mode=memory&cache=shared&uri=true"
+        )
     )
 
     assert db_module._is_memory_engine(memory) is True
@@ -935,11 +941,13 @@ def test_light_migration_retries_wal_contention(monkeypatch):
 
 
 class _FakeDBAPIConnection:
-    """Minimal DBAPI connection exposing an optional ``sync()``."""
+    """Minimal DBAPI connection exposing optional ``push()`` / ``pull()``."""
 
-    def __init__(self, sync=None):
-        if sync is not None:
-            self.sync = sync
+    def __init__(self, push=None, pull=None):
+        if push is not None:
+            self.push = push
+        if pull is not None:
+            self.pull = pull
 
 
 class _FakeSQLAlchemyConnection:
@@ -959,16 +967,14 @@ class _FakeSQLAlchemyConnection:
 
 
 def _replica_url():
-    return make_url(
-        "sqlite+libsql:////tmp/replica.db?sync_url=libsql://db.turso.io"
-    )
+    return make_url("sqlite+turso_sync:////tmp/replica.db")
 
 
 class _FakeEngine:
-    def __init__(self, raw=None, *, url=None):
+    def __init__(self, raw=None, pull=None, *, url=None):
         self.url = url or _replica_url()
         self.dbapi_connection = _FakeSQLAlchemyConnection(
-            _FakeDBAPIConnection(raw)
+            _FakeDBAPIConnection(raw, pull)
         )
         self.connect_calls = 0
 
@@ -978,21 +984,23 @@ class _FakeEngine:
 
 
 def test_sync_engine_once_calls_sync_even_with_empty_pool():
-    """プールが空でも on-connect に委ねず明示 sync を1回実行する。"""
+    """プールが空でも接続時 pull に委ねず明示 push→pull を1回実行する。"""
     calls: list[str] = []
-    eng = _FakeEngine(lambda: calls.append("sync"))
+    eng = _FakeEngine(
+        lambda: calls.append("push"), lambda: calls.append("pull")
+    )
 
     assert db_module.sync_engine_once(eng) is True
-    assert calls == ["sync"]
+    assert calls == ["push", "pull"]
     assert eng.connect_calls == 1
 
 
 def test_sync_engine_once_returns_false_when_sync_fails(caplog):
     """sync 失敗は False（成功扱いにしない）で warning を出す。"""
     def boom():
-        raise RuntimeError("stream not found")
+        raise RuntimeError("network error")
 
-    eng = _FakeEngine(boom)
+    eng = _FakeEngine(boom, boom)
 
     with caplog.at_level(logging.WARNING, logger=db_module.__name__):
         assert db_module.sync_engine_once(eng) is False
@@ -1001,17 +1009,17 @@ def test_sync_engine_once_returns_false_when_sync_fails(caplog):
 
 
 def test_sync_engine_once_returns_false_without_sync_method(caplog):
-    """``sync`` を持たない接続は同期不能として False を返す。"""
+    """``push``/``pull`` を持たない接続は同期不能として False を返す。"""
     eng = _FakeEngine(None)
 
     with caplog.at_level(logging.WARNING, logger=db_module.__name__):
         assert db_module.sync_engine_once(eng) is False
 
-    assert "does not expose sync" in caplog.text
+    assert "does not expose push" in caplog.text
 
 
 def test_sync_engine_once_real_engine_empty_pool(monkeypatch, tmp_path):
-    """実 Engine（空プール）でも TURSO_SYNC_ON_CONNECT=false で明示 sync が走る。"""
+    """実 Engine（空プール）でも TURSO_SYNC_ON_CONNECT=false で明示同期が走る。"""
     monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "false")
     syncs: list[int] = []
     engine = _make_syncable_engine(
@@ -1020,23 +1028,24 @@ def test_sync_engine_once_real_engine_empty_pool(monkeypatch, tmp_path):
     monkeypatch.setattr(db_module, "_is_embedded_replica", lambda eng: True)
 
     assert db_module.sync_engine_once(engine) is True
-    assert syncs == [1]
+    assert syncs == [1, 1]
 
 
 def test_sync_engine_once_suspends_on_connect_sync(monkeypatch, tmp_path):
-    """明示 sync の間だけ on-connect sync を止め、終了後に環境変数を戻す。"""
+    """明示同期の間だけ自動同期を抑止し、環境変数は変更しない。"""
     monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "true")
-    observed: list[str | None] = []
+    observed: list[bool] = []
 
     def sync() -> None:
-        observed.append(os.environ.get("TURSO_SYNC_ON_CONNECT"))
+        observed.append(db_module._sync_on_connect_enabled())
 
     engine = _make_syncable_engine(tmp_path, "replica.db", sync)
     monkeypatch.setattr(db_module, "_is_embedded_replica", lambda eng: True)
 
     assert db_module.sync_engine_once(engine) is True
-    assert observed == ["false"]
+    assert observed == [False, False]
     assert os.environ.get("TURSO_SYNC_ON_CONNECT") == "true"
+    assert db_module._sync_on_connect_enabled() is True
 
 
 def test_sync_engine_once_non_replica_returns_without_connecting():
@@ -1744,44 +1753,53 @@ def test_init_db_raises_when_key_is_integer_primary_key(monkeypatch, tmp_path):
 
 
 def test_suspend_on_connect_sync_reference_counts_nested_calls(monkeypatch):
-    """入れ子の明示 sync は最後の exit まで on-connect sync を止めたままにする。"""
+    """入れ子の明示同期は最後の exit まで現在スレッドの自動同期を抑止する。"""
     monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "true")
-    observed: list[str | None] = []
+    observed: list[bool] = []
 
     with db_module._suspend_on_connect_sync():
-        observed.append(os.environ.get("TURSO_SYNC_ON_CONNECT"))
+        observed.append(db_module._sync_on_connect_enabled())
         with db_module._suspend_on_connect_sync():
-            observed.append(os.environ.get("TURSO_SYNC_ON_CONNECT"))
-        observed.append(os.environ.get("TURSO_SYNC_ON_CONNECT"))
-    observed.append(os.environ.get("TURSO_SYNC_ON_CONNECT"))
+            observed.append(db_module._sync_on_connect_enabled())
+        observed.append(db_module._sync_on_connect_enabled())
+    observed.append(db_module._sync_on_connect_enabled())
 
-    assert observed == ["false", "false", "false", "true"]
+    assert observed == [False, False, False, True]
+    assert os.environ.get("TURSO_SYNC_ON_CONNECT") == "true"
 
 
-def test_suspend_on_connect_sync_holds_until_all_threads_exit(monkeypatch):
-    """並行する明示 sync が重なっても、最後の1つが終わるまで復元しない。"""
+def test_suspend_on_connect_sync_is_thread_local(monkeypatch):
+    """別スレッドの自動同期抑止は他スレッドへ波及せず、env も変更しない。"""
     import threading
 
     monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "true")
-    inner_entered = threading.Event()
-    release_inner = threading.Event()
-    observed: dict[str, str | None] = {}
+    worker_suspended = threading.Event()
+    release_worker = threading.Event()
+    observed: dict[str, bool] = {}
 
     def worker() -> None:
+        observed["worker_before_own_suspend"] = db_module._sync_on_connect_enabled()
         with db_module._suspend_on_connect_sync():
-            observed["inner"] = os.environ.get("TURSO_SYNC_ON_CONNECT")
-            inner_entered.set()
-            release_inner.wait(5)
+            observed["worker_while_own_suspend"] = db_module._sync_on_connect_enabled()
+            worker_suspended.set()
+            release_worker.wait(5)
 
     with db_module._suspend_on_connect_sync():
+        observed["main_while_suspended"] = db_module._sync_on_connect_enabled()
         thread = threading.Thread(target=worker)
         thread.start()
-        assert inner_entered.wait(5)
-        observed["outer_with_inner"] = os.environ.get("TURSO_SYNC_ON_CONNECT")
-    release_inner.set()
+        assert worker_suspended.wait(5)
+        observed["main_while_worker_suspended"] = db_module._sync_on_connect_enabled()
+    release_worker.set()
     thread.join(5)
 
-    assert observed == {"inner": "false", "outer_with_inner": "false"}
+    assert observed == {
+        "main_while_suspended": False,
+        "worker_before_own_suspend": True,
+        "worker_while_own_suspend": False,
+        "main_while_worker_suspended": False,
+    }
+    assert db_module._sync_on_connect_enabled() is True
     assert os.environ.get("TURSO_SYNC_ON_CONNECT") == "true"
 
 
@@ -2007,3 +2025,32 @@ def test_get_write_engine_loads_dotenv(tmp_path, monkeypatch):
 
     assert db_module.get_write_engine() is sentinel
     assert os.environ["HWGENIE_TEST_KEY"] == "from-dotenv"
+
+
+def test_init_db_embedded_replica_unreadable_version_message(monkeypatch, tmp_path):
+    """Turso Sync レプリカで live 再読も None のときレプリカ/remote 両対応の文言で fail closed。"""
+    from hw_genie.core.database import SchemaVersionError, init_db
+
+    eng = _track(create_engine(f"sqlite:///{tmp_path / 'replica.db'}"))
+    monkeypatch.setattr(db_module, "get_engine", lambda: eng)
+    monkeypatch.setattr(db_module, "get_write_engine", lambda: eng)
+    monkeypatch.setattr(db_module, "_is_embedded_replica", lambda e: True)
+    monkeypatch.setattr(
+        db_module, "_sync_replica_for_version_check", lambda e: True
+    )
+    monkeypatch.setattr(db_module, "_read_schema_version", lambda e: None)
+    monkeypatch.setattr(
+        db_module, "_read_schema_version_via_engine", lambda e: None
+    )
+    migrations = _spy_migrations(monkeypatch)
+    writes = _spy_version_writes(monkeypatch)
+
+    with pytest.raises(SchemaVersionError) as excinfo:
+        init_db()
+
+    message = str(excinfo.value)
+    assert "Turso Sync replica or remote database" in message
+    assert str(tmp_path / "replica.db") in message
+    assert "Network" not in message
+    assert migrations == []
+    assert writes == []
