@@ -87,6 +87,7 @@ dev = [
     "ruff>=0.15.10,<0.18.0",
     "pyyaml>=6.0.4",
     "mypy>=2.4,<3",
+    "pytest-xdist>=3.9.0,<4.0.0",
 ]
 ci = [
     "google-genai",
