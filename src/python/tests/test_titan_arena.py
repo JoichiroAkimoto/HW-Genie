@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock
 
+import pytest
 
 from hw_genie.battle.engine import (
     BattleEstimate,
@@ -8,6 +9,7 @@ from hw_genie.battle.engine import (
     config_getter_for,
     get_default_engine,
 )
+from hw_genie.core.client import ResponseStatus
 
 
 def _ok(detail: dict) -> MagicMock:
@@ -525,3 +527,319 @@ def test_js_bridge_calc_batch_decode_error_is_per_job(monkeypatch):
     out = eng.calc_batch([{"seed": 1}, {"seed": 2}])
     assert isinstance(out[0], BattleEstimate)
     assert isinstance(out[1], BridgeError)
+
+
+def test_playwright_result_parser_handles_unexpected_shapes():
+    """Playwright 結果が想定外でもクラッシュせず安全な値へ正規化する。"""
+    from hw_genie.battle.engine import BridgeError, _estimate_from_playwright_result
+
+    est = _estimate_from_playwright_result(
+        {"result": {"win": True, "stars": 2}, "progress": "not-a-list"}
+    )
+    assert est.win is True
+    assert est.stars == 2
+    assert est.progress == []
+
+    est2 = _estimate_from_playwright_result({"result": "bad", "progress": []})
+    assert est2.win is False
+    assert est2.stars == 0
+
+    est3 = _estimate_from_playwright_result(
+        {
+            "result": {"win": "false", "stars": float("inf")},
+            "progress": ["bad", {"r": 1}],
+        }
+    )
+    assert est3.progress == [{"r": 1}]
+    assert est3.win is False
+    assert est3.stars == 0
+
+    est4 = _estimate_from_playwright_result(
+        {"result": {"win": True, "stars": True}, "progress": []}
+    )
+    assert est4.win is True
+    assert est4.stars == 0
+
+    with pytest.raises(BridgeError, match="invalid oracle response"):
+        _estimate_from_playwright_result(["not", "a", "dict"])
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        {"response": ["bad-shape"]},
+        {"response": {"battle": "bad"}},
+        {"response": None},
+        ["not-a-dict"],
+    ],
+)
+def test_run_titan_arena_handles_unexpected_start_response(detail):
+    """titanArenaStartBattle の response/battle が想定外でも battle={} で継続する。"""
+    from hw_genie.commands.titan_arena import run_titan_arena
+
+    class FakeClient:
+        def call(self, payload):
+            res = MagicMock()
+            res.is_success = True
+            res.status = "success"
+            res.error_name = None
+            res.detail = detail
+            return res
+
+    result = run_titan_arena(
+        FakeClient(),
+        rival_id="1",
+        titans=[1, 2, 3, 4, 5],
+        dry_run=True,
+    )
+
+    assert result["status"] == ResponseStatus.SUCCESS
+    assert result["battle"] == {}
+
+
+@pytest.mark.parametrize("response", [None, ["bad"], "bad", 5])
+def test_fetch_titan_arena_status_non_dict_response_returns_empty(response):
+    """titanArenaGetStatus の response が非 dict でも {} を返す。"""
+    from hw_genie.commands.titan_arena import fetch_titan_arena_status
+
+    class FakeClient:
+        def call(self, payload):
+            res = MagicMock()
+            res.is_success = True
+            res.detail = {"response": response}
+            return res
+
+    assert fetch_titan_arena_status(FakeClient()) == {}
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        None,
+        ["bad"],
+        {"response": None},
+        {"response": 5},
+        {"response": ["bad"]},
+        {"response": {"titan_arena": "bad"}},
+        {"response": {"titan_arena": [1, 2, 3, 4, "x"]}},
+        {"response": {"titan_arena": [1, 2, 3, 4, float("inf")]}},
+        {"response": {"titan_arena": [True, 2, 3, 4, 5]}},
+        {"response": {"titan_arena": [1, 2, 3, 4]}},
+    ],
+)
+def test_resolve_titans_malformed_team_response_falls_back_to_runtime_error(detail):
+    """teamGetAll の malformed 応答は例外漏れせず既存の RuntimeError に落ちる。"""
+    from hw_genie.commands.titan_arena import _resolve_titans
+
+    class FakeClient:
+        def call(self, payload):
+            res = MagicMock()
+            res.is_success = True
+            res.detail = detail
+            return res
+
+    with pytest.raises(RuntimeError, match="Could not resolve titan team"):
+        _resolve_titans(FakeClient(), None)
+
+
+@pytest.mark.parametrize(
+    "detail,expected",
+    [
+        ({"tier": 1}, {"tier": 1}),
+        (None, {}),
+        (["bad"], {}),
+        ("bad", {}),
+    ],
+)
+def test_fetch_titan_arena_status_detail_shapes(detail, expected):
+    """response キーなしの detail はそのまま、非 dict detail は {} を返す。"""
+    from hw_genie.commands.titan_arena import fetch_titan_arena_status
+
+    class FakeClient:
+        def call(self, payload):
+            res = MagicMock()
+            res.is_success = True
+            res.detail = detail
+            return res
+
+    assert fetch_titan_arena_status(FakeClient()) == expected
+
+
+@pytest.mark.parametrize(
+    "titans",
+    [
+        [True, 2, 3, 4, 5],
+        [1, 2, 3, 4, float("inf")],
+        [1, 2, 3, 4, None],
+        [1, 2, 3, 4, 1.9],
+        [1, 2, 3],
+        {1: 1, 2: 2, 3: 3, 4: 4, 5: 5},
+        (1, 2, 3, 4, 5),
+        ["1", "2", "3", "4", "5"],
+    ],
+)
+def test_resolve_titans_rejects_invalid_explicit_titans(titans):
+    """明示 --titans も bool/非 int/inf/長さ不一致を ValueError に正規化する。"""
+    from hw_genie.commands.titan_arena import _resolve_titans
+
+    class FakeClient:
+        def call(self, payload):  # pragma: no cover - fetch must not run
+            raise AssertionError("teamGetAll must not be called")
+
+    with pytest.raises(ValueError, match="titans must be 5 integer ids"):
+        _resolve_titans(FakeClient(), titans)
+
+
+@pytest.mark.parametrize("win", ["false", "0", 1, 0, None, []])
+def test_battle_estimate_from_bridge_result_win_requires_bool(win):
+    """bridge result の win が bool でなければ False として扱う。"""
+    est = battle_estimate_from_bridge_result({"win": win, "stars": 0, "progress": []})
+    assert est.win is False
+
+
+def test_battle_estimate_from_bridge_result_filters_non_dict_progress():
+    """progress リスト内の非 dict 要素を除外する。"""
+    est = battle_estimate_from_bridge_result(
+        {"win": True, "stars": 1, "progress": ["bad", {"r": 1}, 2, None]}
+    )
+    assert est.progress == [{"r": 1}]
+
+
+@pytest.mark.parametrize("envelope", ["bad", ["bad"], 5])
+def test_battle_estimate_from_bridge_result_rejects_non_dict_envelope(envelope):
+    """bridge 結果が非 dict でも AttributeError ではなく BridgeError にする。"""
+    from hw_genie.battle.engine import BridgeError
+
+    with pytest.raises(BridgeError, match="invalid oracle response"):
+        battle_estimate_from_bridge_result(envelope)
+
+
+@pytest.mark.parametrize("value", [10**400, float("inf"), float("nan"), "inf", "nan", True])
+def test_safe_float_rejects_non_finite_and_overflow(value):
+    """_safe_float は巨大整数・非有限値・bool を None にする。"""
+    from hw_genie.battle.engine import _safe_float
+
+    assert _safe_float(value) is None
+
+
+def test_safe_float_accepts_finite_numbers_and_strings():
+    """_safe_float は有限の数値・数値文字列を float として受理する。"""
+    from hw_genie.battle.engine import _safe_float
+
+    assert _safe_float(3) == 3.0
+    assert _safe_float("2.5") == 2.5
+
+
+def test_resolve_titans_accepts_numeric_strings_from_team_response():
+    """teamGetAll の titan_arena が数値文字列でも int へ正規化して解決する。"""
+    from hw_genie.commands.titan_arena import _resolve_titans
+
+    class FakeClient:
+        def call(self, payload):
+            res = MagicMock()
+            res.is_success = True
+            res.detail = {"response": {"titan_arena": ["1", "2", "3", "4", "5"]}}
+            return res
+
+    assert _resolve_titans(FakeClient(), None) == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (True, None),
+        (False, None),
+        (float("inf"), None),
+        (float("nan"), None),
+        ("inf", None),
+        (10**400, None),
+        ("5", 5.0),
+        (5, 5.0),
+        (3, 3.0),
+    ],
+)
+def test_end_battle_earned_filters_invalid_values(value, expected):
+    """_end_battle_earned は bool/非有限/Overflow を None、数値は float にする。"""
+    from hw_genie.commands.titan_arena import _end_battle_earned
+
+    assert _end_battle_earned({"attackScoreEarned": value}) == expected
+
+
+@pytest.mark.parametrize(
+    "stars,expected",
+    [
+        (True, 0),
+        (float("inf"), 0),
+        (float("nan"), 0),
+        (10**400, 10**400),
+        (2.9, 2),
+        (3, 3),
+    ],
+)
+def test_loss_stars_handles_bool_inf_and_large_int(stars, expected):
+    """_loss_stars は bool/inf/nan を 0、巨大 int を保持する。"""
+    from hw_genie.commands.titan_arena import _loss_stars
+
+    assert _loss_stars(MagicMock(stars=stars)) == expected
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ({"attackScore": True}, 0),
+        ({"attackScore": float("inf")}, 0),
+        ({"attackScore": float("nan")}, 0),
+        ({"attackScore": "300"}, 300),
+        ({"attackScore": 10**400}, 10**400),
+        ("not-dict", 0),
+    ],
+)
+def test_attack_score_handles_invalid_and_string_values(value, expected):
+    """_attack_score は bool/inf/nan/非 dict を 0、数値文字列/巨大 int を整数化する。"""
+    from hw_genie.commands.titan_arena import _attack_score
+
+    assert _attack_score(value) == expected
+
+
+@pytest.mark.parametrize(
+    "info,expected",
+    [
+        (None, True),
+        ({}, False),
+        ({"attackScore": "250"}, True),
+        ({"attackScore": True}, False),
+        ({"attackScore": float("inf")}, False),
+        ({"attackScore": 300}, True),
+    ],
+)
+def test_is_already_cleared_handles_attack_score_types(monkeypatch, info, expected):
+    """_is_already_cleared は文字列/bool/inf の attackScore でも落ちない。"""
+    import hw_genie.commands.titan_arena as ta
+
+    monkeypatch.setattr(
+        ta,
+        "fetch_titan_arena_status",
+        lambda client: {"rivals": {"1": info}},
+    )
+    assert ta._is_already_cleared(object(), "1", 250) is expected
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("2.5", 2),
+        ("1e3", 1000),
+        ("inf", 0),
+        ("nan", 0),
+        (float("inf"), 0),
+        (10**400, 10**400),
+        ("10**400", 0),
+        (None, 0),
+        (True, 0),
+    ],
+)
+def test_safe_int_handles_numeric_strings_and_non_finite(value, expected):
+    """_safe_int は小数・指数文字列を変換し非有限/bool/None を 0 にする。"""
+    from hw_genie.battle.engine import _safe_int
+
+    assert _safe_int(value) == expected

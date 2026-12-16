@@ -279,3 +279,35 @@ def test_hero_raid_invalid_mission_id(mock_client, mock_sleep):
     assert results[0].status == "error"
     assert results[0].name == "invalidMissionId"
     assert mock_call.call_count == 3
+
+
+def test_hero_raid_mission_status_ignores_malformed_entries(mock_client, mock_sleep):
+    """missionGetAll の response に非 dict 要素が混ざっても正常要素を解釈する。"""
+    client, mock_call = mock_client
+    res_status_all = MagicMock()
+    res_status_all.is_success = True
+    res_status_all.detail = {
+        "response": [
+            "bad",
+            None,
+            5,
+            {"id": 1, "triesSpent": 3},
+            {"id": ["x"], "triesSpent": 1},
+            {"id": 5, "triesSpent": "3"},
+            {"id": 5, "triesSpent": None},
+            {"id": 5, "triesSpent": True},
+        ]
+    }
+    res_success = MagicMock()
+    res_success.status = "success"
+    res_success.is_success = True
+    res_success.detail = dummy.MISSION_RAID_SUCCESS["results"][0]["result"]
+    res_exchange = MagicMock()
+    res_exchange.status = "success"
+    res_exchange.is_success = True
+    res_exchange.detail = dummy.INVENTORY_EXCHANGE_STONES_SINGLE["results"][0]["result"]
+    mock_call.side_effect = [res_status_all, res_success, res_exchange]
+
+    results, _recovery, _ex = run_hero_raid(client, [1, 5], times=3)
+
+    assert [r.status for r in results] == ["skipped", "success"]

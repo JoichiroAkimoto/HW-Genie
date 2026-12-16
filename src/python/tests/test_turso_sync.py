@@ -3293,3 +3293,17 @@ def test_read_schema_version_for_replica_suspends_auto_sync_on_read(
         assert seen and seen[0] is False and seen[-1] is False
     finally:
         engine.dispose()
+
+
+def test_real_pyturso_light_migrations_do_not_recreate_current_index(
+    monkeypatch, tmp_path, caplog
+):
+    """実 pyturso でも既存索引の <> / != 差で毎起動 Recreating 警告を出さない。"""
+    engine = _real_replica_engine(monkeypatch, tmp_path, "idx.db")
+    try:
+        database.Base.metadata.create_all(engine)
+        with caplog.at_level(logging.WARNING, logger="hw_genie.core.database"):
+            database._apply_light_migrations(engine)
+        assert "Recreating index" not in caplog.text
+    finally:
+        engine.dispose()

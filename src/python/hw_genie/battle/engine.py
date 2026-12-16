@@ -13,6 +13,7 @@ Pluggable interface so we can swap implementations:
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Callable, Protocol
@@ -378,6 +379,32 @@ class JsBridgeBattleEngine:
         return result
 
 
+def _coerce_win(value: Any) -> bool:
+    """Accept only a real JSON boolean as a win flag."""
+    return value if isinstance(value, bool) else False
+
+
+def _coerce_progress(value: Any) -> list[dict[str, Any]]:
+    """Keep only dict progress entries so payload types stay valid."""
+    if not isinstance(value, list):
+        return []
+    return [entry for entry in value if isinstance(entry, dict)]
+
+
+def _estimate_from_playwright_result(result: Any) -> BattleEstimate:
+    """Parse a playwright engine result object defensively."""
+    if not isinstance(result, dict):
+        raise BridgeError("invalid oracle response: expected object")
+    inner = result.get("result")
+    if not isinstance(inner, dict):
+        inner = {}
+    return BattleEstimate(
+        win=_coerce_win(inner.get("win")),
+        stars=_safe_int(inner.get("stars", 0)),
+        progress=_coerce_progress(result.get("progress")),
+    )
+
+
 def battle_estimate_from_bridge_result(envelope: dict[str, Any]) -> BattleEstimate:
     """Unwrap a userscript-submitted bridge result into a :class:`BattleEstimate`.
 
@@ -387,6 +414,8 @@ def battle_estimate_from_bridge_result(envelope: dict[str, Any]) -> BattleEstima
     ``progress`` from the envelope top level. A flat ``{"win", "stars",
     "progress"}`` dict is also accepted for backwards compatibility.
     """
+    if not isinstance(envelope, dict):
+        raise BridgeError("invalid oracle response: expected object")
     inner = envelope.get("result") if isinstance(envelope.get("result"), dict) else envelope
     if not isinstance(inner, dict):
         inner = {}
@@ -398,30 +427,46 @@ def battle_estimate_from_bridge_result(envelope: dict[str, Any]) -> BattleEstima
     if raw_diag is not None:
         diag = " ".join(str(raw_diag).split())[:300] or None
     return BattleEstimate(
-        win=bool(inner.get("win")),
+        win=_coerce_win(inner.get("win")),
         stars=_safe_int(inner.get("stars")),
-        progress=progress if isinstance(progress, list) else [],
+        progress=_coerce_progress(progress),
         diag=diag,
     )
 
 
 def _safe_float(value: Any) -> float | None:
-    """Best-effort float parse for bridge job timestamps (None on failure)."""
+    """Best-effort finite float parse for bridge job timestamps (None on failure)."""
     try:
         if value is None or isinstance(value, bool):
             return None
-        return float(value)
-    except (TypeError, ValueError):
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _safe_int(value: Any) -> int:
-    """Best-effort int parse for bridge ``stars`` (None/str → 0, never raises)."""
+    """Best-effort int parse for bridge ``stars`` (never raises).
+
+    ``None``, bool, non-numeric strings and non-finite floats become 0.
+    Integer strings, decimal/exponent strings and finite floats are converted;
+    large ints keep full precision.
+    """
+    if value is None or isinstance(value, bool):
+        return 0
     try:
-        if value is None:
-            return 0
         return int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        pass
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(parsed):
+        return 0
+    try:
+        return int(parsed)
+    except (ValueError, OverflowError):
         return 0
 
 
@@ -738,11 +783,7 @@ class PlaywrightBattleEngine:
                     if not result_json:
                         raise BridgeError("playwright battle engine returned null (engine unavailable or timeout)")
                     result = json.loads(result_json) if isinstance(result_json, str) else result_json
-                    return BattleEstimate(
-                        win=bool(result.get("result", {}).get("win", False)),
-                        stars=_safe_int(result.get("result", {}).get("stars", 0)),
-                        progress=result.get("progress") or [],
-                    )
+                    return _estimate_from_playwright_result(result)
                 finally:
                     browser.close()
         except BridgeError:
@@ -863,11 +904,14 @@ class PersistentPlaywrightBattleEngine:
         except Exception as exc:
             self.close()
             raise BridgeError(f"invalid oracle response: {exc}") from exc
-        estimate = BattleEstimate(
-            win=bool(result.get("result", {}).get("win", False)),
-            stars=_safe_int(result.get("result", {}).get("stars", 0)),
-            progress=result.get("progress") or [],
-        )
+        try:
+            estimate = _estimate_from_playwright_result(result)
+        except BridgeError:
+            self.close()
+            raise
+        except Exception as exc:
+            self.close()
+            raise BridgeError(f"invalid oracle response: {exc}") from exc
         if self.recycle_every and self._attempts % self.recycle_every == 0:
             self.close()
         return estimate

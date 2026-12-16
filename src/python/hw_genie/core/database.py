@@ -1947,12 +1947,52 @@ def _model_index_statements(dialect: Dialect) -> list[tuple[str, Index]]:
     return statements
 
 
+_SQL_QUOTED_OR_NOT_EQUAL_RE = re.compile(
+    r"""'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|(?:<>|!=)"""
+)
+
+
+_SQL_PAREN_TOKEN_RE = re.compile(
+    r"""'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[()]"""
+)
+
+
+def _has_outer_parens(value: str) -> bool:
+    """True when the first ``(`` matches the final ``)`` of ``value``."""
+    depth = 0
+    for match in _SQL_PAREN_TOKEN_RE.finditer(value):
+        token = match.group(0)
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+            if depth == 0:
+                return match.end() == len(value)
+            if depth < 0:
+                return False
+    return False
+
+
 def _normalize_sql_fragment(fragment: str) -> str:
-    """Compare SQL fragments by ignoring case, whitespace and outer parens."""
+    """Compare SQL fragments ignoring case/whitespace/outer parens.
+
+    ``<>`` outside quoted literals/identifiers is normalized to ``!=`` because
+    pyturso may store the latter in ``sqlite_master`` for a model predicate
+    written as ``<>``.
+    """
     text_value = " ".join(fragment.split()).lower()
-    while text_value.startswith("(") and text_value.endswith(")"):
+    while (
+        text_value.startswith("(")
+        and text_value.endswith(")")
+        and _has_outer_parens(text_value)
+    ):
         text_value = text_value[1:-1].strip()
-    return text_value.replace(" ", "")
+    # Only operators outside quoted literals/identifiers are normalized.
+    compact = text_value.replace(" ", "")
+    return _SQL_QUOTED_OR_NOT_EQUAL_RE.sub(
+        lambda match: "!=" if match.group(0) == "<>" else match.group(0),
+        compact,
+    )
 
 
 def _index_predicate(conn: Connection, index_name: str) -> str | None:

@@ -7,6 +7,7 @@ import requests
 from hw_genie.core.client import (
     AUTH_ERROR_NAMES,
     PlayerStatus,
+    _refillable_energy,
     _safe_int,
     load_session_headers,
 )
@@ -137,26 +138,38 @@ def get_user_info(headers: dict[str, str]) -> SessionData:
             error_name = error.get("name") if isinstance(error, dict) else error
             if str(error_name) in AUTH_ERROR_NAMES:
                 return {"status": "error", "message": AUTH_EXPIRED_MESSAGE}
-        if "results" in res_data:
-            user_info = {}
-            arena_info = {}
+        if "results" in res_data and isinstance(res_data["results"], list):
+            user_info: dict[str, Any] = {}
+            arena_info: dict[str, Any] = {}
             for item in res_data["results"]:
-                if item["ident"] == "body":
-                    user_info = item["result"]["response"]
-                elif item["ident"] == "arena":
-                    arena_info = item["result"]["response"]
-            player = PlayerStatus(
-                id=user_info.get("id", "Unknown"),
-                name=user_info.get("name", "Unknown"),
-                level=user_info.get("level", 0),
-                gold=user_info.get("gold", 0),
-                gems=user_info.get("starMoney", 0),
-                energy=next((i["amount"] for i in user_info.get("refillable", []) if i.get("id") == 1), 0),
-                arena_rank=int(arena_info.get("arenaPlace", 0)),
-                grand_rank=int(arena_info.get("grandPlace", 0)),
-                timezone=int(user_info.get("timeZone", 0) or 0),
-                next_day_ts=int(user_info.get("nextDayTs", 0) or 0),
-            )
+                if not isinstance(item, dict):
+                    raise TypeError("malformed result item")
+                ident = item["ident"]
+                if ident not in ("body", "arena"):
+                    continue
+                result = item["result"]
+                if not isinstance(result, dict):
+                    raise TypeError("malformed result payload")
+                entry_response = result.get("response")
+                if not isinstance(entry_response, dict):
+                    raise TypeError("malformed result response")
+                if ident == "body":
+                    user_info = entry_response
+                else:
+                    arena_info = entry_response
+            player_data = {
+                "id": user_info.get("id"),
+                "name": user_info.get("name"),
+                "level": user_info.get("level"),
+                "gold": user_info.get("gold"),
+                "gems": user_info.get("starMoney"),
+                "energy": _refillable_energy(user_info),
+                "arena_rank": arena_info.get("arenaPlace"),
+                "grand_rank": arena_info.get("grandPlace"),
+                "timezone": user_info.get("timeZone"),
+                "next_day_ts": user_info.get("nextDayTs"),
+            }
+            player = PlayerStatus.from_dict(player_data)
             # 署名はリクエスト毎に再計算する使い捨ての値なので保存しない。
             # Content-Type は正しい値なので残す（除外するのは署名のみ）。
             stored_headers = {

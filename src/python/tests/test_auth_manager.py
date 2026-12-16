@@ -302,3 +302,111 @@ def test_session_save_load():
     loaded = load_session(account="test_acc")
     assert loaded["headers"] == {"token": "test"}
     assert loaded["player"] == PlayerStatus(name="test")
+
+
+@patch("requests.post")
+def test_get_user_info_normalizes_string_fields_and_bad_refillable(mock_post):
+    """level 文字列・name None/空白・不正 refillable でも安全に PlayerStatus 化する。"""
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {
+        "results": [
+            {
+                "ident": "body",
+                "result": {
+                    "response": {
+                        "id": " 123 ",
+                        "name": "  TestPlayer  ",
+                        "level": "130",
+                        "gold": "1000",
+                        "starMoney": "50",
+                        "gems": "999",
+                        "timeZone": "3",
+                        "nextDayTs": "1700000000",
+                        "refillable": [
+                            "bad",
+                            None,
+                            {"id": True, "amount": 999},
+                            {"id": 1, "amount": "42"},
+                        ],
+                    }
+                },
+            },
+            {
+                "ident": "arena",
+                "result": {"response": {"arenaPlace": "42", "grandPlace": "15"}},
+            },
+        ]
+    }
+    mock_post.return_value = mock_response
+
+    info = get_user_info({"x-request-id": "100"})
+
+    assert info["status"] == "success"
+    player = info["player"]
+    assert player.id == "123"
+    assert player.name == "TestPlayer"
+    assert player.level == 130
+    assert player.gold == 1000
+    assert player.gems == 50
+    assert player.energy == 42
+    assert player.arena_rank == 42
+    assert player.grand_rank == 15
+    assert player.timezone == 3
+    assert player.next_day_ts == 1700000000
+    assert player.is_valid is True
+
+
+@pytest.mark.parametrize("raw_name", [None, "", "   ", [], 123])
+@patch("requests.post")
+def test_get_user_info_invalid_name_falls_back_to_unknown(mock_post, raw_name):
+    """name が非文字列・空白のみでも UNKNOWN_NAME に正規化される。"""
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = {
+        "results": [
+            {
+                "ident": "body",
+                "result": {
+                    "response": {
+                        "id": ["bad"],
+                        "name": raw_name,
+                        "level": "130",
+                        "refillable": {"id": 1, "amount": 10},
+                    }
+                },
+            }
+        ]
+    }
+    mock_post.return_value = mock_response
+
+    info = get_user_info({"x-request-id": "100"})
+
+    assert info["status"] == "success"
+    assert info["player"].name == PlayerStatus.UNKNOWN_NAME
+    assert info["player"].id == "Unknown"
+    assert info["player"].energy == 0
+    assert info["player"].level == 130
+
+
+@pytest.mark.parametrize(
+    "res_data",
+    [
+        {"results": "bad"},
+        {"results": ["bad"]},
+        {"results": [{"ident": "body", "result": "bad"}]},
+        {"results": [{"ident": "body", "result": {"response": "bad"}}]},
+    ],
+)
+@patch("requests.post")
+def test_get_user_info_malformed_results_shapes_return_error(mock_post, res_data):
+    """results/result/response の不正形状は例外漏れせず error を返す。"""
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.json.return_value = res_data
+    mock_post.return_value = mock_response
+
+    info = get_user_info({"x-request-id": "100"})
+
+    assert info["status"] == "error"
+    assert "message" in info

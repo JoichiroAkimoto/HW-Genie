@@ -128,15 +128,21 @@ def run_hero_raid(
     mission_status = {}
     print(f"{Emojis.STEP}Checking mission status...", flush=True)
     status_res = client.mission_get_all()
-    if status_res.is_success and status_res.detail:
-        try:
-            missions = status_res.detail.get("response", [])
-            if isinstance(missions, list):
-                for m in missions:
-                    if "id" in m and "triesSpent" in m:
-                        mission_status[m["id"]] = m["triesSpent"]
-        except Exception:
-            pass
+    if status_res.is_success and isinstance(status_res.detail, dict):
+        missions = status_res.detail.get("response", [])
+        if isinstance(missions, list):
+            for m in missions:
+                if not isinstance(m, dict):
+                    continue
+                mid = m.get("id")
+                tries = m.get("triesSpent")
+                if (
+                    isinstance(mid, int)
+                    and not isinstance(mid, bool)
+                    and isinstance(tries, int)
+                    and not isinstance(tries, bool)
+                ):
+                    mission_status[mid] = tries
 
     for m_id in mission_ids:
         tries_spent = mission_status.get(m_id, 0)
