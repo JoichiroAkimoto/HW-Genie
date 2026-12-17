@@ -12,6 +12,10 @@ x-db-env: &db-env
   TURSO_AUTH_TOKEN: ${TURSO_AUTH_TOKEN:-}
   TURSO_SYNC_INTERVAL: ${TURSO_SYNC_INTERVAL:-}
 
+# rootless Podman 以外（Docker Engine 全般・rootful Podman）では
+# HWGENIE_USERNS_MODE=host を指定する（詳細は README の userns_mode 注記）。
+x-userns-mode: &userns-mode "${HWGENIE_USERNS_MODE:-keep-id:uid=1000,gid=1000}"
+
 services:
   auth-server:
     build: .
@@ -20,6 +24,7 @@ services:
     # 起動直後の一時的な DNS 失敗等で落ちても自動復旧する
     restart: unless-stopped
     user: "1000:1000"
+    userns_mode: *userns-mode
     ports:
       # 認証サーバーは認証なしで設定書き込み（/auto-buy/targets 等）を受けるため、
       # 公開先はホストのループバックに限定する（userscript は同一ホストのブラウザで動く）。
@@ -60,6 +65,7 @@ services:
     image: ghcr.io/joichiroakimoto/hw-genie:latest
     pull_policy: missing
     user: "1000:1000"
+    userns_mode: *userns-mode
     environment:
       <<: *db-env
       # 長時間稼働のためバックグラウンド sync で replica を新鮮に保つ
@@ -86,6 +92,7 @@ services:
     image: ghcr.io/joichiroakimoto/hw-genie:latest
     pull_policy: missing
     user: "1000:1000"
+    userns_mode: *userns-mode
     environment:
       <<: *db-env
       TURSO_SYNC_INTERVAL: "30"

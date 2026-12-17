@@ -2592,6 +2592,13 @@ def _read_schema_version(engine: Engine) -> int | None:
     replica must be created by a pull first, so its shared schema is not known
     yet. Returns ``None`` when the value cannot be determined at all
     (e.g. the read failed), which is distinct from a known version of ``0``.
+
+    For an on-connect pull Turso Sync replica, the connection used for this
+    read under suspended sync is invalidated and not returned to the pool, so
+    later database operations in the same process that would reuse it open a
+    fresh connection and run the normal on-connect pull when automatic sync is
+    enabled. Checkout-pull replicas refresh on every checkout, so their
+    connection is returned to the pool unchanged.
     """
     path = _local_db_file_path(engine)
     if path is not None and not os.path.exists(path):
@@ -2642,16 +2649,30 @@ def _read_schema_version(engine: Engine) -> int | None:
         # 高速チェックをローカル読み取りのまま保つ。
         with _suspend_on_connect_sync():
             with engine.connect() as live_conn:
-                return _read_version_with_shape_check(
-                    lambda: live_conn.exec_driver_sql(
-                        _SCHEMA_VERSION_SELECT
-                    ).scalar(),
-                    lambda: live_conn.exec_driver_sql(
-                        "PRAGMA table_info(schema_meta)"
-                    ).all(),
-                    engine,
-                    source,
-                )
+                try:
+                    return _read_version_with_shape_check(
+                        lambda: live_conn.exec_driver_sql(
+                            _SCHEMA_VERSION_SELECT
+                        ).scalar(),
+                        lambda: live_conn.exec_driver_sql(
+                            "PRAGMA table_info(schema_meta)"
+                        ).all(),
+                        engine,
+                        source,
+                    )
+                finally:
+                    # on-connect pull レプリカの同期抑止中の接続をプールへ
+                    # 残すと、同じプロセス内の後続 DB 操作がその接続を再利用
+                    # して on-connect pull を受けられなくなる。invalidate で
+                    # DBAPI 接続を破棄し、実利用時に新規接続で pull させる。
+                    # checkout-pull レプリカは毎 checkout で pull するため
+                    # 接続を破棄しない。
+                    if _is_embedded_replica(engine) and not getattr(
+                        getattr(engine, "dialect", None),
+                        "_checkout_pull",
+                        False,
+                    ):
+                        live_conn.invalidate()
 
     return _read_version_via(_read, source=source, shared=shared)
 

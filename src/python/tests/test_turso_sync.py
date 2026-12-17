@@ -3307,3 +3307,151 @@ def test_real_pyturso_light_migrations_do_not_recreate_current_index(
         assert "Recreating index" not in caplog.text
     finally:
         engine.dispose()
+
+
+def test_read_schema_version_cold_pool_does_not_keep_suppressed_connection(
+    monkeypatch, tmp_path
+):
+    """プールが空の起動直後でも、版読みの抑止接続はプールへ残さない。"""
+    from sqlalchemy import text
+
+    engine = _real_replica_engine(monkeypatch, tmp_path, "readver3.db")
+    try:
+        database.schema_meta.create(engine)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO schema_meta(key, value) VALUES('version', :v)"
+                ),
+                {"v": str(database.SCHEMA_VERSION)},
+            )
+        engine.dispose()
+
+        pulls: list[str] = []
+        monkeypatch.setattr(
+            database,
+            "_pull_best_effort",
+            lambda conn, *, label: pulls.append(label) or False,
+        )
+        monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "true")
+
+        assert database._read_schema_version(engine) == database.SCHEMA_VERSION
+        assert pulls == []
+
+        with engine.connect() as conn:
+            conn.exec_driver_sql("SELECT 1")
+        assert pulls == ["on connect"]
+    finally:
+        engine.dispose()
+
+
+def test_read_schema_version_invalidates_preexisting_pooled_connection(
+    monkeypatch, tmp_path
+):
+    """既存プール接続を再利用しても版読み後に invalidate し、次接続で pull する。"""
+    from sqlalchemy import text
+
+    engine = _real_replica_engine(monkeypatch, tmp_path, "readver4.db")
+    try:
+        database.schema_meta.create(engine)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO schema_meta(key, value) VALUES('version', :v)"
+                ),
+                {"v": str(database.SCHEMA_VERSION)},
+            )
+
+        assert engine.pool.checkedin() >= 1
+        pulls: list[str] = []
+        monkeypatch.setattr(
+            database,
+            "_pull_best_effort",
+            lambda conn, *, label: pulls.append(label) or False,
+        )
+        monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "true")
+
+        assert database._read_schema_version(engine) == database.SCHEMA_VERSION
+        assert pulls == []
+
+        with engine.connect() as conn:
+            conn.exec_driver_sql("SELECT 1")
+        assert pulls == ["on connect"]
+    finally:
+        engine.dispose()
+
+
+def test_read_schema_version_keeps_checkout_pull_replica_connection(
+    monkeypatch, tmp_path
+):
+    """checkout-pull レプリカは版読みで接続を破棄せず、次 checkout で pull する。"""
+    from sqlalchemy import event
+    from sqlalchemy import text
+
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "false")
+    db_url, connect_args = database._build_sync_replica_config(
+        tmp_path / "readver5.db",
+        "http://127.0.0.1:9",
+        None,
+        pull_on_checkout=True,
+    )
+    engine = database._create_runtime_engine(db_url, connect_args)
+    try:
+        database.schema_meta.create(engine)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO schema_meta(key, value) VALUES('version', :v)"
+                ),
+                {"v": str(database.SCHEMA_VERSION)},
+            )
+
+        invalidated: list[object] = []
+        event.listen(
+            engine,
+            "invalidate",
+            lambda *args: invalidated.append(args),
+        )
+        pulls: list[str] = []
+        monkeypatch.setattr(
+            database,
+            "_pull_best_effort",
+            lambda conn, *, label: pulls.append(label) or False,
+        )
+        monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "true")
+
+        assert database._read_schema_version(engine) == database.SCHEMA_VERSION
+        assert pulls == []
+        assert invalidated == []
+
+        with engine.connect() as conn:
+            conn.exec_driver_sql("SELECT 1")
+        assert pulls == ["on checkout"]
+        assert invalidated == []
+    finally:
+        engine.dispose()
+
+
+def test_read_schema_version_keeps_in_memory_database_data():
+    """非レプリカのインメモリ DB は版読み取りで接続を破棄されずデータを保持する。"""
+    from sqlalchemy import create_engine as sa_create_engine
+    from sqlalchemy import text
+
+    engine = sa_create_engine("sqlite://")
+    try:
+        database.schema_meta.create(engine)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO schema_meta(key, value) VALUES('version', :v)"
+                ),
+                {"v": str(database.SCHEMA_VERSION)},
+            )
+        assert database._read_schema_version(engine) == database.SCHEMA_VERSION
+        with engine.connect() as conn:
+            count = conn.exec_driver_sql(
+                "SELECT COUNT(*) FROM schema_meta"
+            ).scalar()
+        assert count == 1
+    finally:
+        engine.dispose()
