@@ -51,6 +51,24 @@ def _safe_int(value: Any, default: int | None = 0) -> int | None:
         return default
 
 
+def _refillable_energy(user_data: Mapping[str, Any]) -> int:
+    """Extract energy (refillable id=1 amount) from a userGetInfo response."""
+    refillable = user_data.get("refillable")
+    if not isinstance(refillable, list):
+        return 0
+    for item in refillable:
+        if not isinstance(item, dict):
+            continue
+        item_id = item.get("id")
+        if (
+            isinstance(item_id, int)
+            and not isinstance(item_id, bool)
+            and item_id == 1
+        ):
+            return _safe_int(item.get("amount"))
+    return 0
+
+
 def resolve_account(account_alias: str | None = None) -> str:
     """Resolve the effective account alias for a command.
 
@@ -210,9 +228,18 @@ class PlayerStatus:
         gems_raw = data.get("gems")
         if gems_raw is None:
             gems_raw = data.get("starMoney")
+        raw_id = data.get("id")
+        if isinstance(raw_id, str):
+            normalized_id = raw_id.strip()
+        elif isinstance(raw_id, int) and not isinstance(raw_id, bool):
+            normalized_id = str(raw_id)
+        else:
+            normalized_id = ""
+        raw_name = data.get("name")
+        normalized_name = raw_name.strip() if isinstance(raw_name, str) else ""
         return cls(
-            id=data.get("id", "Unknown"),
-            name=data.get("name", "Unknown"),
+            id=normalized_id or "Unknown",
+            name=normalized_name or cls.UNKNOWN_NAME,
             level=_safe_int(data.get("level")),
             gold=_safe_int(data.get("gold")),
             gems=_safe_int(gems_raw),  # core.auth では gems ではなく starMoney
@@ -869,12 +896,53 @@ class HWClient:
         if res.is_success:
             try:
                 # 換金されたストーンの情報を抽出 (response -> cost -> fragmentHero)
-                response = res.detail.get("response", {}) if res.detail else {}
+                if res.detail is None:
+                    response: Any = {}
+                elif isinstance(res.detail, dict):
+                    response = res.detail.get("response", {})
+                else:
+                    raise TypeError(
+                        "unexpected exchange_stones detail type: "
+                        f"{type(res.detail).__name__}"
+                    )
+                if not isinstance(response, dict):
+                    raise TypeError(
+                        "unexpected exchange_stones response type: "
+                        f"{type(response).__name__}"
+                    )
                 cost = response.get("cost", {})
-                fragment_hero = cost.get("fragmentHero", {})
+                raw_fragments: list[Any] = []
+                if isinstance(cost, dict):
+                    raw_fragments.append(cost.get("fragmentHero", {}))
+                elif isinstance(cost, list):
+                    # サーバーが cost を配列で返す場合がある。空配列は交換なし。
+                    for entry in cost:
+                        if not isinstance(entry, dict):
+                            raise TypeError(
+                                "unexpected exchange_stones cost list entry "
+                                f"type: {type(entry).__name__}"
+                            )
+                        raw_fragments.append(entry.get("fragmentHero", {}))
+                else:
+                    raise TypeError(
+                        f"unexpected exchange_stones cost type: {type(cost).__name__}"
+                    )
 
-                # 複数のヒーローIDが含まれる場合でも、すべての個数の総和を計算
-                total_stones = sum(fragment_hero.values()) if isinstance(fragment_hero, dict) else 0
+                total_stones = 0
+                for fragments in raw_fragments:
+                    if not isinstance(fragments, dict):
+                        raise TypeError(
+                            "unexpected exchange_stones fragmentHero type: "
+                            f"{type(fragments).__name__}"
+                        )
+                    for value in fragments.values():
+                        if isinstance(value, bool) or not isinstance(value, int):
+                            raise TypeError(
+                                "unexpected exchange_stones fragmentHero value "
+                                f"type: {type(value).__name__}"
+                            )
+                        # 同じヒーローIDが複数要素に出ても上書きせず合算する
+                        total_stones += value
                 res.exchange_info = ExchangeInfo(stones=total_stones)
             except (AttributeError, TypeError, ValueError, KeyError):
                 logging.warning(
@@ -886,9 +954,11 @@ class HWClient:
         return res
 
     def fetch_player_status(self) -> PlayerStatus:
-        """
-        現在のプレイヤー情報（名前、レベル、リソース、アリーナ順位）を取得して辞書で返す。
-        失敗した項目は None または 0 が入る。
+        """現在のプレイヤー情報（名前、レベル、リソース、アリーナ順位）を取得する。
+
+        取得できない name（前後空白を除去して空になる場合を含む）は
+        ``PlayerStatus.UNKNOWN_NAME``、取得できない数値項目は 0 を入れた
+        :class:`PlayerStatus` を返す。有効な name は前後空白を除去して返す。
         """
         # ユーザー情報とアリーナ情報を1回のリクエストでまとめて取得 (通信効率化)
         payload = {
@@ -902,40 +972,35 @@ class HWClient:
         user_data: dict[str, Any] = {}
         arena_data: dict[str, Any] = {}
 
+        def _response_of(ident: str) -> dict[str, Any]:
+            item = res.detail.get(ident) if isinstance(res.detail, dict) else None
+            if not isinstance(item, dict):
+                return {}
+            result = item.get("result")
+            if not isinstance(result, dict):
+                return {}
+            response = result.get("response")
+            return response if isinstance(response, dict) else {}
+
         if res.is_success and isinstance(res.detail, dict):
             # ident による結果の抽出
-            user_res = res.detail.get("user", {})
-            arena_res = res.detail.get("arena", {})
+            user_data = _response_of("user")
+            arena_data = _response_of("arena")
 
-            user_data = user_res.get("result", {}).get("response", {}) if "result" in user_res else {}
-            arena_data = arena_res.get("result", {}).get("response", {}) if "result" in arena_res else {}
-
-        # データの抽出
-        name = user_data.get("name", "Unknown")
-        level = _safe_int(user_data.get("level"))
-        gold = _safe_int(user_data.get("gold"))
-        gems = _safe_int(user_data.get("starMoney"))
-
-        energy = 0
-        if "refillable" in user_data:
-            for item in user_data["refillable"]:
-                if item.get("id") == 1:
-                    energy = _safe_int(item.get("amount"))
-                    break
-
-        arena_rank = _safe_int(arena_data.get("arenaPlace"))
-        grand_rank = _safe_int(arena_data.get("grandPlace"))
-
-        return PlayerStatus(
-            name=name,
-            level=level,
-            gold=gold,
-            gems=gems,
-            energy=energy,
-            arena_rank=arena_rank,
-            grand_rank=grand_rank,
-            timezone=_safe_int(user_data.get("timeZone")),
-            next_day_ts=_safe_int(user_data.get("nextDayTs")),
+        # データの抽出（auth.get_user_info と同じ明示キーで from_dict に集約）
+        return PlayerStatus.from_dict(
+            {
+                "id": user_data.get("id"),
+                "name": user_data.get("name"),
+                "level": user_data.get("level"),
+                "gold": user_data.get("gold"),
+                "gems": user_data.get("starMoney"),
+                "energy": _refillable_energy(user_data),
+                "arena_rank": arena_data.get("arenaPlace"),
+                "grand_rank": arena_data.get("grandPlace"),
+                "timezone": user_data.get("timeZone"),
+                "next_day_ts": user_data.get("nextDayTs"),
+            }
         )
 
     def sleep(self) -> None:

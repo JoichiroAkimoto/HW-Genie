@@ -451,6 +451,44 @@ def test_persistent_engine_closes_and_raises_on_null(monkeypatch):
     assert closed == [1]
 
 
+def test_persistent_engine_closes_and_raises_on_non_dict_result(monkeypatch):
+    """Playwright 結果が非 dict ならページを閉じて BridgeError にする。"""
+    class BadResultPage:
+        def evaluate(self, script, arg=None):
+            return json.dumps(["not", "a", "dict"])
+
+    engine = PersistentPlaywrightBattleEngine(config_getter="get_pvp")
+    monkeypatch.setattr(engine, "_ensure_page", lambda: BadResultPage())
+    closed: list[int] = []
+    monkeypatch.setattr(engine, "close", lambda: closed.append(1))
+
+    with pytest.raises(BridgeError, match="invalid oracle response"):
+        engine.calc({"id": 1})
+    assert closed == [1]
+
+
+def test_persistent_engine_closes_and_wraps_parser_exception(monkeypatch):
+    """Playwright 結果パーサーが非 BridgeError を出してもページを閉じて BridgeError 化する。"""
+    class FakePage:
+        def evaluate(self, script, arg=None):
+            return json.dumps({"result": {"win": True, "stars": 3}, "progress": []})
+
+    def raise_overflow(_result):
+        raise OverflowError("int too large")
+
+    engine = PersistentPlaywrightBattleEngine(config_getter="get_pvp")
+    monkeypatch.setattr(engine, "_ensure_page", lambda: FakePage())
+    monkeypatch.setattr(
+        "hw_genie.battle.engine._estimate_from_playwright_result", raise_overflow
+    )
+    closed: list[int] = []
+    monkeypatch.setattr(engine, "close", lambda: closed.append(1))
+
+    with pytest.raises(BridgeError, match="invalid oracle response"):
+        engine.calc({"id": 1})
+    assert closed == [1]
+
+
 def test_persistent_engine_requires_a_getter_for_unknown_types(monkeypatch):
     class FakePage:
         def evaluate(self, script, arg=None):  # pragma: no cover - not reached

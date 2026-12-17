@@ -2274,6 +2274,8 @@ def test_normalize_raid_seed_unsigned():
     assert _normalize_raid_seed(None) is None
     assert _normalize_raid_seed("nope") is None
     assert _normalize_raid_seed(True) is None
+    assert _normalize_raid_seed(float("inf")) is None
+    assert _normalize_raid_seed(float("nan")) is None
 
 
 def test_raid_start_time_rejects_zero_and_missing():
@@ -2285,6 +2287,8 @@ def test_raid_start_time_rejects_zero_and_missing():
     assert _raid_start_time({"startTime": -1}) is None
     assert _raid_start_time({"startTime": True}) is None
     assert _raid_start_time({"startTime": "nope"}) is None
+    assert _raid_start_time({"startTime": float("inf")}) is None
+    assert _raid_start_time({"startTime": float("nan")}) is None
     assert _raid_start_time({}) is None
     assert _raid_start_time({"startTime": "1700000000"}) == 1700000000
     assert _raid_start_time({}, {"startTime": 1700000001}) == 1700000001

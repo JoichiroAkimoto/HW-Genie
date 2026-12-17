@@ -338,9 +338,10 @@ def _end_battle_earned(response: Any) -> float | None:
     if raw is None or isinstance(raw, bool):
         return None
     try:
-        return float(raw)
-    except (TypeError, ValueError):
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return value if math.isfinite(value) else None
 
 
 def _summarize_end_battle(rival_id: str, est: BattleEstimate, response: Any) -> str:
@@ -380,7 +381,8 @@ def fetch_titan_arena_status(client: HWClient) -> dict[str, Any]:
             f"titanArenaGetStatus failed ({res.error_name or res.status.value}): {res.detail}"
         )
     detail = res.detail if isinstance(res.detail, dict) else {}
-    return detail.get("response", {}) if "response" in detail else detail
+    response = detail.get("response", detail)
+    return response if isinstance(response, dict) else {}
 
 
 AUTO_RIVAL_SCORE_THRESHOLD = 250
@@ -565,10 +567,7 @@ def _loss_stars(est: Any) -> int:
     Bridge/Mock estimates may carry non-int stars; anything unparsable
     ranks as 0 so the comparison never raises.
     """
-    try:
-        return int(getattr(est, "stars", 0) or 0)
-    except (TypeError, ValueError):
-        return 0
+    return as_int(getattr(est, "stars", 0), 0) or 0
 
 
 def _attack_score(value: Any) -> int:
@@ -579,10 +578,7 @@ def _attack_score(value: Any) -> int:
     """
     if not isinstance(value, dict):
         return 0
-    try:
-        return int(value.get("attackScore") or 0)
-    except (TypeError, ValueError):
-        return 0
+    return as_int(value.get("attackScore"), 0) or 0
 
 
 def _has_attack_score(value: Any) -> bool:
@@ -858,7 +854,11 @@ def run_titan_arena(
 
     battle: dict[str, Any] = {}
     if isinstance(start_res.detail, dict):
-        battle = start_res.detail.get("response", {}).get("battle", {})
+        start_response = start_res.detail.get("response")
+        if isinstance(start_response, dict):
+            raw_battle = start_response.get("battle")
+            if isinstance(raw_battle, dict):
+                battle = raw_battle
     if logger.isEnabledFor(logging.DEBUG):
         logger.debug(
             "StartBattle battle: %s",
@@ -1631,7 +1631,7 @@ def _normalize_raid_seed(value: Any) -> int | None:
         return None
     try:
         n = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if n == 0 or n < -(2**31) or n > 0xFFFFFFFF:
         return None
@@ -1655,7 +1655,7 @@ def _raid_start_time(*sources: Any) -> int | None:
             continue
         try:
             n = int(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if n <= 0:
             continue
@@ -2123,7 +2123,7 @@ def _is_already_cleared(client: HWClient, rival_id: str, threshold: int) -> bool
         return False
     rivals = fresh.get("rivals") or {}
     info = rivals.get(str(rival_id)) if isinstance(rivals, dict) else None
-    return not isinstance(info, dict) or (info.get("attackScore") or 0) >= threshold
+    return not isinstance(info, dict) or _attack_score(info) >= threshold
 
 
 def _decide_attempt_action(
@@ -2502,14 +2502,42 @@ def _farm_daily_reward(client: HWClient, summary: dict[str, Any]) -> bool:
 
 
 def _resolve_titans(client: HWClient, titans: list[int] | None) -> list[int]:
+    def _valid_ids(
+        raw: Any, *, allow_numeric_strings: bool = False
+    ) -> list[int] | None:
+        if not isinstance(raw, list) or len(raw) != 5:
+            return None
+        ids: list[int] = []
+        for value in raw:
+            if isinstance(value, bool):
+                return None
+            if isinstance(value, int):
+                ids.append(value)
+            elif (
+                allow_numeric_strings
+                and isinstance(value, str)
+                and value.strip().lstrip("+-").isdigit()
+            ):
+                try:
+                    ids.append(int(value.strip()))
+                except ValueError:
+                    return None
+            else:
+                return None
+        return ids
+
     if titans is not None:
-        titans = [int(t) for t in titans]
-        if len(titans) != 5:
-            raise ValueError(f"titans must be 5 ids, got {titans}")
-        return titans
+        ids = _valid_ids(titans)
+        if ids is None:
+            raise ValueError(f"titans must be 5 integer ids, got {titans}")
+        return ids
     team_res = client.call({"calls": [{"name": "teamGetAll", "args": {}, "ident": "body"}]})
     if team_res.is_success and isinstance(team_res.detail, dict):
-        resp = team_res.detail.get("response", {})
-        if "titan_arena" in resp:
-            return [int(x) for x in resp["titan_arena"]]
+        resp = team_res.detail.get("response")
+        if isinstance(resp, dict):
+            ids = _valid_ids(
+                resp.get("titan_arena"), allow_numeric_strings=True
+            )
+            if ids is not None:
+                return ids
     raise RuntimeError("Could not resolve titan team; pass --titans explicitly")

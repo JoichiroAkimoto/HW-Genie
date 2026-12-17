@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 # パス追加
 
 from . import dummy_responses as dummy
-from hw_genie.core.client import HWClient, _safe_int
+from hw_genie.core.client import HWClient, PlayerStatus, _safe_int
 
 
 def test_exchange_stones_multi(mock_client, mock_sleep):
@@ -303,13 +303,21 @@ def test_exchange_stones_unparseable_detail_logs_warning_and_zero(mock_client, m
 
 
 def test_exchange_stones_unexpected_parse_error_propagates(mock_client, mock_sleep):
-    """想定外の例外は握りつぶさずに伝播させる。"""
+    """dict サブクラスの .get から出る想定外例外は握りつぶさずに伝播させる。
+
+    exchange_stones は detail を ``isinstance(detail, dict)`` で受理するため、
+    RaisingDict は正規の dict detail として .get が呼ばれ、想定外の
+    RuntimeError は except 対象外のまま呼び出し側へ伝播する。
+    """
     client, mock_call = mock_client
+
+    class RaisingDict(dict):
+        def get(self, key, default=None):
+            raise RuntimeError("bug")
 
     res = MagicMock()
     res.is_success = True
-    res.detail = MagicMock()
-    res.detail.get.side_effect = RuntimeError("bug")
+    res.detail = RaisingDict()
     mock_call.return_value = res
 
     with pytest.raises(RuntimeError, match="bug"):
@@ -379,3 +387,279 @@ def test_send_once_recursion_error_becomes_invalid_payload(default_headers):
         with pytest.raises(_InvalidPayloadError):
             client._send_once({"calls": []}, client.get_headers())
     session.post.assert_not_called()
+
+
+def test_exchange_stones_empty_list_cost_treats_as_zero_without_warning(
+    mock_client, mock_sleep, caplog
+):
+    """cost が空配列でも警告・例外にせず stones=0 とする。"""
+    client, mock_call = mock_client
+    res = MagicMock()
+    res.is_success = True
+    res.detail = {"response": {"cost": [], "reward": {"coin": {"5": 0}}}}
+    mock_call.return_value = res
+    with caplog.at_level(logging.WARNING):
+        result = client.exchange_stones()
+    assert result.exchange_info.stones == 0
+    assert "exchange_stones" not in caplog.text
+
+
+def test_exchange_stones_list_cost_sums_fragment_hero_entries(
+    mock_client, mock_sleep, caplog
+):
+    """cost が配列で各要素に fragmentHero がある場合も合算する。"""
+    client, mock_call = mock_client
+    res = MagicMock()
+    res.is_success = True
+    res.detail = {
+        "response": {
+            "cost": [
+                {"fragmentHero": {"3": 5}},
+                {"fragmentHero": {"12": 4}},
+            ]
+        }
+    }
+    mock_call.return_value = res
+    with caplog.at_level(logging.WARNING):
+        result = client.exchange_stones()
+    assert result.exchange_info.stones == 9
+    assert "exchange_stones" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        {"user": ["not-a-dict"], "arena": {"result": {"response": ["not-a-dict"]}}},
+        {"user": {"result": {"response": []}}, "arena": "bad"},
+        {"user": {"result": "bad"}, "arena": []},
+        {"user": {"result": {"response": {"name": None}}}, "arena": {}},
+        {"user": {"result": {"response": {"name": []}}}, "arena": {}},
+        {"user": {"result": {"response": {"name": "   "}}}, "arena": {}},
+        "not-a-dict",
+        None,
+    ],
+)
+def test_fetch_player_status_handles_unexpected_response_shapes(detail):
+    """fetch_player_status は想定外の detail 構造でも例外にせず既定値を返す。"""
+    client = HWClient(headers={"x-auth-token": "test"})
+    res = MagicMock()
+    res.is_success = True
+    res.detail = detail
+    client.call = MagicMock(return_value=res)
+
+    status = client.fetch_player_status()
+
+    assert status.name == PlayerStatus.UNKNOWN_NAME
+    assert status.level == 0
+    assert status.energy == 0
+
+
+def test_fetch_player_status_ignores_non_list_refillable():
+    """refillable が list 以外でも落ちず energy=0 になる。"""
+    client = HWClient(headers={"x-auth-token": "test"})
+    res = MagicMock()
+    res.is_success = True
+    res.detail = {
+        "user": {
+            "result": {
+                "response": {
+                    "name": "Alice",
+                    "level": "130",
+                    "gold": "100",
+                    "starMoney": 10,
+                    "refillable": {"id": 1, "amount": 50},
+                }
+            }
+        },
+        "arena": {"result": {"response": {"arenaPlace": 5, "grandPlace": 7}}},
+    }
+    client.call = MagicMock(return_value=res)
+
+    status = client.fetch_player_status()
+
+    assert isinstance(status, PlayerStatus)
+    assert status.name == "Alice"
+    assert status.level == 130
+    assert status.energy == 0
+    assert status.arena_rank == 5
+    assert status.grand_rank == 7
+
+
+def test_exchange_stones_list_cost_sums_duplicate_hero_ids(
+    mock_client, mock_sleep, caplog
+):
+    """cost 配列で同じヒーローIDが複数出ても上書きせず合算する。"""
+    client, mock_call = mock_client
+    res = MagicMock()
+    res.is_success = True
+    res.detail = {
+        "response": {
+            "cost": [
+                {"fragmentHero": {"3": 5}},
+                {"fragmentHero": {"3": 4}},
+            ]
+        }
+    }
+    mock_call.return_value = res
+    with caplog.at_level(logging.WARNING):
+        result = client.exchange_stones()
+    assert result.exchange_info.stones == 9
+    assert "exchange_stones" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "cost",
+    [
+        ["bad"],
+        [{"fragmentHero": []}],
+        {"fragmentHero": []},
+        {"fragmentHero": "bad"},
+        {"fragmentHero": {"3": True}},
+        {"fragmentHero": {"3": 2.5}},
+        123,
+    ],
+)
+def test_exchange_stones_malformed_cost_warns_and_zero(
+    mock_client, mock_sleep, caplog, cost
+):
+    """cost 配列内の非 dict 要素・非 dict fragmentHero・想定外型も警告して 0。"""
+    client, mock_call = mock_client
+    res = MagicMock()
+    res.is_success = True
+    res.detail = {"response": {"cost": cost}}
+    mock_call.return_value = res
+    with caplog.at_level(logging.WARNING):
+        result = client.exchange_stones()
+    assert result.exchange_info.stones == 0
+    assert "exchange_stones" in caplog.text
+
+
+def test_fetch_player_status_strips_valid_name():
+    """有効な name は前後空白を除去して返す。"""
+    client = HWClient(headers={"x-auth-token": "test"})
+    res = MagicMock()
+    res.is_success = True
+    res.detail = {
+        "user": {"result": {"response": {"name": "  Alice  ", "level": 1}}},
+        "arena": {"result": {"response": {}}},
+    }
+    client.call = MagicMock(return_value=res)
+    assert client.fetch_player_status().name == "Alice"
+
+
+def test_fetch_player_status_refillable_list_skips_malformed_and_reads_energy():
+    """refillable list の非 dict / bool id を飛ばし、正常な id=1 から energy を読む。"""
+    client = HWClient(headers={"x-auth-token": "test"})
+    res = MagicMock()
+    res.is_success = True
+    res.detail = {
+        "user": {
+            "result": {
+                "response": {
+                    "name": "Alice",
+                    "level": 130,
+                    "refillable": [
+                        "bad",
+                        None,
+                        {"id": True, "amount": 50},
+                        {"id": 1, "amount": 42},
+                    ],
+                }
+            }
+        },
+        "arena": {"result": {"response": {}}},
+    }
+    client.call = MagicMock(return_value=res)
+    status = client.fetch_player_status()
+    assert status.energy == 42
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        {"response": ["bad"]},
+        {"response": None},
+        ["bad"],
+        [],
+        "",
+        0,
+    ],
+)
+def test_exchange_stones_non_dict_response_warns_and_zero(
+    mock_client, mock_sleep, caplog, detail
+):
+    """exchange_stones の response / detail が非 dict でも警告して stones=0。"""
+    client, mock_call = mock_client
+    res = MagicMock()
+    res.is_success = True
+    res.detail = detail
+    mock_call.return_value = res
+    with caplog.at_level(logging.WARNING):
+        result = client.exchange_stones()
+    assert result.exchange_info.stones == 0
+    assert "exchange_stones" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "raw,expected_name,expected_id",
+    [
+        ({"name": None, "level": 130, "id": None}, "Unknown", "Unknown"),
+        ({"name": [], "level": 130, "id": []}, "Unknown", "Unknown"),
+        ({"name": "   ", "level": 130, "id": "   "}, "Unknown", "Unknown"),
+        ({"name": " Alice ", "id": " p1 "}, "Alice", "p1"),
+        ({"name": "Alice", "id": 123}, "Alice", "123"),
+        ({"name": "Alice", "id": True}, "Alice", "Unknown"),
+    ],
+)
+def test_player_status_from_dict_normalizes_name_and_id(
+    raw, expected_name, expected_id
+):
+    """from_dict も name/id の非文字列・空白を正規化する。"""
+    status = PlayerStatus.from_dict(raw)
+    assert status.name == expected_name
+    assert status.id == expected_id
+
+
+def test_exchange_stones_none_detail_is_zero_without_warning(mock_client, mock_sleep, caplog):
+    """detail=None は未取得相当として警告せず stones=0 を返す。"""
+    client, mock_call = mock_client
+    res = MagicMock()
+    res.is_success = True
+    res.detail = None
+    mock_call.return_value = res
+    with caplog.at_level(logging.WARNING):
+        result = client.exchange_stones()
+    assert result.exchange_info.stones == 0
+    assert "exchange_stones" not in caplog.text
+
+
+def test_exchange_stones_non_dict_magicmock_detail_warns_and_zero(
+    mock_client, mock_sleep, caplog
+):
+    """dict でない MagicMock detail は .get を呼ばず TypeError で警告+0 にする。"""
+    client, mock_call = mock_client
+    res = MagicMock()
+    res.is_success = True
+    res.detail = MagicMock()
+    res.detail.get.side_effect = AssertionError(".get must not be called")
+    mock_call.return_value = res
+    with caplog.at_level(logging.WARNING):
+        result = client.exchange_stones()
+    assert result.exchange_info.stones == 0
+    assert "exchange_stones" in caplog.text
+    res.detail.get.assert_not_called()
+
+
+def test_fetch_player_status_uses_from_dict_normalization_for_id():
+    """fetch_player_status も id を from_dict 経由で正規化して返す。"""
+    client = HWClient(headers={"x-auth-token": "test"})
+    res = MagicMock()
+    res.is_success = True
+    res.detail = {
+        "user": {"result": {"response": {"id": 123, "name": "Alice", "level": "130"}}},
+        "arena": {"result": {"response": {}}},
+    }
+    client.call = MagicMock(return_value=res)
+    status = client.fetch_player_status()
+    assert status.id == "123"
+    assert status.level == 130

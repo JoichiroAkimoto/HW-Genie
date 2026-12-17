@@ -2054,3 +2054,28 @@ def test_init_db_embedded_replica_unreadable_version_message(monkeypatch, tmp_pa
     assert "Network" not in message
     assert migrations == []
     assert writes == []
+
+
+def test_index_predicate_normalizes_not_equal_operators():
+    """pyturso が sqlite_master に保存する != と model の <> を同一視する。"""
+    from hw_genie.core.database import _normalize_sql_fragment
+
+    assert _normalize_sql_fragment("source <> 'sim'") == _normalize_sql_fragment(
+        "source != 'sim'"
+    )
+
+
+def test_normalize_sql_fragment_preserves_quoted_operators():
+    """引用符内の <> / != は書き換えず、演算子の <> だけ != と同一視する。"""
+    from hw_genie.core.database import _normalize_sql_fragment
+
+    assert _normalize_sql_fragment("note <> 'a<>b'") == "note!='a<>b'"
+    assert _normalize_sql_fragment("note != 'a<>b'") == "note!='a<>b'"
+    assert _normalize_sql_fragment("note <> 'a!=b'") == "note!='a!=b'"
+    assert _normalize_sql_fragment("note <> 'a<>b'") != _normalize_sql_fragment(
+        "note != 'a!=b'"
+    )
+    # 全体を包む対応する外側括弧だけを剥がす（(a) and (b) を壊さない）
+    assert _normalize_sql_fragment("(a) and (b)") == "(a)and(b)"
+    assert _normalize_sql_fragment("((a) and (b))") == "(a)and(b)"
+    assert _normalize_sql_fragment("(a)") == "a"
