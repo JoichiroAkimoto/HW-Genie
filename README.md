@@ -157,7 +157,7 @@ uv sync --locked
 rootless Podman 以外では、先に `.env` へ次を追加します。
 
 ```bash
-grep -Eq '^HWGENIE_USERNS_MODE=.+' .env 2>/dev/null || printf '\nHWGENIE_USERNS_MODE=host\n' >> .env
+awk -F= '/^HWGENIE_USERNS_MODE=/{v=$0; sub(/^[^=]*=/,"",v)} END{gsub(/\015/,"",v); sub(/#.*/,"",v); gsub(/^[ \t\047"]+|[ \t\047"]+$/,"",v); exit !(v!="")}' .env 2>/dev/null || printf '\nHWGENIE_USERNS_MODE=host\n' >> .env
 ```
 
 ```bash
