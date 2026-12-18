@@ -3,7 +3,7 @@ name = "hw-genie-workspace"
 version = "0.1.0"
 description = "Hero Wars Genie Workspace"
 authors = [{ name = "JoichiroAkimoto" }]
-requires-python = ">=3.10, <3.16"
+requires-python = ">=3.15, <3.16"
 dependencies = [
     "hw-genie",
 ]

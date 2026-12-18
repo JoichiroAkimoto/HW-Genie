@@ -1019,8 +1019,8 @@ def _parse_config_value(value: str) -> Any:
 def _rpc_display(rpc: Any) -> str:
     """ApiAction enum を RPC 名文字列（例: ``heroArtifactLevelUp``）に変換する。
 
-    Python 3.11 以降 ``str(ApiAction.X)`` は ``ApiAction.HERO_ARTIFACT_LEVEL_UP``
-    形式を返すため、表示・ログ用には明示的に ``.value`` を使う。
+    ``str(ApiAction.X)`` は ``ApiAction.HERO_ARTIFACT_LEVEL_UP`` 形式を返すため、
+    表示・ログ用には明示的に ``.value`` を使う。
     """
     if isinstance(rpc, ApiAction):
         return rpc.value
