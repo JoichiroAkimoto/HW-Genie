@@ -53,6 +53,7 @@ files = [
     "src/python/hw_genie/commands/seers_game.py",
     "src/python/hw_genie/commands/titan_arena.py",
     "src/python/hw_genie/commands/toe_live.py",
+    "src/python/hw_genie/container_entrypoint.py",
     "src/python/hw_genie/core/__init__.py",
     "src/python/hw_genie/core/auth.py",
     "src/python/hw_genie/core/battle_log.py",

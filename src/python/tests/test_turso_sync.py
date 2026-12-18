@@ -3455,3 +3455,35 @@ def test_read_schema_version_keeps_in_memory_database_data():
         assert count == 1
     finally:
         engine.dispose()
+
+
+def test_read_schema_version_keeps_connection_when_auto_sync_disabled(
+    monkeypatch, tmp_path
+):
+    """自動同期が無効なら on-connect pull 型レプリカでも接続を破棄しない。"""
+    from sqlalchemy import event
+    from sqlalchemy import text
+
+    monkeypatch.setenv("TURSO_SYNC_ON_CONNECT", "false")
+    engine = _real_replica_engine(monkeypatch, tmp_path, "readver6.db")
+    try:
+        database.schema_meta.create(engine)
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO schema_meta(key, value) VALUES('version', :v)"
+                ),
+                {"v": str(database.SCHEMA_VERSION)},
+            )
+
+        invalidated: list[object] = []
+        event.listen(
+            engine,
+            "invalidate",
+            lambda *args: invalidated.append(args),
+        )
+
+        assert database._read_schema_version(engine) == database.SCHEMA_VERSION
+        assert invalidated == []
+    finally:
+        engine.dispose()

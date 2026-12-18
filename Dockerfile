@@ -45,6 +45,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 RUN mkdir -p /opt/launcher /opt/empty-data \
     && touch /opt/empty-data/.keep \
     && cp /usr/local/bin/hw-genie /opt/launcher/hw-genie \
+    && cp hw_genie/container_entrypoint.py /opt/launcher/entrypoint.py \
     && sed -i '1s|^#!.*|#!/usr/bin/python3|' /opt/launcher/hw-genie \
     && sed -n '1p' /opt/launcher/hw-genie | grep -qx '#!/usr/bin/python3' \
     && chmod +x /opt/launcher/hw-genie \
@@ -67,17 +68,21 @@ WORKDIR /app
 # packages need no PYTHONPATH entry.
 COPY --from=builder /usr/local/lib/python${PYTHON_VERSION}/site-packages /usr/local/lib/python${PYTHON_VERSION}/dist-packages
 COPY --from=builder /opt/launcher/hw-genie /usr/local/bin/hw-genie
+COPY --from=builder /opt/launcher/entrypoint.py /opt/launcher/entrypoint.py
 
 # Copy necessary runtime files
 COPY src/python/hw_genie ./hw_genie
 COPY LICENSE ./LICENSE
 
-# Empty data directory so the nonroot user can create the local DB file.
+# Empty data directory owned by 65532; the entrypoint adopts this owner for
+# direct runs without a bind mount so the local DB file can be created.
 COPY --from=builder --chown=nonroot:nonroot /opt/empty-data /app/data
 
-# The base image entrypoint is its Python interpreter; clear it so that
-# CMD (and compose `command:` overrides) run hw-genie directly.
-ENTRYPOINT []
+# The base image entrypoint is its Python interpreter. Route commands through
+# the UID-adapting entrypoint so rootful Docker/Podman drops to the owner of
+# the bind-mounted data directory, while rootless Podman/Docker keeps its
+# host-user mapping.
+ENTRYPOINT ["/usr/bin/python3", "/opt/launcher/entrypoint.py"]
 
 # Set environment variables
 ENV PYTHONUNBUFFERED=1
@@ -86,8 +91,6 @@ ENV PYTHONUNBUFFERED=1
 ENV PYTHONPATH=/app
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD ["/usr/bin/python3", "-c", "import os, urllib.request; port = os.environ.get('HW_GENIE_AUTH_PORT', '8765'); urllib.request.urlopen(f'http://localhost:{port}/health', timeout=4)"]
-
-USER nonroot
+  CMD ["/usr/bin/python3", "/opt/launcher/entrypoint.py", "/usr/bin/python3", "-c", "import os, urllib.request; port = os.environ.get('HW_GENIE_AUTH_PORT', '8765'); urllib.request.urlopen(f'http://localhost:{port}/health', timeout=4)"]
 
 CMD ["hw-genie", "auth-server"]
