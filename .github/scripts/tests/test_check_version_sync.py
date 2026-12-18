@@ -115,6 +115,6 @@ def test_ci_workflow_runs_version_sync_check():
     assert "pyproject.toml" in trigger["push"]["paths"]
     steps = {step.get("name"): step for step in workflow["jobs"]["test"]["steps"]}
     assert steps["Check pyproject version sync"]["run"] == (
-        "uv run --locked --python 3.13.14 "
+        "uv run --locked --python 3.15.3 "
         "python .github/scripts/check_version_sync.py"
     )

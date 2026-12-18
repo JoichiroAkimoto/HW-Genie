@@ -3195,7 +3195,7 @@ _MULTI_MODES = (
     "arena-watch",
 )
 
-# argparse の非公開属性に依存する（対象は CI で使う Python 3.13 で検証済み）。
+# argparse の非公開属性に依存する（対象は CI で使う Python 3.15 で検証済み）。
 
 
 class _ClampedHelpFormatter(argparse.HelpFormatter):

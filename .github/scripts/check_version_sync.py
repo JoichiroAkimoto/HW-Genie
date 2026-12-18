@@ -9,7 +9,7 @@ Python パッケージのバージョンはルート `pyproject.toml` と
 userscript の `@version` と `v*` タグは別体系（リリースワークフローの管理下）のため対象外。
 
 Usage:
-  uv run --locked --python 3.13.14 python .github/scripts/check_version_sync.py
+  uv run --locked --python 3.15.3 python .github/scripts/check_version_sync.py
 
 終了コード: 0 = 一致 / 1 = 不一致・読み込みエラー
 """

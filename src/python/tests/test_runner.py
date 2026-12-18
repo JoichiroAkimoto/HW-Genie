@@ -1,3 +1,4 @@
+import json
 import logging
 import time
 from unittest.mock import MagicMock
@@ -1972,9 +1973,23 @@ def test_cmd_item_raid_invalid_payload_raises_curl_extraction(monkeypatch):
     with pytest.raises(CurlExtractionError, match="Failed to load payload"):
         main.cmd_raid_item(_raid_item_args("{not json"))
 
-    nested = '{"a":' * 10000 + "1" + "}" * 10000
+
+def test_cmd_item_raid_json_recursion_error_raises_curl_extraction(monkeypatch):
+    from hw_genie import main
+    from hw_genie.core.client import CurlExtractionError
+
+    monkeypatch.setattr("hw_genie.main._ensure_session", lambda a: {"headers": {}})
+    payload = '{"a": 1}'
+    seen = []
+
+    def fake_loads(value):
+        seen.append(value)
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(json, "loads", fake_loads)
     with pytest.raises(CurlExtractionError, match="Failed to load payload"):
-        main.cmd_raid_item(_raid_item_args(nested))
+        main.cmd_raid_item(_raid_item_args(payload))
+    assert seen == [payload]
 
 
 def test_cmd_item_raid_missing_payload_file_raises_curl_extraction(monkeypatch):

@@ -12,10 +12,10 @@ description: hw-genie のコマンドと引数（argparse から自動生成）
 コマンドや引数を変更したら、リポジトリルートで次を実行して再生成してください。
 
 ```bash
-uv run --locked --python 3.13.14 python .github/scripts/generate_cli_reference.py
+uv run --locked --python 3.15.3 python .github/scripts/generate_cli_reference.py
 ```
 
-argparse のヘルプ整形は Python の版で変わるため、生成は CI（Python Checks）と同じ 3.13.14 で行います。
+argparse のヘルプ整形は Python の版で変わるため、生成は CI（Python Checks）と同じ 3.15.3 で行います。
 CI（Python Checks）が `--check` で drift を検出します。このファイルは自動生成です。手編集しないでください。
 
 ## `hw-genie`

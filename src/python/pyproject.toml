@@ -9,7 +9,7 @@ description = "Hero Wars Genie CLI"
 authors = [{ name = "JoichiroAkimoto" }]
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.10, <3.14"
+requires-python = ">=3.10, <3.16"
 dependencies = [
     "requests>=2.33,<2.35",
     "fastapi>=0.135.3,<0.163.0",
@@ -33,7 +33,7 @@ hw-genie = "hw_genie.main:main"
 package = true
 
 [tool.ruff]
-target-version = "py313"
+target-version = "py315"
 line-length = 150
 
 [tool.ruff.lint]
