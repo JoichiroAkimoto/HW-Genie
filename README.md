@@ -55,7 +55,7 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 
 ### Python CLI (hw-genie)
 
-Python 3.13.14 と [uv](https://github.com/astral-sh/uv) の使用を推奨しています。DB の状態確認には [turso CLI](https://docs.turso.tech/reference/turso-cli) が便利です（`turso auth login` 後、`turso db shell hw-genie-db "SELECT ..."` でクラウド上の最新データを直接参照できます）。
+Python 3.15.3 と [uv](https://github.com/astral-sh/uv) の使用を推奨しています。DB の状態確認には [turso CLI](https://docs.turso.tech/reference/turso-cli) が便利です（`turso auth login` 後、`turso db shell hw-genie-db "SELECT ..."` でクラウド上の最新データを直接参照できます）。
 
 ```bash
 uv sync  # 依存関係のインストール（初回のみ）
@@ -141,7 +141,7 @@ direnv allow
 uv sync --locked
 ```
 
-- Nix がインストール済みの環境では、flake が Python 3.13 や uv、turso-cli 等のツールを Nix 経由で自動的に提供します。Nix 未インストールの場合は [Nix](https://nixos.org/) を導入してください（例: `curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install`）。
+- Nix がインストール済みの環境では、flake が Python 3.15 や uv、turso-cli 等のツールを Nix 経由で自動的に提供します。Nix 未インストールの場合は [Nix](https://nixos.org/) を導入してください（例: `curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install`）。
 
 - 有効化後は `uv run` を付けずに直接 `hw-genie` や `pytest`、`ruff` を実行でき、`uv run --locked` での実行も可能です。`.venv` 作成前に direnv が評価された場合は `direnv reload` またはシェル再起動後に有効になります。
 - `bin/hwda` / `bin/hwsa` は起動時に仮想環境を再同期しない `uv run --no-sync` で実行されるため、初回実行前と依存関係（`pyproject.toml` / `uv.lock`）の更新後は、事前に `uv sync`（Nix 環境では `uv sync --locked`）を一度実行してください。既存の `.envrc` を手動で作成している場合は、`copy.envrc` の最新版（`.env` の `dotenv` 読み込みを含む）を `.envrc` に反映してください。含まれていないと `TURSO_*` 等が未設定となります。
@@ -166,7 +166,7 @@ docker compose logs -f
 
 > **Security Note**: 認証サーバーは認証なしでセッション更新・設定書き込み（`/auto-buy/targets`）を受け付けるため、Docker 公開ポートはホストのループバック（`127.0.0.1:8765`）に限定されています（コンテナ内は `0.0.0.0` バインドですが、外部からは到達しません）。ホスト直接実行でも既定は `127.0.0.1` バインドです。データベース (`hw_genie.db`) は `./data` ディレクトリに保存・永続化されます。
 >
-> **コンテナ内のデバッグ**: イメージは distroless ベースのためコンテナ内にシェルがありません（`docker compose exec auth-server sh` 等の対話シェルは不可）。ログは通常どおり `docker compose logs -f` で確認できます。ファイルや環境変数の確認はホスト側の bind mount（`./data`・`./src/python/hw_genie`）、`docker inspect`、または `docker compose exec auth-server /usr/bin/python3 /opt/launcher/entrypoint.py python3 -c "..."` で行ってください（`docker compose exec` は ENTRYPOINT を通らないため、entrypoint を明示的に経由して UID を調整します）。`docker run` で直接起動する場合は、ホストポートを公開する前にコンテナ内のバインドを `0.0.0.0` にし、DB の永続化先をマウントしてください（例: リポジトリルートで `mkdir -p "$PWD/data"` を実行してから、`docker run -d --name hw-genie -e HW_GENIE_AUTH_HOST=0.0.0.0 -p 127.0.0.1:8765:8765 -v "$PWD/data:/app/data:z" ghcr.io/joichiroakimoto/hw-genie:latest`）。SELinux Enforcing 環境で `:z` が必要な場合も含め、rootless/rootful や Docker/Podman を問わず追加の UID 設定は不要です。mount なしでも起動しますが、DB はコンテナ内に作られ、コンテナを削除すると失われます。
+> **コンテナ内のデバッグ**: イメージは Chainguard の最小 Python イメージ（distroless 相当）ベースのためコンテナ内にシェルがありません（`docker compose exec auth-server sh` 等の対話シェルは不可）。ログは通常どおり `docker compose logs -f` で確認できます。ファイルや環境変数の確認はホスト側の bind mount（`./data`・`./src/python/hw_genie`）、`docker inspect`、または `docker compose exec auth-server /usr/bin/python3 /opt/launcher/entrypoint.py python3 -c "..."` で行ってください（`docker compose exec` は ENTRYPOINT を通らないため、entrypoint を明示的に経由して UID を調整します）。`docker run` で直接起動する場合は、ホストポートを公開する前にコンテナ内のバインドを `0.0.0.0` にし、DB の永続化先をマウントしてください（例: リポジトリルートで `mkdir -p "$PWD/data"` を実行してから、`docker run -d --name hw-genie -e HW_GENIE_AUTH_HOST=0.0.0.0 -p 127.0.0.1:8765:8765 -v "$PWD/data:/app/data:z" ghcr.io/joichiroakimoto/hw-genie:latest`）。SELinux Enforcing 環境で `:z` が必要な場合も含め、rootless/rootful や Docker/Podman を問わず追加の UID 設定は不要です。mount なしでも起動しますが、DB はコンテナ内に作られ、コンテナを削除すると失われます。
 
 #### コンテナ内での全アカウント一括実行（並列）
 
@@ -279,12 +279,12 @@ hw-genie auth-server
 
 ## 開発環境
 
-- **Backend**: Python 3.13 (Ruff, mypy, pytest)
+- **Backend**: Python 3.15 (Ruff, mypy, pytest)
 - **Frontend**: TypeScript (Bun, Vite)
 
 ### 依存関係の更新
 
-依存関係は Dependabot が月次で更新 PR を出します。patch アップデート（`uv` エコシステムのみ）は `.github/workflows/dependabot-auto-merge.yml` が auto-merge を有効化し、CI（Python Checks の `test`）成功後に自動マージされます（リポジトリ設定で **Allow auto-merge** と **main の保護（Rulesets の `Main Protection` 等）／必須チェック `test`** が必要。本リポジトリは設定済み。`github-actions` の更新と minor / major は手動マージ）。`nix` エコシステム（flake.lock）の更新も月次で PR が出ますが、CI に Nix 環境の検証が無いため自動マージ対象外とし、手動で devShell が起動すること（`direnv exec . bash -c 'uv --version'` 等）を確認してマージしてください。`docker` エコシステム（Dockerfile のベースイメージ digest）の更新も月次で PR が出て、Docker イメージビルド CI（PR でも起動）で検証されますが、自動マージ対象外のため手動マージです。`python` イメージは semver 更新を ignore して digest のみを追従し、Python 系の更新（builder・distroless・`requires-python` の整合を含む）は手動で行います。マージ後に `git pull` したら `uv sync --locked`（または `make sync`）を 1 回実行してください。
+依存関係は Dependabot が月次で更新 PR を出します。patch アップデート（`uv` エコシステムのみ）は `.github/workflows/dependabot-auto-merge.yml` が auto-merge を有効化し、CI（Python Checks の `test`）成功後に自動マージされます（リポジトリ設定で **Allow auto-merge** と **main の保護（Rulesets の `Main Protection` 等）／必須チェック `test`** が必要。本リポジトリは設定済み。`github-actions` の更新と minor / major は手動マージ）。`nix` エコシステム（flake.lock）の更新も月次で PR が出ますが、CI に Nix 環境の検証が無いため自動マージ対象外とし、手動で devShell が起動すること（`direnv exec . bash -c 'uv --version'` 等）を確認してマージしてください。`docker` エコシステム（Dockerfile のベースイメージ digest）の更新も月次で PR が出て、Docker イメージビルド CI（PR でも起動）で検証されますが、自動マージ対象外のため手動マージです。`python` イメージは semver 更新を ignore して digest のみを追従し、Python 系の更新（builder・Chainguard runtime・`PYTHON_VERSION`・`requires-python` の整合を含む）は手動で行います（不一致は entrypoint の起動時バージョン検証と Docker smoke で検出）。マージ後に `git pull` したら `uv sync --locked`（または `make sync`）を 1 回実行してください。
 
 > **⚠️ リポジトリ設定と自動マージの注意**: 設定は **先に** main の保護（Rulesets の `Main Protection` 等）で必須チェック `test` を強制し、**その後に** Allow auto-merge を有効にしてください。Allow auto-merge だけが有効で必須チェックが無い場合は CI を待たずに **即時マージ** される危険があるため、必ずこの順序を守ってください。本リポジトリは Ruleset と Allow auto-merge の両方が **設定済み** です。
 >

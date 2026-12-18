@@ -1,11 +1,12 @@
 """Container entrypoint that matches the process UID to the data directory.
 
-Rootful Docker/Podman containers start as root when the image has no ``USER``
-directive. This entrypoint drops privileges to the owner of the bind-mounted
-data directory so files remain writable by the host user. When a rootful
+The image starts as root (``USER 0:0`` in the Dockerfile) so this entrypoint
+can inspect the runtime user namespace. For rootful Docker/Podman it drops
+privileges to the owner of the bind-mounted data directory so files remain
+writable by the host user. When a rootful
 container sees a root-owned data directory (for example a missing bind mount
-directory auto-created by the daemon), it drops to the image's default
-non-root user instead of running the app as root.
+directory auto-created by the daemon), it drops to the image's nonroot user
+(uid/gid 65532) instead of running the app as root.
 
 Rootless Podman and rootless Docker map container root to the invoking host
 user, so the data directory appears owned by root (or by the mapped host user
@@ -82,7 +83,7 @@ def resolve_drop_ids(
         return st.st_uid, st.st_gid
 
     # Rootful userns: never keep real root for a root-owned directory; the
-    # image's default non-root user matches an unbind-mounted /app/data.
+    # image's nonroot user (uid/gid 65532) matches an unbind-mounted /app/data.
     if st.st_uid == 0:
         return DEFAULT_NONROOT_UID, DEFAULT_NONROOT_GID
     gid = st.st_gid if st.st_gid != 0 else DEFAULT_NONROOT_GID
@@ -116,9 +117,24 @@ def drop_privileges(
         ) from None
 
 
+def check_python_version() -> None:
+    """Fail fast when the runtime Python minor version differs from the image build."""
+    expected = os.environ.get("HW_GENIE_EXPECTED_PYTHON", "").strip()
+    if not expected:
+        return
+    actual = f"{sys.version_info.major}.{sys.version_info.minor}"
+    if actual != expected:
+        raise SystemExit(
+            f"container entrypoint: runtime Python {actual} does not match "
+            f"expected {expected}; update PYTHON_VERSION and runtime base "
+            "image/paths together."
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Drop privileges when needed and execute the requested command."""
     args = list(sys.argv[1:] if argv is None else argv)
+    check_python_version()
     if not args:
         raise SystemExit("container entrypoint requires a command")
     target = resolve_drop_ids()

@@ -16,7 +16,7 @@
       {
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [
-            python313
+            python315
             uv
             turso-cli
             sqlite

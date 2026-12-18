@@ -11,8 +11,8 @@
 CI と同じ Python で再生成すること。
 
 Usage:
-  uv run --locked --python 3.13.14 python .github/scripts/generate_cli_reference.py            # docs/cli.md を再生成
-  uv run --locked --python 3.13.14 python .github/scripts/generate_cli_reference.py --check    # drift 検品（差があれば exit 1）
+  uv run --locked --python 3.15.3 python .github/scripts/generate_cli_reference.py            # docs/cli.md を再生成
+  uv run --locked --python 3.15.3 python .github/scripts/generate_cli_reference.py --check    # drift 検品（差があれば exit 1）
 
 終了コード: 0 = 生成完了／一致 / 1 = --check で drift / 2 = 使い方・IO エラー・Python 版違い
 """
@@ -31,7 +31,7 @@ DEFAULT_OUTPUT = REPO_ROOT / "docs" / "cli.md"
 HELP_WIDTH = 100
 # argparse の usage 整形は Python のパッチ版でも変わり得る。CI（python-tests.yml の
 # UV_PYTHON）と同じ完全な版で生成する。値を変えるときは CI・README・生成物も揃える。
-GENERATION_PYTHON = (3, 13, 14)
+GENERATION_PYTHON = (3, 15, 3)
 GENERATION_PYTHON_LABEL = ".".join(str(part) for part in GENERATION_PYTHON)
 
 FRONT_MATTER = """---

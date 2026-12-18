@@ -35,7 +35,7 @@ updates:
   # 4. Docker base image check
   # pythonイメージはタグ書換えを伴うsemver更新（major/minor/patch）をignoreし、
   # タグ不変のdigest更新のみ追従する。semver更新はrequires-pythonの上限および
-  # ランタイム側distrolessのPython系と整合させる必要があるため手動で行う
+  # ランタイム側 Chainguard python の Python 系と整合させる必要があるため手動で行う
   - package-ecosystem: "docker"
     directory: "/"
     schedule:

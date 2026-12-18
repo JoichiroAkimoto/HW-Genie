@@ -214,6 +214,31 @@ def test_drop_privileges_reports_oserror(monkeypatch, failure_target, error):
     assert calls == expected
 
 
+def test_main_rejects_python_version_mismatch(monkeypatch):
+    monkeypatch.setenv("HW_GENIE_EXPECTED_PYTHON", "999.999")
+    with pytest.raises(SystemExit, match="does not match expected"):
+        entrypoint.main(["hw-genie", "auth-server"])
+
+
+def test_main_accepts_matching_python_version(monkeypatch):
+    monkeypatch.setenv(
+        "HW_GENIE_EXPECTED_PYTHON",
+        f"{entrypoint.sys.version_info.major}.{entrypoint.sys.version_info.minor}",
+    )
+    calls = []
+    monkeypatch.setattr(entrypoint, "resolve_drop_ids", lambda: None)
+    monkeypatch.setattr(entrypoint.os.path, "isdir", lambda _path: False)
+    monkeypatch.setattr(
+        entrypoint.os,
+        "execvp",
+        lambda file, args: calls.append((file, args)),
+    )
+
+    entrypoint.main(["hw-genie", "auth-server"])
+
+    assert calls == [("hw-genie", ["hw-genie", "auth-server"])]
+
+
 def test_main_execs_command_without_dropping(monkeypatch):
     calls = []
     monkeypatch.setattr(entrypoint, "resolve_drop_ids", lambda: None)

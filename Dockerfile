@@ -1,16 +1,20 @@
 # Python minor version for the package paths below. Bump it together with
-# the builder tag and the builder/runtime Python FROM digests when changing
-# Python versions.
-ARG PYTHON_VERSION=3.13
+# the builder/runtime base image tags and digests when changing Python
+# versions.
+ARG PYTHON_VERSION=3.15
 
-FROM ghcr.io/astral-sh/uv:0.11.7@sha256:240fb85ab0f263ef12f492d8476aa3a2e4e1e333f7d67fbdd923d00a506a516a AS uv-tool
+FROM ghcr.io/astral-sh/uv:0.13.17@sha256:8378047194bd6f361220fb1a9af9cebb3f348ae967f2c7d5997d47fc3dd64fe9 AS uv-tool
 
 # Stage 1: Build stage
 # mirror.gcr.io は Docker Hub 公式イメージのミラー。Docker Hub の匿名 pull
 # レート制限/認証エラーを避けるため、同じ digest をミラーから取得する。
-FROM mirror.gcr.io/library/python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS builder
+FROM mirror.gcr.io/library/python:3.15-slim-trixie@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS builder
 
 ARG PYTHON_VERSION
+
+# Compile third-party modules (including pyturso) during the build so runtime
+# imports do not emit Python 3.15 SyntaxWarnings while compiling source files.
+ENV UV_COMPILE_BYTECODE=1
 
 WORKDIR /app
 
@@ -40,7 +44,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --system .
 
 # 5. Prepare the runtime payload: the hw-genie launcher with the
-#    distroless interpreter path, stripped native extensions, an empty data
+#    runtime interpreter path, stripped native extensions, an empty data
 #    directory for the runtime user, and no pip (unused at runtime).
 RUN mkdir -p /opt/launcher /opt/empty-data \
     && touch /opt/empty-data/.keep \
@@ -55,18 +59,24 @@ RUN mkdir -p /opt/launcher /opt/empty-data \
               /usr/local/lib/python${PYTHON_VERSION}/site-packages/pip-*.dist-info
 
 # Stage 2: Runtime stage
-# The distroless Python base image ships no shell, but it includes the
-# timezone database and CA certificates the app relies on.
-FROM gcr.io/distroless/python3-debian13@sha256:d8a7b1a5a8bacc87574b8e37fafaa834f87acfca20ee2cbeddda6f4c8fa4764d
+# Chainguard python is a minimal distroless-style image with Python 3.15,
+# no shell/package manager, and nonroot (65532) as its image default user.
+# Copy zoneinfo from the Debian builder because the Chainguard image omits
+# tzdata but the app relies on ZoneInfo("Asia/Tokyo").
+FROM cgr.dev/chainguard/python:latest@sha256:13cbd50081a43ebafdd75a287f6a05de939b11dc2bd21f1ecfbe269d58fb8776
 
 ARG PYTHON_VERSION
 
+# Chainguard's public registry exposes latest (no version tags), so verify
+# the runtime Python minor version matches the site-packages path at startup.
+ENV HW_GENIE_EXPECTED_PYTHON=${PYTHON_VERSION}
+
 WORKDIR /app
 
-# Copy installed packages from builder. Debian Python's site module adds
-# the existing dist-packages directory to sys.path at startup, so the
-# packages need no PYTHONPATH entry.
-COPY --from=builder /usr/local/lib/python${PYTHON_VERSION}/site-packages /usr/local/lib/python${PYTHON_VERSION}/dist-packages
+COPY --from=builder /usr/share/zoneinfo /usr/share/zoneinfo
+
+# Copy installed packages from builder into Chainguard's site-packages path.
+COPY --from=builder /usr/local/lib/python${PYTHON_VERSION}/site-packages /usr/lib/python${PYTHON_VERSION}/site-packages
 COPY --from=builder /opt/launcher/hw-genie /usr/local/bin/hw-genie
 COPY --from=builder /opt/launcher/entrypoint.py /opt/launcher/entrypoint.py
 
@@ -76,12 +86,15 @@ COPY LICENSE ./LICENSE
 
 # Empty data directory owned by 65532; the entrypoint adopts this owner for
 # direct runs without a bind mount so the local DB file can be created.
-COPY --from=builder --chown=nonroot:nonroot /opt/empty-data /app/data
+COPY --from=builder --chown=65532:65532 /opt/empty-data /app/data
 
 # The base image entrypoint is its Python interpreter. Route commands through
 # the UID-adapting entrypoint so rootful Docker/Podman drops to the owner of
 # the bind-mounted data directory, while rootless Podman/Docker keeps its
 # host-user mapping.
+# The base image defaults to nonroot; the entrypoint needs root to inspect
+# and drop privileges for rootful bind mounts.
+USER 0:0
 ENTRYPOINT ["/usr/bin/python3", "/opt/launcher/entrypoint.py"]
 
 # Set environment variables
