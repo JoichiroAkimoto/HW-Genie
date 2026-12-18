@@ -65,6 +65,8 @@ uv run hw-genie help arena plan
 uv run hw-genie auth --list --debug  # --debug は任意階層に置ける（正規形は葉の直前）
 ```
 
+`uv sync --locked` はリポジトリの `.python-version`（3.15）に従って仮想環境を作成します。既存の `.venv` が古い Python のままの場合は、一度 `.venv` を削除してから `uv sync --locked` を実行してください。`.python-version` は Nix の `python315` と揃えるため minor 固定です。CLI リファレンスの生成・検証は CI と同じ Python 3.15.3 で行うため、ローカルで再生成する場合は `uv run --locked --python 3.15.3 python .github/scripts/generate_cli_reference.py` を使用します（3.15 系のパッチ差では生成物を更新しません）。
+
 ### Arena（確認・チーム・攻撃）
 
 ```bash
@@ -152,11 +154,9 @@ uv sync --locked
 
 > **イメージの取得**: Docker イメージは GitHub Actions でビルドされ GHCR（`ghcr.io/joichiroakimoto/hw-genie`）に公開されています（main → `latest`、バージョンタグ → `vX.Y.Z`）。ローカルに無い場合は自動 pull され、ローカルビルドは原則不要です（pull 失敗時のみフォールバックでローカルビルド。フォールバック後は `docker compose pull` を実行するまで最新化されません）。初回公開時は GHCR パッケージの可視性を public に変更してください（private のままだと匿名 pull が失敗します。一度 public にすれば、以後の push も public のままです）。最新イメージへ更新するには `docker compose pull` → `docker compose up -d` です（hwda / hwsa の bulk プロファイルごと更新する場合は `--profile bulk` を付けます。例: `docker compose --profile bulk pull`）。
 
-> **コンテナ実行時の権限**: コンテナは起動時に bind mount 先（`./data`）の所有者へ UID/GID を自動調整するため、Docker / Podman（rootless・rootful）で `userns_mode` や `--user` の追加設定は不要です。rootful Docker では `./data` が存在しないとデーモンが root 所有で作成することがあるため、先にホストユーザーで `mkdir -p data` してください（既に root 所有の場合は `chown -R "$(id -u):$(id -g)" data`）。
+> **コンテナ実行時の権限**: コンテナは起動時に bind mount 先（`./data`）の所有者へ UID/GID を自動調整するため、Docker / Podman（rootless・rootful）で `userns_mode` や `--user` の追加設定は不要です。`data/` は `data/.gitignore` ごとリポジトリに含まれるため、clone 直後からそのまま使えます（削除した場合は `mkdir -p data`、root 所有になっている場合は `chown -R "$(id -u):$(id -g)" data`）。
 
 ```bash
-mkdir -p data
-
 # 1. 認証サーバーの起動（イメージは初回に自動取得される）
 docker compose up -d auth-server
 
@@ -166,7 +166,7 @@ docker compose logs -f
 
 > **Security Note**: 認証サーバーは認証なしでセッション更新・設定書き込み（`/auto-buy/targets`）を受け付けるため、Docker 公開ポートはホストのループバック（`127.0.0.1:8765`）に限定されています（コンテナ内は `0.0.0.0` バインドですが、外部からは到達しません）。ホスト直接実行でも既定は `127.0.0.1` バインドです。データベース (`hw_genie.db`) は `./data` ディレクトリに保存・永続化されます。
 >
-> **コンテナ内のデバッグ**: イメージは Chainguard の最小 Python イメージ（distroless 相当）ベースのためコンテナ内にシェルがありません（`docker compose exec auth-server sh` 等の対話シェルは不可）。ログは通常どおり `docker compose logs -f` で確認できます。ファイルや環境変数の確認はホスト側の bind mount（`./data`・`./src/python/hw_genie`）、`docker inspect`、または `docker compose exec auth-server /usr/bin/python3 /opt/launcher/entrypoint.py python3 -c "..."` で行ってください（`docker compose exec` は ENTRYPOINT を通らないため、entrypoint を明示的に経由して UID を調整します）。`docker run` で直接起動する場合は、ホストポートを公開する前にコンテナ内のバインドを `0.0.0.0` にし、DB の永続化先をマウントしてください（例: リポジトリルートで `mkdir -p "$PWD/data"` を実行してから、`docker run -d --name hw-genie -e HW_GENIE_AUTH_HOST=0.0.0.0 -p 127.0.0.1:8765:8765 -v "$PWD/data:/app/data:z" ghcr.io/joichiroakimoto/hw-genie:latest`）。SELinux Enforcing 環境で `:z` が必要な場合も含め、rootless/rootful や Docker/Podman を問わず追加の UID 設定は不要です。mount なしでも起動しますが、DB はコンテナ内に作られ、コンテナを削除すると失われます。
+> **コンテナ内のデバッグ**: イメージは Chainguard の最小 Python イメージ（distroless 相当）ベースのためコンテナ内にシェルがありません（`docker compose exec auth-server sh` 等の対話シェルは不可）。ログは通常どおり `docker compose logs -f` で確認できます。ファイルや環境変数の確認はホスト側の bind mount（`./data`・`./src/python/hw_genie`）、`docker inspect`、または `docker compose exec auth-server /usr/bin/python3 /opt/launcher/entrypoint.py python3 -c "..."` で行ってください（`docker compose exec` は ENTRYPOINT を通らないため、entrypoint を明示的に経由して UID を調整します）。`docker run` で直接起動する場合は、ホストポートを公開する前にコンテナ内のバインドを `0.0.0.0` にし、DB の永続化先をマウントしてください（例: リポジトリルートで `docker run -d --name hw-genie -e HW_GENIE_AUTH_HOST=0.0.0.0 -p 127.0.0.1:8765:8765 -v "$PWD/data:/app/data:z" ghcr.io/joichiroakimoto/hw-genie:latest`。`data/` を削除している場合は先に `mkdir -p data` を実行）。SELinux Enforcing 環境で `:z` が必要な場合も含め、rootless/rootful や Docker/Podman を問わず追加の UID 設定は不要です。mount なしでも起動しますが、DB はコンテナ内に作られ、コンテナを削除すると失われます。
 
 #### コンテナ内での全アカウント一括実行（並列）
 
