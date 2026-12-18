@@ -1,4 +1,4 @@
-.PHONY: sync test test-cov lint format docker-build clean clean-logs
+.PHONY: sync test test-cov lint format docker-build smoke-container clean clean-logs
 
 test:
 	uv run --locked pytest src/python/tests/ .github/scripts/tests/ -n auto --dist load
@@ -16,8 +16,14 @@ format:
 sync:
 	uv sync --locked
 
+IMAGE ?= hw-genie
+RUNTIME ?= docker
+
 docker-build:
-	docker build -t hw-genie .
+	$(RUNTIME) build -t $(IMAGE) .
+
+smoke-container:
+	./scripts/container-smoke.sh $(RUNTIME) $(IMAGE)
 
 clean:
 	rm -rf .ruff_cache/ .pytest_cache/

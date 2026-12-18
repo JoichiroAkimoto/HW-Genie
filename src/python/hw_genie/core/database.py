@@ -2593,12 +2593,14 @@ def _read_schema_version(engine: Engine) -> int | None:
     yet. Returns ``None`` when the value cannot be determined at all
     (e.g. the read failed), which is distinct from a known version of ``0``.
 
-    For an on-connect pull Turso Sync replica, the connection used for this
-    read under suspended sync is invalidated and not returned to the pool, so
-    later database operations in the same process that would reuse it open a
-    fresh connection and run the normal on-connect pull when automatic sync is
-    enabled. Checkout-pull replicas refresh on every checkout, so their
-    connection is returned to the pool unchanged.
+    For an on-connect pull Turso Sync replica, when automatic sync is enabled,
+    the connection used for this read under suspended sync is invalidated and
+    not returned to the pool, so later database operations in the same process
+    that would reuse it open a fresh connection and run the normal on-connect
+    pull. When automatic sync is disabled, no on-connect pull runs, so the
+    connection is returned to the pool for reuse. Checkout-pull replicas
+    refresh on every checkout, so their connection is returned to the pool
+    unchanged.
     """
     path = _local_db_file_path(engine)
     if path is not None and not os.path.exists(path):
@@ -2666,11 +2668,16 @@ def _read_schema_version(engine: Engine) -> int | None:
                     # して on-connect pull を受けられなくなる。invalidate で
                     # DBAPI 接続を破棄し、実利用時に新規接続で pull させる。
                     # checkout-pull レプリカは毎 checkout で pull するため
-                    # 接続を破棄しない。
-                    if _is_embedded_replica(engine) and not getattr(
-                        getattr(engine, "dialect", None),
-                        "_checkout_pull",
-                        False,
+                    # 接続を破棄しない。自動同期が無効なら pull も走らないため
+                    # 破棄しない。
+                    if (
+                        _is_embedded_replica(engine)
+                        and not getattr(
+                            getattr(engine, "dialect", None),
+                            "_checkout_pull",
+                            False,
+                        )
+                        and _env_auto_sync_enabled()
                     ):
                         live_conn.invalidate()
 

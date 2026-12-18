@@ -14,6 +14,7 @@ on:
       - '.github/workflows/docker-image.yml'
       - '.github/actions/**'
       - '.github/scripts/compute_image_tag.py'
+      - 'scripts/container-smoke.sh'
     tags:
       - 'v*'
   # src/python/** 配下の純粋なソース変更はPython Checksで検証する。Dockerイメージの
@@ -27,10 +28,12 @@ on:
       - 'pyproject.toml'
       - 'src/python/pyproject.toml'
       - 'src/python/LICENSE'
+      - 'src/python/hw_genie/container_entrypoint.py'
       - 'LICENSE'
       - '.github/workflows/docker-image.yml'
       - '.github/actions/**'
       - '.github/scripts/compute_image_tag.py'
+      - 'scripts/container-smoke.sh'
   workflow_dispatch:
 
 concurrency:
@@ -98,6 +101,20 @@ jobs:
         uses: ./.github/actions/docker-smoke
         with:
           image: ${{ steps.meta.outputs.tags }}
+
+      - name: Smoke test (rootless Podman)
+        if: matrix.arch == 'amd64'
+        env:
+          IMAGE: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y podman uidmap slirp4netns fuse-overlayfs
+          U="$(id -un)"
+          grep -q "^${U}:" /etc/subuid || sudo usermod --add-subuids 100000-165535 "$U"
+          grep -q "^${U}:" /etc/subgid || sudo usermod --add-subgids 100000-165535 "$U"
+          docker save "$IMAGE" | podman load
+          ./scripts/container-smoke.sh podman "$IMAGE"
 
       # スモークテスト合格後に buildx で push する。この段階で provenance / SBOM
       # の attestation を付与する（build ステップの load では attestation が生成されない）。

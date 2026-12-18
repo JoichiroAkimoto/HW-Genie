@@ -152,15 +152,11 @@ uv sync --locked
 
 > **イメージの取得**: Docker イメージは GitHub Actions でビルドされ GHCR（`ghcr.io/joichiroakimoto/hw-genie`）に公開されています（main → `latest`、バージョンタグ → `vX.Y.Z`）。ローカルに無い場合は自動 pull され、ローカルビルドは原則不要です（pull 失敗時のみフォールバックでローカルビルド。フォールバック後は `docker compose pull` を実行するまで最新化されません）。初回公開時は GHCR パッケージの可視性を public に変更してください（private のままだと匿名 pull が失敗します。一度 public にすれば、以後の push も public のままです）。最新イメージへ更新するには `docker compose pull` → `docker compose up -d` です（hwda / hwsa の bulk プロファイルごと更新する場合は `--profile bulk` を付けます。例: `docker compose --profile bulk pull`）。
 
-> **userns_mode**: `docker-compose.yml` の既定は rootless Podman 向け `keep-id:uid=1000,gid=1000` です。rootless Podman 以外（Docker Engine 全般・rootful Podman）では `keep-id:...` を使えないため（Docker Engine は Podman 固有構文を受け付けず、rootful Podman では `keep-id` が rootless 専用）、`.env` に `HWGENIE_USERNS_MODE=host` を設定してください。
-
-rootless Podman 以外では、先に `.env` へ次を追加します。
+> **コンテナ実行時の権限**: コンテナは起動時に bind mount 先（`./data`）の所有者へ UID/GID を自動調整するため、Docker / Podman（rootless・rootful）で `userns_mode` や `--user` の追加設定は不要です。rootful Docker では `./data` が存在しないとデーモンが root 所有で作成することがあるため、先にホストユーザーで `mkdir -p data` してください（既に root 所有の場合は `chown -R "$(id -u):$(id -g)" data`）。
 
 ```bash
-awk -F= '/^HWGENIE_USERNS_MODE=/{v=$0; sub(/^[^=]*=/,"",v)} END{gsub(/\015/,"",v); sub(/#.*/,"",v); gsub(/^[ \t\047"]+|[ \t\047"]+$/,"",v); exit !(v!="")}' .env 2>/dev/null || printf '\nHWGENIE_USERNS_MODE=host\n' >> .env
-```
+mkdir -p data
 
-```bash
 # 1. 認証サーバーの起動（イメージは初回に自動取得される）
 docker compose up -d auth-server
 
@@ -170,7 +166,7 @@ docker compose logs -f
 
 > **Security Note**: 認証サーバーは認証なしでセッション更新・設定書き込み（`/auto-buy/targets`）を受け付けるため、Docker 公開ポートはホストのループバック（`127.0.0.1:8765`）に限定されています（コンテナ内は `0.0.0.0` バインドですが、外部からは到達しません）。ホスト直接実行でも既定は `127.0.0.1` バインドです。データベース (`hw_genie.db`) は `./data` ディレクトリに保存・永続化されます。
 >
-> **コンテナ内のデバッグ**: イメージは distroless ベースのためコンテナ内にシェルがありません（`docker compose exec auth-server sh` 等の対話シェルは不可）。ログは通常どおり `docker compose logs -f` で確認できます。ファイルや環境変数の確認はホスト側の bind mount（`./data`・`./src/python/hw_genie`）、`docker inspect`、または `docker compose exec auth-server python3 -c "..."` で行ってください。`docker run` で直接起動する場合は、ホストポートを公開する前にコンテナ内のバインドを `0.0.0.0` にし、DB の永続化先をマウントしてください（例: リポジトリルートで `mkdir -p "$PWD/data"` を実行してから、`docker run -d --name hw-genie --user "$(id -u):$(id -g)" -e HW_GENIE_AUTH_HOST=0.0.0.0 -p 127.0.0.1:8765:8765 -v "$PWD/data:/app/data" ghcr.io/joichiroakimoto/hw-genie:latest`）。`--user` を省略して既定の `nonroot`（uid 65532）で起動する場合は、マウント先ディレクトリにその uid の書き込み権限が必要です。rootless Podman で `docker run` を使う場合は `--userns=keep-id` を追加してください。SELinux Enforcing 環境では bind mount に `:z` が必要なため `-v "$PWD/data:/app/data:z"` にします（rootless/rootful や Docker/Podman を問いません）。mount なしでも起動しますが、DB はコンテナ内に作られ、コンテナを削除すると失われます。
+> **コンテナ内のデバッグ**: イメージは distroless ベースのためコンテナ内にシェルがありません（`docker compose exec auth-server sh` 等の対話シェルは不可）。ログは通常どおり `docker compose logs -f` で確認できます。ファイルや環境変数の確認はホスト側の bind mount（`./data`・`./src/python/hw_genie`）、`docker inspect`、または `docker compose exec auth-server /usr/bin/python3 /opt/launcher/entrypoint.py python3 -c "..."` で行ってください（`docker compose exec` は ENTRYPOINT を通らないため、entrypoint を明示的に経由して UID を調整します）。`docker run` で直接起動する場合は、ホストポートを公開する前にコンテナ内のバインドを `0.0.0.0` にし、DB の永続化先をマウントしてください（例: リポジトリルートで `mkdir -p "$PWD/data"` を実行してから、`docker run -d --name hw-genie -e HW_GENIE_AUTH_HOST=0.0.0.0 -p 127.0.0.1:8765:8765 -v "$PWD/data:/app/data:z" ghcr.io/joichiroakimoto/hw-genie:latest`）。SELinux Enforcing 環境で `:z` が必要な場合も含め、rootless/rootful や Docker/Podman を問わず追加の UID 設定は不要です。mount なしでも起動しますが、DB はコンテナ内に作られ、コンテナを削除すると失われます。
 
 #### コンテナ内での全アカウント一括実行（並列）
 

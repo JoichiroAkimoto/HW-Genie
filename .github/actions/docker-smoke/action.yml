@@ -1,5 +1,5 @@
 name: Docker smoke test
-description: Smoke-test a built image (--help, native imports, and healthcheck).
+description: Smoke-test a built image (--help, native imports, bind mount ownership, and healthcheck).
 
 inputs:
   image:
@@ -16,6 +16,20 @@ runs:
       run: |
         docker run --rm "$IMAGE" hw-genie --help
         docker run --rm "$IMAGE" python3 -c "import turso, turso.sync, turso.sqlalchemy; from zoneinfo import ZoneInfo; ZoneInfo('Asia/Tokyo')"
+
+    - name: Smoke test (bind mount ownership)
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+      run: |
+        set -euo pipefail
+        TMP="$(mktemp -d)"
+        trap 'rm -rf "$TMP"' EXIT
+        mkdir -m 700 "$TMP/data"
+        docker run --rm -v "$TMP/data:/app/data:z" "$IMAGE" \
+          python3 -c "open('/app/data/.smoke-write', 'w').write('ok')"
+        test "$(cat "$TMP/data/.smoke-write")" = "ok"
+        test "$(stat -c '%u:%g' "$TMP/data/.smoke-write")" = "$(id -u):$(id -g)"
 
     - name: Smoke test (healthcheck)
       shell: bash
