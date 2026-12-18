@@ -2,6 +2,7 @@
 
 import os
 import sys
+import tomllib
 
 import pytest
 import yaml
@@ -102,6 +103,19 @@ def test_main_ok_when_versions_match(tmp_path, monkeypatch, capsys):
 
     assert check_version_sync.main() == 0
     assert "0.1.0" in capsys.readouterr().out
+
+
+def test_pyproject_requires_python_is_aligned():
+    """ルートと workspace の requires-python が一致し、現行の下限/上限を固定する。"""
+    root = tomllib.loads(check_version_sync.ROOT_PYPROJECT.read_text(encoding="utf-8"))
+    workspace = tomllib.loads(
+        check_version_sync.WORKSPACE_PYPROJECT.read_text(encoding="utf-8")
+    )
+    assert (
+        root["project"]["requires-python"]
+        == workspace["project"]["requires-python"]
+        == ">=3.15, <3.16"
+    )
 
 
 def test_ci_workflow_runs_version_sync_check():

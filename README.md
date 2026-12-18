@@ -55,7 +55,7 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 
 ### Python CLI (hw-genie)
 
-Python 3.15.3 と [uv](https://github.com/astral-sh/uv) の使用を推奨しています。DB の状態確認には [turso CLI](https://docs.turso.tech/reference/turso-cli) が便利です（`turso auth login` 後、`turso db shell hw-genie-db "SELECT ..."` でクラウド上の最新データを直接参照できます）。
+Python 3.15 系（3.15.x、3.16 未満）が必要です。なかでも Python 3.15.3 と [uv](https://github.com/astral-sh/uv) の使用を推奨しています。DB の状態確認には [turso CLI](https://docs.turso.tech/reference/turso-cli) が便利です（`turso auth login` 後、`turso db shell hw-genie-db "SELECT ..."` でクラウド上の最新データを直接参照できます）。
 
 ```bash
 uv sync  # 依存関係のインストール（初回のみ）

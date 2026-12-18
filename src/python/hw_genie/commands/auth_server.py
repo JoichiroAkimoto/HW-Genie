@@ -14,7 +14,7 @@ import secrets
 import threading
 import time
 import uuid
-from typing import Any, Optional
+from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -70,7 +70,7 @@ REQUIRED_HEADER_KEYS = [
 class AuthRequest(BaseModel):
     nonce: str
     headers: dict[str, str]
-    account: Optional[str] = None
+    account: str | None = None
 
 
 class NonceResponse(BaseModel):
@@ -81,7 +81,7 @@ class NonceResponse(BaseModel):
 class AuthSuccessResponse(BaseModel):
     status: str
     player: dict
-    reload_schedule: Optional[dict[str, Any]] = None
+    reload_schedule: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +128,7 @@ class ToeJobStore:
             self._jobs[job_id] = job
         return job_id
 
-    def get(self, job_id: str, account: str) -> Optional[dict[str, Any]]:
+    def get(self, job_id: str, account: str) -> dict[str, Any] | None:
         with self._lock:
             job = self._jobs.get(job_id)
             if not job or job.get("account") != account:
@@ -151,7 +151,7 @@ class ToeJobStore:
         except (TypeError, ValueError):
             return True
 
-    def claim(self, account: str) -> Optional[dict[str, Any]]:
+    def claim(self, account: str) -> dict[str, Any] | None:
         """Return the oldest pending job for ``account`` and mark it as in-flight.
 
         Jobs stuck in ``in-flight`` past ``in_flight_timeout_seconds`` (e.g. a
