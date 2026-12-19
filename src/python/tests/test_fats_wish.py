@@ -1601,6 +1601,52 @@ def test_choose_call_limit_fails(mock_client, mock_sleep, monkeypatch):
     assert result.last_error == "chooseSuperGame did not finish"
 
 
+def test_choose_call_limit_allows_success_on_last_call(
+    mock_client, mock_sleep, monkeypatch
+):
+    import hw_genie.commands.fats_wish as fw
+
+    limit = 2
+    monkeypatch.setattr(fw, "MAX_CHOOSE_CALLS", limit)
+    client, mock_call = mock_client
+    choosing = {"currentStep": 0, "forceBlackBox": False}
+    continued = {
+        "type": "continued",
+        "receivedReward": None,
+    }
+    mock_call.side_effect = [
+        _res_from(
+            _response(state="choosing", wheel=0, tickets=0, super_game=choosing)
+        ),
+        _res_from(_prizes_response()),
+        _res_from(
+            _response(
+                state="choosing",
+                tickets=0,
+                super_game=choosing,
+                super_result=continued,
+            )
+        ),
+        _res_from(
+            _response(
+                state="idle",
+                tickets=0,
+                super_result={
+                    "type": "blackBox",
+                    "receivedReward": {"consumable": {"9": 100}},
+                },
+            )
+        ),
+    ]
+    result = fw.run_fats_wish(client, account_alias="Alice")
+    assert result.choose_calls == limit
+    assert result.super_games == 1
+    assert result.failed == 0
+    assert result.last_error is None
+    assert result.rewards == {"consumable:9": 100}
+    assert result.is_failure is False
+
+
 @pytest.mark.parametrize("new_wheel", [10, 8])
 def test_spin_balance_not_decreasing_fails(mock_client, mock_sleep, new_wheel):
     from hw_genie.commands.fats_wish import run_fats_wish
@@ -1622,7 +1668,7 @@ def test_spin_balance_not_decreasing_fails(mock_client, mock_sleep, new_wheel):
     assert result.spins == 0
     assert result.rewards == {}
     assert result.failed == 1
-    assert result.last_error == "wheelTicketBalance did not decrease"
+    assert result.last_error == "wheelTicketBalance did not decrease by 10"
     assert result.is_failure is True
 
 

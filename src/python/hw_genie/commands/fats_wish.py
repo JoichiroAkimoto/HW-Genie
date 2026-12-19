@@ -609,7 +609,7 @@ def _spin_all(client: HWClient, result: FatsWishResult, prefix: str) -> bool:
         new_balance = result.wheel_ticket_balance or 0
         if balance - new_balance != count:
             result.failed += 1
-            result.last_error = "wheelTicketBalance did not decrease"
+            result.last_error = f"wheelTicketBalance did not decrease by {count}"
             print(
                 f"  Result: {prefix}{Emojis.ERROR}wheelOfFortune_spin returned an "
                 f"unexpected Wish Coin balance (expected a decrease of {count}).",
