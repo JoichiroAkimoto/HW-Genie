@@ -1,0 +1,136 @@
+---
+name: hero-skill
+description: HW-Genie を使用して、余っているヒーロースキルポイントを未 MAX のヒーロースキルへ自動配分します。ポイント購入は一切行わず、`skill status` で残量確認、`skill up` / `multi skill-up` で `heroUpgradeSkill` を実行します。
+---
+# Hero Skill Up (HW-Genie 版)
+
+## 概要
+`userGetInfo` の `refillable` id=2（スキルポイント、自然回復上限 20、5 分で 1 回復）を
+読み取り、`heroGetAll` の未 MAX スキルへ残りポイントを自動で振ります。
+API が 20 を超える残量を報告した場合も、非負の報告値としてそのまま消費します
+（切り捨て・購入は行いません）。
+
+- **ポイント購入は一切行いません**。書き込み RPC は `heroUpgradeSkill` のみ送信します。
+- スキルの上限はヒーローの `level`。未 MAX かつ解放済み（`color` が tier 1〜4 に対して
+  `1, 2, 4, 7` 以上）のスキルだけが対象です。アセンションスキル（`8xxx`）は対象外です。
+- `heroGetAll.skills` の通常スキル（`8xxx` 未満）がちょうど 4 件あることを必須とし、
+  レスポンス順に tier 1〜4 へ対応付けます。4 件でない等の想定外形は読み取り失敗
+  （fail closed、exit 1）にします。
+- 配分順は「現在レベルが低い順 → heroId → tier」。対象スキルが複数ある場合の優先順位は
+  これで固定です（どのスキルでもよい指定に対する既定）。
+- 1 レベル = `heroUpgradeSkill` 1 コール（1 回ずつ順次送信、`max_retries=0`）。最初の
+  エラー・認証切れ・transport 失敗で即停止します。
+- 実行後に `userGetInfo` + `heroGetAll` を読み直し、実測のスキルレベル変化を RPC 成功
+  回数と照合します。一致しない場合はエラーとして報告します。ポイント減・ゴールド消費も
+  実測値を報告します。
+- 状態は DB に持ちません（毎回サーバーから読み直します）。
+
+## ワークフロー
+> **Tip**: 先に `uv run hw-genie auth --list` でアカウント別名を確認してください。
+
+1. 現況確認（読み取りのみ。残りポイント、未 MAX スキル、実行計画を表示）:
+   ```bash
+   uv run hw-genie skill status -a Alice
+   uv run hw-genie skill status -a Alice --raw   # パース済み JSON を出力
+   ```
+2. 予行 → 本実行（資源消費のためまず `--dry-run`）:
+   ```bash
+   uv run hw-genie skill up -a Alice --dry-run
+   uv run hw-genie skill up -a Alice --limit 1 --yes   # まず 1 レベルだけ試す
+   uv run hw-genie skill up -a Alice --yes             # 残りポイントをすべて振る
+   ```
+   `--dry-run` は状態読み取り（`userGetInfo` + `heroGetAll` の 1 リクエスト）のみで、
+   `heroUpgradeSkill` は送りません。`--yes` なしの本実行は確認プロンプトを出し、
+   標準入力が読めない環境（パイプ・cron）では実行せず終了します。
+3. 全アカウント一括（`multi` は非対話なので **`--yes` 必須**。dry-run は逐次実行）:
+   ```bash
+   uv run hw-genie multi skill-up --dry-run
+   uv run hw-genie multi skill-up --yes --parallel 2
+   ```
+
+## 引数
+| コマンド | 引数 | 既定 | 説明 |
+|---|---|---|---|
+| `skill status` | `--raw` / `--json` | off | パース済みスキル状態を JSON で出力（読み取りのみ） |
+| `skill up` | `--limit N` | 無制限 | この実行で消費するスキルポイント（＝上げるレベル数）を N に制限 |
+| `skill up` | `--dry-run` | off | 計画表示のみ（`heroUpgradeSkill` は送らない） |
+| `skill up` | `--yes` | off | y/N 確認をスキップ |
+| `multi skill-up` | `--limit` / `--parallel` / `--dry-run` / `--yes` | | 全アカウント対象。書き込みモードは `--yes` なしで exit 2 |
+
+## 出力と終了コード
+- `status`: 残りポイント `N/20`（20 超の報告値は `N (natural cap 20)`）、ゴールド、
+  未 MAX スキル数・不足レベル合計、今回の計画（何レベル・何スキル・何ヒーローに振るか）、
+  未 MAX スキル一覧（配分順）を表示します。
+- `up`: ヘッダーに実行前ポイント・ゴールド、`plan:` 行と対象一覧を表示。実行後は
+  `skill up done: N level(s) on S skill(s) / H hero(es), skill points A -> B, gold spent C (balance D)`
+  を表示します。N / S / H は最終再読の実測値（最終再読に失敗した場合は RPC 成功ベース
+  の件数）、ポイント・ゴールドは実測値で、不明なら `?` を表示します。書き込みが途中で
+  止まった場合は `Stopped early: ...`、全書き込み完了後の実測照合が不一致なら
+  `Verification failed: ...` を表示します（照合不一致は早期停止ではありません）。
+  最終再読失敗時は警告を出します。実測のスキル変化が RPC 成功回数と一致しない場合は
+  `measured skill changes mismatch` をエラーとして報告します。
+- 書き込み中の認証切れは最終再読を行わず部分結果（適用済みレベル数 `partial: X/Y` を
+  含む）を表示してから失敗にします。最終再読の認証切れも部分結果を表示してから失敗
+  （exit 1）にします。
+- 終了コード:
+  - **0**: 計画どおり完了、または実行対象なし（全スキル MAX / 残りポイント 0 /
+    `--dry-run` の計画表示）。対象なしは失敗ではありません。
+  - **1**: 読み取り失敗、RPC 失敗、実測の照合不一致、確認キャンセル（`skipped by user`）、
+    認証切れ。
+  - **2**: `--limit < 1`、`multi skill-up` の書き込みモードで `--yes` なし。
+- **ポイントの購入はしません**。残りポイントが 0 なら何も送りません。ゴールド不足など
+  RPC がエラーを返した場合は即停止して部分結果を報告します（ヒーローや tier を
+  変えて自動継続はしません）。20 は自然回復上限で、20 を超える報告値もそのまま
+  消費対象にします。
+
+## multi サマリー
+`multi skill-up` は `Account | ✅ Done | 🎯 Skills | 👤 Heroes | 🔮 Points | 💰 Gold | ❌ Failed | ℹ️ Note` の列の表を出力します。
+
+| 列 | 内容 |
+|---|---|
+| `Account` | アカウント別名 |
+| `✅ Done` | 上げたレベル数（dry-run は計画値） |
+| `🎯 Skills` | 対象スキル数（dry-run は計画値） |
+| `👤 Heroes` | 対象ヒーロー数（dry-run は計画値） |
+| `🔮 Points` | 実行前 -> 実行後（dry-run は実行前 -> 計画上の残り。不明なら `?`） |
+| `💰 Gold` | 実測消費ゴールド（不明なら `?`、dry-run は `-`） |
+| `❌ Failed` | 失敗した RPC 件数（`result.failed`） |
+| `ℹ️ Note` | 最後の失敗理由（`result.details` の最後、なければ `result.error`。なければ `-`） |
+
+- dry-run: `✅ Done` / `🎯 Skills` / `👤 Heroes` は計画値、`🔮 Points` は実行前 ->
+  計画上の残り、`💰 Gold` は `-` です。
+- 本実行: `✅ Done` / `🎯 Skills` / `👤 Heroes` は最終再読の実測値（最終再読に失敗
+  した場合は RPC 成功ベース）、`🔮 Points` は実行前 -> 実行後（不明・最終再読失敗は
+  `?`）、`💰 Gold` は実測消費（不明は `?`）です。
+- `❌ Failed` 列はそのアカウントの失敗 RPC 件数（`result.failed`）です。一方、表の下の
+  失敗アカウント一覧・失敗件数は `result.error` / `result.failed` / 例外で判定した
+  アカウント数です。状態読み取り失敗、キャンセル（`skipped by user`）、実測照合の不一致は
+  RPC 失敗が 0 件でも `result.error` を持つため、`❌ Failed` 列は `0` のまま失敗
+  アカウントとして数えられます。`run_logs` のアカウント別 `ok` / `error` も同じ判定で
+  記録します。
+
+## 制限事項
+- スキル上限はヒーローの `level` です（実測: level 130 で 4 スキルとも 130 上限）。
+- `heroGetAll.skills` の通常スキル（`8xxx` 未満）がちょうど 4 件であることを必須とし、
+  レスポンス順を tier 1〜4 として扱います。`8xxx` のアセンションスキルは無視します。
+  通常スキルが 4 件でない・`skills` が辞書でない・レベルが数値でない等の想定外形は
+  MAX 済みと誤認せず読み取り失敗（exit 1）にします（fail closed）。
+- 並び順は「低レベル優先」です。高レベルのスキルを優先したい場合は、そのスキルだけ
+  手動で上げるか、低レベル側の不足を解消してから再実行してください。
+- 1 レベルごとに 1 リクエストを送るため、`--limit` なしでも通常は最大 20 リクエスト
+  程度です（20 超の報告値がある場合はその残量分）。レート制限は既存の
+  `HWClient.sleep()` に従います。
+- スキル ID と tier の対応はレスポンス順に依存します。将来この順序が変わった場合は
+  `docs/api/UNIT_API.md` を更新し、ここを再検証してください。
+
+## 実装
+- ロジック: `src/python/hw_genie/commands/hero_skill.py`
+- 書き込み RPC: `ApiAction.HERO_UPGRADE_SKILL`（`heroUpgradeSkill`）のみ
+- multi: `runner.skill_up_routine` / `runner.summarize_skill`（結果は `run_logs` に保存）
+- API 仕様: `docs/api/UNIT_API.md`（`heroGetAll` / `heroUpgradeSkill`）、
+  `docs/api/USER_API.md`（`refillable` id=2）
+
+## 完了後の報告
+実行レベル数・対象スキル/ヒーロー数・実行前後のスキルポイント・消費ゴールド・残高を
+報告し、途中停止や RPC 失敗、実測照合の不一致があれば理由とヒーロー/スキル種別を明記
+してください。実在アカウント名は報告に含めず、`Alice` 等のプレースホルダを使ってください。

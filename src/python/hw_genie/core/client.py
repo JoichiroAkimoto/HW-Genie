@@ -254,6 +254,7 @@ class ApiAction(str, Enum):
     HERO_ARTIFACT_LEVEL_UP = "heroArtifactLevelUp"
     TITAN_ARTIFACT_LEVEL_UP = "titanArtifactLevelUp"
     HERO_SKIN_UPGRADE = "heroSkinUpgrade"
+    HERO_UPGRADE_SKILL = "heroUpgradeSkill"
     HERO_TITAN_GIFT_LEVEL_UP = "heroTitanGiftLevelUp"
     HERO_TITAN_GIFT_DROP = "heroTitanGiftDrop"
     HERO_ENCHANT_RUNE = "heroEnchantRune"

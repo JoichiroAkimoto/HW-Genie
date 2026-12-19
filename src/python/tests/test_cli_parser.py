@@ -61,6 +61,9 @@ def _walk(parsers):
         ["toe", "run", "-a", "Alice"],
         ["gift", "-a", "Alice", "up"],
         ["gift", "up", "-a", "Alice"],
+        ["skill", "-a", "Alice", "status"],
+        ["skill", "status", "-a", "Alice"],
+        ["skill", "up", "-a", "Alice"],
         ["asgard-raid", "-a", "Alice", "team", "list"],
         ["asgard-raid", "team", "-a", "Alice", "list"],
         ["asgard-raid", "team", "list", "-a", "Alice"],
@@ -107,6 +110,7 @@ def test_common_option_defaults_are_normalized(parser):
         ["consumable"],
         ["toe"],
         ["gift"],
+        ["skill"],
         ["arena"],
         ["arena", "team"],
         ["battle"],
@@ -221,6 +225,7 @@ MULTI_MODES = [
     "power-tournament",
     "gift-up",
     "gift-reset",
+    "skill-up",
     "challenge",
     "battle",
     "arena-watch",
@@ -292,6 +297,10 @@ def test_multi_mode_defaults(parser):
     assert gift_reset.max_power is None
     assert gift_reset.yes is False
     assert gift_reset.dry_run is False
+    skill_up = _parse(parser, ["multi", "skill-up"])
+    assert skill_up.limit is None
+    assert skill_up.yes is False
+    assert skill_up.dry_run is False
     asgard_raid = _parse(parser, ["multi", "asgard-raid"])
     assert asgard_raid.yes is False
     assert asgard_raid.dry_run is False
@@ -781,7 +790,7 @@ def test_epilog_examples_parse(parser):
             tokens = shlex.split(_strip_trailing_comment(stripped))
             assert tokens and tokens[0] == "hw-genie"
             examples.append((sub.prog, tokens[1:]))
-    assert len(examples) == 92
+    assert len(examples) == 97
     failures = []
     for prog, argv in examples:
         try:
@@ -1033,6 +1042,7 @@ def test_runner_quiet_suppresses_progress_dashboard(capsys):
         (["chat", "--json"], "json"),
         (["power-tournament", "--json"], "json"),
         (["gift", "status", "--json"], "raw"),
+        (["skill", "status", "--json"], "raw"),
         (["inventory", "--json"], "raw"),
         (["arena", "top", "--json"], "raw"),
     ],

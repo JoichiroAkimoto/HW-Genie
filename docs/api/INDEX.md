@@ -58,6 +58,7 @@ Hero WarsのAPIは、**「機能ごとに独立したメソッド (`xxxGetAll` �
 ### 3. ユニット管理（ヒーロー・タイタン・ペット）
 育成キャラクターたちのステータス情報です。
 *   **`heroGetAll`**: 全ヒーローのレベル、ランク、スキル、スキン、グリフ、アーティファクト、エレメントギフト（`titanGiftLevel` / `titanCoinsSpent`）等の詳細。
+*   **`heroUpgradeSkill`**: ヒーローのスキルを 1 レベル上げる（`args: {"heroId": ..., "skill": tier 1〜4}`。スキルポイント + ゴールドを消費。詳細は UNIT_API.md）。
 *   **`titanGetAll`**: 全タイタンのステータス。
 *   **`pet_getAll`**: 全ペットのステータス。
 *   **`teamGetAll`**: 保存されている防衛チームや攻撃チームの編成情報。

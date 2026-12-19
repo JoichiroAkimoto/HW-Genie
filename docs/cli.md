@@ -48,6 +48,7 @@ positional arguments:
     daily               Daily routine
     quests              Quest status (daily quests)
     gift                Element gift batch operations (status / up / reset)
+    skill               Hero skill upgrades (status / up)
     sync                Sync local Turso replica with cloud
     db-check            Scan account_configs for broken config JSON rows (exit 1 if any)
     multi               Run a routine for all accounts inside one process (parallel)
@@ -1937,6 +1938,87 @@ examples:
   hw-genie gift reset -a Alice --max-power 50000 --yes
 ```
 
+## `hw-genie skill`
+
+```text
+usage: hw-genie skill [-h] <subcommand>
+
+Hero skill operations: status and up. Spends existing skill points on unmaxed hero skills; never
+buys skill points. -a/--account and --debug may be placed before or after a subcommand.
+
+positional arguments:
+  <subcommand>
+    status              Show skill points and unmaxed hero skills
+    up                  Spend leftover skill points on unmaxed hero skills
+
+options:
+  -h, --help            show this help message and exit
+
+common options:
+  --account, -a ACCOUNT
+                        Account alias
+  --debug               Enable debug logging
+  --quiet               Suppress progress/step logs (result summaries and errors are still shown;
+                        step logs printed inside routines are not suppressed; has no effect when
+                        --debug is also given)
+```
+
+## `hw-genie skill status`
+
+```text
+usage: hw-genie skill status [-h] [--raw] [--account ACCOUNT] [--debug] [--quiet]
+
+Show skill points (userGetInfo refillable id 2) and unmaxed hero skills. --raw prints the parsed
+skill state as JSON; read-only.
+
+options:
+  -h, --help            show this help message and exit
+
+output:
+  --raw, --json         Print the parsed skill state as JSON
+
+common options:
+  --account, -a ACCOUNT
+                        Account alias
+  --debug               Enable debug logging
+  --quiet               Suppress progress/step logs (result summaries and errors are still shown;
+                        step logs printed inside routines are not suppressed; has no effect when
+                        --debug is also given)
+
+examples:
+  hw-genie skill status -a Alice
+```
+
+## `hw-genie skill up`
+
+```text
+usage: hw-genie skill up [-h] [--limit LIMIT] [--dry-run] [--yes] [--account ACCOUNT] [--debug]
+                         [--quiet]
+
+Spend available skill points on unmaxed hero skills (never buys skill points). --dry-run shows the
+plan without sending heroUpgradeSkill; --yes skips the confirmation prompt.
+
+options:
+  -h, --help            show this help message and exit
+  --limit LIMIT         Upgrade at most N skill levels (skill points) in this run
+
+execution control:
+  --dry-run             Show the plan without sending any heroUpgradeSkill call
+  --yes                 Skip the confirmation prompt
+
+common options:
+  --account, -a ACCOUNT
+                        Account alias
+  --debug               Enable debug logging
+  --quiet               Suppress progress/step logs (result summaries and errors are still shown;
+                        step logs printed inside routines are not suppressed; has no effect when
+                        --debug is also given)
+
+examples:
+  hw-genie skill up -a Alice --dry-run
+  hw-genie skill up -a Alice --yes --limit 3
+```
+
 ## `hw-genie sync`
 
 ```text
@@ -1996,6 +2078,7 @@ positional arguments:
     power-tournament    Power Tournament status and claimable rewards for each account
     gift-up             Max element gifts for each account (requires --yes)
     gift-reset          Drop low-power element gifts for each account (requires --yes)
+    skill-up            Spend leftover skill points for each account (requires --yes)
     challenge           Send one friendly challenge per account (requires --yes)
     battle              Import battle replays for each account (optional corpus-wide prune)
     arena-watch         Watch saved Arena candidates for each account (default dry-run)
@@ -2447,6 +2530,41 @@ common options:
 examples:
   hw-genie multi gift-reset --dry-run
   hw-genie multi gift-reset Alice --yes --max-power 50000
+```
+
+## `hw-genie multi skill-up`
+
+```text
+usage: hw-genie multi skill-up [-h] [--limit LIMIT] [--yes] [--dry-run] [--parallel PARALLEL]
+                               [--debug] [--quiet]
+                               [accounts ...]
+
+Spend available skill points on unmaxed hero skills for each selected account (never buys skill
+points). Writes to every account without prompting, so a real run requires --yes; --dry-run shows
+the plan only.
+
+positional arguments:
+  accounts              Optional account aliases to limit the run (default: all)
+
+options:
+  -h, --help            show this help message and exit
+  --limit LIMIT         Upgrade at most N skill levels (skill points) per account
+
+execution control:
+  --yes                 Required to run without confirmation on every selected account
+  --dry-run             Show the plan without sending any heroUpgradeSkill call
+
+common options:
+  --parallel, -p PARALLEL
+                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)
+  --debug               Enable debug logging
+  --quiet               Suppress progress/step logs (result summaries and errors are still shown;
+                        step logs printed inside routines are not suppressed; has no effect when
+                        --debug is also given)
+
+examples:
+  hw-genie multi skill-up --dry-run
+  hw-genie multi skill-up Alice --yes --limit 3
 ```
 
 ## `hw-genie multi challenge`
