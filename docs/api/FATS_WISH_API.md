@@ -25,13 +25,14 @@ Content-Type: application/json; charset=UTF-8
 
 ### Request
 
+HW-Genie は状態確認で `wheelOfFortune_getState` と `wheelOfFortune_getSuperPrizes` を個別の単一コール（各リクエストに 1 call、`ident: "body"`）として送信します。
+
 ```json
-{
-  "calls": [
-    {"name": "wheelOfFortune_getState", "args": {}, "ident": "body"},
-    {"name": "wheelOfFortune_getSuperPrizes", "args": {}, "ident": "wheelOfFortune_getSuperPrizes"}
-  ]
-}
+{"calls": [{"name": "wheelOfFortune_getState", "args": {}, "ident": "body"}]}
+```
+
+```json
+{"calls": [{"name": "wheelOfFortune_getSuperPrizes", "args": {}, "ident": "body"}]}
 ```
 
 ### Response Structure (`wheelOfFortune_getState`)
@@ -77,7 +78,7 @@ Content-Type: application/json; charset=UTF-8
 ```json
 {
   "results": [{
-    "ident": "wheelOfFortune_getSuperPrizes",
+    "ident": "body",
     "result": {
       "response": {
         "entries": [
@@ -154,4 +155,4 @@ Response の `event.state` は `choosing` になり、`event.superGame.currentSt
 
 - `event.state == "choosing"` は Treasure of Fate が進行中。`getState` でこの状態を観測した場合は、新規開始ではなく `chooseSuperGame` から再開して完了させます。
 - `superGameResult.type == "continued"` はあと数回選択できる状態、`type != "continued"` かつ `event.state == "idle"` で 1 ゲーム完了です。
-- 報酬は `spinResults[].reward` と `superGameResult.receivedReward` を `{"<category>": {"<id>": <amount>}}` 形式で集計します。
+- 報酬は `wheelOfFortune_spin` 応答の `spinResults[].reward` と、最終的な `wheelOfFortune_chooseSuperGame` 応答（`superGameResult.type != "continued"` かつ `event.state == "idle"`、かつ `superGameTicketBalance` の減少を確認できた場合）の `superGameResult.receivedReward` のみを `{"<category>": {"<id>": <amount>}}` 形式で集計します。`wheelOfFortune_getState`・`wheelOfFortune_startSuperGame`・`type == "continued"` 応答に含まれる `superGameResult` / `spinResults` は表示のみで集計しません。

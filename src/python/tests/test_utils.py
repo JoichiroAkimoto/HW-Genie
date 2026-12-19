@@ -287,17 +287,29 @@ def test_max_energy_single_source_matches_player_status():
     [
         (3, 3),
         ("12", 12),
+        (2**60 + 1, 2**60 + 1),
+        ("9007199254740993", 9007199254740993),
+        (1.9, 1),
+        ("1.9", 1),
         (None, 0),
         (True, 0),
         ("bad", 0),
         (float("inf"), 0),
         (float("-inf"), 0),
+        ("inf", 0),
     ],
 )
 def test_safe_int(value, expected):
     assert safe_int(value) == expected
     if expected == 0:
         assert safe_int(value, default=-1) == -1
+
+
+def test_merge_reward_entries_preserves_large_int_amounts():
+    accum: dict[str, int] = {}
+    large = 2**60 + 1
+    merge_reward_entries(accum, {"coin": {"1": large}})
+    assert accum == {"coin:1": large}
 
 
 def test_merge_reward_entries_accumulates_and_ignores_invalid():

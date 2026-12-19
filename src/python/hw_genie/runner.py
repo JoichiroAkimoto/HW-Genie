@@ -2034,15 +2034,17 @@ def summarize_fats_wish(
     Results come from :func:`fats_wish_routine`: per account a
     ``FatsWishResult``. Accounts whose routine errored, whose result is
     unavailable, or whose result reports an error / failed operation count
-    as failed. Resource depletion (``NotEnough``) is a clean stop and does
-    not count as failed. With ``dry_run=True`` the footer says "planned"
-    instead of "completed" since nothing was spun or played.
+    as failed. Resource depletion (``NotEnough``) is a clean stop only for
+    ``spin`` / ``startSuperGame`` and does not count as failed; ``chooseSuperGame``
+    treats ``NotEnough`` as a failed operation. With ``dry_run=True`` the footer
+    says "planned" instead of "completed" since nothing was spun or played.
     """
     from hw_genie.commands.fats_wish import FatsWishResult
 
     ok = 0
     failed: list[str] = []
     rows: list[list[str]] = []
+    totals: dict[str, int] = {}
     for account, (res, err) in results:
         if err is not None:
             message = str(err).strip().splitlines()
@@ -2058,6 +2060,8 @@ def summarize_fats_wish(
         note = _format_reward_note(
             res.error or res.last_error or res.event_state, res.rewards
         )
+        for key, amount in res.rewards.items():
+            totals[key] = totals.get(key, 0) + int(amount)
         rows.append(
             [
                 account,
@@ -2083,6 +2087,11 @@ def summarize_fats_wish(
     print("📊 --- Multi fats-wish summary ---")
     if rows:
         print(_render_fats_wish_table(rows))
+    if totals:
+        totals_str = ", ".join(
+            f"{key} x{amount}" for key, amount in sorted(totals.items())
+        )
+        print(f"🎁 Total rewards: {totals_str}")
     if failed:
         print("-" * width)
         print(f"❌ Failed ({len(failed)}): {', '.join(failed)}")

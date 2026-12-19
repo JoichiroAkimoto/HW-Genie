@@ -46,7 +46,8 @@ CLEAN_DEPLETION_ERRORS: frozenset[str] = RESOURCE_EXHAUSTED_ERROR_NAMES
 MAX_CHOOSE_CALLS = 100
 # spin ループの暴走防止上限。
 MAX_SPIN_REQUESTS = 1000
-# superGameTicketBalance が減らない場合の暴走防止上限。
+# 1 回の実行で開始する Treasure of Fate の最大ゲーム数（暴走防止上限）。
+# 残高が減らない場合は _start_super_game が即座に検出する。
 MAX_SUPER_GAMES = 1000
 
 _VALID_EVENT_STATES: frozenset[str] = frozenset({"idle", "choosing"})
@@ -522,7 +523,7 @@ def _validate_spin_response(response: dict[str, Any], action: str) -> None:
 
 
 def _spin_all(client: HWClient, result: FatsWishResult, prefix: str) -> None:
-    """Wish Coin が残っているだけ最大 10 個ずつ spin する。"""
+    """Wish Coin が残っているだけ spin する（10 個以上なら 10 個ずつ、残りは 1 個ずつ）。"""
     action = "wheelOfFortune_spin"
     for _ in range(MAX_SPIN_REQUESTS):
         balance = result.wheel_ticket_balance or 0

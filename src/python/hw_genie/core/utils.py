@@ -57,6 +57,10 @@ def safe_int(value: Any, default: int | None = 0) -> int | None:
     if isinstance(value, bool) or value is None:
         return default
     try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    try:
         return int(float(value))
     except (TypeError, ValueError, OverflowError):
         return default

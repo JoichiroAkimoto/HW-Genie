@@ -299,6 +299,48 @@ def test_start_not_enough_is_clean_stop(mock_client, mock_sleep):
     assert result.is_failure is False
 
 
+def test_start_non_not_enough_error_marks_failed(mock_client, mock_sleep):
+    from hw_genie.commands.fats_wish import run_fats_wish
+
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _res_from(_response(wheel=0, tickets=1)),
+        _res_from(_prizes_response()),
+        _err_res("LimitReached"),
+    ]
+    result = run_fats_wish(client, account_alias="Alice")
+    assert result.super_games == 0
+    assert result.failed == 1
+    assert result.last_error == "LimitReached"
+    assert result.is_failure is True
+
+
+@pytest.mark.parametrize("phase", ["start", "choose"])
+def test_super_game_unexpected_raises_read_error(
+    mock_client, mock_sleep, phase
+):
+    from hw_genie.commands.fats_wish import FatsWishReadError, run_fats_wish
+
+    client, mock_call = mock_client
+    choosing = {"currentStep": 0, "forceBlackBox": False}
+    if phase == "start":
+        mock_call.side_effect = [
+            _res_from(_response(wheel=0, tickets=1)),
+            _res_from(_prizes_response()),
+            _unexpected_res("network_or_parse_error"),
+        ]
+    else:
+        mock_call.side_effect = [
+            _res_from(
+                _response(state="choosing", wheel=0, tickets=0, super_game=choosing)
+            ),
+            _res_from(_prizes_response()),
+            _unexpected_res("network_or_parse_error"),
+        ]
+    with pytest.raises(FatsWishReadError):
+        run_fats_wish(client, account_alias="Alice")
+
+
 @pytest.mark.parametrize("error_name", ["NotEnough", "LimitReached"])
 def test_choose_error_marks_failed(mock_client, mock_sleep, error_name):
     from hw_genie.commands.fats_wish import run_fats_wish
@@ -521,10 +563,43 @@ def test_summarize_fats_wish_wraps_rewards_in_note(capsys):
     assert "🎁 consumable:1 x100, consumable:2 x200" in out
     assert "   consumable:3 x300, consumable:4 x400" in out
     assert "   consumable:5 x500" in out
-    assert "consumable:1 x100, consumable:2 x200, consumable:3" not in out
     table_lines = [line for line in out.splitlines() if " | " in line]
     assert table_lines
+    assert not any(
+        "consumable:1 x100, consumable:2 x200, consumable:3" in line
+        for line in table_lines
+    )
+    assert (
+        "🎁 Total rewards: consumable:1 x100, consumable:2 x200, "
+        "consumable:3 x300, consumable:4 x400, consumable:5 x500"
+    ) in out
     assert len({display_width(line) for line in table_lines}) == 1
+
+
+def test_summarize_fats_wish_total_rewards_across_accounts(capsys):
+    from hw_genie.commands.fats_wish import FatsWishResult
+    from hw_genie.runner import summarize_fats_wish
+
+    first = FatsWishResult(
+        spins=10,
+        super_games=1,
+        wheel_ticket_balance=0,
+        super_game_ticket_balance=0,
+        rewards={"consumable:20": 100, "coin:1": 5},
+    )
+    second = FatsWishResult(
+        spins=5,
+        super_games=0,
+        wheel_ticket_balance=0,
+        super_game_ticket_balance=0,
+        rewards={"consumable:20": 50},
+    )
+    failed = summarize_fats_wish(
+        [("Alice", (first, None)), ("Bob", (second, None))]
+    )
+    assert failed == 0
+    out = capsys.readouterr().out
+    assert "🎁 Total rewards: coin:1 x5, consumable:20 x150" in out
 
 
 def test_reward_note_lines_split_when_item_names_are_long():
