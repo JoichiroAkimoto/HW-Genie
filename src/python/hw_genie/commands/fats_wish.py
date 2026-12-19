@@ -22,7 +22,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from hw_genie.core.client import ApiAction, Emojis, HWClient, ResponseStatus
+from hw_genie.core.client import (
+    ApiAction,
+    Emojis,
+    HWClient,
+    raise_if_unexpected,
+    response_error_name,
+)
+from hw_genie.core.utils import merge_reward_entries, safe_int
 
 # 1 回の wheelOfFortune_spin で指定できる最大個数。
 MAX_SPIN_COUNT = 10
@@ -58,6 +65,7 @@ class FatsWishResult:
     super_game_ticket_balance: int | None = None
     super_game_result: dict[str, Any] | None = None
     super_prizes: list[dict[str, Any]] = field(default_factory=list)
+    super_prizes_fetched: bool = False
     rewards: dict[str, int] = field(default_factory=dict)
     failed: int = 0
     error: str | None = None
@@ -69,16 +77,6 @@ class FatsWishResult:
         return bool(self.error) or self.failed > 0
 
 
-def _safe_int(value: Any, default: int = 0) -> int:
-    """int 安全変換（失敗時は default）。bool は数値化しない。"""
-    if isinstance(value, bool) or value is None:
-        return default
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
-
-
 def _response_from_detail(detail: Any, action: str) -> dict[str, Any]:
     """単一コールの ``res.detail`` から ``response`` dict を取り出す。"""
     if not isinstance(detail, dict):
@@ -87,26 +85,6 @@ def _response_from_detail(detail: Any, action: str) -> dict[str, Any]:
     if not isinstance(response, dict):
         raise FatsWishReadError(f"{action} returned unexpected response (missing 'response' dict)")
     return response
-
-
-def _error_name(res: Any) -> str:
-    """HWResponse の error_name を取り出す（無ければ unknown）。"""
-    name = getattr(res, "error_name", None)
-    if name is None:
-        return "unknown"
-    value = getattr(name, "value", name)
-    return str(value)
-
-
-def _is_unexpected(res: Any) -> bool:
-    """通信・パース失敗などの UNEXPECTED 応答か。"""
-    return getattr(res, "status", None) == ResponseStatus.UNEXPECTED
-
-
-def _raise_if_unexpected(res: Any, action: str) -> None:
-    """UNEXPECTED は正常停止と混同せず FatsWishReadError で失敗させる。"""
-    if _is_unexpected(res):
-        raise FatsWishReadError(f"{action} failed ({_error_name(res)})")
 
 
 def _send(
@@ -240,9 +218,9 @@ def fetch_fats_wish_state(client: HWClient) -> dict[str, Any]:
     """
     action = "wheelOfFortune_getState"
     res = _send(client, ApiAction.WHEEL_OF_FORTUNE_GET_STATE)
-    _raise_if_unexpected(res, action)
+    raise_if_unexpected(res, action, FatsWishReadError)
     if not res.is_success:
-        raise FatsWishReadError(f"{action} failed ({_error_name(res)})")
+        raise FatsWishReadError(f"{action} failed ({response_error_name(res)})")
     response = _response_from_detail(res.detail, action)
     _validate_event_state(response, action)
     _validate_balances(response, action)
@@ -251,25 +229,27 @@ def fetch_fats_wish_state(client: HWClient) -> dict[str, Any]:
 
 
 def fetch_super_prizes(client: HWClient) -> dict[str, Any]:
-    """``wheelOfFortune_getSuperPrizes`` を呼び、``response`` dict を返す。"""
+    """``wheelOfFortune_getSuperPrizes`` を呼び、``response`` dict を返す。
+
+    ``entries`` が list で全要素が dict であることを検証する。
+    """
     action = "wheelOfFortune_getSuperPrizes"
     res = _send(client, ApiAction.WHEEL_OF_FORTUNE_GET_SUPER_PRIZES)
-    _raise_if_unexpected(res, action)
+    raise_if_unexpected(res, action, FatsWishReadError)
     if not res.is_success:
-        raise FatsWishReadError(f"{action} failed ({_error_name(res)})")
-    return _response_from_detail(res.detail, action)
-
-
-def _merge_rewards(accum: dict[str, int], reward: Any) -> None:
-    """``{"consumable": {"20": 7500}, ...}`` 形式の報酬を ``accum`` に加算する。"""
-    if not isinstance(reward, dict):
-        return
-    for category, items in reward.items():
-        if not isinstance(items, dict):
-            continue
-        for item_id, amount in items.items():
-            key = f"{category}:{item_id}"
-            accum[key] = accum.get(key, 0) + _safe_int(amount)
+        raise FatsWishReadError(f"{action} failed ({response_error_name(res)})")
+    response = _response_from_detail(res.detail, action)
+    entries = response.get("entries")
+    if not isinstance(entries, list):
+        raise FatsWishReadError(
+            f"{action} returned unexpected response (invalid 'entries')"
+        )
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise FatsWishReadError(
+                f"{action} returned unexpected response (invalid 'entries')"
+            )
+    return response
 
 
 def _collect_spin_rewards(result: FatsWishResult, response: dict[str, Any]) -> None:
@@ -279,7 +259,7 @@ def _collect_spin_rewards(result: FatsWishResult, response: dict[str, Any]) -> N
         return
     for entry in spin_results:
         if isinstance(entry, dict):
-            _merge_rewards(result.rewards, entry.get("reward"))
+            merge_reward_entries(result.rewards, entry.get("reward"))
 
 
 def _collect_super_result(result: FatsWishResult, response: dict[str, Any]) -> None:
@@ -289,7 +269,7 @@ def _collect_super_result(result: FatsWishResult, response: dict[str, Any]) -> N
         return
     reward = super_result.get("receivedReward")
     if isinstance(reward, dict):
-        _merge_rewards(result.rewards, reward)
+        merge_reward_entries(result.rewards, reward)
 
 
 def _apply_state(result: FatsWishResult, response: dict[str, Any]) -> None:
@@ -299,14 +279,16 @@ def _apply_state(result: FatsWishResult, response: dict[str, Any]) -> None:
         state = event.get("state")
         if isinstance(state, str):
             result.event_state = state
-        if "totalSpins" in event:
-            result.total_spins = _safe_int(event.get("totalSpins"), result.total_spins or 0)
+        if "totalSpins" in event and event.get("totalSpins") is not None:
+            result.total_spins = safe_int(
+                event.get("totalSpins"), result.total_spins or 0
+            )
     if "wheelTicketBalance" in response:
-        result.wheel_ticket_balance = _safe_int(
+        result.wheel_ticket_balance = safe_int(
             response.get("wheelTicketBalance"), result.wheel_ticket_balance or 0
         )
     if "superGameTicketBalance" in response:
-        result.super_game_ticket_balance = _safe_int(
+        result.super_game_ticket_balance = safe_int(
             response.get("superGameTicketBalance"),
             result.super_game_ticket_balance or 0,
         )
@@ -330,7 +312,7 @@ def _print_state(result: FatsWishResult, prefix: str) -> None:
     )
     if result.super_game_result is not None:
         received: dict[str, int] = {}
-        _merge_rewards(received, result.super_game_result.get("receivedReward"))
+        merge_reward_entries(received, result.super_game_result.get("receivedReward"))
         result_type = result.super_game_result.get("type") or "-"
         print(
             f"{Emojis.INFO}{prefix}superGameResult: type={result_type}, "
@@ -340,8 +322,11 @@ def _print_state(result: FatsWishResult, prefix: str) -> None:
         )
     else:
         print(f"{Emojis.INFO}{prefix}superGameResult: none", flush=True)
+    super_prizes_display = (
+        len(result.super_prizes) if result.super_prizes_fetched else "-"
+    )
     print(
-        f"{Emojis.INFO}{prefix}Super prize entries: {len(result.super_prizes)}",
+        f"{Emojis.INFO}{prefix}Super prize entries: {super_prizes_display}",
         flush=True,
     )
 
@@ -380,9 +365,9 @@ def _run_choose_loop(client: HWClient, result: FatsWishResult, prefix: str) -> b
             {"choice": SUPER_GAME_CHOICE},
             max_retries=0,
         )
-        _raise_if_unexpected(res, action)
+        raise_if_unexpected(res, action, FatsWishReadError)
         if not res.is_success:
-            error_name = _error_name(res)
+            error_name = response_error_name(res)
             result.last_error = error_name
             result.failed += 1
             print(
@@ -431,9 +416,9 @@ def _start_super_game(client: HWClient, result: FatsWishResult, prefix: str) -> 
     """1 回の Treasure of Fate を開始し、choosing なら最後まで選択する。"""
     action = "wheelOfFortune_startSuperGame"
     res = _send(client, ApiAction.WHEEL_OF_FORTUNE_START_SUPER_GAME, max_retries=0)
-    _raise_if_unexpected(res, action)
+    raise_if_unexpected(res, action, FatsWishReadError)
     if not res.is_success:
-        error_name = _error_name(res)
+        error_name = response_error_name(res)
         result.last_error = error_name
         if error_name in CLEAN_DEPLETION_ERRORS:
             print(
@@ -504,9 +489,9 @@ def _spin_all(client: HWClient, result: FatsWishResult, prefix: str) -> None:
             {"count": count},
             max_retries=0,
         )
-        _raise_if_unexpected(res, action)
+        raise_if_unexpected(res, action, FatsWishReadError)
         if not res.is_success:
-            error_name = _error_name(res)
+            error_name = response_error_name(res)
             result.last_error = error_name
             if error_name in CLEAN_DEPLETION_ERRORS:
                 print(
@@ -540,13 +525,16 @@ def _spin_all(client: HWClient, result: FatsWishResult, prefix: str) -> None:
             f"(Wish Coins left: {result.wheel_ticket_balance}).",
             flush=True,
         )
-    result.failed += 1
-    result.last_error = "spin request limit exceeded"
-    print(
-        f"  Result: {prefix}{Emojis.ERROR}{action} did not finish "
-        f"after {MAX_SPIN_REQUESTS} request(s).",
-        flush=True,
-    )
+        if (result.wheel_ticket_balance or 0) <= 0:
+            return
+    if (result.wheel_ticket_balance or 0) > 0:
+        result.failed += 1
+        result.last_error = "spin request limit exceeded"
+        print(
+            f"  Result: {prefix}{Emojis.ERROR}{action} did not finish "
+            f"after {MAX_SPIN_REQUESTS} request(s).",
+            flush=True,
+        )
 
 
 def _print_summary(result: FatsWishResult, prefix: str) -> None:
@@ -620,9 +608,8 @@ def run_fats_wish(
     except FatsWishReadError as exc:
         print(f"{Emojis.WARNING}{prefix}Failed to fetch super prizes: {exc}", flush=True)
     else:
-        entries = prizes_response.get("entries")
-        if isinstance(entries, list):
-            result.super_prizes = [entry for entry in entries if isinstance(entry, dict)]
+        result.super_prizes = list(prizes_response["entries"])
+        result.super_prizes_fetched = True
     _print_state(result, prefix)
 
     if dry_run:

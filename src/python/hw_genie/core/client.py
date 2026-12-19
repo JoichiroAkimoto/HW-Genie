@@ -371,6 +371,28 @@ class HWResponse:
         return self.status == ResponseStatus.SUCCESS
 
 
+def response_error_name(res: Any, default: str = "unknown") -> str:
+    """HWResponse の ``error_name`` を取り出す（無ければ ``default``）。"""
+    name = getattr(res, "error_name", None)
+    if name is None or name == "":
+        return default
+    value = getattr(name, "value", name)
+    return str(value)
+
+
+def raise_if_unexpected(
+    res: Any,
+    action: str,
+    exc_type: type[Exception],
+    *,
+    default_error_name: str = "unknown",
+) -> None:
+    """``ResponseStatus.UNEXPECTED`` の応答を ``exc_type`` で失敗させる。"""
+    if getattr(res, "status", None) == ResponseStatus.UNEXPECTED:
+        error_name = response_error_name(res, default_error_name)
+        raise exc_type(f"{action} failed ({error_name})")
+
+
 class Emojis:
     SUCCESS = "✅ "
     VICTORY = "🏆 "

@@ -16,7 +16,14 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any
 
-from hw_genie.core.client import ApiAction, Emojis, HWAuthError, HWClient, ResponseStatus
+from hw_genie.core.client import (
+    ApiAction,
+    Emojis,
+    HWAuthError,
+    HWClient,
+    raise_if_unexpected,
+)
+from hw_genie.core.utils import merge_reward_entries, safe_int
 
 # 1 ゲーム開始に消費する Seer's Coin。
 GAME_COST = 25
@@ -49,16 +56,6 @@ class SeersGameResult:
     rewards: dict[str, int] = field(default_factory=dict)
 
 
-def _safe_int(value: Any, default: int = 0) -> int:
-    """int 安全変換（失敗時は default）。bool は数値化しない。"""
-    if isinstance(value, bool) or value is None:
-        return default
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
-
-
 def validate_seers_args(
     pick: int = 2, max_games: int | None = None
 ) -> tuple[int, int | None]:
@@ -85,28 +82,6 @@ def validate_seers_args(
     return pick, max_games
 
 
-def _merge_rewards(accum: dict[str, int], collected: Any) -> None:
-    """``collected_rewards`` のスナップショット 1 件を ``accum`` に加算する。
-
-    注意: ``collected_rewards`` はゲーム内の累積スナップショット（各
-    ``playRound`` 応答がそれまでの合計を返す）なので、中間の全スナップ
-    ショットを合算してはならない（例: 各 play が ``12:20``、finish が
-    ``12:40`` の場合、合計は 40 が正しく 20+20+…+40 ではない）。
-    呼び出し側は 1 ゲームにつき finish 時の最終スナップショット 1 件だけ
-    をマージすること（失敗時は最後の成功スナップショット 1 件）。
-    ``collected_rewards`` は ``{"consumable": {"12": 20}, ...}`` 形式、
-    または空リスト（未収集時）のいずれかで現れる。
-    """
-    if not isinstance(collected, dict):
-        return
-    for category, items in collected.items():
-        if not isinstance(items, dict):
-            continue
-        for cid, amount in items.items():
-            key = f"{category}:{cid}"
-            accum[key] = accum.get(key, 0) + _safe_int(amount)
-
-
 def _event_from_detail(detail: Any) -> dict[str, Any]:
     """単一コールの ``res.detail`` から ``event`` dict を取り出す。"""
     if not isinstance(detail, dict):
@@ -124,13 +99,6 @@ def _check_pick(pick: int, size: int) -> None:
     """``pick`` が live の ``event.size`` 範囲内か検証する（範囲外は ValueError）。"""
     if size and not 1 <= pick <= size:
         raise ValueError(f"pick must be between 1 and {size}, but got {pick}")
-
-
-def _raise_if_unexpected(res: Any, action: str) -> None:
-    """``UNEXPECTED``（通信・パース失敗等）はコイン枯渇と混同せず大声で失敗させる。"""
-    if getattr(res, "status", None) == ResponseStatus.UNEXPECTED:
-        error_name = getattr(res, "error_name", None) or "unexpected"
-        raise SeersGameReadError(f"{action} failed ({error_name})")
 
 
 def fetch_seers_state(client: HWClient) -> dict[str, Any]:
@@ -202,15 +170,17 @@ def _play_remaining_and_finish(
             }
         )
         client.sleep()
-        _raise_if_unexpected(res, "eventPicker_playRound")
+        raise_if_unexpected(
+            res, "eventPicker_playRound", SeersGameReadError, default_error_name="unexpected"
+        )
         if not res.is_success:
             result.games_failed += 1
             result.last_error = res.error_name or "unknown"
             if pending is not None:
-                _merge_rewards(result.rewards, pending)
+                merge_reward_entries(result.rewards, pending)
             return False
         event = _event_from_detail(res.detail)
-        size = _safe_int(event.get("size"))
+        size = safe_int(event.get("size"))
         if isinstance(event.get("state"), str):
             result.last_state = event.get("state")
         pending = event.get("collected_rewards")
@@ -219,17 +189,19 @@ def _play_remaining_and_finish(
         {"calls": [{"name": ApiAction.EVENT_PICKER_FINISH_GAME, "args": {}, "ident": "body"}]}
     )
     client.sleep()
-    _raise_if_unexpected(res, "eventPicker_finishGame")
+    raise_if_unexpected(
+        res, "eventPicker_finishGame", SeersGameReadError, default_error_name="unexpected"
+    )
     if not res.is_success:
         result.games_failed += 1
         result.last_error = res.error_name or "unknown"
         if pending is not None:
-            _merge_rewards(result.rewards, pending)
+            merge_reward_entries(result.rewards, pending)
         return False
     event = _event_from_detail(res.detail)
     if isinstance(event.get("state"), str):
         result.last_state = event.get("state")
-    _merge_rewards(result.rewards, event.get("collected_rewards"))
+    merge_reward_entries(result.rewards, event.get("collected_rewards"))
     result.games_played += 1
     return True
 
@@ -256,14 +228,16 @@ def _start_new_game(
         {"calls": [{"name": ApiAction.EVENT_PICKER_START_GAME, "args": {}, "ident": "body"}]}
     )
     client.sleep()
-    _raise_if_unexpected(res, "eventPicker_startGame")
+    raise_if_unexpected(
+        res, "eventPicker_startGame", SeersGameReadError, default_error_name="unexpected"
+    )
     if not res.is_success:
         if count_start_error:
             result.games_failed += 1
         result.last_error = res.error_name or "unknown"
         return False
     event = _event_from_detail(res.detail)
-    size = _safe_int(event.get("size"))
+    size = safe_int(event.get("size"))
     _check_pick(pick, size)
     if isinstance(event.get("state"), str):
         result.last_state = event.get("state")
@@ -292,7 +266,7 @@ def _coin_balance_from_inventory(detail: Any) -> int | None:
         if isinstance(coins, dict):
             for key in (str(SEERS_COIN_ID), SEERS_COIN_ID):
                 if key in coins:
-                    return _safe_int(coins[key])
+                    return safe_int(coins[key])
             return 0
         inventory = response.get("inventory")
         if isinstance(inventory, dict):
@@ -300,7 +274,7 @@ def _coin_balance_from_inventory(detail: Any) -> int | None:
             if isinstance(coins, dict):
                 for key in (str(SEERS_COIN_ID), SEERS_COIN_ID):
                     if key in coins:
-                        return _safe_int(coins[key])
+                        return safe_int(coins[key])
                 return 0
     except Exception:  # noqa: BLE001
         return None
@@ -386,9 +360,9 @@ def run_seers_game(
         # round=5（全 4 play 済み）→0 で finish のみ）。
         # getState の collected_rewards は累積スナップショットなのでここでは
         # マージせず、失敗時の部分報酬フォールバックとして渡すだけ。
-        round_no = _safe_int(event.get("round"), 1)
+        round_no = safe_int(event.get("round"), 1)
         remaining = max(0, (ROUNDS_PER_GAME + 1) - round_no)
-        size = _safe_int(event.get("size"))
+        size = safe_int(event.get("size"))
         print(
             f"{Emojis.RECOVERY}{prefix}Resuming interrupted game "
             f"(round {round_no}, {remaining} round(s) left)...",

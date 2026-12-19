@@ -329,7 +329,7 @@ def test_get_state_error_sets_error(mock_client, mock_sleep):
     assert mock_call.call_count == 1
 
 
-def test_prizes_failure_is_warning_only(mock_client, mock_sleep):
+def test_prizes_failure_is_warning_only(mock_client, mock_sleep, capsys):
     from hw_genie.commands.fats_wish import run_fats_wish
 
     client, mock_call = mock_client
@@ -340,6 +340,73 @@ def test_prizes_failure_is_warning_only(mock_client, mock_sleep):
     result = run_fats_wish(client, dry_run=True, account_alias="Alice")
     assert result.is_failure is False
     assert result.error is None
+    assert result.super_prizes_fetched is False
+    out = capsys.readouterr().out
+    assert "Failed to fetch super prizes" in out
+    assert "Super prize entries: -" in out
+    assert "Super prize entries: 0" not in out
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {},
+        {"entries": None},
+        {"entries": "bad"},
+        {"entries": {"x": 1}},
+        {"entries": ["bad"]},
+        {"entries": [{"userId": 1}, "bad"]},
+    ],
+)
+def test_fetch_super_prizes_malformed_raises_read_error(
+    mock_client, mock_sleep, response
+):
+    from hw_genie.commands.fats_wish import (
+        FatsWishReadError,
+        fetch_super_prizes,
+    )
+
+    client, mock_call = mock_client
+    mock_call.side_effect = [_res_from(response)]
+    with pytest.raises(FatsWishReadError):
+        fetch_super_prizes(client)
+
+
+def test_prizes_malformed_is_warning_only_and_unavailable(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.fats_wish import run_fats_wish
+
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _res_from(_response(wheel=0, tickets=0)),
+        _res_from({"entries": "bad"}),
+    ]
+    result = run_fats_wish(client, dry_run=True, account_alias="Alice")
+    assert result.is_failure is False
+    assert result.super_prizes_fetched is False
+    out = capsys.readouterr().out
+    assert "Failed to fetch super prizes" in out
+    assert "Super prize entries: -" in out
+
+
+def test_total_spins_null_is_not_shown_as_zero(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.fats_wish import run_fats_wish
+
+    client, mock_call = mock_client
+    state = _response(state="idle", wheel=0, tickets=0, total_spins=None)
+    mock_call.side_effect = [
+        _res_from(state),
+        _res_from({"entries": []}),
+    ]
+    result = run_fats_wish(client, dry_run=True, account_alias="Alice")
+    assert result.total_spins is None
+    out = capsys.readouterr().out
+    assert "total spins: -" in out
+    assert "total spins: 0" not in out
+    assert "Super prize entries: 0" in out
 
 
 def _handler_args(dry_run=False, account=None):
@@ -893,7 +960,7 @@ def test_hw_auth_error_propagates(mock_client, mock_sleep, phase):
         run_fats_wish(client, account_alias="Alice")
 
 
-def test_spin_request_limit_fails(mock_client, mock_sleep, monkeypatch):
+def test_spin_request_limit_fails_if_balance_remains(mock_client, mock_sleep, monkeypatch):
     import hw_genie.commands.fats_wish as fw
 
     monkeypatch.setattr(fw, "MAX_SPIN_REQUESTS", 1)
@@ -907,6 +974,26 @@ def test_spin_request_limit_fails(mock_client, mock_sleep, monkeypatch):
     assert result.failed == 1
     assert result.last_error == "spin request limit exceeded"
     assert result.is_failure is True
+
+
+def test_spin_request_limit_no_failure_when_final_request_empties_balance(
+    mock_client, mock_sleep, monkeypatch
+):
+    import hw_genie.commands.fats_wish as fw
+
+    monkeypatch.setattr(fw, "MAX_SPIN_REQUESTS", 1)
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _res_from(_response(wheel=10, tickets=0)),
+        _res_from(_prizes_response()),
+        _res_from(_response(wheel=0, tickets=0)),
+    ]
+    result = fw.run_fats_wish(client, account_alias="Alice")
+    assert result.failed == 0
+    assert result.spins == 10
+    assert result.spin_requests == 1
+    assert result.last_error is None
+    assert result.is_failure is False
 
 
 def test_choose_call_limit_fails(mock_client, mock_sleep, monkeypatch):

@@ -36,6 +36,32 @@ def reset_log_account(token: Token[str | None]) -> None:
     log_account_var.reset(token)
 
 
+def safe_int(value: Any, default: int = 0) -> int:
+    """int 安全変換（失敗時は default）。bool は数値化しない。"""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def merge_reward_entries(accum: dict[str, int], reward: Any) -> None:
+    """``{"consumable": {"20": 7500}, ...}`` 形式の報酬 1 件を ``accum`` に加算する。
+
+    累積スナップショット（各応答がそれまでの合計を返す形式）はそのまま渡すと
+    二重計上になるため、呼び出し側で 1 件分だけを渡すこと。
+    """
+    if not isinstance(reward, dict):
+        return
+    for category, items in reward.items():
+        if not isinstance(items, dict):
+            continue
+        for item_id, amount in items.items():
+            key = f"{category}:{item_id}"
+            accum[key] = accum.get(key, 0) + safe_int(amount)
+
+
 class JsonLogFormatter(logging.Formatter):
     """Format each log record as one JSON object per line."""
 

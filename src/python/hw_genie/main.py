@@ -2729,12 +2729,14 @@ def _run_log_account_failure(
     Mirrors the per-account failure judgement of the runner's ``summarize_*``
     functions so ``run_logs`` rows stay consistent with the printed summary:
     quest failures, consumable ERROR/UNEXPECTED items, Asgard purchase errors,
-    Seer's Game failures, element gift errors / failed heroes and unavailable
-    statuses all count as failures, matching the ``failed`` counter returned by
-    ``summarize``. A cooperative user cancel counts as
-    COMPLETE (ok) for ``toe``: ``InterruptedError`` entries and
-    ``interrupted=True`` tier summaries without real bridge/API errors map
-    to None. Exceptions are reported by their first message line.
+    Seer's Game failures, Fats' Wish failures, element gift errors / failed
+    heroes and unavailable statuses all count as failures, matching the
+    ``failed`` counter returned by ``summarize``. For Fats' Wish, ``error`` or
+    ``failed`` count as failure while a ``NotEnough`` clean stop is ok. A
+    cooperative user cancel counts as COMPLETE (ok) for ``toe``:
+    ``InterruptedError`` entries and ``interrupted=True`` tier summaries without
+    real bridge/API errors map to None. Exceptions are reported by their first
+    message line.
     """
     if err is not None:
         if mode == "toe" and _is_toe_interrupt_exc(err):
