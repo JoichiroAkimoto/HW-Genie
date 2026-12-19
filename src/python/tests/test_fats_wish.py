@@ -204,7 +204,7 @@ def test_spin_chunks_by_10_and_remainder_by_1_until_zero(
     assert result.is_failure is False
 
 
-def test_spin_not_enough_is_clean_stop(mock_client, mock_sleep):
+def test_spin_not_enough_is_clean_stop(mock_client, mock_sleep, capsys):
     from hw_genie.commands.fats_wish import run_fats_wish
 
     client, mock_call = mock_client
@@ -216,8 +216,11 @@ def test_spin_not_enough_is_clean_stop(mock_client, mock_sleep):
     result = run_fats_wish(client, account_alias="Alice")
     assert result.spins == 0
     assert result.failed == 0
+    assert result.spin_requests == 1
     assert result.last_error == "NotEnough"
     assert result.is_failure is False
+    out = capsys.readouterr().out
+    assert "Spins: 0 coin(s) in 1 request(s)" in out
 
 
 def test_spin_choosing_finishes_then_resumes_remaining_spins(
@@ -504,6 +507,18 @@ def test_get_state_error_sets_error(mock_client, mock_sleep):
     assert mock_call.call_count == 1
 
 
+def test_get_state_unexpected_sets_error(mock_client, mock_sleep):
+    from hw_genie.commands.fats_wish import run_fats_wish
+
+    client, mock_call = mock_client
+    mock_call.side_effect = [_unexpected_res("network_or_parse_error")]
+    result = run_fats_wish(client, account_alias="Alice")
+    assert result.error is not None
+    assert "wheelOfFortune_getState" in result.error
+    assert result.is_failure is True
+    assert mock_call.call_count == 1
+
+
 def test_prizes_failure_is_warning_only(mock_client, mock_sleep, capsys):
     from hw_genie.commands.fats_wish import run_fats_wish
 
@@ -638,27 +653,56 @@ def test_cmd_fats_wish_passes_resolved_alias_when_account_omitted(monkeypatch):
     assert seen == {"dry_run": False, "account_alias": "Alice"}
 
 
-def test_main_fats_wish_read_error_exits_1(monkeypatch, capsys):
-    """FatsWishReadError は main() の共通ハンドラで終了コード1・stderr になる。"""
+def _patch_main_for_real_run(monkeypatch, client):
     import hw_genie.main as main_mod
-    from hw_genie.commands.fats_wish import FatsWishReadError
 
-    def fake_raise(*a, **k):
-        raise FatsWishReadError("wheelOfFortune_getState failed (timeout)")
-
-    _patch_handler(monkeypatch, fake_raise)
+    monkeypatch.setattr(main_mod, "resolve_account", lambda account: account or "Alice")
+    monkeypatch.setattr(
+        main_mod, "_ensure_session", lambda args, account=None: {"x-auth-token": "test"}
+    )
+    monkeypatch.setattr(main_mod, "HWClient", lambda headers: client)
     monkeypatch.setattr("hw_genie.core.database.init_db", lambda **kwargs: None)
     monkeypatch.setattr(
         "hw_genie.core.database.install_token_masking_filter", lambda: None
     )
     monkeypatch.setattr(main_mod, "setup_logging", lambda debug=False, quiet=False: None)
+    return main_mod
+
+
+def test_main_fats_wish_get_state_unexpected_exits_1(monkeypatch, capsys):
+    """getState の UNEXPECTED は result.error になり、CLI は終了コード1・stderr になる。"""
+    client = MagicMock()
+    client.call.return_value = _unexpected_res("network_or_parse_error")
+    main_mod = _patch_main_for_real_run(monkeypatch, client)
 
     with pytest.raises(SystemExit) as exc:
-        main_mod.main(["fats-wish"])
+        main_mod.main(["fats-wish", "-a", "Alice"])
 
     assert exc.value.code == 1
     err = capsys.readouterr().err
-    assert "❌ wheelOfFortune_getState failed (timeout)" in err
+    assert "Fats' Wish failed:" in err
+    assert "wheelOfFortune_getState" in err
+    assert "Unexpected Error" not in err
+
+
+def test_main_fats_wish_spin_unexpected_exits_1(monkeypatch, capsys):
+    """spin の通信・パース失敗は FatsWishReadError として main() で終了コード1になる。"""
+    client = MagicMock()
+    client.sleep = MagicMock()
+    client.call.side_effect = [
+        _res_from(_response(wheel=10, tickets=0)),
+        _res_from(_prizes_response()),
+        _unexpected_res("network_or_parse_error"),
+    ]
+    main_mod = _patch_main_for_real_run(monkeypatch, client)
+
+    with pytest.raises(SystemExit) as exc:
+        main_mod.main(["fats-wish", "-a", "Alice"])
+
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "❌" in err
+    assert "wheelOfFortune_spin" in err
     assert "Unexpected Error" not in err
 
 
@@ -1116,6 +1160,21 @@ def test_post_spin_choosing_finishes_and_counts_game(
             "wheelTicketBalance": 0,
             "superGameTicketBalance": 0,
         },
+        {
+            "event": {"state": "idle"},
+            "wheelTicketBalance": 0,
+            "superGameTicketBalance": 0,
+            "superGameResult": {"type": "   ", "receivedReward": None},
+        },
+        {
+            "event": {"state": "idle"},
+            "wheelTicketBalance": 0,
+            "superGameTicketBalance": 0,
+            "superGameResult": {
+                "type": "blackBox",
+                "receivedReward": {"": {"": 1}},
+            },
+        },
     ],
 )
 def test_get_state_malformed_raises_read_error(
@@ -1168,6 +1227,25 @@ def test_get_state_malformed_sets_failure_in_run(mock_client, mock_sleep):
             "superGameTicketBalance": 0,
             "spinResults": [],
             "superGameResult": {"receivedReward": {}},
+        },
+        {
+            "event": {"state": "idle"},
+            "wheelTicketBalance": 0,
+            "superGameTicketBalance": 0,
+            "spinResults": [],
+            "superGameResult": {"type": "   ", "receivedReward": None},
+        },
+        {
+            "event": {"state": "idle"},
+            "wheelTicketBalance": 0,
+            "superGameTicketBalance": 0,
+            "spinResults": [{"reward": {"": {"1": 1}}}],
+        },
+        {
+            "event": {"state": "idle"},
+            "wheelTicketBalance": 0,
+            "superGameTicketBalance": 0,
+            "spinResults": [{"reward": {"consumable": {"": 1}}}],
         },
     ],
 )
@@ -1273,6 +1351,27 @@ def test_start_malformed_raises_read_error(mock_client, mock_sleep):
             super_result={"type": "continued", "receivedReward": {}},
         ),
         _response(
+            state="idle",
+            tickets=0,
+            super_result={"type": "   ", "receivedReward": {}},
+        ),
+        _response(
+            state="idle",
+            tickets=0,
+            super_result={
+                "type": "blackBox",
+                "receivedReward": {"": {"1": 1}},
+            },
+        ),
+        _response(
+            state="idle",
+            tickets=0,
+            super_result={
+                "type": "blackBox",
+                "receivedReward": {"consumable": {"": 1}},
+            },
+        ),
+        _response(
             state="choosing",
             tickets=0,
             super_result={"type": "blackBox"},
@@ -1342,6 +1441,53 @@ def test_hw_auth_error_propagates(mock_client, mock_sleep, phase):
     mock_call.side_effect = side_effect
     with pytest.raises(HWAuthError):
         run_fats_wish(client, account_alias="Alice")
+
+
+def test_spin_request_limit_applies_across_choosing_reentry(
+    mock_client, mock_sleep, monkeypatch
+):
+    import hw_genie.commands.fats_wish as fw
+
+    monkeypatch.setattr(fw, "MAX_SPIN_REQUESTS", 2)
+    client, mock_call = mock_client
+    choosing = {"currentStep": 0, "forceBlackBox": False}
+    mock_call.side_effect = [
+        _res_from(_response(state="idle", wheel=30, tickets=0)),
+        _res_from(_prizes_response()),
+        _res_from(
+            _response(
+                state="choosing",
+                wheel=20,
+                tickets=0,
+                super_game=choosing,
+            )
+        ),
+        _res_from(
+            _response(
+                state="idle",
+                wheel=20,
+                tickets=0,
+                super_result={
+                    "type": "blackBox",
+                    "receivedReward": {"consumable": {"9": 100}},
+                },
+            )
+        ),
+        _res_from(_response(state="idle", wheel=10, tickets=0)),
+        _res_from(_response(state="idle", wheel=0, tickets=0)),
+    ]
+    result = fw.run_fats_wish(client, account_alias="Alice")
+    spin_calls = [
+        c
+        for c in _sent_calls(mock_call)
+        if c["name"] == ApiAction.WHEEL_OF_FORTUNE_SPIN
+    ]
+    assert len(spin_calls) == 2
+    assert result.spin_requests == 2
+    assert result.wheel_ticket_balance == 10
+    assert result.failed == 1
+    assert result.last_error == "spin request limit exceeded"
+    assert result.is_failure is True
 
 
 def test_spin_request_limit_fails_if_balance_remains(mock_client, mock_sleep, monkeypatch):
@@ -1545,6 +1691,54 @@ def test_start_and_post_choose_balance_change_fails(
     names = [c["name"] for c in _sent_calls(mock_call)]
     assert names.count(ApiAction.WHEEL_OF_FORTUNE_START_SUPER_GAME) == 1
     assert result.super_games == 0
+    assert result.failed == 1
+    assert result.last_error == "superGameTicketBalance changed during choosing"
+    assert result.rewards == {}
+    assert result.is_failure is True
+
+
+@pytest.mark.parametrize("from_start", [False, True])
+def test_choose_balance_change_then_revert_fails(
+    mock_client, mock_sleep, from_start
+):
+    from hw_genie.commands.fats_wish import run_fats_wish
+
+    client, mock_call = mock_client
+    choosing = {"currentStep": 0, "forceBlackBox": False}
+    initial_responses = [
+        _res_from(_response(wheel=0, tickets=1)),
+        _res_from(_prizes_response()),
+        _res_from(_response(state="choosing", tickets=0, super_game=choosing)),
+    ] if from_start else [
+        _res_from(
+            _response(state="choosing", wheel=0, tickets=0, super_game=choosing)
+        ),
+        _res_from(_prizes_response()),
+    ]
+    mock_call.side_effect = [
+        *initial_responses,
+        _res_from(
+            _response(
+                state="choosing",
+                tickets=1,
+                super_game=choosing,
+                super_result={"type": "continued", "receivedReward": None},
+            )
+        ),
+        _res_from(
+            _response(
+                state="idle",
+                tickets=0,
+                super_result={
+                    "type": "blackBox",
+                    "receivedReward": {"consumable": {"9": 100}},
+                },
+            )
+        ),
+    ]
+    result = run_fats_wish(client, account_alias="Alice")
+    assert result.super_games == 0
+    assert result.choose_calls == 1
     assert result.failed == 1
     assert result.last_error == "superGameTicketBalance changed during choosing"
     assert result.rewards == {}
