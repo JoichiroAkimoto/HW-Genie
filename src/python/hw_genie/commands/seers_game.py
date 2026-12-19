@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from hw_genie.core.client import (
+    RESOURCE_EXHAUSTED_ERROR_NAMES,
     ApiAction,
     Emojis,
     HWAuthError,
@@ -32,8 +33,8 @@ ROUNDS_PER_GAME = 4
 # Seer's Coin の coin ID（inventoryGet の coin 枠）。
 SEERS_COIN_ID: int = 2824001094
 # 枯渇（正常終了）として扱う startGame 失敗の error_name 集合。
-# live 検証済み (2026-10-09): コイン不足・無料分なしの開始失敗は NotEnough。
-CLEAN_DEPLETION_ERRORS: frozenset = frozenset({"NotEnough"})
+# 資源枯渇名の正は core.client.RESOURCE_EXHAUSTED_ERROR_NAMES。
+CLEAN_DEPLETION_ERRORS: frozenset[str] = RESOURCE_EXHAUSTED_ERROR_NAMES
 
 
 def is_clean_depletion(error_name: str | None) -> bool:

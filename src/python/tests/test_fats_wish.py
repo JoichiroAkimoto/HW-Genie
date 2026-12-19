@@ -299,7 +299,8 @@ def test_start_not_enough_is_clean_stop(mock_client, mock_sleep):
     assert result.is_failure is False
 
 
-def test_choose_error_marks_failed(mock_client, mock_sleep):
+@pytest.mark.parametrize("error_name", ["NotEnough", "LimitReached"])
+def test_choose_error_marks_failed(mock_client, mock_sleep, error_name):
     from hw_genie.commands.fats_wish import run_fats_wish
 
     client, mock_call = mock_client
@@ -308,12 +309,13 @@ def test_choose_error_marks_failed(mock_client, mock_sleep):
         _res_from(_response(wheel=0, tickets=1)),
         _res_from(_prizes_response()),
         _res_from(_response(state="choosing", tickets=0, super_game=choosing)),
-        _err_res("LimitReached"),
+        _err_res(error_name),
     ]
     result = run_fats_wish(client, account_alias="Alice")
     assert result.failed == 1
-    assert result.last_error == "LimitReached"
+    assert result.last_error == error_name
     assert result.super_games == 0
+    assert result.rewards == {}
     assert result.is_failure is True
 
 
@@ -668,23 +670,77 @@ def test_start_only_stale_super_result_is_not_counted(mock_client, mock_sleep):
     from hw_genie.commands.fats_wish import run_fats_wish
 
     client, mock_call = mock_client
+    choosing = {"currentStep": 0, "forceBlackBox": False}
     mock_call.side_effect = [
         _res_from(_response(wheel=0, tickets=1)),
         _res_from(_prizes_response()),
         _res_from(
             _response(
-                state="idle",
+                state="choosing",
                 tickets=0,
+                super_game=choosing,
                 super_result={
                     "type": "blackBox",
                     "receivedReward": {"consumable": {"9": 999}},
                 },
             )
         ),
+        _res_from(
+            _response(
+                state="idle",
+                tickets=0,
+                super_result={"type": "blackBox", "receivedReward": {}},
+            )
+        ),
     ]
     result = run_fats_wish(client, account_alias="Alice")
     assert result.super_games == 1
     assert result.rewards == {}
+    assert result.is_failure is False
+
+
+def test_start_idle_state_raises_read_error(mock_client, mock_sleep):
+    from hw_genie.commands.fats_wish import FatsWishReadError, run_fats_wish
+
+    client, mock_call = mock_client
+    choosing = {"currentStep": 0, "forceBlackBox": False}
+    mock_call.side_effect = [
+        _res_from(_response(wheel=0, tickets=1)),
+        _res_from(_prizes_response()),
+        _res_from(_response(state="idle", tickets=0, super_game=choosing)),
+    ]
+    with pytest.raises(FatsWishReadError):
+        run_fats_wish(client, account_alias="Alice")
+
+
+def test_choose_reward_not_counted_when_post_choose_balance_unchanged(
+    mock_client, mock_sleep
+):
+    from hw_genie.commands.fats_wish import run_fats_wish
+
+    client, mock_call = mock_client
+    choosing = {"currentStep": 0, "forceBlackBox": False}
+    mock_call.side_effect = [
+        _res_from(_response(wheel=0, tickets=1)),
+        _res_from(_prizes_response()),
+        _res_from(_response(state="choosing", tickets=0, super_game=choosing)),
+        _res_from(
+            _response(
+                state="idle",
+                tickets=1,
+                super_result={
+                    "type": "blackBox",
+                    "receivedReward": {"consumable": {"9": 100}},
+                },
+            )
+        ),
+    ]
+    result = run_fats_wish(client, account_alias="Alice")
+    assert result.super_games == 0
+    assert result.failed == 1
+    assert result.last_error == "superGameTicketBalance did not decrease"
+    assert result.rewards == {}
+    assert result.is_failure is True
 
 
 def test_continued_response_stale_received_reward_is_not_counted(
@@ -1172,7 +1228,14 @@ def test_super_game_limit_guard_fails(mock_client, mock_sleep, monkeypatch):
     mock_call.side_effect = [
         _res_from(_response(wheel=0, tickets=2)),
         _res_from(_prizes_response()),
-        _res_from(_response(state="idle", tickets=1)),
+        _res_from(_response(state="choosing", tickets=1)),
+        _res_from(
+            _response(
+                state="idle",
+                tickets=1,
+                super_result={"type": "blackBox", "receivedReward": {}},
+            )
+        ),
     ]
     result = fw.run_fats_wish(client, account_alias="Alice")
     assert result.super_games == 1
@@ -1190,7 +1253,7 @@ def test_start_unchanged_balance_fails_immediately(
     mock_call.side_effect = [
         _res_from(_response(wheel=0, tickets=1)),
         _res_from(_prizes_response()),
-        _res_from(_response(state="idle", tickets=1)),
+        _res_from(_response(state="choosing", tickets=1)),
     ]
     result = fw.run_fats_wish(client, account_alias="Alice")
     names = [c["name"] for c in _sent_calls(mock_call)]
@@ -1219,7 +1282,10 @@ def test_start_unchanged_balance_after_choose_fails(
             _response(
                 state="idle",
                 tickets=1,
-                super_result={"type": "blackBox", "receivedReward": {}},
+                super_result={
+                    "type": "blackBox",
+                    "receivedReward": {"consumable": {"3": 1}},
+                },
             )
         ),
     ]
@@ -1229,6 +1295,7 @@ def test_start_unchanged_balance_after_choose_fails(
     assert result.super_games == 0
     assert result.failed == 1
     assert result.last_error == "superGameTicketBalance did not decrease"
+    assert result.rewards == {}
     assert result.is_failure is True
 
 

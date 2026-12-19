@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from hw_genie.core.client import (
+    RESOURCE_EXHAUSTED_ERROR_NAMES,
     ApiAction,
     Emojis,
     HWClient,
@@ -39,7 +40,8 @@ MAX_SPIN_COUNT = 10
 # Treasure of Fate で選ぶ箱。仕様で固定。
 SUPER_GAME_CHOICE = "blackBox"
 # 資源不足による正常停止として扱う error_name 集合。
-CLEAN_DEPLETION_ERRORS: frozenset[str] = frozenset({"NotEnough"})
+# 資源枯渇名の正は core.client.RESOURCE_EXHAUSTED_ERROR_NAMES。
+CLEAN_DEPLETION_ERRORS: frozenset[str] = RESOURCE_EXHAUSTED_ERROR_NAMES
 # chooseSuperGame の暴走防止上限（通常は数回で idle になる）。
 MAX_CHOOSE_CALLS = 100
 # spin ループの暴走防止上限。
@@ -269,14 +271,74 @@ def _collect_spin_rewards(result: FatsWishResult, response: dict[str, Any]) -> N
             merge_reward_entries(result.rewards, entry.get("reward"))
 
 
-def _collect_super_result(result: FatsWishResult, response: dict[str, Any]) -> None:
-    """確定した choose 応答の ``superGameResult.receivedReward`` を集計に加える。"""
-    super_result = response.get("superGameResult")
-    if not isinstance(super_result, dict):
-        return
-    reward = super_result.get("receivedReward")
-    if isinstance(reward, dict):
-        merge_reward_entries(result.rewards, reward)
+def _run_choose_loop(
+    client: HWClient, result: FatsWishResult, prefix: str
+) -> dict[str, Any] | None:
+    """Treasure of Fate の選択を完了まで繰り返す。
+
+    ``superGameResult.type == "continued"`` は継続可能なので再度選択する。
+    ``event.state == "idle"`` かつ ``superGameResult.type != "continued"`` に
+    なったら最終結果の ``receivedReward`` dict を返す。報酬は呼び出し側が
+    ゲーム完了確認後に集計する。すべての ERROR（``NotEnough`` を含む）は失敗
+    計上して None、UNEXPECTED は ``FatsWishReadError`` を送出する。
+    """
+    action = "wheelOfFortune_chooseSuperGame"
+    for _ in range(MAX_CHOOSE_CALLS):
+        res = _send(
+            client,
+            ApiAction.WHEEL_OF_FORTUNE_CHOOSE_SUPER_GAME,
+            {"choice": SUPER_GAME_CHOICE},
+            max_retries=0,
+        )
+        raise_if_unexpected(res, action, FatsWishReadError)
+        if not res.is_success:
+            error_name = response_error_name(res)
+            result.last_error = error_name
+            result.failed += 1
+            print(
+                f"{Emojis.ERROR}{prefix}{action} failed ({error_name}).",
+                flush=True,
+            )
+            return None
+        response = _response_from_detail(res.detail, action)
+        state, result_type = _validate_choose_response(response, action)
+        result.choose_calls += 1
+        _apply_state(result, response)
+        print(
+            f"{Emojis.INFO}{prefix}Treasure of Fate choice #{result.choose_calls}: "
+            f"state={result.event_state or '-'} result={result_type or '-'}.",
+            flush=True,
+        )
+        if result_type == "continued":
+            continue
+        super_result = response.get("superGameResult")
+        reward = super_result.get("receivedReward") if isinstance(super_result, dict) else None
+        if isinstance(reward, dict):
+            return reward
+        return {}
+
+    result.last_error = "chooseSuperGame did not finish"
+    result.failed += 1
+    print(
+        f"{Emojis.ERROR}{prefix}{action} did not finish "
+        f"after {MAX_CHOOSE_CALLS} call(s).",
+        flush=True,
+    )
+    return None
+
+
+def _finish_choosing(client: HWClient, result: FatsWishResult, prefix: str) -> bool:
+    """進行中の ``choosing`` を完了させ、1 ゲーム分を計上する。"""
+    reward = _run_choose_loop(client, result, prefix)
+    if reward is None:
+        return False
+    merge_reward_entries(result.rewards, reward)
+    result.super_games += 1
+    print(
+        f"  Result: {prefix}{Emojis.SUCCESS}Treasure of Fate #{result.super_games} finished.",
+        flush=True,
+    )
+    return True
 
 
 def _apply_state(result: FatsWishResult, response: dict[str, Any]) -> None:
@@ -368,70 +430,6 @@ def _validate_choose_response(
     return state, result_type
 
 
-def _run_choose_loop(client: HWClient, result: FatsWishResult, prefix: str) -> bool:
-    """Treasure of Fate の選択を完了まで繰り返す。
-
-    ``superGameResult.type == "continued"`` は継続可能なので再度選択する。
-    ``event.state == "idle"`` かつ ``superGameResult.type != "continued"`` に
-    なったら True を返す。報酬は最終結果の 1 回分だけを集計する。
-    すべての ERROR（``NotEnough`` を含む）は失敗計上して False、
-    UNEXPECTED は ``FatsWishReadError`` を送出する。
-    """
-    action = "wheelOfFortune_chooseSuperGame"
-    for _ in range(MAX_CHOOSE_CALLS):
-        res = _send(
-            client,
-            ApiAction.WHEEL_OF_FORTUNE_CHOOSE_SUPER_GAME,
-            {"choice": SUPER_GAME_CHOICE},
-            max_retries=0,
-        )
-        raise_if_unexpected(res, action, FatsWishReadError)
-        if not res.is_success:
-            error_name = response_error_name(res)
-            result.last_error = error_name
-            result.failed += 1
-            print(
-                f"{Emojis.ERROR}{prefix}{action} failed ({error_name}).",
-                flush=True,
-            )
-            return False
-        response = _response_from_detail(res.detail, action)
-        state, result_type = _validate_choose_response(response, action)
-        result.choose_calls += 1
-        _apply_state(result, response)
-        if result_type != "continued" and state == "idle":
-            _collect_super_result(result, response)
-        print(
-            f"{Emojis.INFO}{prefix}Treasure of Fate choice #{result.choose_calls}: "
-            f"state={result.event_state or '-'} result={result_type or '-'}.",
-            flush=True,
-        )
-        if result_type == "continued":
-            continue
-        return True
-
-    result.last_error = "chooseSuperGame did not finish"
-    result.failed += 1
-    print(
-        f"{Emojis.ERROR}{prefix}{action} did not finish "
-        f"after {MAX_CHOOSE_CALLS} call(s).",
-        flush=True,
-    )
-    return False
-
-
-def _finish_choosing(client: HWClient, result: FatsWishResult, prefix: str) -> bool:
-    """進行中の ``choosing`` を完了させ、1 ゲーム分を計上する。"""
-    if not _run_choose_loop(client, result, prefix):
-        return False
-    result.super_games += 1
-    print(
-        f"  Result: {prefix}{Emojis.SUCCESS}Treasure of Fate #{result.super_games} finished.",
-        flush=True,
-    )
-    return True
-
-
 def _record_unchanged_super_game_balance(
     result: FatsWishResult, prefix: str, action: str
 ) -> bool:
@@ -446,7 +444,11 @@ def _record_unchanged_super_game_balance(
 
 
 def _start_super_game(client: HWClient, result: FatsWishResult, prefix: str) -> bool:
-    """1 回の Treasure of Fate を開始し、choosing なら最後まで選択する。"""
+    """1 回の Treasure of Fate を開始し、choosing を最後まで選択する。
+
+    開始応答の ``event.state`` は ``choosing`` を要求する。報酬は開始直後と
+    選択完了後の残高減少を確認できた場合のみ最終結果 1 件分を集計する。
+    """
     action = "wheelOfFortune_startSuperGame"
     balance_before = result.super_game_ticket_balance or 0
     res = _send(client, ApiAction.WHEEL_OF_FORTUNE_START_SUPER_GAME, max_retries=0)
@@ -468,7 +470,12 @@ def _start_super_game(client: HWClient, result: FatsWishResult, prefix: str) -> 
             )
         return False
     response = _response_from_detail(res.detail, action)
-    _validate_event_state(response, action)
+    state = _validate_event_state(response, action)
+    if state != "choosing":
+        raise FatsWishReadError(
+            f"{action} returned unexpected response "
+            f"(event.state is not 'choosing': {state!r})"
+        )
     _validate_balances(response, action)
     _validate_super_result(response, action, required=False)
     _apply_state(result, response)
@@ -479,11 +486,12 @@ def _start_super_game(client: HWClient, result: FatsWishResult, prefix: str) -> 
     )
     if (result.super_game_ticket_balance or 0) >= balance_before:
         return _record_unchanged_super_game_balance(result, prefix, action)
-    if result.event_state == "choosing":
-        if not _run_choose_loop(client, result, prefix):
-            return False
-        if (result.super_game_ticket_balance or 0) >= balance_before:
-            return _record_unchanged_super_game_balance(result, prefix, action)
+    reward = _run_choose_loop(client, result, prefix)
+    if reward is None:
+        return False
+    if (result.super_game_ticket_balance or 0) >= balance_before:
+        return _record_unchanged_super_game_balance(result, prefix, action)
+    merge_reward_entries(result.rewards, reward)
     return True
 
 

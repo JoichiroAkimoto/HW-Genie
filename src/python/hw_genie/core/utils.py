@@ -8,7 +8,7 @@ import unicodedata
 from contextvars import ContextVar, Token
 from datetime import datetime, timezone
 
-from typing import TYPE_CHECKING, Any, TextIO
+from typing import TYPE_CHECKING, Any, TextIO, overload
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 if TYPE_CHECKING:
@@ -36,12 +36,28 @@ def reset_log_account(token: Token[str | None]) -> None:
     log_account_var.reset(token)
 
 
-def safe_int(value: Any, default: int = 0) -> int:
+@overload
+def safe_int(value: Any) -> int: ...
+
+
+@overload
+def safe_int(value: Any, default: int) -> int: ...
+
+
+@overload
+def safe_int(value: Any, default: None) -> int | None: ...
+
+
+@overload
+def safe_int(value: Any, default: int | None) -> int | None: ...
+
+
+def safe_int(value: Any, default: int | None = 0) -> int | None:
     """int 安全変換（失敗時は default）。bool は数値化しない。"""
     if isinstance(value, bool) or value is None:
         return default
     try:
-        return int(value)
+        return int(float(value))
     except (TypeError, ValueError, OverflowError):
         return default
 

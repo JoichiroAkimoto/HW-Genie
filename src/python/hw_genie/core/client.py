@@ -5,7 +5,7 @@ import random
 from dataclasses import dataclass, asdict
 from enum import Enum
 from collections.abc import Mapping
-from typing import Any, ClassVar, overload
+from typing import Any, ClassVar
 
 import requests
 from requests.exceptions import Timeout, ConnectionError, HTTPError
@@ -18,37 +18,15 @@ from hw_genie.core.signing import (
     set_header,
     sign_headers,
 )
-from hw_genie.core.utils import max_energy_for_level
+from hw_genie.core.utils import max_energy_for_level, safe_int
 
 #: ``battleGetByType`` が 1 回に受け付ける ``limit`` の上限。サーバーは 21 以上を
 #: ``ArgumentError`` で拒否するため、送信前にクライアント側でも検証する。
 BATTLE_GET_MAX_LIMIT = 20
 
 
-@overload
-def _safe_int(value: Any) -> int: ...
-
-
-@overload
-def _safe_int(value: Any, default: int) -> int: ...
-
-
-@overload
-def _safe_int(value: Any, default: None) -> int | None: ...
-
-
-@overload
-def _safe_int(value: Any, default: int | None) -> int | None: ...
-
-
-def _safe_int(value: Any, default: int | None = 0) -> int | None:
-    """Convert value to int safely, returning default on failure."""
-    if isinstance(value, bool) or value is None:
-        return default
-    try:
-        return int(float(value))
-    except (TypeError, ValueError, OverflowError):
-        return default
+# 既存の ``hw_genie.core.client._safe_int`` import 経路向けの別名（実体は共有実装）。
+_safe_int = safe_int
 
 
 def _refillable_energy(user_data: Mapping[str, Any]) -> int:
@@ -65,7 +43,7 @@ def _refillable_energy(user_data: Mapping[str, Any]) -> int:
             and not isinstance(item_id, bool)
             and item_id == 1
         ):
-            return _safe_int(item.get("amount"))
+            return safe_int(item.get("amount"))
     return 0
 
 
@@ -240,14 +218,14 @@ class PlayerStatus:
         return cls(
             id=normalized_id or "Unknown",
             name=normalized_name or cls.UNKNOWN_NAME,
-            level=_safe_int(data.get("level")),
-            gold=_safe_int(data.get("gold")),
-            gems=_safe_int(gems_raw),  # core.auth では gems ではなく starMoney
-            energy=_safe_int(data.get("energy")),
-            arena_rank=_safe_int(data.get("arena_rank", data.get("arenaPlace"))),
-            grand_rank=_safe_int(data.get("grand_rank", data.get("grandPlace"))),
-            timezone=_safe_int(data.get("timezone", data.get("timeZone"))),
-            next_day_ts=_safe_int(data.get("next_day_ts", data.get("nextDayTs"))),
+            level=safe_int(data.get("level")),
+            gold=safe_int(data.get("gold")),
+            gems=safe_int(gems_raw),  # core.auth では gems ではなく starMoney
+            energy=safe_int(data.get("energy")),
+            arena_rank=safe_int(data.get("arena_rank", data.get("arenaPlace"))),
+            grand_rank=safe_int(data.get("grand_rank", data.get("grandPlace"))),
+            timezone=safe_int(data.get("timezone", data.get("timeZone"))),
+            next_day_ts=safe_int(data.get("next_day_ts", data.get("nextDayTs"))),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -434,7 +412,7 @@ class HWClient:
         self.headers = dict(headers)
         # 保存済みヘッダーのキーは ``X-Request-Id`` のように大小が混ざり得るため、
         # 大小文字を無視して読み、数値でない値（空文字・"abc" 等）は既定値で補う。
-        self.request_id = _safe_int(get_header(headers, "x-request-id"), 100)
+        self.request_id = safe_int(get_header(headers, "x-request-id"), 100)
 
     def update_headers(self, headers: dict[str, str]) -> None:
         """Replace the stored session headers (e.g. after the userscript re-syncs).
@@ -446,7 +424,7 @@ class HWClient:
         self.headers = dict(headers)
         # Never move the request id backwards: a stale DB snapshot can carry an
         # older ``x-request-id`` than the one this process already sent.
-        parsed = _safe_int(get_header(headers, "x-request-id"), self.request_id)
+        parsed = safe_int(get_header(headers, "x-request-id"), self.request_id)
         self.request_id = max(self.request_id, parsed)
 
     def get_headers(self) -> dict[str, str]:
