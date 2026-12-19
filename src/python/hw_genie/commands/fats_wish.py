@@ -12,8 +12,11 @@
   ``wheelOfFortune_startSuperGame`` を開始し、``choosing`` の間は
   ``chooseSuperGame`` を繰り返す。``superGameResult.type == "continued"`` は
   継続可能なので、最終結果（例: ``blackBox``）が出るまで選択する。
+  1 ゲームで ``superGameTicketBalance`` が減らなければ失敗として停止する。
 
-資源枯渇の ``NotEnough`` は正常停止として扱い、失敗にしない。
+``wheelOfFortune_spin`` と ``wheelOfFortune_startSuperGame`` の資源枯渇
+``NotEnough`` は正常停止として扱い失敗にしない。``wheelOfFortune_chooseSuperGame``
+の ERROR は ``NotEnough`` を含めて失敗扱い。
 ``quests`` 同梱は無視する（``questFarm`` しない）。
 """
 
@@ -48,7 +51,7 @@ _VALID_EVENT_STATES: frozenset[str] = frozenset({"idle", "choosing"})
 
 
 class FatsWishReadError(Exception):
-    """Wheel of Fortune API の取得・パース失敗を表す（認証エラーは HWAuthError のまま）。"""
+    """Wheel of Fortune API の取得・パース・検証失敗を表す（認証エラーは HWAuthError のまま）。"""
 
 
 @dataclass
@@ -169,11 +172,15 @@ def _validate_reward(value: Any, *, action: str, field_name: str) -> None:
                     f"{action} returned unexpected response (invalid '{field_name}')"
                 )
             try:
-                int(amount)
+                parsed = int(amount)
             except (TypeError, ValueError):
                 raise FatsWishReadError(
                     f"{action} returned unexpected response (invalid '{field_name}')"
                 ) from None
+            if parsed < 0:
+                raise FatsWishReadError(
+                    f"{action} returned unexpected response (invalid '{field_name}')"
+                )
 
 
 def _validate_super_result(
@@ -340,6 +347,11 @@ def _validate_choose_response(
     super_result = _validate_super_result(response, action, required=True)
     assert super_result is not None
     result_type = str(super_result["type"])
+    if result_type == "continued" and state != "choosing":
+        raise FatsWishReadError(
+            f"{action} returned unexpected response "
+            "(superGameResult.type is 'continued' while event.state is not 'choosing')"
+        )
     if result_type != "continued" and state == "idle":
         if not isinstance(super_result.get("receivedReward"), dict):
             raise FatsWishReadError(
@@ -350,12 +362,13 @@ def _validate_choose_response(
 
 
 def _run_choose_loop(client: HWClient, result: FatsWishResult, prefix: str) -> bool:
-    """``state == "choosing"`` の間 ``chooseSuperGame`` を繰り返す。
+    """Treasure of Fate の選択を完了まで繰り返す。
 
     ``superGameResult.type == "continued"`` は継続可能なので再度選択する。
-    最終結果（``blackBox`` 等）または ``idle`` になったら True を返す。
-    報酬は最終結果の 1 回分だけを集計する。
-    ERROR は失敗計上して False、UNEXPECTED は ``FatsWishReadError`` を送出する。
+    ``event.state == "idle"`` かつ ``superGameResult.type != "continued"`` に
+    なったら True を返す。報酬は最終結果の 1 回分だけを集計する。
+    すべての ERROR（``NotEnough`` を含む）は失敗計上して False、
+    UNEXPECTED は ``FatsWishReadError`` を送出する。
     """
     action = "wheelOfFortune_chooseSuperGame"
     for _ in range(MAX_CHOOSE_CALLS):
@@ -412,9 +425,23 @@ def _finish_choosing(client: HWClient, result: FatsWishResult, prefix: str) -> b
     return True
 
 
+def _record_unchanged_super_game_balance(
+    result: FatsWishResult, prefix: str, action: str
+) -> bool:
+    result.failed += 1
+    result.last_error = "superGameTicketBalance did not decrease"
+    print(
+        f"  Result: {prefix}{Emojis.ERROR}{action} returned an unchanged "
+        "Vault of Fate balance (superGameTicketBalance did not decrease).",
+        flush=True,
+    )
+    return False
+
+
 def _start_super_game(client: HWClient, result: FatsWishResult, prefix: str) -> bool:
     """1 回の Treasure of Fate を開始し、choosing なら最後まで選択する。"""
     action = "wheelOfFortune_startSuperGame"
+    balance_before = result.super_game_ticket_balance or 0
     res = _send(client, ApiAction.WHEEL_OF_FORTUNE_START_SUPER_GAME, max_retries=0)
     raise_if_unexpected(res, action, FatsWishReadError)
     if not res.is_success:
@@ -443,8 +470,13 @@ def _start_super_game(client: HWClient, result: FatsWishResult, prefix: str) -> 
         f"(state={result.event_state or '-'}).",
         flush=True,
     )
+    if (result.super_game_ticket_balance or 0) >= balance_before:
+        return _record_unchanged_super_game_balance(result, prefix, action)
     if result.event_state == "choosing":
-        return _run_choose_loop(client, result, prefix)
+        if not _run_choose_loop(client, result, prefix):
+            return False
+        if (result.super_game_ticket_balance or 0) >= balance_before:
+            return _record_unchanged_super_game_balance(result, prefix, action)
     return True
 
 
@@ -578,12 +610,20 @@ def run_fats_wish(
       （読み取りのみ）を送り、状態と実行計画を表示して何も実行しない。
     - 通常時: 進行中の ``choosing`` があれば先に完了させ、Wish Coin を
       最大 10 個ずつ spin し、得られた Vault of Fate で Treasure of Fate を
-      実行する。``NotEnough`` は正常停止、それ以外の ERROR は失敗扱い。
-      ``UNEXPECTED`` は正常停止と混同せず ``FatsWishReadError`` を送出する。
+      実行する。
+    - ``wheelOfFortune_getState`` の失敗（通信・API エラー・検証失敗）は
+      ``result.error`` に記録し、例外を送出せずに返す。
+    - ``wheelOfFortune_getSuperPrizes`` の失敗は警告のみで処理を継続する。
+    - ``wheelOfFortune_spin`` と ``wheelOfFortune_startSuperGame`` の
+      ``NotEnough`` は正常停止として失敗にしない。
+      ``wheelOfFortune_chooseSuperGame`` は ``NotEnough`` を含むすべての
+      ERROR を失敗として扱う。
 
     Raises:
         HWAuthError: 認証エラー（握りつぶさず再送出）。
-        FatsWishReadError: 状態取得失敗や実行中の通信・パース失敗。
+        FatsWishReadError:
+            ``wheelOfFortune_spin`` / ``wheelOfFortune_startSuperGame`` /
+            ``wheelOfFortune_chooseSuperGame`` の通信・パース・検証失敗。
     """
     prefix = f"[{account_alias}] " if account_alias else ""
     result = FatsWishResult()

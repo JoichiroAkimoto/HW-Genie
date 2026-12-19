@@ -82,12 +82,12 @@ Content-Type: application/json; charset=UTF-8
       "response": {
         "entries": [
           {
-            "userId": 15013215,
+            "userId": 12345678,
             "userName": "Bob",
-            "avatarId": 1862,
+            "avatarId": 1234,
             "reward": {"coin": {"3961001091": 100}},
             "refusedReward": {"consumable": {"44": 14}},
-            "timestamp": 1797642790
+            "timestamp": 1700000000
           }
         ]
       }
@@ -108,8 +108,8 @@ Content-Type: application/json; charset=UTF-8
 {"calls": [{"name": "wheelOfFortune_spin", "args": {"count": 10}, "ident": "body"}]}
 ```
 
-- `count` は 1 リクエストあたり最大 **10**。
-- 実機確認（2026-12-19）: 受理される `count` は **1 と 10**。残りが 10 未満のときに `count=8/9` を送ると `NotAvailable` が返るため、`count=1` を残り回数分送って消費する。
+- `count` は **1 または 10**（2〜9 は `NotAvailable` を返す）。
+- 実機確認（2026-12-19）: 残りが 10 未満のときに `count=8/9` を送ると `NotAvailable` が返るため、`count=1` を残り回数分送って消費する。
 - 残高より多い `count`（例: 残り 9 に対して `count=10`）は `NotEnough`（`description: "Not enough wheel tickets"`）で、コインは消費されない。残高 0 で回す場合も同様に `NotEnough` になる。
 
 ### Response

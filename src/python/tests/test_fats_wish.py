@@ -80,7 +80,7 @@ def _prizes_response() -> dict:
                 "userName": "Bob",
                 "reward": {"coin": {"3961001091": 100}},
                 "refusedReward": {"consumable": {"44": 14}},
-                "timestamp": 1797642790,
+                "timestamp": 1700000000,
             }
         ]
     }
@@ -864,6 +864,48 @@ def test_spin_malformed_raises_read_error(
         run_fats_wish(client, account_alias="Alice")
 
 
+@pytest.mark.parametrize("amount", [-1, "-1"])
+@pytest.mark.parametrize("phase", ["spin", "choose"])
+def test_negative_reward_amount_raises_read_error(
+    mock_client, mock_sleep, amount, phase
+):
+    from hw_genie.commands.fats_wish import FatsWishReadError, run_fats_wish
+
+    client, mock_call = mock_client
+    choosing = {"currentStep": 0, "forceBlackBox": False}
+    if phase == "spin":
+        mock_call.side_effect = [
+            _res_from(_response(wheel=10, tickets=0)),
+            _res_from(_prizes_response()),
+            _res_from(
+                _response(
+                    wheel=0,
+                    tickets=0,
+                    spin_results=[{"reward": {"coin": {"1": amount}}}],
+                )
+            ),
+        ]
+    else:
+        mock_call.side_effect = [
+            _res_from(
+                _response(state="choosing", wheel=0, tickets=0, super_game=choosing)
+            ),
+            _res_from(_prizes_response()),
+            _res_from(
+                _response(
+                    state="idle",
+                    tickets=0,
+                    super_result={
+                        "type": "blackBox",
+                        "receivedReward": {"coin": {"1": amount}},
+                    },
+                )
+            ),
+        ]
+    with pytest.raises(FatsWishReadError):
+        run_fats_wish(client, account_alias="Alice")
+
+
 def test_start_malformed_raises_read_error(mock_client, mock_sleep):
     from hw_genie.commands.fats_wish import FatsWishReadError, run_fats_wish
 
@@ -897,6 +939,16 @@ def test_start_malformed_raises_read_error(mock_client, mock_sleep):
             state="idle",
             tickets=0,
             super_result={"type": "blackBox", "receivedReward": "bad"},
+        ),
+        _response(
+            state="idle",
+            tickets=0,
+            super_result={"type": "continued", "receivedReward": None},
+        ),
+        _response(
+            state="idle",
+            tickets=0,
+            super_result={"type": "continued", "receivedReward": {}},
         ),
     ],
 )
@@ -1051,7 +1103,7 @@ def test_spin_balance_not_decreasing_fails(mock_client, mock_sleep):
     assert result.is_failure is True
 
 
-def test_super_game_loop_consumes_mid_run_granted_tickets(
+def test_super_game_loop_runs_multiple_games_with_decreasing_balance(
     mock_client, mock_sleep
 ):
     from hw_genie.commands.fats_wish import run_fats_wish
@@ -1063,15 +1115,16 @@ def test_super_game_loop_consumes_mid_run_granted_tickets(
         "receivedReward": {"consumable": {"6": 100}},
     }
     mock_call.side_effect = [
-        _res_from(_response(wheel=0, tickets=1)),
+        _res_from(_response(wheel=0, tickets=2)),
         _res_from(_prizes_response()),
-        _res_from(_response(state="choosing", tickets=2, super_game=choosing)),
+        _res_from(_response(state="choosing", tickets=1, super_game=choosing)),
         _res_from(_response(state="idle", tickets=1, super_result=final)),
         _res_from(_response(state="choosing", tickets=0, super_game=choosing)),
         _res_from(_response(state="idle", tickets=0, super_result=final)),
     ]
     result = run_fats_wish(client, account_alias="Alice")
     assert result.super_games == 2
+    assert result.super_game_ticket_balance == 0
     assert result.rewards == {"consumable:6": 200}
     names = [c["name"] for c in _sent_calls(mock_call)]
     assert names.count(ApiAction.WHEEL_OF_FORTUNE_START_SUPER_GAME) == 2
@@ -1084,7 +1137,7 @@ def test_super_game_limit_guard_fails(mock_client, mock_sleep, monkeypatch):
     monkeypatch.setattr(fw, "MAX_SUPER_GAMES", 1)
     client, mock_call = mock_client
     mock_call.side_effect = [
-        _res_from(_response(wheel=0, tickets=1)),
+        _res_from(_response(wheel=0, tickets=2)),
         _res_from(_prizes_response()),
         _res_from(_response(state="idle", tickets=1)),
     ]
@@ -1092,6 +1145,58 @@ def test_super_game_limit_guard_fails(mock_client, mock_sleep, monkeypatch):
     assert result.super_games == 1
     assert result.failed == 1
     assert result.last_error == "super game limit exceeded"
+
+
+def test_start_unchanged_balance_fails_immediately(
+    mock_client, mock_sleep, monkeypatch, capsys
+):
+    import hw_genie.commands.fats_wish as fw
+
+    monkeypatch.setattr(fw, "MAX_SUPER_GAMES", 5)
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _res_from(_response(wheel=0, tickets=1)),
+        _res_from(_prizes_response()),
+        _res_from(_response(state="idle", tickets=1)),
+    ]
+    result = fw.run_fats_wish(client, account_alias="Alice")
+    names = [c["name"] for c in _sent_calls(mock_call)]
+    assert names.count(ApiAction.WHEEL_OF_FORTUNE_START_SUPER_GAME) == 1
+    assert result.super_games == 0
+    assert result.failed == 1
+    assert result.last_error == "superGameTicketBalance did not decrease"
+    assert result.is_failure is True
+    out = capsys.readouterr().out
+    assert "superGameTicketBalance did not decrease" in out
+
+
+def test_start_unchanged_balance_after_choose_fails(
+    mock_client, mock_sleep, monkeypatch
+):
+    import hw_genie.commands.fats_wish as fw
+
+    monkeypatch.setattr(fw, "MAX_SUPER_GAMES", 5)
+    client, mock_call = mock_client
+    choosing = {"currentStep": 0, "forceBlackBox": False}
+    mock_call.side_effect = [
+        _res_from(_response(wheel=0, tickets=1)),
+        _res_from(_prizes_response()),
+        _res_from(_response(state="choosing", tickets=0, super_game=choosing)),
+        _res_from(
+            _response(
+                state="idle",
+                tickets=1,
+                super_result={"type": "blackBox", "receivedReward": {}},
+            )
+        ),
+    ]
+    result = fw.run_fats_wish(client, account_alias="Alice")
+    names = [c["name"] for c in _sent_calls(mock_call)]
+    assert names.count(ApiAction.WHEEL_OF_FORTUNE_START_SUPER_GAME) == 1
+    assert result.super_games == 0
+    assert result.failed == 1
+    assert result.last_error == "superGameTicketBalance did not decrease"
+    assert result.is_failure is True
 
 
 def test_result_and_error_lines_include_account_prefix(
