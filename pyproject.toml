@@ -59,6 +59,7 @@ files = [
     "src/python/hw_genie/commands/fats_wish.py",
     "src/python/hw_genie/commands/hero_raid.py",
     "src/python/hw_genie/commands/hero_shopping.py",
+    "src/python/hw_genie/commands/hero_skill.py",
     "src/python/hw_genie/commands/item_raid.py",
     "src/python/hw_genie/commands/power_tournament.py",
     "src/python/hw_genie/commands/quests.py",

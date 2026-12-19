@@ -864,6 +864,36 @@ def cmd_gift(args: argparse.Namespace) -> None:
         )
 
 
+def cmd_skill(args: argparse.Namespace) -> None:
+    """ヒーロースキルの現況表示 / 残りスキルポイントの自動配分"""
+    from hw_genie.commands.hero_skill import print_status, run_skill_up
+
+    limit = getattr(args, "limit", None)
+    if limit is not None and limit < 1:
+        print("Error: --limit must be 1 or more", file=sys.stderr)
+        sys.exit(2)
+
+    account = resolve_account(args.account)
+    headers = _ensure_session(args, account)
+    client = HWClient(headers)
+
+    if args.action == "status":
+        print_status(client, account, raw=bool(getattr(args, "raw", False)))
+        return
+
+    result = run_skill_up(
+        client,
+        account_alias=account,
+        dry_run=bool(getattr(args, "dry_run", False)),
+        confirm=bool(getattr(args, "yes", False)),
+        limit=limit,
+    )
+    if result.is_failure:
+        raise HWCliError(
+            f"skill up failed: {result.error or f'{result.failed} RPC failure(s)'}"
+        )
+
+
 def cmd_arena_status(args: argparse.Namespace) -> None:
     """Show Arena rank, attempts/cooldown, saved team, and attack window."""
     from hw_genie.commands.arena import fetch_arena_status, run_arena_status
@@ -2129,6 +2159,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         request_cancel,
         reset_cancel,
         seers_game_routine,
+        skill_up_routine,
         summarize_arena_watch,
         summarize_asgard_raid,
         summarize_asgard_shop,
@@ -2140,6 +2171,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         summarize_power_tournament,
         summarize_quests,
         summarize_seers_game,
+        summarize_skill,
         summarize_toe,
         toe_routine,
     )
@@ -2170,6 +2202,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         "fats-wish",
         "gift-up",
         "gift-reset",
+        "skill-up",
         "challenge",
         "asgard-raid",
         "power-tournament",
@@ -2177,15 +2210,15 @@ def cmd_multi(args: argparse.Namespace) -> None:
     ) and dry_run:
         print(
             "Error: --dry-run is only supported with the 'quests', 'consumable', 'seers-game', "
-            "'fats-wish', 'gift-up', 'gift-reset', 'challenge', 'asgard-raid', "
+            "'fats-wish', 'gift-up', 'gift-reset', 'skill-up', 'challenge', 'asgard-raid', "
             "'power-tournament' and 'arena-watch' modes "
             "(daily/full/asgard-shop/toe/battle routines always execute their operations).",
             file=sys.stderr,
         )
         sys.exit(2)
 
-    if mode in ("gift-up", "gift-reset") and not dry_run and not getattr(args, "yes", False):
-        # multi は非対話なので確認プロンプトが無く、ギフトコインは全アカウント分を
+    if mode in ("gift-up", "gift-reset", "skill-up") and not dry_run and not getattr(args, "yes", False):
+        # multi は非対話なので確認プロンプトが無く、資源は全アカウント分を
         # 一度に動かす。既存モードの `enabled` 相当の明示ゲートとして --yes を要求する。
         print(
             f"Error: multi {mode} changes every selected account without asking. "
@@ -2236,15 +2269,16 @@ def cmd_multi(args: argparse.Namespace) -> None:
             print(f"Error: {exc}", file=sys.stderr)
             sys.exit(2)
 
-    # gift 系フラグの検証はモードごとに意味のあるものだけ行う（他モードで
-    # `--limit 0` 等を渡しても無意味な検証を発火させない）。`--max-power` は
-    # `gift-reset` 専用フラグなので、`gift-up` で明示された場合は worker 起動前に
-    # 拒否する（`--lib` / `--method` / `--pick` と同じ「意味のある場所で受け付ける」
+    # `--limit` と gift 系フラグの検証はモードごとに意味のあるものだけ行う（他モードで
+    # `--limit 0` 等を渡しても無意味な検証を発火させない）。`--limit` は
+    # `gift-up` / `gift-reset` / `skill-up` で共通、`--max-power` は `gift-reset`
+    # 専用フラグなので、`gift-up` で明示された場合は worker 起動前に拒否する
+    # （`--lib` / `--method` / `--pick` と同じ「意味のある場所で受け付ける」
     # 一貫性。黙って無視すると閾値なしで全ヒーロー MAX に走ってしまう）。
-    _gift_limit = getattr(args, "limit", None)
+    _limit = getattr(args, "limit", None)
     _gift_max_power = getattr(args, "max_power", None)
-    if mode in ("gift-up", "gift-reset"):
-        if _gift_limit is not None and _gift_limit < 1:
+    if mode in ("gift-up", "gift-reset", "skill-up"):
+        if _limit is not None and _limit < 1:
             print("Error: --limit must be 1 or more", file=sys.stderr)
             sys.exit(2)
         if mode == "gift-up" and _gift_max_power is not None:
@@ -2332,13 +2366,16 @@ def cmd_multi(args: argparse.Namespace) -> None:
         )
         max_parallel = 1 if dry_run else args.parallel
     elif mode == "gift-up":
-        routine = gift_up_routine(limit=_gift_limit, dry_run=dry_run)
+        routine = gift_up_routine(limit=_limit, dry_run=dry_run)
         # dry-run は read-only の計画表示なので逐次実行（アカウント順に並べる）
         max_parallel = 1 if dry_run else args.parallel
     elif mode == "gift-reset":
         routine = gift_reset_routine(
-            max_power=_gift_max_power, limit=_gift_limit, dry_run=dry_run
+            max_power=_gift_max_power, limit=_limit, dry_run=dry_run
         )
+        max_parallel = 1 if dry_run else args.parallel
+    elif mode == "skill-up":
+        routine = skill_up_routine(limit=_limit, dry_run=dry_run)
         max_parallel = 1 if dry_run else args.parallel
     elif mode == "toe":
         _max_attempts = getattr(args, "max_attempts", None)
@@ -2588,6 +2625,8 @@ def cmd_multi(args: argparse.Namespace) -> None:
                         dry_run=dry_run,
                         mode="up" if mode == "gift-up" else "reset",
                     )
+                elif mode == "skill-up":
+                    failed = summarize_skill(results.items(), dry_run=dry_run)
                 elif mode == "toe":
                     failed = summarize_toe(results.items())
                 else:
@@ -2730,9 +2769,10 @@ def _run_log_account_failure(
     functions so ``run_logs`` rows stay consistent with the printed summary:
     quest failures, consumable ERROR/UNEXPECTED items, Asgard purchase errors,
     Seer's Game failures, Fats' Wish failures, element gift errors / failed
-    heroes and unavailable statuses all count as failures, matching the
-    ``failed`` counter returned by ``summarize``. For Fats' Wish, ``error`` or
-    ``failed`` count as failure while a ``NotEnough`` clean stop is ok. A
+    heroes, hero skill errors / failed RPCs and unavailable statuses all count
+    as failures, matching the ``failed`` counter returned by ``summarize``.
+    For Fats' Wish, ``error`` or the ``failed`` count mark failure while a
+    ``NotEnough`` clean stop is ok. A
     cooperative user cancel counts as COMPLETE (ok) for ``toe``:
     ``InterruptedError`` entries and ``interrupted=True`` tier summaries without
     real bridge/API errors map to None. Exceptions are reported by their first
@@ -2838,6 +2878,14 @@ def _run_log_account_failure(
                 return result.error
             return f"{result.failed} hero(es) failed" if result.failed else None
         return "gift result unavailable"
+    if mode == "skill-up":
+        from hw_genie.commands.hero_skill import SkillRunResult
+
+        if isinstance(result, SkillRunResult):
+            if result.error:
+                return result.error
+            return f"{result.failed} RPC failure(s)" if result.failed else None
+        return "skill result unavailable"
     if mode == "toe":
         if isinstance(result, dict):
             real_errors = _toe_real_errors(result.get("errors", []))
@@ -3233,6 +3281,7 @@ _MULTI_MODES = (
     "power-tournament",
     "gift-up",
     "gift-reset",
+    "skill-up",
     "challenge",
     "battle",
     "arena-watch",
@@ -5351,6 +5400,39 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_common_options(p_gift_reset)
     p_gift_reset.set_defaults(func=cmd_gift)
 
+    # Hero skill upgrades (heroUpgradeSkill; spend leftover skill points only)
+    p_skill = _subparser(
+        subparsers,
+        "skill",
+        help="Hero skill upgrades (status / up)",
+        usage='hw-genie skill [-h] <subcommand>',
+        description='Hero skill operations: status and up.\nSpends existing skill points on unmaxed hero skills; never buys skill points. -a/--account and --debug may be placed before or after a subcommand.',
+    )
+    _add_common_options(p_skill)
+    skill_sub = p_skill.add_subparsers(prog="hw-genie skill", metavar="<subcommand>", dest="action", required=True)
+    p_skill_status = _subparser(
+        skill_sub,
+        "status",
+        help="Show skill points and unmaxed hero skills",
+        description='Show skill points (userGetInfo refillable id 2) and unmaxed hero skills.\n--raw prints the parsed skill state as JSON; read-only.',
+        epilog="examples:\n  hw-genie skill status -a Alice",
+    )
+    _output_group(p_skill_status).add_argument("--raw", "--json", action="store_true", help="Print the parsed skill state as JSON")
+    _add_common_options(p_skill_status)
+    p_skill_status.set_defaults(func=cmd_skill)
+    p_skill_up = _subparser(
+        skill_sub,
+        "up",
+        help="Spend leftover skill points on unmaxed hero skills",
+        description='Spend available skill points on unmaxed hero skills (never buys skill points).\n--dry-run shows the plan without sending heroUpgradeSkill; --yes skips the confirmation prompt.',
+        epilog="examples:\n  hw-genie skill up -a Alice --dry-run\n  hw-genie skill up -a Alice --yes --limit 3",
+    )
+    p_skill_up.add_argument("--limit", type=int, help="Upgrade at most N skill levels (skill points) in this run")
+    _execution_group(p_skill_up).add_argument("--dry-run", action="store_true", help="Show the plan without sending any heroUpgradeSkill call")
+    _execution_group(p_skill_up).add_argument("--yes", action="store_true", help="Skip the confirmation prompt")
+    _add_common_options(p_skill_up)
+    p_skill_up.set_defaults(func=cmd_skill)
+
     # Sync
     p_sync = _subparser(
         subparsers,
@@ -5633,6 +5715,31 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_multi_common(p_multi_gift_reset)
     p_multi_gift_reset.set_defaults(func=cmd_multi)
 
+    p_multi_skill_up = _subparser(
+        multi_sub,
+        "skill-up",
+        help="Spend leftover skill points for each account (requires --yes)",
+        description="Spend available skill points on unmaxed hero skills for each selected account (never buys skill points).\nWrites to every account without prompting, so a real run requires --yes; --dry-run shows the plan only.",
+        epilog="examples:\n  hw-genie multi skill-up --dry-run\n  hw-genie multi skill-up Alice --yes --limit 3",
+    )
+    p_multi_skill_up.add_argument(
+        "--limit",
+        type=int,
+        help="Upgrade at most N skill levels (skill points) per account",
+    )
+    _execution_group(p_multi_skill_up).add_argument(
+        "--yes",
+        action="store_true",
+        help="Required to run without confirmation on every selected account",
+    )
+    _execution_group(p_multi_skill_up).add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show the plan without sending any heroUpgradeSkill call",
+    )
+    _add_multi_common(p_multi_skill_up)
+    p_multi_skill_up.set_defaults(func=cmd_multi)
+
     p_multi_challenge = _subparser(
         multi_sub,
         "challenge",
@@ -5866,6 +5973,7 @@ def main(argv: Iterable[str] | None = None) -> None:
     from hw_genie.commands.asgard_raid import AsgardRaidError
     from hw_genie.commands.element_gift import GiftReadError
     from hw_genie.commands.fats_wish import FatsWishReadError
+    from hw_genie.commands.hero_skill import SkillReadError
     from hw_genie.commands.seers_game import SeersGameReadError
     from hw_genie.core.battle_log import BattleLogError
     from hw_genie.commands.challenge import ChallengeError
@@ -5910,6 +6018,7 @@ def main(argv: Iterable[str] | None = None) -> None:
         AsgardRaidError,
         ArenaError,
         GiftReadError,
+        SkillReadError,
         SeersGameReadError,
         FatsWishReadError,
     ) as e:

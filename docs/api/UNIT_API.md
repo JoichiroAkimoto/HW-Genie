@@ -24,6 +24,13 @@ Content-Type: application/json; charset=UTF-8
 `titanCoinsSpent.consumable.24`、戦闘力は `power` に入ります（下記
 [エレメントギフト](#エレメントギフトherotitangift) 参照）。
 
+各ヒーローの `skills` は `{skillId: 現在レベル}` の辞書です。通常スキル（`8xxx` 未満）
+がちょうど 4 件あることが前提で、レスポンス順に tier 1〜4 に対応し、アセンション
+スキル（`8xxx` 台）は通常 4 件の後に並びます（`8xxx` は強化対象外）。通常スキルが
+4 件ちょうどでないヒーローは想定外の形として読み取りエラー（fail closed）にします。
+スキルのレベル上限はヒーローの `level`、解放条件は `color`（tier 1〜4 がそれぞれ
+`1, 2, 4, 7` 以上）です。
+
 ### curl 実行例
 ```bash
 # 認証ヘッダー (x-auth-*) はブラウザ DevTools の「Copy as cURL」で取得した curl に含まれる
@@ -49,7 +56,10 @@ curl -s 'https://heroes-wb.nextersglobal.com/api/' \
           "star": 6,
           "skills": {
             "426": 130,
-            "427": 130
+            "427": 130,
+            "428": 130,
+            "429": 130,
+            "8265": 1
           },
           "skins": {
             "2": 21,
@@ -61,6 +71,39 @@ curl -s 'https://heroes-wb.nextersglobal.com/api/' \
   }]
 }
 ```
+
+---
+
+## heroUpgradeSkill - ヒーロースキル強化
+
+ヒーローのスキルを 1 レベル上げます。1 コール = 1 レベルで、スキルポイント
+（`userGetInfo` の `refillable` id=2、自然回復上限 20）とゴールドを消費します。
+報告された残量が 20 を超える場合も非負の報告値としてそのまま消費します。
+スキルポイントの購入は `hw-genie skill` では行いません。
+
+### Request Args
+
+| 引数 | 型 | 必須 | 説明 |
+|------|-----|------|------|
+| `heroId` | number | ○ | 対象ヒーロー ID |
+| `skill` | number | ○ | スキル枠（tier 1〜4。`heroGetAll.skills` の通常スキル順） |
+
+### curl 実行例
+```bash
+curl -s 'https://heroes-wb.nextersglobal.com/api/' \
+  -H 'accept: */*' \
+  -H 'content-type: application/json; charset=UTF-8' \
+  --data-raw '{"calls":[{"name":"heroUpgradeSkill","args":{"heroId":17,"skill":1},"context":{"actionTs":3722743},"ident":"body"}]}'
+```
+
+### Tips
+- スキルポイントが 0 のときは実行しない（購入 API は呼ばない）。`hw-genie skill up`
+  は `userGetInfo` + `heroGetAll` を読み直し、未 MAX スキルへ残りポイントだけを振る。
+  20 は自然回復上限で、それ以上の残量も報告値どおりに使う。
+- リソース消費を伴う書き込みのため、`HWClient.call` は `max_retries=0` で送る
+  （タイムアウト時の重複スキルアップを避ける）。
+- 実行後は `userGetInfo` + `heroGetAll` を再読して実測値を確認し、通常スキルの
+  レベル変化が RPC 成功回数と一致しない場合はエラーとして報告する。
 
 ---
 

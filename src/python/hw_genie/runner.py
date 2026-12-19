@@ -1154,6 +1154,30 @@ def gift_up_routine(limit: int | None = None, dry_run: bool = False) -> Callable
     return run
 
 
+def skill_up_routine(
+    limit: int | None = None, dry_run: bool = False
+) -> Callable[[HWClient, str], object]:
+    """Build a routine that spends leftover skill points on unmaxed skills.
+
+    Wraps :func:`hw_genie.commands.hero_skill.run_skill_up` with
+    ``confirm=True`` (multi is non-interactive). ``multi skill-up`` requires
+    ``--yes`` as the explicit write gate; skill points are re-read at run time
+    and the purchase APIs are never called.
+    """
+    from hw_genie.commands.hero_skill import run_skill_up
+
+    def run(client: HWClient, account: str) -> object:
+        return run_skill_up(
+            client,
+            account_alias=account,
+            dry_run=dry_run,
+            confirm=True,
+            limit=limit,
+        )
+
+    return run
+
+
 def gift_reset_routine(
     max_power: int | None = None, limit: int | None = None, dry_run: bool = False
 ) -> Callable[[HWClient, str], object]:
@@ -1505,6 +1529,96 @@ def summarize_gift(
         print(f"❌ Failed ({len(failed)}): {', '.join(failed)}")
     print("=" * width)
     verb = "planned" if dry_run else ("maxed" if mode == "up" else "reset")
+    print(f"✅ {ok} account(s) {verb}, ❌ {len(failed)} failed.\n")
+    return len(failed)
+
+
+_SKILL_HEADERS = [
+    "Account",
+    "✅ Done",
+    "🎯 Skills",
+    "👤 Heroes",
+    "🔮 Points",
+    "💰 Gold",
+    "❌ Failed",
+    "ℹ️ Note",
+]
+
+
+def _skill_cell_styler(i: int, cell: str, padded: str, dim: bool) -> str:
+    """Cell styling for the hero skill summary table."""
+    if i == 0:
+        return style(padded, bold=True, dim=dim)
+    return style(padded, dim=dim)
+
+
+def _render_skill_table(rows: list[list[str]]) -> str:
+    """Render the per-account hero skill summary table."""
+    return _render_table(_SKILL_HEADERS, rows, _skill_cell_styler)
+
+
+def summarize_skill(
+    results: Iterable[tuple[str, tuple[object | None, BaseException | None]]],
+    dry_run: bool = False,
+) -> int:
+    """Print a per-account hero skill summary table and return failed count.
+
+    ``Done`` / ``Skills`` / ``Heroes`` show measured results (the plan in
+    dry-run), ``Points`` shows ``before -> after`` (``?`` for an unknown side
+    such as a state-read or final re-read failure), and ``Gold`` shows measured
+    spend (``?`` if unknown, ``-`` in dry-run). Accounts whose routine raised,
+    whose result reports an error, or whose result has failed RPCs count as
+    failed.
+    """
+    from hw_genie.commands.hero_skill import SkillRunResult
+    from hw_genie.core.utils import format_number_with_suffix
+
+    ok = 0
+    failed: list[str] = []
+    rows: list[list[str]] = []
+    for account, (res, err) in results:
+        if err is None and isinstance(res, SkillRunResult):
+            note = (res.details[-1] if res.details else res.error) or "-"
+            points_before = "?" if res.points_before is None else str(res.points_before)
+            points_after = "?" if res.points_after is None else str(res.points_after)
+            if dry_run:
+                gold_cell = "-"
+            elif res.gold_spent is not None:
+                gold_cell = format_number_with_suffix(res.gold_spent)
+            else:
+                gold_cell = "?"
+            rows.append(
+                [
+                    account,
+                    str(res.upgrades),
+                    str(res.targets),
+                    str(res.heroes),
+                    f"{points_before} -> {points_after}",
+                    gold_cell,
+                    str(res.failed),
+                    note,
+                ]
+            )
+            if res.is_failure:
+                failed.append(account)
+            else:
+                ok += 1
+        elif err is None:
+            failed.append(f"{account} (skill result unavailable)")
+        else:
+            failed.append(account)
+
+    width = _table_layout(_SKILL_HEADERS, rows)[1] if rows else 48
+
+    print("\n" + "=" * width)
+    print("📊 --- Multi skill-up summary ---")
+    if rows:
+        print(_render_skill_table(rows))
+    if failed:
+        print("-" * width)
+        print(f"❌ Failed ({len(failed)}): {', '.join(failed)}")
+    print("=" * width)
+    verb = "planned" if dry_run else "upgraded"
     print(f"✅ {ok} account(s) {verb}, ❌ {len(failed)} failed.\n")
     return len(failed)
 
@@ -2496,6 +2610,7 @@ __all__ = [
     "consumable_routine",
     "gift_up_routine",
     "gift_reset_routine",
+    "skill_up_routine",
     "arena_watch_routine",
     "toe_routine",
     "summarize_toe",
@@ -2509,4 +2624,5 @@ __all__ = [
     "summarize_consumable",
     "summarize_battle",
     "summarize_gift",
+    "summarize_skill",
 ]

@@ -64,7 +64,12 @@ curl -s 'https://heroes-wb.nextersglobal.com/api/' \
 | `gold` | int | 所持ゴールド |
 | `starMoney` | int | 所持エメラルド |
 | `refillable[0]` | object | スタミナ情報 (id: 1) |
+| `refillable[].id == 2` | object | スキルポイント（`amount` が残り、自然回復上限 20、5 分で 1 回復） |
 | `avatarId` | string | 現在使用中のアバターID |
+
+`hw-genie skill` は `refillable` の id=2 の `amount` をスキルポイント残高として
+読み取ります（購入は行いません）。20 は自然回復上限で、サーバーが報告した非負の
+`amount` は 20 を超えていても切り捨てずそのまま消費対象にします。
 
 ---
 
