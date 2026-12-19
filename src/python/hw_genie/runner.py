@@ -1269,8 +1269,12 @@ def _render_table(
 ) -> str:
     """Render a display-width-aligned table with zebra striping.
 
-    ``cell_styler(index, raw_cell, padded_cell, dim_row)`` may restyle any
-    cell (e.g. rank colors); when ``None`` only zebra dimming is applied.
+    Multi-line cells are rendered one physical line at a time. ``cell_styler``
+    is invoked per physical line as
+    ``cell_styler(index, raw_line, padded_line, dim_row)``: ``raw_line`` is
+    that line's text (not the full multi-line cell), ``padded_line`` is the
+    line padded to the column width, and ``dim_row`` marks zebra-striped rows.
+    When ``cell_styler`` is ``None`` only zebra dimming is applied.
     """
     if not rows:
         return ""
@@ -1898,7 +1902,9 @@ def _reward_note_lines(
 
     Items are sorted deterministically and packed at most ``per_line`` per
     physical line. A line is also split before exceeding ``max_width`` display
-    columns, so longer item names do not widen the table indefinitely.
+    columns. A single item whose formatted text alone exceeds ``max_width`` is
+    kept intact on its own physical line (never split mid-item), so the table
+    column widens to at most that item's display width.
     """
     items = [
         f"{key} x{amount}" for key, amount in sorted(rewards.items())
@@ -1934,8 +1940,8 @@ def _format_reward_note(base: str | None, rewards: dict[str, int]) -> str:
 _SEERS_HEADERS = ["Account", "🎮 Played", "❌ Failed", "ℹ️ Note"]
 
 
-def _seers_cell_styler(i: int, cell: str, padded: str, dim: bool) -> str:
-    """Cell styling for the Seer's Game summary table."""
+def _account_cell_styler(i: int, cell: str, padded: str, dim: bool) -> str:
+    """Cell styling shared by summary tables whose first column is the account."""
     if i == 0:
         return style(padded, bold=True, dim=dim)
     return style(padded, dim=dim)
@@ -1943,7 +1949,7 @@ def _seers_cell_styler(i: int, cell: str, padded: str, dim: bool) -> str:
 
 def _render_seers_table(rows: list[list[str]]) -> str:
     """Render the per-account Seer's Game summary table."""
-    return _render_table(_SEERS_HEADERS, rows, _seers_cell_styler)
+    return _render_table(_SEERS_HEADERS, rows, _account_cell_styler)
 
 
 def summarize_seers_game(
@@ -2014,16 +2020,9 @@ def summarize_seers_game(
 _FATS_WISH_HEADERS = ["Account", "🎡 Spins", "🎁 Games", "❌ Failed", "ℹ️ Note"]
 
 
-def _fats_wish_cell_styler(i: int, cell: str, padded: str, dim: bool) -> str:
-    """Cell styling for the Fats' Wish summary table."""
-    if i == 0:
-        return style(padded, bold=True, dim=dim)
-    return style(padded, dim=dim)
-
-
 def _render_fats_wish_table(rows: list[list[str]]) -> str:
     """Render the per-account Fats' Wish summary table."""
-    return _render_table(_FATS_WISH_HEADERS, rows, _fats_wish_cell_styler)
+    return _render_table(_FATS_WISH_HEADERS, rows, _account_cell_styler)
 
 
 def summarize_fats_wish(
@@ -2045,29 +2044,38 @@ def summarize_fats_wish(
     failed: list[str] = []
     rows: list[list[str]] = []
     for account, (res, err) in results:
-        if err is None and isinstance(res, FatsWishResult):
-            note = _format_reward_note(
-                res.error or res.last_error or res.event_state, res.rewards
+        if err is not None:
+            message = str(err).strip().splitlines()
+            reason = message[0] if message else type(err).__name__
+            rows.append([account, "-", "-", "-", reason])
+            failed.append(f"{account} ({reason})")
+            continue
+        if not isinstance(res, FatsWishResult):
+            reason = "fats-wish result unavailable"
+            rows.append([account, "-", "-", "-", reason])
+            failed.append(f"{account} ({reason})")
+            continue
+        note = _format_reward_note(
+            res.error or res.last_error or res.event_state, res.rewards
+        )
+        rows.append(
+            [
+                account,
+                str(res.spins),
+                str(res.super_games),
+                str(res.failed),
+                note,
+            ]
+        )
+        if res.is_failure:
+            reason = res.error or (
+                f"fats-wish failed: {res.last_error}"
+                if res.last_error
+                else f"{res.failed} operation(s) failed"
             )
-            rows.append(
-                [
-                    account,
-                    str(res.spins),
-                    str(res.super_games),
-                    str(res.failed),
-                    note,
-                ]
-            )
-            if res.is_failure:
-                failed.append(
-                    f"{account} ({res.error or f'{res.failed} operation(s) failed'})"
-                )
-            else:
-                ok += 1
-        elif err is None:
-            failed.append(f"{account} (fats-wish result unavailable)")
+            failed.append(f"{account} ({reason})")
         else:
-            failed.append(account)
+            ok += 1
 
     width = _table_layout(_FATS_WISH_HEADERS, rows)[1] if rows else 48
 

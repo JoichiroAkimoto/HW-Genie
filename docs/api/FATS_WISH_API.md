@@ -17,7 +17,7 @@ POST https://heroes-wb.nextersglobal.com/api/
 Content-Type: application/json; charset=UTF-8
 ```
 
-すべての呼び出しで `context.actionTs` は `HWClient.call` が送信時に更新します。`ident` は単一コールなら `body` で構いません。
+`HWClient.call` は送信時に、各 call に `context` が含まれている場合のみその `context.actionTs` を現在時刻に更新します。HW-Genie の Fats' Wish リクエストは下記のように `context` を含めずに送信するため、`actionTs` は付与されません。`ident` は単一コールなら `body` で構いません。
 
 ---
 

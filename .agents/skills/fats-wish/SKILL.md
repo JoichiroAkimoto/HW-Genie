@@ -10,7 +10,7 @@ description: HW-Genie を使用して Fats' Wish（Wheel of Fortune）の Wish C
 - **spin**: `wheelOfFortune_spin` を 1 リクエストあたり最大 10 個で実行します。API が受理する `count` は **1 と 10** で、2〜9 は `NotAvailable` を返すため、残りが 10 個未満のときは 1 個ずつ送ってすべて消費します（実機確認: 残り 8/9 個で `count=8/9` は `NotAvailable`、`count=1` は成功）。
 - **Treasure of Fate**: 進行中（`event.state == "choosing"`）のゲームがあれば先に `wheelOfFortune_chooseSuperGame`（`choice="blackBox"`）で完了させます。その後 `superGameTicketBalance` が残っているだけ `wheelOfFortune_startSuperGame` を開始し、`choosing` の間は `chooseSuperGame` を繰り返します。`superGameResult.type == "continued"` は継続可能なので、最終結果（例: `blackBox`）が出て `state == "idle"` になるまで選択します。
 - **枯渇時の挙動**: `wheelOfFortune_spin` / `wheelOfFortune_startSuperGame` の `NotEnough` は正常停止として扱い失敗にしません（exit 0）。それ以外の ERROR は失敗（exit 1）です。通信・パース失敗（`UNEXPECTED`）は `FatsWishReadError` として失敗します。認証エラーは `HWAuthError` のまま上位へ伝播します。
-- **状態確認**: `wheelOfFortune_getState` と `wheelOfFortune_getSuperPrizes` を読み取ります。取得した `superGameResult.receivedReward` と spin の `spinResults` は報酬サマリに集計します。`quests` 同梱は無視します（`questFarm` しません）。
+- **状態確認**: `wheelOfFortune_getState` と `wheelOfFortune_getSuperPrizes` を読み取ります。`getState` に含まれる既存の `superGameResult` は表示のみで、報酬サマリには集計しません。報酬は spin の `spinResults` と、Treasure of Fate の最終結果（`type != "continued"` かつ `state == "idle"`）1 回分の `superGameResult.receivedReward` を集計します。`quests` 同梱は無視します（`questFarm` しません）。
 
 ## ワークフロー
 > **Tip**: 複数アカウントを使用している場合は、事前に `uv run hw-genie auth --list` で正しいアカウント別名を確認することを推奨します。
@@ -19,7 +19,7 @@ description: HW-Genie を使用して Fats' Wish（Wheel of Fortune）の Wish C
    ```bash
    uv run hw-genie fats-wish -a Alice --dry-run
    ```
-   `event.state`（`choosing` なら進行中の Treasure of Fate あり）、`wheelTicketBalance`（Wish Coins）、`superGameTicketBalance`（Vault of Fate）、`superGameResult`、super prizes の件数を表示し、実行計画を出します。
+   `event.state`（`choosing` なら進行中の Treasure of Fate あり）、`wheelTicketBalance`（Wish Coins）、`superGameTicketBalance`（Vault of Fate）、`superGameResult`（type と receivedReward 概要。表示のみで報酬集計には含めない）、super prizes の件数（0 件でも表示）を表示し、実行計画を出します。
 2. すべて実行（Wish Coin を spin → 得られた Vault of Fate で Treasure of Fate）:
    ```bash
    uv run hw-genie fats-wish -a Alice

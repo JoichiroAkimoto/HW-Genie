@@ -567,3 +567,25 @@ def test_coin_balance_nested_inventory_strict():
     assert _coin_balance_from_inventory({"response": {"inventory": {"consumable": {"1": 5}}}}) is None
     assert _coin_balance_from_inventory({"response": {"inventory": {"coin": {"2824001094": 50}}}}) == 50
     assert _coin_balance_from_inventory({"response": {"inventory": {"coin": {"1": 999}}}}) == 0
+
+
+def test_summarize_seers_game_multiline_rewards_in_note(capsys):
+    from hw_genie.commands.seers_game import SeersGameResult
+    from hw_genie.core.utils import display_width
+    from hw_genie.runner import summarize_seers_game
+
+    rewards = {f"consumable:{i}": i * 100 for i in range(1, 6)}
+    result = SeersGameResult(
+        games_played=1,
+        last_state="idle",
+        rewards=rewards,
+    )
+    failed = summarize_seers_game([("Alice", (result, None))])
+    assert failed == 0
+    out = capsys.readouterr().out
+    assert "🎁 consumable:1 x100, consumable:2 x200" in out
+    assert "   consumable:3 x300, consumable:4 x400" in out
+    assert "   consumable:5 x500" in out
+    table_lines = [line for line in out.splitlines() if " | " in line]
+    assert table_lines
+    assert len({display_width(line) for line in table_lines}) == 1

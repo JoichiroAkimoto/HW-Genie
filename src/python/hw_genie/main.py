@@ -769,9 +769,10 @@ def cmd_fats_wish(args: argparse.Namespace) -> None:
         account_alias=account,
     )
     if result.is_failure:
-        raise HWCliError(
-            result.error or f"{result.failed} operation(s) failed"
-        )
+        reason = result.error or result.last_error
+        if reason:
+            raise HWCliError(f"Fats' Wish failed: {reason}")
+        raise HWCliError(f"Fats' Wish failed: {result.failed} operation(s) failed")
 
 
 def cmd_power_tournament(args: argparse.Namespace) -> None:
@@ -2807,11 +2808,11 @@ def _run_log_account_failure(
         if isinstance(result, FatsWishResult):
             if result.error:
                 return result.error
-            return (
-                f"{result.failed} operation(s) failed"
-                if result.failed
-                else None
-            )
+            if result.failed:
+                if result.last_error:
+                    return f"fats-wish failed: {result.last_error}"
+                return f"{result.failed} operation(s) failed"
+            return None
         return "fats-wish result unavailable"
     if mode == "power-tournament":
         from hw_genie.commands.power_tournament import PowerTournamentResult
