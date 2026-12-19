@@ -290,11 +290,13 @@ def test_max_energy_single_source_matches_player_status():
         (None, 0),
         (True, 0),
         ("bad", 0),
+        (float("inf"), 0),
+        (float("-inf"), 0),
     ],
 )
 def test_safe_int(value, expected):
     assert safe_int(value) == expected
-    if value in (None, True, "bad"):
+    if expected == 0:
         assert safe_int(value, default=-1) == -1
 
 

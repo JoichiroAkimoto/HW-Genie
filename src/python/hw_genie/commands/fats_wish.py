@@ -347,12 +347,19 @@ def _validate_choose_response(
     super_result = _validate_super_result(response, action, required=True)
     assert super_result is not None
     result_type = str(super_result["type"])
-    if result_type == "continued" and state != "choosing":
-        raise FatsWishReadError(
-            f"{action} returned unexpected response "
-            "(superGameResult.type is 'continued' while event.state is not 'choosing')"
-        )
-    if result_type != "continued" and state == "idle":
+    if result_type == "continued":
+        if state != "choosing":
+            raise FatsWishReadError(
+                f"{action} returned unexpected response "
+                "(superGameResult.type is 'continued' while event.state is not 'choosing')"
+            )
+    else:
+        if state != "idle":
+            raise FatsWishReadError(
+                f"{action} returned unexpected response "
+                "(superGameResult.type is not 'continued' "
+                "while event.state is not 'idle')"
+            )
         if not isinstance(super_result.get("receivedReward"), dict):
             raise FatsWishReadError(
                 f"{action} returned unexpected response "
@@ -399,7 +406,7 @@ def _run_choose_loop(client: HWClient, result: FatsWishResult, prefix: str) -> b
             f"state={result.event_state or '-'} result={result_type or '-'}.",
             flush=True,
         )
-        if state == "choosing" or result_type == "continued":
+        if result_type == "continued":
             continue
         return True
 
@@ -484,6 +491,7 @@ def _validate_spin_response(response: dict[str, Any], action: str) -> None:
     """spin 応答の必須フィールドを検証する。"""
     _validate_event_state(response, action)
     _validate_balances(response, action)
+    _validate_super_result(response, action, required=False)
     spin_results = response.get("spinResults")
     if not isinstance(spin_results, list):
         raise FatsWishReadError(
@@ -540,18 +548,19 @@ def _spin_all(client: HWClient, result: FatsWishResult, prefix: str) -> None:
         response = _response_from_detail(res.detail, action)
         _validate_spin_response(response, action)
         result.spin_requests += 1
-        result.spins += count
         _apply_state(result, response)
-        _collect_spin_rewards(result, response)
-        if (result.wheel_ticket_balance or 0) >= balance:
+        new_balance = result.wheel_ticket_balance or 0
+        if balance - new_balance != count:
             result.failed += 1
             result.last_error = "wheelTicketBalance did not decrease"
             print(
                 f"  Result: {prefix}{Emojis.ERROR}wheelOfFortune_spin returned an "
-                "unchanged Wish Coin balance.",
+                f"unexpected Wish Coin balance (expected a decrease of {count}).",
                 flush=True,
             )
             return
+        result.spins += count
+        _collect_spin_rewards(result, response)
         print(
             f"  Result: {prefix}{Emojis.SUCCESS}Spun {count} coin(s) "
             f"(Wish Coins left: {result.wheel_ticket_balance}).",

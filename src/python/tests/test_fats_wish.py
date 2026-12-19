@@ -847,6 +847,20 @@ def test_get_state_malformed_sets_failure_in_run(mock_client, mock_sleep):
             "superGameTicketBalance": 0,
             "spinResults": ["bad"],
         },
+        {
+            "event": {"state": "idle"},
+            "wheelTicketBalance": 0,
+            "superGameTicketBalance": 0,
+            "spinResults": [],
+            "superGameResult": "bad",
+        },
+        {
+            "event": {"state": "idle"},
+            "wheelTicketBalance": 0,
+            "superGameTicketBalance": 0,
+            "spinResults": [],
+            "superGameResult": {"receivedReward": {}},
+        },
     ],
 )
 def test_spin_malformed_raises_read_error(
@@ -949,6 +963,16 @@ def test_start_malformed_raises_read_error(mock_client, mock_sleep):
             state="idle",
             tickets=0,
             super_result={"type": "continued", "receivedReward": {}},
+        ),
+        _response(
+            state="choosing",
+            tickets=0,
+            super_result={"type": "blackBox"},
+        ),
+        _response(
+            state="choosing",
+            tickets=0,
+            super_result={"type": "blackBox", "receivedReward": {}},
         ),
     ],
 )
@@ -1087,17 +1111,26 @@ def test_choose_call_limit_fails(mock_client, mock_sleep, monkeypatch):
     assert result.last_error == "chooseSuperGame did not finish"
 
 
-def test_spin_balance_not_decreasing_fails(mock_client, mock_sleep):
+@pytest.mark.parametrize("new_wheel", [10, 8])
+def test_spin_balance_not_decreasing_fails(mock_client, mock_sleep, new_wheel):
     from hw_genie.commands.fats_wish import run_fats_wish
 
     client, mock_call = mock_client
     mock_call.side_effect = [
         _res_from(_response(wheel=10, tickets=0)),
         _res_from(_prizes_response()),
-        _res_from(_response(wheel=10, tickets=0)),
+        _res_from(
+            _response(
+                wheel=new_wheel,
+                tickets=0,
+                spin_results=[{"reward": {"consumable": {"20": 100}}}],
+            )
+        ),
     ]
     result = run_fats_wish(client, account_alias="Alice")
     assert result.spin_requests == 1
+    assert result.spins == 0
+    assert result.rewards == {}
     assert result.failed == 1
     assert result.last_error == "wheelTicketBalance did not decrease"
     assert result.is_failure is True
