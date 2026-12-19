@@ -36,6 +36,7 @@ positional arguments:
     asgard-shop         Asgard Guild Raid shop operations (Osh / Maestro weeks)
     asgard-raid         Asgard Guild Raid boss battles (register 5 teams per boss and run them)
     seers-game          Play Seer's Game until coins run out
+    fats-wish           Spin all Wish Coins and play all Treasure of Fate games
     power-tournament    Show the Power Tournament group top and claim available rewards
     arena               Arena operations (status/top/plan/auto/target-watch/find-
                         enemies/snapshot/team/attack)
@@ -570,6 +571,33 @@ common options:
 examples:
   hw-genie seers-game -a Alice --dry-run
   hw-genie seers-game -a Alice --pick 2 --max-games 3
+```
+
+## `hw-genie fats-wish`
+
+```text
+usage: hw-genie fats-wish [-h] [--dry-run] [--account ACCOUNT] [--debug] [--quiet]
+
+Spin all Wish Coins (up to 10 per request) and complete all Treasure of Fate games. --dry-run only
+shows state and balances.
+
+options:
+  -h, --help            show this help message and exit
+
+execution control:
+  --dry-run             Show state/balances and the plan without spinning or playing
+
+common options:
+  --account, -a ACCOUNT
+                        Account alias
+  --debug               Enable debug logging
+  --quiet               Suppress progress/step logs (result summaries and errors are still shown;
+                        step logs printed inside routines are not suppressed; has no effect when
+                        --debug is also given)
+
+examples:
+  hw-genie fats-wish -a Alice --dry-run
+  hw-genie fats-wish -a Alice
 ```
 
 ## `hw-genie power-tournament`
@@ -1964,6 +1992,7 @@ positional arguments:
     consumable          Consume registered consumables for each account
     toe                 Titan Arena tier clear for each account
     seers-game          Play Seer's Game for each account until coins run out
+    fats-wish           Spin all Wish Coins and play all Treasure of Fate games for each account
     power-tournament    Power Tournament status and claimable rewards for each account
     gift-up             Max element gifts for each account (requires --yes)
     gift-reset          Drop low-power element gifts for each account (requires --yes)
@@ -2280,6 +2309,37 @@ common options:
 examples:
   hw-genie multi seers-game --dry-run
   hw-genie multi seers-game Alice --pick 2 --max-games 3
+```
+
+## `hw-genie multi fats-wish`
+
+```text
+usage: hw-genie multi fats-wish [-h] [--dry-run] [--parallel PARALLEL] [--debug] [--quiet]
+                                [accounts ...]
+
+Spin all Wish Coins (up to 10 per request) and complete all Treasure of Fate games for each selected
+account. --dry-run only shows state and balances.
+
+positional arguments:
+  accounts              Optional account aliases to limit the run (default: all)
+
+options:
+  -h, --help            show this help message and exit
+
+execution control:
+  --dry-run             Show state/balances and the plan without spinning or playing
+
+common options:
+  --parallel, -p PARALLEL
+                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)
+  --debug               Enable debug logging
+  --quiet               Suppress progress/step logs (result summaries and errors are still shown;
+                        step logs printed inside routines are not suppressed; has no effect when
+                        --debug is also given)
+
+examples:
+  hw-genie multi fats-wish --dry-run
+  hw-genie multi fats-wish Alice
 ```
 
 ## `hw-genie multi power-tournament`

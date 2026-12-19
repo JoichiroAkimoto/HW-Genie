@@ -1,0 +1,52 @@
+---
+name: fats-wish
+description: HW-Genie を使用して Fats' Wish（Wheel of Fortune）の Wish Coin をすべて spin し、Vault of Fate をすべて Treasure of Fate（Amira's game）で消費します。
+---
+# Fats' Wish (HW-Genie 版)
+
+## 概要
+`wheelOfFortune_getState` で状態と残高を確認し、Wish Coin（`wheelTicketBalance`）をすべて spin、Vault of Fate（`superGameTicketBalance`）をすべて Treasure of Fate に使います。
+
+- **spin**: `wheelOfFortune_spin` を 1 リクエストあたり最大 10 個で実行します。API が受理する `count` は **1 と 10** で、2〜9 は `NotAvailable` を返すため、残りが 10 個未満のときは 1 個ずつ送ってすべて消費します（実機確認: 残り 8/9 個で `count=8/9` は `NotAvailable`、`count=1` は成功）。
+- **Treasure of Fate**: 進行中（`event.state == "choosing"`）のゲームがあれば先に `wheelOfFortune_chooseSuperGame`（`choice="blackBox"`）で完了させます。その後 `superGameTicketBalance` が残っているだけ `wheelOfFortune_startSuperGame` を開始し、`choosing` の間は `chooseSuperGame` を繰り返します。`superGameResult.type == "continued"` は継続可能なので、最終結果（例: `blackBox`）が出て `state == "idle"` になるまで選択します。
+- **枯渇時の挙動**: `wheelOfFortune_spin` / `wheelOfFortune_startSuperGame` の `NotEnough` は正常停止として扱い失敗にしません（exit 0）。それ以外の ERROR は失敗（exit 1）です。通信・パース失敗（`UNEXPECTED`）は `FatsWishReadError` として失敗します。認証エラーは `HWAuthError` のまま上位へ伝播します。
+- **状態確認**: `wheelOfFortune_getState` と `wheelOfFortune_getSuperPrizes` を読み取ります。取得した `superGameResult.receivedReward` と spin の `spinResults` は報酬サマリに集計します。`quests` 同梱は無視します（`questFarm` しません）。
+
+## ワークフロー
+> **Tip**: 複数アカウントを使用している場合は、事前に `uv run hw-genie auth --list` で正しいアカウント別名を確認することを推奨します。
+
+1. 現況確認（読み取りのみ、spin も Treasure of Fate も実行しない）:
+   ```bash
+   uv run hw-genie fats-wish -a Alice --dry-run
+   ```
+   `event.state`（`choosing` なら進行中の Treasure of Fate あり）、`wheelTicketBalance`（Wish Coins）、`superGameTicketBalance`（Vault of Fate）、`superGameResult`、super prizes の件数を表示し、実行計画を出します。
+2. すべて実行（Wish Coin を spin → 得られた Vault of Fate で Treasure of Fate）:
+   ```bash
+   uv run hw-genie fats-wish -a Alice
+   ```
+3. 全アカウント一括:
+   ```bash
+   uv run hw-genie multi fats-wish --dry-run
+   uv run hw-genie multi fats-wish
+   ```
+
+## 引数
+| コマンド | 引数 | 説明 |
+|---|---|---|
+| `fats-wish` / `multi fats-wish` | `--dry-run` | 状態・残高・実行計画の表示のみ。操作 RPC（spin / startSuperGame / chooseSuperGame）は送らない |
+| `multi fats-wish` | accounts（位置引数） / `--parallel N` / `--debug` / `--quiet` | 対象アカウントと並列数。`--dry-run` は逐次実行 |
+
+## 出力と終了コード
+- 単体実行の最終サマリ: `Spins: N coin(s) in R request(s)`、`Treasure of Fate: G game(s) (C choice(s))`、実行後の Wish Coins / Vault of Fate 残高、集計報酬（`category:id xN`）、失敗数と停止理由。
+- `--dry-run` は状態と「Wish Coins を何リクエストで spin するか」「Vault of Fate で何ゲーム実行するか」を表示し、`Dry-run: no spins or super games executed.` で終了します。
+- 終了コード: `NotEnough` による枯渇停止は 0 ゲーム/0 spin でも exit 0。状態取得失敗・通信/パース失敗・`NotEnough` 以外の操作 ERROR は exit 1。
+- `multi fats-wish` のサマリ表は `Account | 🎡 Spins | 🎁 Games | ❌ Failed | ℹ️ Note`。`Failed` 列は失敗操作の計数、`Note` にエラー理由・状態・報酬を表示します。報酬は Note 内で最大2個/行（横幅が長くなる場合は早めに改行）で複数行表示します。
+
+## 実装
+- ロジック: `src/python/hw_genie/commands/fats_wish.py`（状態取得・spin ループ・Treasure of Fate の start/choose ループ・結果集計）
+- API 仕様: [docs/api/FATS_WISH_API.md](../../../docs/api/FATS_WISH_API.md)
+- multi: `runner.fats_wish_routine` / `runner.summarize_fats_wish`（結果は `run_logs` に保存されます）
+
+## 注意
+- 実在のプレイヤー名・アカウント名をコード・ドキュメント・テストに書かないでください（AGENTS.md の「不変条件」）。例は `Alice` / `Bob` を使います。
+- 認証エラー時は新しい `curl` の提供または `auth-server` の起動を促してください。

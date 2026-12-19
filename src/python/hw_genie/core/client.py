@@ -317,6 +317,11 @@ class ApiAction(str, Enum):
     POWER_TOURNAMENT_GET_STATE = "powerTournament_getState"
     POWER_TOURNAMENT_GET_GROUP_INFO = "powerTournament_getGroupInfo"
     POWER_TOURNAMENT_DAILY_FARM = "powerTournament_dailyFarm"
+    WHEEL_OF_FORTUNE_GET_STATE = "wheelOfFortune_getState"
+    WHEEL_OF_FORTUNE_GET_SUPER_PRIZES = "wheelOfFortune_getSuperPrizes"
+    WHEEL_OF_FORTUNE_SPIN = "wheelOfFortune_spin"
+    WHEEL_OF_FORTUNE_START_SUPER_GAME = "wheelOfFortune_startSuperGame"
+    WHEEL_OF_FORTUNE_CHOOSE_SUPER_GAME = "wheelOfFortune_chooseSuperGame"
 
 
 class ErrorName(str, Enum):

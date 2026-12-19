@@ -217,6 +217,7 @@ MULTI_MODES = [
     "consumable",
     "toe",
     "seers-game",
+    "fats-wish",
     "power-tournament",
     "gift-up",
     "gift-reset",
@@ -265,6 +266,8 @@ def test_multi_mode_defaults(parser):
     assert seers.pick == 2
     assert seers.max_games is None
     assert seers.dry_run is False
+    fats = _parse(parser, ["multi", "fats-wish"])
+    assert fats.dry_run is False
     watch = _parse(parser, ["multi", "arena-watch"])
     assert watch.interval == 60
     assert watch.team is None
@@ -778,7 +781,7 @@ def test_epilog_examples_parse(parser):
             tokens = shlex.split(_strip_trailing_comment(stripped))
             assert tokens and tokens[0] == "hw-genie"
             examples.append((sub.prog, tokens[1:]))
-    assert len(examples) == 88
+    assert len(examples) == 92
     failures = []
     for prog, argv in examples:
         try:
