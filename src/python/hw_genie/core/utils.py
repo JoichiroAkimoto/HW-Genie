@@ -8,7 +8,7 @@ import unicodedata
 from contextvars import ContextVar, Token
 from datetime import datetime, timezone
 
-from typing import TYPE_CHECKING, Any, TextIO
+from typing import TYPE_CHECKING, Any, TextIO, overload
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 if TYPE_CHECKING:
@@ -34,6 +34,52 @@ def get_log_account() -> str | None:
 def reset_log_account(token: Token[str | None]) -> None:
     """Restore the previous log correlation id."""
     log_account_var.reset(token)
+
+
+@overload
+def safe_int(value: Any) -> int: ...
+
+
+@overload
+def safe_int(value: Any, default: int) -> int: ...
+
+
+@overload
+def safe_int(value: Any, default: None) -> int | None: ...
+
+
+@overload
+def safe_int(value: Any, default: int | None) -> int | None: ...
+
+
+def safe_int(value: Any, default: int | None = 0) -> int | None:
+    """int 安全変換（失敗時は default）。bool は数値化しない。"""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    try:
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def merge_reward_entries(accum: dict[str, int], reward: Any) -> None:
+    """``{"consumable": {"20": 7500}, ...}`` 形式の報酬 1 件を ``accum`` に加算する。
+
+    累積スナップショット（各応答がそれまでの合計を返す形式）はそのまま渡すと
+    二重計上になるため、呼び出し側で 1 件分だけを渡すこと。
+    """
+    if not isinstance(reward, dict):
+        return
+    for category, items in reward.items():
+        if not isinstance(items, dict):
+            continue
+        for item_id, amount in items.items():
+            key = f"{category}:{item_id}"
+            accum[key] = accum.get(key, 0) + safe_int(amount)
 
 
 class JsonLogFormatter(logging.Formatter):

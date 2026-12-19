@@ -671,6 +671,25 @@ def seers_game_routine(
     )
 
 
+def fats_wish_routine(
+    client: HWClient,
+    account: str,
+    dry_run: bool = False,
+) -> object:
+    """Run Fats' Wish spins and Treasure of Fate games for ``account``.
+
+    Thin wrapper over :func:`hw_genie.commands.fats_wish.run_fats_wish`
+    so it can be used directly as a ``run_all_accounts`` routine (the
+    ``multi`` command binds ``dry_run`` with :func:`functools.partial`).
+
+    Returns:
+        The ``FatsWishResult`` returned by ``run_fats_wish``.
+    """
+    from hw_genie.commands.fats_wish import run_fats_wish
+
+    return run_fats_wish(client, dry_run=dry_run, account_alias=account)
+
+
 def challenge_routine(
     user_id: str | None = None,
     challenge_type: str | None = None,
@@ -1210,17 +1229,28 @@ def _cell_int(cell: str) -> int | None:
         return None
 
 
+def _cell_lines(cell: str) -> list[str]:
+    """Split a table cell into physical lines (single-line cells stay as-is)."""
+    return cell.split("\n")
+
+
+def _cell_display_width(cell: str) -> int:
+    """Widest physical line in a table cell (supports multi-line cells)."""
+    return max((_display_width(line) for line in _cell_lines(cell)), default=0)
+
+
 def _table_layout(
     headers: Sequence[str], rows: list[list[str]]
 ) -> tuple[list[int], int]:
     """Shared column layout: ``(widths, rule_width)`` for a table.
 
     Widths are display-width based (emoji double-width, combining chars 0).
-    ``rule_width`` is the plain-text width of the header row, used to align
-    separator lines with the table borders.
+    Multi-line cells size their column to the widest line. ``rule_width`` is
+    the plain-text width of the header row, used to align separator lines
+    with the table borders.
     """
     widths = [
-        max([_display_width(headers[i]), *(_display_width(r[i]) for r in rows)])
+        max([_display_width(headers[i]), *(_cell_display_width(r[i]) for r in rows)])
         for i in range(len(headers))
     ]
     plain_header = " | ".join(_pad(h, widths[i]) for i, h in enumerate(headers))
@@ -1239,8 +1269,12 @@ def _render_table(
 ) -> str:
     """Render a display-width-aligned table with zebra striping.
 
-    ``cell_styler(index, raw_cell, padded_cell, dim_row)`` may restyle any
-    cell (e.g. rank colors); when ``None`` only zebra dimming is applied.
+    Multi-line cells are rendered one physical line at a time. ``cell_styler``
+    is invoked per physical line as
+    ``cell_styler(index, raw_line, padded_line, dim_row)``: ``raw_line`` is
+    that line's text (not the full multi-line cell), ``padded_line`` is the
+    line padded to the column width, and ``dim_row`` marks zebra-striped rows.
+    When ``cell_styler`` is ``None`` only zebra dimming is applied.
     """
     if not rows:
         return ""
@@ -1252,15 +1286,19 @@ def _render_table(
     for row_idx, row in enumerate(rows):
         # アカウント行のゼブラ: 偶数番目の行を全体 dim にして行を区切る
         dim_row = row_idx % 2 == 1
-        cells = []
-        for i, cell in enumerate(row):
-            padded = _pad(cell, widths[i])
-            if cell_styler is None:
-                padded = style(padded, dim=dim_row)
-            else:
-                padded = cell_styler(i, cell, padded, dim_row)
-            cells.append(padded)
-        body_lines.append(" | ".join(cells))
+        cell_lines = [_cell_lines(cell) for cell in row]
+        row_height = max((len(lines) for lines in cell_lines), default=1)
+        for line_idx in range(row_height):
+            cells = []
+            for i, lines in enumerate(cell_lines):
+                raw_line = lines[line_idx] if line_idx < len(lines) else ""
+                padded = _pad(raw_line, widths[i])
+                if cell_styler is None:
+                    padded = style(padded, dim=dim_row)
+                else:
+                    padded = cell_styler(i, raw_line, padded, dim_row)
+                cells.append(padded)
+            body_lines.append(" | ".join(cells))
     sep = style("=" * rule_width, dim=True)
     rule = style("-" * rule_width, dim=True)
     return "\n".join([sep, header_line, rule, *body_lines, sep])
@@ -1854,11 +1892,56 @@ def summarize_asgard_raid(
 
 
 # Seer's Game summary table (per-account games played / failed / note).
+def _reward_note_lines(
+    rewards: dict[str, int],
+    *,
+    per_line: int = 2,
+    max_width: int = 60,
+) -> list[str]:
+    """Format reward totals as compact multi-line Note cell entries.
+
+    Items are sorted deterministically and packed at most ``per_line`` per
+    physical line. A line is also split before exceeding ``max_width`` display
+    columns. A single item whose formatted text alone exceeds ``max_width`` is
+    kept intact on its own physical line (never split mid-item), so the table
+    column widens to at most that item's display width.
+    """
+    items = [
+        f"{key} x{amount}" for key, amount in sorted(rewards.items())
+    ]
+    if not items:
+        return []
+    lines: list[str] = []
+    current: list[str] = []
+    current_prefix = "🎁 "
+    for item in items:
+        candidate = ", ".join([*current, item])
+        candidate_line = f"{current_prefix}{candidate}"
+        if current and (
+            len(current) >= per_line or display_width(candidate_line) > max_width
+        ):
+            lines.append(f"{current_prefix}{', '.join(current)}")
+            current_prefix = "   "
+            current = [item]
+        else:
+            current.append(item)
+    if current:
+        lines.append(f"{current_prefix}{', '.join(current)}")
+    return lines
+
+
+def _format_reward_note(base: str | None, rewards: dict[str, int]) -> str:
+    """Build a multi-line Note cell: base status/error line plus reward lines."""
+    lines = [base] if base else []
+    lines.extend(_reward_note_lines(rewards))
+    return "\n".join(lines) if lines else "-"
+
+
 _SEERS_HEADERS = ["Account", "🎮 Played", "❌ Failed", "ℹ️ Note"]
 
 
-def _seers_cell_styler(i: int, cell: str, padded: str, dim: bool) -> str:
-    """Cell styling for the Seer's Game summary table."""
+def _account_cell_styler(i: int, cell: str, padded: str, dim: bool) -> str:
+    """Cell styling shared by summary tables whose first column is the account."""
     if i == 0:
         return style(padded, bold=True, dim=dim)
     return style(padded, dim=dim)
@@ -1866,7 +1949,7 @@ def _seers_cell_styler(i: int, cell: str, padded: str, dim: bool) -> str:
 
 def _render_seers_table(rows: list[list[str]]) -> str:
     """Render the per-account Seer's Game summary table."""
-    return _render_table(_SEERS_HEADERS, rows, _seers_cell_styler)
+    return _render_table(_SEERS_HEADERS, rows, _account_cell_styler)
 
 
 def summarize_seers_game(
@@ -1890,14 +1973,9 @@ def summarize_seers_game(
     totals: dict[str, int] = {}
     for account, (res, err) in results:
         if err is None and isinstance(res, SeersGameResult):
-            note = res.last_error or res.last_state or "-"
-            if res.rewards:
-                rewards_str = ", ".join(
-                    f"{key} x{amount}" for key, amount in sorted(res.rewards.items())
-                )
-                note = f"{note} | 🎁 {rewards_str}"
-                for key, amount in res.rewards.items():
-                    totals[key] = totals.get(key, 0) + int(amount)
+            note = _format_reward_note(res.last_error or res.last_state, res.rewards)
+            for key, amount in res.rewards.items():
+                totals[key] = totals.get(key, 0) + int(amount)
             rows.append(
                 [account, str(res.games_played), str(res.games_failed), note]
             )
@@ -1924,6 +2002,91 @@ def summarize_seers_game(
     print("📊 --- Multi seers-game summary ---")
     if rows:
         print(_render_seers_table(rows))
+    if totals:
+        totals_str = ", ".join(
+            f"{key} x{amount}" for key, amount in sorted(totals.items())
+        )
+        print(f"🎁 Total rewards: {totals_str}")
+    if failed:
+        print("-" * width)
+        print(f"❌ Failed ({len(failed)}): {', '.join(failed)}")
+    print("=" * width)
+    verb = "planned" if dry_run else "completed"
+    print(f"✅ {ok} account(s) {verb}, ❌ {len(failed)} failed.\n")
+    return len(failed)
+
+
+# Fats' Wish summary table (per-account spins / super games / failed / note).
+_FATS_WISH_HEADERS = ["Account", "🎡 Spins", "🎁 Games", "❌ Failed", "ℹ️ Note"]
+
+
+def _render_fats_wish_table(rows: list[list[str]]) -> str:
+    """Render the per-account Fats' Wish summary table."""
+    return _render_table(_FATS_WISH_HEADERS, rows, _account_cell_styler)
+
+
+def summarize_fats_wish(
+    results: Iterable[tuple[str, tuple[object | None, BaseException | None]]],
+    dry_run: bool = False,
+) -> int:
+    """Print a per-account Fats' Wish table and return the failed count.
+
+    Results come from :func:`fats_wish_routine`: per account a
+    ``FatsWishResult``. Accounts whose routine errored, whose result is
+    unavailable, or whose result reports an error / failed operation count
+    as failed. Resource depletion (``NotEnough``) is a clean stop only for
+    ``spin`` / ``startSuperGame`` and does not count as failed; ``chooseSuperGame``
+    treats ``NotEnough`` as a failed operation. With ``dry_run=True`` the footer
+    says "planned" instead of "completed" since nothing was spun or played.
+    """
+    from hw_genie.commands.fats_wish import FatsWishResult
+
+    ok = 0
+    failed: list[str] = []
+    rows: list[list[str]] = []
+    totals: dict[str, int] = {}
+    for account, (res, err) in results:
+        if err is not None:
+            message = str(err).strip().splitlines()
+            reason = message[0] if message else type(err).__name__
+            rows.append([account, "-", "-", "-", reason])
+            failed.append(f"{account} ({reason})")
+            continue
+        if not isinstance(res, FatsWishResult):
+            reason = "fats-wish result unavailable"
+            rows.append([account, "-", "-", "-", reason])
+            failed.append(f"{account} ({reason})")
+            continue
+        note = _format_reward_note(
+            res.error or res.last_error or res.event_state, res.rewards
+        )
+        for key, amount in res.rewards.items():
+            totals[key] = totals.get(key, 0) + int(amount)
+        rows.append(
+            [
+                account,
+                str(res.spins),
+                str(res.super_games),
+                str(res.failed),
+                note,
+            ]
+        )
+        if res.is_failure:
+            reason = res.error or (
+                f"fats-wish failed: {res.last_error}"
+                if res.last_error
+                else f"{res.failed} operation(s) failed"
+            )
+            failed.append(f"{account} ({reason})")
+        else:
+            ok += 1
+
+    width = _table_layout(_FATS_WISH_HEADERS, rows)[1] if rows else 48
+
+    print("\n" + "=" * width)
+    print("📊 --- Multi fats-wish summary ---")
+    if rows:
+        print(_render_fats_wish_table(rows))
     if totals:
         totals_str = ", ".join(
             f"{key} x{amount}" for key, amount in sorted(totals.items())
@@ -2329,6 +2492,7 @@ __all__ = [
     "asgard_shop_routine",
     "asgard_raid_routine",
     "seers_game_routine",
+    "fats_wish_routine",
     "consumable_routine",
     "gift_up_routine",
     "gift_reset_routine",
@@ -2341,6 +2505,7 @@ __all__ = [
     "summarize_asgard_shop",
     "summarize_asgard_raid",
     "summarize_seers_game",
+    "summarize_fats_wish",
     "summarize_consumable",
     "summarize_battle",
     "summarize_gift",

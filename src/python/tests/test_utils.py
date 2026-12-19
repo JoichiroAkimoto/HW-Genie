@@ -6,9 +6,11 @@ from hw_genie.core.utils import (
     display_width,
     energy_over_cap,
     format_number_with_suffix,
+    merge_reward_entries,
     pad,
     print_player_status,
     rank_color,
+    safe_int,
     style,
     supports_color,
     terminal_columns,
@@ -278,3 +280,42 @@ def test_max_energy_single_source_matches_player_status():
 
     for level in (1, 60, 130, 250):
         assert PlayerStatus(level=level).max_energy == max_energy_for_level(level)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (3, 3),
+        ("12", 12),
+        (2**60 + 1, 2**60 + 1),
+        ("9007199254740993", 9007199254740993),
+        (1.9, 1),
+        ("1.9", 1),
+        (None, 0),
+        (True, 0),
+        ("bad", 0),
+        (float("inf"), 0),
+        (float("-inf"), 0),
+        ("inf", 0),
+    ],
+)
+def test_safe_int(value, expected):
+    assert safe_int(value) == expected
+    if expected == 0:
+        assert safe_int(value, default=-1) == -1
+
+
+def test_merge_reward_entries_preserves_large_int_amounts():
+    accum: dict[str, int] = {}
+    large = 2**60 + 1
+    merge_reward_entries(accum, {"coin": {"1": large}})
+    assert accum == {"coin:1": large}
+
+
+def test_merge_reward_entries_accumulates_and_ignores_invalid():
+    accum: dict[str, int] = {}
+    merge_reward_entries(accum, {"consumable": {"20": 100, "21": "5"}})
+    merge_reward_entries(accum, {"consumable": {"20": 50}, "coin": {"1": 7}})
+    merge_reward_entries(accum, "bad")
+    merge_reward_entries(accum, {"consumable": "bad"})
+    assert accum == {"consumable:20": 150, "consumable:21": 5, "coin:1": 7}

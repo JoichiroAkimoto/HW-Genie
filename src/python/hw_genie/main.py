@@ -756,6 +756,25 @@ def cmd_seers_game(args: argparse.Namespace) -> None:
         )
 
 
+def cmd_fats_wish(args: argparse.Namespace) -> None:
+    """Fats' Wish の Wish Coin spin と Treasure of Fate をすべて実行する"""
+    from hw_genie.commands.fats_wish import run_fats_wish
+
+    account = resolve_account(args.account)
+    headers = _ensure_session(args, account)
+    client = HWClient(headers)
+    result = run_fats_wish(
+        client,
+        dry_run=bool(args.dry_run),
+        account_alias=account,
+    )
+    if result.is_failure:
+        reason = result.error or result.last_error
+        if reason:
+            raise HWCliError(f"Fats' Wish failed: {reason}")
+        raise HWCliError(f"Fats' Wish failed: {result.failed} operation(s) failed")
+
+
 def cmd_power_tournament(args: argparse.Namespace) -> None:
     """Power Tournament の状態・グループ上位・受取可能報酬を表示/受取する。"""
     from hw_genie.commands.power_tournament import (
@@ -2099,6 +2118,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         challenge_routine,
         consumable_routine,
         daily_routine,
+        fats_wish_routine,
         full_routine,
         gift_reset_routine,
         gift_up_routine,
@@ -2115,6 +2135,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         summarize_battle,
         summarize_challenge,
         summarize_consumable,
+        summarize_fats_wish,
         summarize_gift,
         summarize_power_tournament,
         summarize_quests,
@@ -2146,6 +2167,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         "quests",
         "consumable",
         "seers-game",
+        "fats-wish",
         "gift-up",
         "gift-reset",
         "challenge",
@@ -2155,8 +2177,8 @@ def cmd_multi(args: argparse.Namespace) -> None:
     ) and dry_run:
         print(
             "Error: --dry-run is only supported with the 'quests', 'consumable', 'seers-game', "
-            "'gift-up', 'gift-reset', 'challenge', 'asgard-raid', 'power-tournament' and "
-            "'arena-watch' modes "
+            "'fats-wish', 'gift-up', 'gift-reset', 'challenge', 'asgard-raid', "
+            "'power-tournament' and 'arena-watch' modes "
             "(daily/full/asgard-shop/toe/battle routines always execute their operations).",
             file=sys.stderr,
         )
@@ -2255,6 +2277,10 @@ def cmd_multi(args: argparse.Namespace) -> None:
             max_games=_max_games,
             dry_run=dry_run,
         )
+        # dry-run は read-only の計画表示のため逐次実行
+        max_parallel = 1 if dry_run else args.parallel
+    elif mode == "fats-wish":
+        routine = partial(fats_wish_routine, dry_run=dry_run)
         # dry-run は read-only の計画表示のため逐次実行
         max_parallel = 1 if dry_run else args.parallel
     elif mode == "power-tournament":
@@ -2540,6 +2566,8 @@ def cmd_multi(args: argparse.Namespace) -> None:
                     failed = summarize_asgard_raid(results.items(), dry_run=dry_run)
                 elif mode == "seers-game":
                     failed = summarize_seers_game(results.items(), dry_run=dry_run)
+                elif mode == "fats-wish":
+                    failed = summarize_fats_wish(results.items(), dry_run=dry_run)
                 elif mode == "power-tournament":
                     failed = summarize_power_tournament(
                         results.items(), dry_run=dry_run
@@ -2701,12 +2729,14 @@ def _run_log_account_failure(
     Mirrors the per-account failure judgement of the runner's ``summarize_*``
     functions so ``run_logs`` rows stay consistent with the printed summary:
     quest failures, consumable ERROR/UNEXPECTED items, Asgard purchase errors,
-    Seer's Game failures, element gift errors / failed heroes and unavailable
-    statuses all count as failures, matching the ``failed`` counter returned by
-    ``summarize``. A cooperative user cancel counts as
-    COMPLETE (ok) for ``toe``: ``InterruptedError`` entries and
-    ``interrupted=True`` tier summaries without real bridge/API errors map
-    to None. Exceptions are reported by their first message line.
+    Seer's Game failures, Fats' Wish failures, element gift errors / failed
+    heroes and unavailable statuses all count as failures, matching the
+    ``failed`` counter returned by ``summarize``. For Fats' Wish, ``error`` or
+    ``failed`` count as failure while a ``NotEnough`` clean stop is ok. A
+    cooperative user cancel counts as COMPLETE (ok) for ``toe``:
+    ``InterruptedError`` entries and ``interrupted=True`` tier summaries without
+    real bridge/API errors map to None. Exceptions are reported by their first
+    message line.
     """
     if err is not None:
         if mode == "toe" and _is_toe_interrupt_exc(err):
@@ -2774,6 +2804,18 @@ def _run_log_account_failure(
                 return f"seers-game failed: {result.last_error}"
             return None
         return "seers-game result unavailable"
+    if mode == "fats-wish":
+        from hw_genie.commands.fats_wish import FatsWishResult
+
+        if isinstance(result, FatsWishResult):
+            if result.error:
+                return result.error
+            if result.failed:
+                if result.last_error:
+                    return f"fats-wish failed: {result.last_error}"
+                return f"{result.failed} operation(s) failed"
+            return None
+        return "fats-wish result unavailable"
     if mode == "power-tournament":
         from hw_genie.commands.power_tournament import PowerTournamentResult
 
@@ -3187,6 +3229,7 @@ _MULTI_MODES = (
     "consumable",
     "toe",
     "seers-game",
+    "fats-wish",
     "power-tournament",
     "gift-up",
     "gift-reset",
@@ -4108,6 +4151,22 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_common_options(p_seers)
     p_seers.set_defaults(func=cmd_seers_game)
+
+    # Fats' Wish (Wheel of Fortune): spin Wish Coins + Treasure of Fate
+    p_fats = _subparser(
+        subparsers,
+        "fats-wish",
+        help="Spin all Wish Coins and play all Treasure of Fate games",
+        description="Spin all Wish Coins (up to 10 per request) and complete all Treasure of Fate games.\n--dry-run only shows state and balances.",
+        epilog='examples:\n  hw-genie fats-wish -a Alice --dry-run\n  hw-genie fats-wish -a Alice',
+    )
+    _execution_group(p_fats).add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show state/balances and the plan without spinning or playing",
+    )
+    _add_common_options(p_fats)
+    p_fats.set_defaults(func=cmd_fats_wish)
 
     # Power Tournament (Hero / Titan): group top + claimable rewards
     p_pt = _subparser(
@@ -5483,6 +5542,21 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_multi_common(p_multi_seers_game)
     p_multi_seers_game.set_defaults(func=cmd_multi)
 
+    p_multi_fats_wish = _subparser(
+        multi_sub,
+        "fats-wish",
+        help="Spin all Wish Coins and play all Treasure of Fate games for each account",
+        description="Spin all Wish Coins (up to 10 per request) and complete all Treasure of Fate games for each selected account.\n--dry-run only shows state and balances.",
+        epilog="examples:\n  hw-genie multi fats-wish --dry-run\n  hw-genie multi fats-wish Alice",
+    )
+    _execution_group(p_multi_fats_wish).add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show state/balances and the plan without spinning or playing",
+    )
+    _add_multi_common(p_multi_fats_wish)
+    p_multi_fats_wish.set_defaults(func=cmd_multi)
+
     p_multi_power_tournament = _subparser(
         multi_sub,
         "power-tournament",
@@ -5791,6 +5865,7 @@ def main(argv: Iterable[str] | None = None) -> None:
     from hw_genie.commands.arena import ArenaError
     from hw_genie.commands.asgard_raid import AsgardRaidError
     from hw_genie.commands.element_gift import GiftReadError
+    from hw_genie.commands.fats_wish import FatsWishReadError
     from hw_genie.commands.seers_game import SeersGameReadError
     from hw_genie.core.battle_log import BattleLogError
     from hw_genie.commands.challenge import ChallengeError
@@ -5836,6 +5911,7 @@ def main(argv: Iterable[str] | None = None) -> None:
         ArenaError,
         GiftReadError,
         SeersGameReadError,
+        FatsWishReadError,
     ) as e:
         print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
         sys.exit(1)

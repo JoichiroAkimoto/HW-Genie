@@ -3850,3 +3850,24 @@ def test_wait_for_cancel_reports_a_pending_request():
     finally:
         runner.reset_cancel()
     assert runner.wait_for_cancel(0.01) is False
+
+
+def test_render_table_styler_receives_per_physical_line():
+    from hw_genie.runner import _render_table
+
+    seen: list[tuple[int, str]] = []
+
+    def styler(i: int, raw_line: str, padded: str, dim: bool) -> str:
+        seen.append((i, raw_line))
+        return padded
+
+    table = _render_table(
+        ["A", "B"],
+        [["first\nsecond", "value"]],
+        styler,
+    )
+    assert "first" in table and "second" in table
+    assert (0, "first") in seen
+    assert (0, "second") in seen
+    assert (0, "first\nsecond") not in seen
+    assert (1, "value") in seen
