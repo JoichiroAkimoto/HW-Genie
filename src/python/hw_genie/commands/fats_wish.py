@@ -8,6 +8,8 @@
 - ``wheelTicketBalance``（Wish Coin）が残っているだけ ``wheelOfFortune_spin`` を
   呼ぶ。10 個以上残っていれば 10 個（``MAX_SPIN_COUNT``）ずつ、10 個未満なら
   1 個ずつ消費する（API が受理する spin 数は 1 と 10。2〜9 は ``NotAvailable``）。
+  spin 応答では ``wheelTicketBalance`` が要求した ``count`` だけちょうど減ることを
+  要求し、一致しない場合は失敗として停止してその spin の報酬は集計しない。
 - ``superGameTicketBalance``（Vault of Fate）が残っているだけ
   ``wheelOfFortune_startSuperGame`` を開始し、``choosing`` の間は
   ``chooseSuperGame`` を繰り返す。``superGameResult.type == "continued"`` は
@@ -212,7 +214,11 @@ def _validate_super_result(
             f"{action} returned unexpected response (invalid 'superGameResult')"
         )
     result_type = super_result.get("type")
-    if not isinstance(result_type, str) or result_type.strip() == "":
+    if (
+        not isinstance(result_type, str)
+        or result_type == ""
+        or result_type != result_type.strip()
+    ):
         raise FatsWishReadError(
             f"{action} returned unexpected response (invalid 'superGameResult.type')"
         )

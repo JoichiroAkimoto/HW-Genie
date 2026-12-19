@@ -1170,6 +1170,18 @@ def test_post_spin_choosing_finishes_and_counts_game(
             "event": {"state": "idle"},
             "wheelTicketBalance": 0,
             "superGameTicketBalance": 0,
+            "superGameResult": {"type": " blackBox ", "receivedReward": None},
+        },
+        {
+            "event": {"state": "idle"},
+            "wheelTicketBalance": 0,
+            "superGameTicketBalance": 0,
+            "superGameResult": {"type": " continued ", "receivedReward": None},
+        },
+        {
+            "event": {"state": "idle"},
+            "wheelTicketBalance": 0,
+            "superGameTicketBalance": 0,
             "superGameResult": {
                 "type": "blackBox",
                 "receivedReward": {"": {"": 1}},
@@ -1234,6 +1246,20 @@ def test_get_state_malformed_sets_failure_in_run(mock_client, mock_sleep):
             "superGameTicketBalance": 0,
             "spinResults": [],
             "superGameResult": {"type": "   ", "receivedReward": None},
+        },
+        {
+            "event": {"state": "idle"},
+            "wheelTicketBalance": 0,
+            "superGameTicketBalance": 0,
+            "spinResults": [],
+            "superGameResult": {"type": " blackBox ", "receivedReward": None},
+        },
+        {
+            "event": {"state": "idle"},
+            "wheelTicketBalance": 0,
+            "superGameTicketBalance": 0,
+            "spinResults": [],
+            "superGameResult": {"type": " continued ", "receivedReward": None},
         },
         {
             "event": {"state": "idle"},
@@ -1354,6 +1380,16 @@ def test_start_malformed_raises_read_error(mock_client, mock_sleep):
             state="idle",
             tickets=0,
             super_result={"type": "   ", "receivedReward": {}},
+        ),
+        _response(
+            state="idle",
+            tickets=0,
+            super_result={"type": " blackBox ", "receivedReward": {}},
+        ),
+        _response(
+            state="idle",
+            tickets=0,
+            super_result={"type": " continued ", "receivedReward": {}},
         ),
         _response(
             state="idle",
@@ -1616,6 +1652,36 @@ def test_super_game_loop_runs_multiple_games_with_decreasing_balance(
     names = [c["name"] for c in _sent_calls(mock_call)]
     assert names.count(ApiAction.WHEEL_OF_FORTUNE_START_SUPER_GAME) == 2
     assert names.count(ApiAction.WHEEL_OF_FORTUNE_CHOOSE_SUPER_GAME) == 2
+
+
+def test_super_game_limit_no_failure_when_final_game_completes(
+    mock_client, mock_sleep, monkeypatch
+):
+    import hw_genie.commands.fats_wish as fw
+
+    monkeypatch.setattr(fw, "MAX_SUPER_GAMES", 1)
+    client, mock_call = mock_client
+    choosing = {"currentStep": 0, "forceBlackBox": False}
+    mock_call.side_effect = [
+        _res_from(_response(wheel=0, tickets=1)),
+        _res_from(_prizes_response()),
+        _res_from(_response(state="choosing", tickets=0, super_game=choosing)),
+        _res_from(
+            _response(
+                state="idle",
+                tickets=0,
+                super_result={
+                    "type": "blackBox",
+                    "receivedReward": {"consumable": {"6": 100}},
+                },
+            )
+        ),
+    ]
+    result = fw.run_fats_wish(client, account_alias="Alice")
+    assert result.super_games == 1
+    assert result.failed == 0
+    assert result.last_error is None
+    assert result.is_failure is False
 
 
 def test_super_game_limit_guard_fails(mock_client, mock_sleep, monkeypatch):
