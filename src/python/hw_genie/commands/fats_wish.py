@@ -12,7 +12,10 @@
   ``wheelOfFortune_startSuperGame`` を開始し、``choosing`` の間は
   ``chooseSuperGame`` を繰り返す。``superGameResult.type == "continued"`` は
   継続可能なので、最終結果（例: ``blackBox``）が出るまで選択する。
-  1 ゲームで ``superGameTicketBalance`` が減らなければ失敗として停止する。
+  開始で ``superGameTicketBalance`` がちょうど 1 減らない場合や、選択中に
+  残高が変化した場合は失敗として停止する。
+- spin 応答で ``event.state == "choosing"`` になった場合は spin を止めて
+  その Treasure of Fate を完了させ、残りの Wish Coin があれば spin を再開する。
 
 ``wheelOfFortune_spin`` と ``wheelOfFortune_startSuperGame`` の資源枯渇
 ``NotEnough`` は正常停止として扱い失敗にしない。``wheelOfFortune_chooseSuperGame``
@@ -23,7 +26,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from hw_genie.core.client import (
     RESOURCE_EXHAUSTED_ERROR_NAMES,
@@ -302,7 +305,7 @@ def _run_choose_loop(
             )
             return None
         response = _response_from_detail(res.detail, action)
-        state, result_type = _validate_choose_response(response, action)
+        result_type = _validate_choose_response(response, action)
         result.choose_calls += 1
         _apply_state(result, response)
         print(
@@ -312,11 +315,8 @@ def _run_choose_loop(
         )
         if result_type == "continued":
             continue
-        super_result = response.get("superGameResult")
-        reward = super_result.get("receivedReward") if isinstance(super_result, dict) else None
-        if isinstance(reward, dict):
-            return reward
-        return {}
+        super_result = cast(dict[str, Any], response["superGameResult"])
+        return cast(dict[str, Any], super_result["receivedReward"])
 
     result.last_error = "chooseSuperGame did not finish"
     result.failed += 1
@@ -329,10 +329,17 @@ def _run_choose_loop(
 
 
 def _finish_choosing(client: HWClient, result: FatsWishResult, prefix: str) -> bool:
-    """進行中の ``choosing`` を完了させ、1 ゲーム分を計上する。"""
+    """進行中の ``choosing`` を完了させ、1 ゲーム分を計上する。
+
+    選択開始時の ``superGameTicketBalance`` を記録し、最終選択後も残高が
+    変わらないことを確認できた場合のみ報酬を集計してゲームを計上する。
+    """
+    balance_before = result.super_game_ticket_balance or 0
     reward = _run_choose_loop(client, result, prefix)
     if reward is None:
         return False
+    if (result.super_game_ticket_balance or 0) != balance_before:
+        return _record_changed_super_game_balance_during_choosing(result, prefix)
     merge_reward_entries(result.rewards, reward)
     result.super_games += 1
     print(
@@ -401,10 +408,8 @@ def _print_state(result: FatsWishResult, prefix: str) -> None:
     )
 
 
-def _validate_choose_response(
-    response: dict[str, Any], action: str
-) -> tuple[str, str]:
-    """choose 応答を検証し ``(state, result_type)`` を返す。"""
+def _validate_choose_response(response: dict[str, Any], action: str) -> str:
+    """choose 応答を検証し ``superGameResult.type`` を返す。"""
     state = _validate_event_state(response, action)
     _validate_balances(response, action)
     super_result = _validate_super_result(response, action, required=True)
@@ -428,17 +433,30 @@ def _validate_choose_response(
                 f"{action} returned unexpected response "
                 "(missing 'superGameResult.receivedReward')"
             )
-    return state, result_type
+    return result_type
 
 
-def _record_unchanged_super_game_balance(
+def _record_invalid_start_super_game_balance(
     result: FatsWishResult, prefix: str, action: str
 ) -> bool:
     result.failed += 1
-    result.last_error = "superGameTicketBalance did not decrease"
+    result.last_error = "superGameTicketBalance did not decrease by 1"
     print(
-        f"  Result: {prefix}{Emojis.ERROR}{action} returned an unchanged "
-        "Vault of Fate balance (superGameTicketBalance did not decrease).",
+        f"  Result: {prefix}{Emojis.ERROR}{action} did not consume exactly 1 "
+        "Vault of Fate (superGameTicketBalance did not decrease by 1).",
+        flush=True,
+    )
+    return False
+
+
+def _record_changed_super_game_balance_during_choosing(
+    result: FatsWishResult, prefix: str
+) -> bool:
+    result.failed += 1
+    result.last_error = "superGameTicketBalance changed during choosing"
+    print(
+        f"  Result: {prefix}{Emojis.ERROR}"
+        "superGameTicketBalance changed during choosing.",
         flush=True,
     )
     return False
@@ -447,8 +465,9 @@ def _record_unchanged_super_game_balance(
 def _start_super_game(client: HWClient, result: FatsWishResult, prefix: str) -> bool:
     """1 回の Treasure of Fate を開始し、choosing を最後まで選択する。
 
-    開始応答の ``event.state`` は ``choosing`` を要求する。報酬は開始直後と
-    選択完了後の残高減少を確認できた場合のみ最終結果 1 件分を集計する。
+    開始応答の ``event.state`` は ``choosing`` を要求し、開始で
+    ``superGameTicketBalance`` がちょうど 1 減ることを確認する。報酬は選択中に
+    残高が変化しないことを確認できた場合のみ最終結果 1 件分を集計する。
     """
     action = "wheelOfFortune_startSuperGame"
     balance_before = result.super_game_ticket_balance or 0
@@ -485,13 +504,14 @@ def _start_super_game(client: HWClient, result: FatsWishResult, prefix: str) -> 
         f"(state={result.event_state or '-'}).",
         flush=True,
     )
-    if (result.super_game_ticket_balance or 0) >= balance_before:
-        return _record_unchanged_super_game_balance(result, prefix, action)
+    balance_after_start = result.super_game_ticket_balance or 0
+    if balance_before - balance_after_start != 1:
+        return _record_invalid_start_super_game_balance(result, prefix, action)
     reward = _run_choose_loop(client, result, prefix)
     if reward is None:
         return False
-    if (result.super_game_ticket_balance or 0) >= balance_before:
-        return _record_unchanged_super_game_balance(result, prefix, action)
+    if (result.super_game_ticket_balance or 0) != balance_after_start:
+        return _record_changed_super_game_balance_during_choosing(result, prefix)
     merge_reward_entries(result.rewards, reward)
     return True
 
@@ -522,13 +542,18 @@ def _validate_spin_response(response: dict[str, Any], action: str) -> None:
         )
 
 
-def _spin_all(client: HWClient, result: FatsWishResult, prefix: str) -> None:
-    """Wish Coin が残っているだけ spin する（10 個以上なら 10 個ずつ、残りは 1 個ずつ）。"""
+def _spin_all(client: HWClient, result: FatsWishResult, prefix: str) -> bool:
+    """Wish Coin が残っているだけ spin する（10 個以上なら 10 個ずつ、残りは 1 個ずつ）。
+
+    spin 応答で ``event.state == "choosing"`` になった場合は、その場で spin を
+    止めて True を返す。呼び出し側が Treasure of Fate を完了させた後に残りの
+    Wish Coin を spin する。
+    """
     action = "wheelOfFortune_spin"
     for _ in range(MAX_SPIN_REQUESTS):
         balance = result.wheel_ticket_balance or 0
         if balance <= 0:
-            return
+            return False
         # API が受理する spin 数は 1 と 10（2〜9 は NotAvailable）。
         # 10 未満の残りは 1 個ずつに分けてすべて消費する。
         count = MAX_SPIN_COUNT if balance >= MAX_SPIN_COUNT else 1
@@ -553,7 +578,7 @@ def _spin_all(client: HWClient, result: FatsWishResult, prefix: str) -> None:
                     f"  Result: {prefix}{Emojis.ERROR}{action} failed ({error_name}).",
                     flush=True,
                 )
-            return
+            return False
         response = _response_from_detail(res.detail, action)
         _validate_spin_response(response, action)
         result.spin_requests += 1
@@ -567,7 +592,7 @@ def _spin_all(client: HWClient, result: FatsWishResult, prefix: str) -> None:
                 f"unexpected Wish Coin balance (expected a decrease of {count}).",
                 flush=True,
             )
-            return
+            return False
         result.spins += count
         _collect_spin_rewards(result, response)
         print(
@@ -575,8 +600,10 @@ def _spin_all(client: HWClient, result: FatsWishResult, prefix: str) -> None:
             f"(Wish Coins left: {result.wheel_ticket_balance}).",
             flush=True,
         )
+        if result.event_state == "choosing":
+            return True
         if (result.wheel_ticket_balance or 0) <= 0:
-            return
+            return False
     if (result.wheel_ticket_balance or 0) > 0:
         result.failed += 1
         result.last_error = "spin request limit exceeded"
@@ -585,6 +612,7 @@ def _spin_all(client: HWClient, result: FatsWishResult, prefix: str) -> None:
             f"after {MAX_SPIN_REQUESTS} request(s).",
             flush=True,
         )
+    return False
 
 
 def _print_summary(result: FatsWishResult, prefix: str) -> None:
@@ -628,7 +656,8 @@ def run_fats_wish(
       （読み取りのみ）を送り、状態と実行計画を表示して何も実行しない。
     - 通常時: 進行中の ``choosing`` があれば先に完了させ、Wish Coin を
       最大 10 個ずつ spin し、得られた Vault of Fate で Treasure of Fate を
-      実行する。
+      実行する。spin 中に ``choosing`` が発生した場合は spin を止めて
+      Treasure of Fate を完了させ、残りの Wish Coin があれば spin を再開する。
     - ``wheelOfFortune_getState`` の失敗（通信・API エラー・検証失敗）は
       ``result.error`` に記録し、例外を送出せずに返す。
     - ``wheelOfFortune_getSuperPrizes`` の失敗は警告のみで処理を継続する。
@@ -672,10 +701,11 @@ def run_fats_wish(
 
     if dry_run:
         print(f"\n{Emojis.STEP}{prefix}--- Dry-run plan ---", flush=True)
-        if result.event_state == "choosing":
+        choosing = result.event_state == "choosing"
+        if choosing:
             print(
                 f"{Emojis.INFO}{prefix}Treasure of Fate is in progress: "
-                "would choose until it finishes.",
+                "would complete 1 in-progress game by choosing until it finishes.",
                 flush=True,
             )
         balance = result.wheel_ticket_balance or 0
@@ -690,7 +720,21 @@ def run_fats_wish(
         else:
             print(f"{Emojis.INFO}{prefix}No Wish Coins to spin.", flush=True)
         tickets = result.super_game_ticket_balance or 0
-        if tickets > 0:
+        if choosing:
+            if tickets > 0:
+                print(
+                    f"{Emojis.INFO}{prefix}Then would play {tickets} additional "
+                    "Treasure of Fate game(s) with Vault of Fate "
+                    f"(total {tickets + 1} game(s)).",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"{Emojis.INFO}{prefix}No Vault of Fate remaining after "
+                    "the in-progress game.",
+                    flush=True,
+                )
+        elif tickets > 0:
             print(
                 f"{Emojis.INFO}{prefix}Would play {tickets} Treasure of Fate game(s) "
                 "with Vault of Fate.",
@@ -707,26 +751,27 @@ def run_fats_wish(
         )
         return result
 
-    if result.event_state == "choosing":
-        print(
-            f"{Emojis.RECOVERY}{prefix}Resuming in-progress Treasure of Fate...",
-            flush=True,
-        )
-        if not _finish_choosing(client, result, prefix):
-            _print_summary(result, prefix)
-            return result
-
-    if (result.wheel_ticket_balance or 0) > 0:
-        print(f"{Emojis.STEP}{prefix}Spinning Wish Coins...", flush=True)
-        _spin_all(client, result, prefix)
+    while True:
+        if result.event_state == "choosing":
+            print(
+                f"{Emojis.RECOVERY}{prefix}Resuming in-progress Treasure of Fate...",
+                flush=True,
+            )
+            if not _finish_choosing(client, result, prefix):
+                _print_summary(result, prefix)
+                return result
         if result.failed:
             _print_summary(result, prefix)
             return result
-
-    if result.event_state == "choosing":
-        if not _finish_choosing(client, result, prefix):
+        if (result.wheel_ticket_balance or 0) <= 0:
+            break
+        print(f"{Emojis.STEP}{prefix}Spinning Wish Coins...", flush=True)
+        choosing_started = _spin_all(client, result, prefix)
+        if result.failed:
             _print_summary(result, prefix)
             return result
+        if not choosing_started:
+            break
 
     games_started = 0
     while (result.super_game_ticket_balance or 0) > 0:
