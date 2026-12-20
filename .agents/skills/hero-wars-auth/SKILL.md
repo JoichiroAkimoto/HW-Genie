@@ -53,12 +53,16 @@ uv run hw-genie auth --list --fresh
    ```bash
    uv run hw-genie auth-server
    ```
-2. ブラウザに Userscript (`src/userscripts/index.ts`) を Tampermonkey 等にインストール
+2. Tampermonkey / Violentmonkey などに [リリース版 Userscript](https://github.com/JoichiroAkimoto/HW-Genie/releases/latest/download/hw-genie-auth-capture.user.js) をインストールします
 3. Hero Wars を開くと自動的に認証情報がキャプチャされ、セッションが更新されます
+4. `uv run hw-genie auth --list` で取得済みアカウントを確認します
+
+- 通常利用はリリース版を使ってください。userscript の開発ビルド（Bun が必要）や DEV 版・ToE ブリッジの詳細は `src/userscripts/README.md` を参照してください。
+- ポートを変更する場合は、ホスト直接起動時は `--port` または `.env` の `HW_GENIE_AUTH_PORT` で変更し、Docker Compose は `docker-compose.yml` の `ports` / `HW_GENIE_AUTH_PORT` を変更してコンテナを再作成し、Userscript は `src/userscripts/index.ts` の `AUTH_SERVER_URL` を変更して再ビルド・再インストールします。認証サーバーを使う ToE コマンド（`toe attack` / `toe run` / `multi toe`）は `--auth-server-url` を指定します。
 
 ### サーバーオプション
-- `--port`, `-p`: 待ち受けポートを指定（デフォルト: 8765, 環境変数 `HW_GENIE_AUTH_PORT` で上書き可能）
-- `--once`: 1回認証成功后に自動終了
+- `--port`, `-p`: 待ち受けポートを指定（デフォルト: 8765, 環境変数 `HW_GENIE_AUTH_PORT` で上書き可能。`.env` に値がある場合はシェル環境変数より `.env` が優先されるため、`.env` を編集するか `--port` を指定します）
+- `--once`: 1回認証成功後に自動終了
 
 ### 管理画面（読み取り専用）
 - `http://127.0.0.1:<port>/ui` でアカウント一覧と実行履歴（`run_logs`、行クリックでログ全文）を閲覧できる。設定変更はできない（CLI / DB で行う）

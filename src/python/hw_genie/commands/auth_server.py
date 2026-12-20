@@ -14,6 +14,7 @@ import secrets
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
@@ -493,8 +494,12 @@ Promise.allSettled([loadAccounts(), loadRunLogs()]).then((results) => {
 </html>"""
 
 
-def create_app() -> FastAPI:
-    """Create and configure the FastAPI application."""
+def create_app(on_auth_success: Callable[[], None] | None = None) -> FastAPI:
+    """Create and configure the FastAPI application.
+
+    ``on_auth_success`` is called after a successful auth capture (used by
+    ``auth-server --once`` to stop the server).
+    """
     init_db()  # Ensure tables exist before handling requests
     allowed_origins = _get_allowed_origins()
     app = FastAPI(title="HW-Genie Auth Server")
@@ -613,6 +618,8 @@ def create_app() -> FastAPI:
             player_obj = result["player"]
             reload_schedule = build_reload_schedule(player_obj)
             player_data = player_obj.to_dict()
+            if on_auth_success is not None:
+                on_auth_success()
             return AuthSuccessResponse(
                 status="success",
                 player=player_data,
@@ -706,9 +713,19 @@ def run_server(host: str = "127.0.0.1", port: int = 8765, once: bool = False) ->
 
     if once:
         print(f"Auth server starting in single-capture mode on http://{host}:{port}")
+        server_holder: list[Any] = []
+
+        def _stop_after_auth() -> None:
+            if server_holder:
+                server_holder[0].should_exit = True
+
+        app = create_app(on_auth_success=_stop_after_auth)
+        config = uvicorn.Config(app, host=host, port=port, log_level="info")
+        server = uvicorn.Server(config)
+        server_holder.append(server)
+        server.run()
     else:
         print(f"Auth server starting on http://{host}:{port}")
         print(f"Allowed origins: {', '.join(_get_allowed_origins())}")
         print("Press Ctrl+C to stop")
-
-    uvicorn.run(create_app(), host=host, port=port, log_level="info")
+        uvicorn.run(create_app(), host=host, port=port, log_level="info")

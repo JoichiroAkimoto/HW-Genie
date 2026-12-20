@@ -178,6 +178,43 @@ class TestAuthServerEndpoints:
         assert "API connection failed" in caplog.text
         assert VALID_HEADERS["x-auth-user-id"] in caplog.text
 
+    @patch("hw_genie.commands.auth_server.update_session_with_headers")
+    def test_post_auth_success_invokes_once_callback(self, mock_update):
+        calls: list[bool] = []
+        app = create_app(on_auth_success=lambda: calls.append(True))
+        client = TestClient(app)
+        mock_update.return_value = {
+            "status": "success",
+            "player": PlayerStatus(
+                name="TestPlayer",
+                level=100,
+                gold=1000,
+                gems=500,
+                energy=120,
+                arena_rank=10,
+                grand_rank=5,
+            ),
+        }
+        nonce = client.get("/nonce").json()["nonce"]
+        response = client.post(
+            "/auth", json={"nonce": nonce, "headers": VALID_HEADERS}
+        )
+        assert response.status_code == 200
+        assert calls == [True]
+
+    @patch("hw_genie.commands.auth_server.update_session_with_headers")
+    def test_post_auth_failure_does_not_invoke_once_callback(self, mock_update):
+        calls: list[bool] = []
+        app = create_app(on_auth_success=lambda: calls.append(True))
+        client = TestClient(app)
+        mock_update.return_value = {"status": "error", "message": "failed"}
+        nonce = client.get("/nonce").json()["nonce"]
+        response = client.post(
+            "/auth", json={"nonce": nonce, "headers": VALID_HEADERS}
+        )
+        assert response.status_code == 500
+        assert calls == []
+
 
 class TestValidateHeaders:
     """Test header validation."""
@@ -216,6 +253,150 @@ class TestAuthServerStartup:
         args, kwargs = mock_uvicorn_run.call_args
         assert not isinstance(args[0], str)
         assert kwargs.get("reload") is None
+
+    @patch("hw_genie.commands.auth_server.update_session_with_headers")
+    def test_run_server_once_stops_after_auth_capture(
+        self, mock_update, monkeypatch
+    ):
+        import uvicorn
+
+        from hw_genie.commands import auth_server
+
+        created_servers: list[object] = []
+
+        class FakeConfig:
+            def __init__(self, app, **kwargs):
+                self.app = app
+                self.kwargs = kwargs
+
+        class FakeServer:
+            def __init__(self, config):
+                self.config = config
+                self.should_exit = False
+                created_servers.append(self)
+
+            def run(self):
+                return None
+
+        monkeypatch.setattr(uvicorn, "Config", FakeConfig)
+        monkeypatch.setattr(uvicorn, "Server", FakeServer)
+        monkeypatch.setattr(auth_server, "init_db", lambda: None)
+        auth_server.run_server(once=True)
+        server = created_servers[0]
+        assert isinstance(server, FakeServer)
+        mock_update.return_value = {
+            "status": "success",
+            "player": PlayerStatus(
+                name="TestPlayer",
+                level=100,
+                gold=1000,
+                gems=500,
+                energy=120,
+                arena_rank=10,
+                grand_rank=5,
+            ),
+        }
+        client = TestClient(server.config.app)
+        nonce = client.get("/nonce").json()["nonce"]
+        response = client.post(
+            "/auth", json={"nonce": nonce, "headers": VALID_HEADERS}
+        )
+        assert response.status_code == 200
+        assert server.should_exit is True
+
+    def test_run_server_once_exits_after_real_http_auth(
+        self, monkeypatch
+    ):
+        import http.client
+        import json
+        import threading
+        import time
+
+        import uvicorn
+
+        real_server_cls = uvicorn.Server
+        servers: list[uvicorn.Server] = []
+
+        class CapturingServer(real_server_cls):
+            def __init__(self, config):
+                super().__init__(config)
+                servers.append(self)
+
+        monkeypatch.setattr(uvicorn, "Server", CapturingServer)
+        monkeypatch.setattr("hw_genie.commands.auth_server.init_db", lambda: None)
+        with (
+            patch("hw_genie.commands.auth_server.update_session_with_headers") as mock_update,
+            patch("hw_genie.commands.auth_server.build_reload_schedule", return_value=None),
+        ):
+            mock_update.return_value = {
+                "status": "success",
+                "player": PlayerStatus(
+                    name="TestPlayer",
+                    level=100,
+                    gold=1000,
+                    gems=500,
+                    energy=120,
+                    arena_rank=10,
+                    grand_rank=5,
+                ),
+            }
+            thread = threading.Thread(
+                target=run_server,
+                kwargs={"host": "127.0.0.1", "port": 0, "once": True},
+                daemon=True,
+            )
+            thread.start()
+
+            def request(method: str, path: str, payload: dict | None = None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                try:
+                    body = None if payload is None else json.dumps(payload)
+                    headers = (
+                        {} if body is None else {"Content-Type": "application/json"}
+                    )
+                    conn.request(method, path, body=body, headers=headers)
+                    response = conn.getresponse()
+                    data = response.read()
+                    return response.status, json.loads(data)
+                finally:
+                    conn.close()
+
+            port: int | None = None
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if port is None and servers:
+                        asyncio_servers = getattr(servers[0], "servers", [])
+                        if asyncio_servers:
+                            sockets = getattr(asyncio_servers[0], "sockets", [])
+                            if sockets:
+                                port = sockets[0].getsockname()[1]
+                    if port is not None:
+                        try:
+                            status, data = request("GET", "/nonce")
+                            if status == 200:
+                                nonce = data["nonce"]
+                                break
+                        except OSError:
+                            pass
+                    time.sleep(0.05)
+                else:
+                    raise AssertionError(
+                        "auth server did not serve /nonce before the deadline"
+                    )
+                status, data = request(
+                    "POST",
+                    "/auth",
+                    {"nonce": nonce, "headers": VALID_HEADERS},
+                )
+                assert status == 200
+                assert data["status"] == "success"
+                thread.join(timeout=5)
+                assert not thread.is_alive(), "--once server did not exit after auth"
+            finally:
+                if servers:
+                    servers[0].should_exit = True
+                thread.join(timeout=5)
 
 
 class TestAllowedOriginsResolution:
