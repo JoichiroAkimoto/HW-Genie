@@ -365,10 +365,12 @@ class TestAuthServerStartup:
             try:
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
-                    if port is None and servers and servers[0].servers:
-                        sockets = servers[0].servers[0].sockets
-                        if sockets:
-                            port = sockets[0].getsockname()[1]
+                    if port is None and servers:
+                        asyncio_servers = getattr(servers[0], "servers", [])
+                        if asyncio_servers:
+                            sockets = getattr(asyncio_servers[0], "sockets", [])
+                            if sockets:
+                                port = sockets[0].getsockname()[1]
                     if port is not None:
                         try:
                             status, data = request("GET", "/nonce")
