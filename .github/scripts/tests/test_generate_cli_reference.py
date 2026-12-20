@@ -233,6 +233,9 @@ def test_ci_and_readme_pin_the_generation_python():
 
     readme = re.sub(r"\s+", " ", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
     assert "Python 3.15 系（3.15.x、3.16 未満）が必要です" in readme
-    assert re.search(
-        rf"Python {re.escape(label)} と \[uv\]\([^)]*\) の使用を推奨しています", readme
+    assert f"Python {label} の使用を推奨しています" in readme
+    assert "[uv](https://github.com/astral-sh/uv)" in readme
+    assert (
+        f"CLI リファレンスの生成・検証は CI と同じ Python {label} で行います"
+        in readme
     )

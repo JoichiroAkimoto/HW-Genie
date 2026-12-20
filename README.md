@@ -22,6 +22,8 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 
 - [主な機能](#主な機能)
 - [クイックスタート](#クイックスタート)
+  - [一括実行（multi）の例](#一括実行multiの例)
+  - [開発中・検証中の機能（Arena / Battle / ToE）](#開発中検証中の機能arena--battle--toe)
   - [認証方法](#認証方法)
   - [AI エージェント連携](#ai-エージェント連携)
 - [開発環境](#開発環境)
@@ -43,79 +45,167 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 - **Consumable**: 所持 consumable の在庫確認（`hw-genie inventory`）と、登録済みアイテムの一括全消費（`consumable run`。1000 上限は分割、マトリョーシカ系は残りが無くなるまで自動反復、`--dry-run` 可）。[consumable](.agents/skills/consumable/SKILL.md)
 - **Guild Chat**: ギルドチャット、Area of Conquest（AoC）、個人チャット（PM）の履歴を表形式と要約で表示（`--type` / `--count` / `--raw` / `--json`）。[guild-chat](.agents/skills/guild-chat/SKILL.md) / [docs/api/CHAT_API.md](docs/api/CHAT_API.md)
 - **Challenge**: 個人チャットのフレンドリーチャレンジ送信・承諾・バトル（送信側・受信側のどちらでも可、`messageId` 自動特定、`multi challenge` 一括実行）。[challenge](.agents/skills/challenge/SKILL.md) / [docs/api/CHAT_API.md](docs/api/CHAT_API.md)
-- **Titan Arena (ToE)**: **実験的機能**。v302 以降の個別戦/壁はゲームクライアント実戦（`--engine live`）が必要で API 単独では攻略できません（レイドのみ API）。[titan-arena](.agents/skills/titan-arena/SKILL.md) / [docs/api/GUILD_API.md#titan-arena-toe](docs/api/GUILD_API.md#titan-arena-toe)
-- **Arena**: 自分より上位の指定プレイヤーをチーム指定で攻撃。戦闘ログから編成を提案する `plan`、自アカウント/ギルド除外の自動選択 `auto`、防衛監視攻撃 `target-watch` も利用可能。通常攻撃は「最新の `arenaFindEnemies` 候補」かつ「`arenaCheckTargetRange` が true」の両方が必要です。[arena](.agents/skills/arena/SKILL.md) / [docs/api/ARENA_API.md](docs/api/ARENA_API.md)
-- **Battle Log Corpus**: Arena / Grand Arena / ToE の戦闘リプレイを取り込み、編成単位の勝率を集計（`battle import` / `battle stats`、再シミュレーションの `battle simulate`）。[arena スキルの「事前計算」節](.agents/skills/arena/SKILL.md) / [docs/api/ARENA_API.md](docs/api/ARENA_API.md)
-- **Multi Account**: 複数アカウントのレイド・ショッピング・デイリー等の各モードを単一プロセス内で並列実行（`hw-genie multi <mode>`）。対応モードとオプションは下記「[コンテナ内での全アカウント一括実行（並列）](#コンテナ内での全アカウント一括実行並列)」を参照してください。
+- **Titan Arena (ToE)**（開発中・実験的）: 状態確認は API のみ。Raid 攻略（`--engine hybrid`）・個別戦（`--engine live`）は Dev userscript（auth-server + ToE ブリッジ）が必要です。v302 以降の個別戦/壁はゲームクライアントでの実戦が必要で、API 単独では攻略できません。[titan-arena](.agents/skills/titan-arena/SKILL.md) / [docs/api/GUILD_API.md#titan-arena-toe](docs/api/GUILD_API.md#titan-arena-toe)
+- **Arena（開発中）**: 順位・チーム確認、上位プレイヤーへの攻撃、`plan` / `auto` / `target-watch`。実機検証の一部が未完了です。[arena](.agents/skills/arena/SKILL.md) / [docs/api/ARENA_API.md](docs/api/ARENA_API.md)
+- **Battle Log Corpus（開発中）**: 戦闘リプレイの取り込み・編成別の勝率集計・再シミュレーション（`battle import` / `battle stats` / `battle simulate`）。[arena スキル](.agents/skills/arena/SKILL.md) / [docs/api/ARENA_API.md](docs/api/ARENA_API.md)
+- **Multi Account**: 複数アカウントのレイド・ショッピング・デイリー等の各モードを単一プロセス内で並列実行（`hw-genie multi <mode>`）。コマンド例は[一括実行（multi）の例](#一括実行multiの例)、対応モードとオプションは[コンテナ内での全アカウント一括実行（並列）](#コンテナ内での全アカウント一括実行並列)を参照してください。
 - **Version / Help / Completion**: `hw-genie --version` でバージョン表示、`hw-genie help [command...]` で各階層のヘルプ、`hw-genie completion bash|zsh` でシェル補完を生成します（`-a/--account` の値と `multi` のアカウント位置は `hw-genie auth --list-names` で動的補完）。
 - **DB Sync / DB Check / Run Log**: `hw-genie sync` でローカル Turso レプリカをクラウドと明示的に同期し、`hw-genie db-check` で壊れた config JSON を検出・一覧表示します（壊れがあれば exit 1）。`multi` 実行の結果サマリーと出力全文は DB の `run_logs` に保存され、`hw-genie log ls` / `log show <id>` で閲覧できます（保持日数は `HW_LOG_KEEP_DAYS`、既定 7 日）。[db-inspect](.agents/skills/db-inspect/SKILL.md)
 - **Auth & Session Sync**: `curl` コマンドを利用したセッション情報の管理・更新と、ユーザースクリプトによる自動同期。[hero-wars-auth](.agents/skills/hero-wars-auth/SKILL.md)
 
 ## クイックスタート
 
-### Python CLI (hw-genie)
+### 必要なもの
 
-Python 3.15 系（3.15.x、3.16 未満）が必要です。なかでも Python 3.15.3 と [uv](https://github.com/astral-sh/uv) の使用を推奨しています。DB の状態確認には [turso CLI](https://docs.turso.tech/reference/turso-cli) が便利です（`turso auth login` 後、`turso db shell hw-genie-db "SELECT ..."` でクラウド上の最新データを直接参照できます）。
+- Python 3.15 系（3.15.x、3.16 未満）が必要です。なかでも Python 3.15.3 の使用を推奨しています。
+- git と [uv](https://github.com/astral-sh/uv)（クイックスタートで必須。git でリポジトリを取得し、uv で依存導入・`uv run` 実行）
+- 自動キャプチャを使う場合: 認証サーバー（Docker / Podman 推奨。ホスト直接起動も可）と Tampermonkey / Violentmonkey 等のユーザースクリプト対応ブラウザ拡張（手動 curl 認証のみなら不要）
+- Userscript を開発ビルドする場合: [Bun](https://bun.sh/)（リリース版を使う場合は不要）
+
+DB の状態確認には [turso CLI](https://docs.turso.tech/reference/turso-cli) が便利です（`turso auth login` 後、`turso db shell hw-genie-db "SELECT ..."` でクラウド上の最新データを直接参照できます）。
+
+### 1. リポジトリを取得して依存関係をインストール
 
 ```bash
-uv sync  # 依存関係のインストール（初回のみ）
-uv run hw-genie --help
-uv run hw-genie --version
-uv run hw-genie help arena plan
-uv run hw-genie auth --list --debug  # --debug は任意階層に置ける（正規形は葉の直前）
+git clone https://github.com/JoichiroAkimoto/HW-Genie.git
+cd HW-Genie
+uv sync --locked
 ```
 
-`uv sync --locked` はリポジトリの `.python-version`（3.15）に従って仮想環境を作成します。既存の `.venv` が古い Python のままの場合は、一度 `.venv` を削除してから `uv sync --locked` を実行してください。`.python-version` は Nix の `python315` と揃えるため minor 固定です。CLI リファレンスの生成・検証は CI と同じ Python 3.15.3 で行うため、ローカルで再生成する場合は `uv run --locked --python 3.15.3 python .github/scripts/generate_cli_reference.py` を使用します（3.15 系のパッチ差では生成物を更新しません）。
+- Turso を使う場合（Sync レプリカまたはリモート URL）や、環境変数を `.env` で設定したい場合は `cp .env.example .env` で作成します（`.env` は git 管理外）。ローカル SQLite だけなら `.env` なしでも動きます。ホスト実行時は `.env` がシェル環境変数より優先されますが、Docker Compose の `${VAR}` 補間では逆にシェル環境変数が `.env` より優先されるため、Compose 利用時は同じキーをシェルに残さないでください（または `.env` と一致させてください）。Docker Compose で `.env` の値がコンテナへ渡るのは、`docker-compose.yml` の `environment` で `${VAR}` 補間している変数のみです（`HW_GENIE_AUTH_PORT: 8765` のような固定値は `docker-compose.yml` の編集が必要）。`HWGENIE_TZ` 等を追加する場合は `HWGENIE_TZ: ${HWGENIE_TZ:-}` のように補間で追加するか、ホスト直接実行時に `.env` を使ってください。
+- `data/` はリポジトリに含まれるので事前作成は不要です（DB・ログ・セッション等の中身は git 管理外）。
+- 既存の `.venv` が古い Python のままの場合は、一度 `.venv` を削除してから `uv sync --locked` を実行してください。`.python-version`（3.15）は Nix の `python315` と揃えるため minor 固定です。CLI リファレンスの生成・検証は CI と同じ Python 3.15.3 で行います。ローカルで再生成する場合は `uv run --locked --python 3.15.3 python .github/scripts/generate_cli_reference.py` を実行してください（3.15 系のパッチ差では生成物を更新しません）。
+- 手動の curl 認証だけを使う場合は、手順2・3（認証サーバーと Userscript）をスキップして[認証方法](#認証方法)へ進んでください。
 
-### Arena（確認・チーム・攻撃）
+### 2. 認証サーバーを起動
+
+常駐利用には Docker / Podman を推奨します。
+
+```bash
+# Docker / Podman（推奨）
+docker compose up -d auth-server
+curl -sS http://127.0.0.1:8765/health   # {"status":"ok"}（起動直後は数秒待ってから）
+
+# またはホストで直接起動（フォアグラウンドで常駐するため、手順3以降は別ターミナルで実行）
+uv run hw-genie auth-server
+```
+
+- Podman 環境で `docker` コマンドがない場合は `docker compose` を `podman compose` に読み替えてください（Podman Compose プロバイダーが必要です）。
+- ポート変更（ホスト直接起動）: 既定は 8765 です。`--port`（例: `uv run hw-genie auth-server --port 9000`）または `.env` の `HW_GENIE_AUTH_PORT` で変更できます（`.env` に値がある場合はシェル環境変数より `.env` が優先されるため、`.env` を編集するか `--port` を指定します）。認証サーバーを使う ToE コマンド（`toe attack` / `toe run` / `multi toe`）は `--auth-server-url http://127.0.0.1:<port>` を指定してください。
+- ポート変更時の連携: 自動キャプチャ（および ToE ブリッジ）を使う場合は、`src/userscripts/index.ts` の `AUTH_SERVER_URL` を変更し、Bun で Userscript を再ビルド・再インストールしてください（Docker Compose でも同様）。Docker Compose は 8765 固定のため、変更する場合は `docker-compose.yml` の `ports` / `HW_GENIE_AUTH_PORT` を変更して `docker compose up -d --force-recreate auth-server` を実行します。ホスト直接実行時のバインド先は `HW_GENIE_AUTH_HOST`（既定 `127.0.0.1`）です。
+- 管理画面: ホスト直接起動時は `http://127.0.0.1:<port>/ui`（既定ポートなら `http://127.0.0.1:8765/ui`）で、アカウント一覧・実行履歴を閲覧できます（読み取り専用）。Docker 公開ポート経由はポート値に関係なく 403 になるため、ホスト直接起動時に利用してください。
+
+### 3. Userscript をインストールして認証情報をキャプチャ
+
+1. ブラウザに Tampermonkey / Violentmonkey などを導入します。
+2. [hw-genie-auth-capture.user.js（最新リリース）](https://github.com/JoichiroAkimoto/HW-Genie/releases/latest/download/hw-genie-auth-capture.user.js) を開いてインストールします。
+3. auth-server を起動した状態で Hero Wars を開きます。userscript が認証情報を自動でキャプチャし、`http://localhost:8765` へ送信します。
+4. 取得できたか確認します。
+
+```bash
+uv run hw-genie auth --list
+```
+
+- 認証が反映されない場合は、ログイン済みの Hero Wars タブを再読み込みしてください。userscript がダウンロードされた場合は、Tampermonkey / Violentmonkey のダッシュボードへドラッグ＆ドロップするか、ユーティリティ等からファイルを読み込んでインストールします。
+- 手動で登録する場合は `uv run hw-genie auth --curl '...'` を使います（[認証方法](#認証方法)）。
+- Userscript の開発ビルドには Bun が必要です（[開発環境](#開発環境) 参照）。`cd src/userscripts && bun install && bash build.sh`、ToE 自動化用の Dev 版は `bash build.sh --dev` で生成した `dist/hw-genie-auth-capture-dev.user.js` を使います。詳細は [src/userscripts/README.md](src/userscripts/README.md) を参照してください。通常利用はリリース版を使ってください。
+
+### 4. 動作確認と最初の実行
+
+```bash
+uv run hw-genie --help
+uv run hw-genie --version
+uv run hw-genie auth --list --fresh   # 最新ステータスを取得して表示
+uv run hw-genie multi quests --dry-run  # 実ゲーム操作なし（計画のみ。初回は既定設定を DB に初期化）
+```
+
+実際にルーチンを実行する場合は `uv run hw-genie multi daily`（全アカウント）や `uv run hw-genie multi daily Alice --parallel 2`（アカウント指定）を使います。コマンド例は[一括実行（multi）の例](#一括実行multiの例)を参照してください。
+
+### 一括実行（multi）の例
+
+```bash
+# 全アカウント / アカウント指定
+uv run hw-genie multi daily --parallel 4
+uv run hw-genie multi daily Alice --parallel 2
+uv run hw-genie multi full Alice --iterations 5
+
+# dry-run（実ゲーム操作なし。multi は終了時に run_logs を書き込みます）
+uv run hw-genie multi quests --dry-run  # 初回は既定設定を DB に初期化
+uv run hw-genie multi asgard-raid --dry-run
+uv run hw-genie multi seers-game --dry-run
+uv run hw-genie multi power-tournament --dry-run
+uv run hw-genie multi consumable --dry-run
+uv run hw-genie multi challenge --dry-run
+uv run hw-genie multi gift-up --dry-run
+uv run hw-genie multi gift-reset --dry-run
+uv run hw-genie multi arena-watch --once --dry-run  # 要: 各アカウントの保存済みスナップショットとチームプリセット（--team 省略時は既定または唯一のプリセット）
+
+# 実操作に --yes が必要なモード（アカウント省略時は全アカウント対象）
+# asgard-raid / gift-up / gift-reset / challenge（arena-watch は --execute 時のみ）
+uv run hw-genie multi gift-up --yes --parallel 2
+uv run hw-genie multi gift-reset --yes --max-power 100000
+uv run hw-genie multi asgard-raid --yes
+uv run hw-genie multi challenge --yes
+
+# --dry-run 非対応（実行すると実操作になる）: daily / full / asgard-shop / toe / battle
+# 書き込みを伴うモードは、--dry-run に対応していれば先に付けて確認してください。
+```
+
+### 開発中・検証中の機能（Arena / Battle / ToE）
+
+Arena・戦闘ログコーパス・Titan Arena（ToE）は実装済みですが、ゲーム側の仕様・実機 DOM・戦闘計算の検証が一部未完了のため**開発中**です。以下は代表的なコマンド例で、最新の制約・オプションは各スキルと API ドキュメントを参照してください。
+
+<details>
+<summary>Arena（確認・チーム・攻撃 / auto / target-watch）</summary>
 
 ```bash
 uv run hw-genie arena status -a Alice
 uv run hw-genie arena top -a Alice --limit 20
 uv run hw-genie arena team set auto -a Alice --from-saved --default
 uv run hw-genie arena attack -a Alice --rank 10 --team auto --dry-run
+# 実行前に --dry-run を外すと実攻撃（順位・チームを確認してから）
 uv run hw-genie arena attack -a Alice --rank 10 --team auto
+uv run hw-genie arena auto -a Alice --min-samples 3 --min-win-rate 1.0 --dry-run
+uv run hw-genie arena target-watch -a Alice --target-heroes 46 62 71 35 70 --min-gap 15 --once  # 既定は60秒間隔で継続監視（--onceで1回、--max-polls Nで上限）
 ```
 
-- 攻撃できるのは**自分より上位**の相手だけです。通常攻撃は**最新の `arenaFindEnemies` 候補にいること**と `arenaCheckTargetRange=true` の両方が必要です（例外: `arena attack --from-snapshot` と `arena target-watch --from-snapshot` は保存候補を使います）。`--dry-run` は候補確認・範囲チェックまでで、`arenaAttack` は送りません。`topGet` はトップ50のみです。
-- チームはちょうど5体（重複なし・ID < 6000）。優先順位は「直接指定 > `--team` プリセット > ゲーム保存チーム」で、heroes / pet / banner はフィールド単位で補完します。攻撃可能範囲は順位帯で変わります（[順位帯ごとの攻撃可能範囲（外部情報）](docs/api/ARENA_API.md#攻撃可能範囲外部情報) を参照。最終判定は候補レスポンスと `CheckTargetRange` です）。`arena plan` はゲートを満たす編成のうち5体・重複なしのものだけを推奨として提示します（`arenaAttack` は送りません）。詳細（`find-enemies` / `snapshot`、`--candidate-retries`、順位帯の実測等）: [arena スキル](.agents/skills/arena/SKILL.md) / [docs/api/ARENA_API.md](docs/api/ARENA_API.md)
+- `arena attack` は既定で実攻撃（予行は `--dry-run`）です。`arena auto` / `arena target-watch` / `multi arena-watch` は既定 dry-run で、`--execute` を付けるまで攻撃しません。攻撃対象は「自分より上位」「最新の `arenaFindEnemies` 候補に存在」「`arenaCheckTargetRange=true`」を満たす必要があります（`--from-snapshot` は保存候補を使う実験的例外で、`arena attack --from-snapshot --force` と、内部的に forced で `--min-gap` も無視する `arena target-watch --from-snapshot` は範囲チェックを回避します。`--force` は `arena attack` で `--from-snapshot` 併用時のみ有効で、自分より上位の制約は維持されます）。
+- 編成ルール・候補取得・`multi arena-watch --execute` の `--yes` 等の詳細: [arena スキル](.agents/skills/arena/SKILL.md) / [docs/api/ARENA_API.md](docs/api/ARENA_API.md)
 
-### 戦闘ログコーパス（battle）
+</details>
+
+<a id="戦闘ログコーパスbattle"></a>
+
+<details>
+<summary>戦闘ログコーパス（battle）</summary>
 
 ```bash
 uv run hw-genie battle import -a Alice --type arena --limit 20
 uv run hw-genie battle stats -a Alice --min-samples 2
 uv run hw-genie battle simulate -a Alice --type arena --limit 5 --dry-run
 uv run hw-genie battle watch -a Alice --once
-uv run hw-genie battle prune --days 90
-uv run hw-genie multi battle --parallel 2 --prune --keep-days 90
+uv run hw-genie battle prune --days 90  # 既定 dry-run。実削除は --execute（コーパス全体対象）
 ```
 
-- `battleGetByType` のリプレイ（攻撃/防衛の編成・ステータス、seed、勝敗）を保存し、防衛編成ごとの勝率や攻撃編成ランキング（`arena plan`）に使います。`limit` は最大20、重複は replay id で自動スキップします。複数の防衛編成を含むリプレイは先頭チームのみ保存し、`completeness=partial` になります。
-- type の別名は `toe` → `titan_arena`、`ga` → `grand` です。`--type` は `arena` / `grand` / `titan_arena` / `toe` を、`--types` / `--battle-types` は `arena` / `grand`（`ga` 可）だけを受け付けます（`titan_arena` / `toe` は拒否）。
-- `battle simulate` は常駐ヘッドレス Chromium でリプレイを再シミュレーションし、実結果との一致/不一致を `battle_comparisons` に記録します（`--dry-run` は sim 行も comparison 行も書き込みません）。実行前に `uv sync --all-packages --extra playwright` と `uv run playwright install chromium` が必要です。`battle watch` / `multi battle` の削除（prune）は `--prune` 指定時のみで、いずれも全アカウント共通（corpus-wide）です。`battle prune` は既定 dry-run で、実削除には `--execute` が必要です。詳細（`battle stats` の関与ベース集計、`import-hwa`、`watch` / `multi battle` の prune 条件、simulate の getter・`--seeds`・`--json` 等）: [arena スキル](.agents/skills/arena/SKILL.md) / [docs/api/ARENA_API.md](docs/api/ARENA_API.md) / [docs/db/schema.md](docs/db/schema.md)
+- 戦闘リプレイの保存、編成単位の勝率集計、ヘッドレス Chromium での再シミュレーション用です。`battle simulate` の前に `uv sync --all-packages --extra playwright` と `uv run playwright install chromium` が必要です。battle type の別名は `toe` → `titan_arena`、`ga` → `grand` で、`--type` は `arena` / `grand` / `titan_arena` / `toe`、`--types` / `--battle-types` は `arena` / `grand`（`ga` 可）のみを受け付けます（`titan_arena` / `toe` は拒否）。
+- 詳細: [arena スキル](.agents/skills/arena/SKILL.md) / [docs/api/ARENA_API.md](docs/api/ARENA_API.md) / [docs/db/schema.md](docs/db/schema.md)
 
-### 自動攻略（arena auto）
+</details>
+
+<details>
+<summary>Titan Arena（ToE）</summary>
 
 ```bash
-uv run hw-genie arena auto -a Alice --min-samples 3 --min-win-rate 1.0  # 既定dry-run（提案のみ）
-uv run hw-genie arena auto -a Alice --execute --max-attacks 5
+uv run hw-genie toe status -a Alice
+uv run hw-genie toe attack -a Alice --dry-run
+uv run hw-genie toe run -a Alice --engine hybrid  # 要 Dev userscript（auth-server + ToE ブリッジ）
+uv run hw-genie toe run -a Alice --engine live    # 要 Dev userscript・前面のゲームタブ
 ```
 
-- 候補プールから**自分より上位・5体編成で player_id を解決できた登録自アカウント/ギルドメンバー以外**を選び、上位順にゲートを満たす攻撃編成を探します。既定では `same_defender` プランのみを使い、負けは既定で停止します（`--no-stop-on-loss` で継続）。`--execute` を付けるまで攻撃しません（dry-run でも実攻撃と同じ preflight を通します）。詳細（候補再取得、編成不一致・拒否・クールダウン時の扱い等）: [arena スキル](.agents/skills/arena/SKILL.md)
+- v302 以降の個別戦・壁はゲームクライアントでの実戦（`--engine live`）が必要で、API 単独では攻略できません。`multi toe` は `--dry-run` 非対応です。
+- 詳細: [titan-arena スキル](.agents/skills/titan-arena/SKILL.md) / [docs/api/GUILD_API.md#titan-arena-toe](docs/api/GUILD_API.md#titan-arena-toe)
 
-### ターゲット監視（arena target-watch）
-
-```bash
-# 既定モード: 最新候補を更新しながら、防衛一致＋--min-gap以上で1回攻撃（監視ループ。既定60秒間隔、`--once`で1ポーリング）
-uv run hw-genie arena target-watch -a Alice --target-heroes 46 62 71 35 70 --min-gap 15 --execute
-# snapshotモード: 事前取得した候補を保持し、現在の最大攻撃幅を超えたら1回攻撃（4時間監視の例）
-uv run hw-genie arena find-enemies -a Alice
-uv run hw-genie arena target-watch -a Alice --target-heroes 46 62 71 35 70 --from-snapshot --interval 60 --max-polls 240 --execute
-```
-
-- `arena target-watch` は明示実行の監視ループで常駐サービスではありません（`arena auto` は単発コマンドです）。`--execute` を付けるまで攻撃しません（既定 dry-run）。`--team` を省略すると、アカウントの `arena_defaults.team`（`arena team set <name> --default` で保存）→ プリセットが1件だけならそれ、の順で解決します。
-- 詳細（preflight の exit 条件、dry-run の完了文言、out-of-band 受理の確認例、対象がトップ50外の場合等）: [arena スキル](.agents/skills/arena/SKILL.md)
+</details>
 
 ### Challenge（フレンドリーチャレンジ）
 
@@ -133,7 +223,7 @@ uv run hw-genie multi challenge --yes
 
 - 対象は `--user-id` > `challenge_defaults.user_id` > エラー、type は `--type` > `challenge_defaults.type` > `titan` の順で解決します。`messageId` は personal スレッドの `challenge` メッセージ `id` から自動特定します。チャレンジは**受信者・送信者のどちらもバトルできます**（送信反映まで数秒かかる場合は `battle` が `--wait` 既定10秒までポーリングします）。`multi challenge` は各アカウントから実メッセージを送るため `--yes` 必須です。詳細: [challenge スキル](.agents/skills/challenge/SKILL.md) / [docs/api/CHAT_API.md](docs/api/CHAT_API.md)
 
-### 開発環境のセットアップ（direnv / Nix）
+### その他のセットアップ（Nix / direnv）
 
 [direnv](https://direnv.net/) を使用すると、ディレクトリに移動するだけで `.env` の読み込み、`bin/` 内スクリプトへのパス、Nix flake（`has nix` の場合）と `.venv` の有効化が自動で行われます。
 
@@ -150,7 +240,7 @@ uv sync --locked
 
 ### Docker での実行 (推奨)
 
-環境構築なしでコンテナを使用して認証サーバーや一括実行を起動できます。
+環境構築なしでコンテナを使用して認証サーバーや一括実行を起動できます。以下の `docker` コマンドは、`docker` コマンドがない Podman 環境では `docker` を `podman` に読み替えてください（例: `docker compose` → `podman compose`、`docker run` → `podman run`。Podman Compose プロバイダーが必要です）。
 
 > **イメージの取得**: Docker イメージは GitHub Actions でビルドされ GHCR（`ghcr.io/joichiroakimoto/hw-genie`）に公開されています（main → `latest`、バージョンタグ → `vX.Y.Z`）。ローカルに無い場合は自動 pull され、ローカルビルドは原則不要です（pull 失敗時のみフォールバックでローカルビルド。フォールバック後は `docker compose pull` を実行するまで最新化されません）。初回公開時は GHCR パッケージの可視性を public に変更してください（private のままだと匿名 pull が失敗します。一度 public にすれば、以後の push も public のままです）。最新イメージへ更新するには `docker compose pull` → `docker compose up -d` です（hwda / hwsa の bulk プロファイルごと更新する場合は `--profile bulk` を付けます。例: `docker compose --profile bulk pull`）。
 
@@ -166,7 +256,11 @@ docker compose logs -f
 
 > **Security Note**: 認証サーバーは認証なしでセッション更新・設定書き込み（`/auto-buy/targets`）を受け付けるため、Docker 公開ポートはホストのループバック（`127.0.0.1:8765`）に限定されています（コンテナ内は `0.0.0.0` バインドですが、外部からは到達しません）。ホスト直接実行でも既定は `127.0.0.1` バインドです。データベース (`hw_genie.db`) は `./data` ディレクトリに保存・永続化されます。
 >
-> **コンテナ内のデバッグ**: イメージは Chainguard の最小 Python イメージ（distroless 相当）ベースのためコンテナ内にシェルがありません（`docker compose exec auth-server sh` 等の対話シェルは不可）。ログは通常どおり `docker compose logs -f` で確認できます。ファイルや環境変数の確認はホスト側の bind mount（`./data`・`./src/python/hw_genie`）、`docker inspect`、または `docker compose exec auth-server /usr/bin/python3 /opt/launcher/entrypoint.py python3 -c "..."` で行ってください（`docker compose exec` は ENTRYPOINT を通らないため、entrypoint を明示的に経由して UID を調整します）。`docker run` で直接起動する場合は、ホストポートを公開する前にコンテナ内のバインドを `0.0.0.0` にし、DB の永続化先をマウントしてください（例: リポジトリルートで `docker run -d --name hw-genie -e HW_GENIE_AUTH_HOST=0.0.0.0 -p 127.0.0.1:8765:8765 -v "$PWD/data:/app/data:z" ghcr.io/joichiroakimoto/hw-genie:latest`。`data/` を削除している場合は先に `mkdir -p data` を実行）。SELinux Enforcing 環境で `:z` が必要な場合も含め、rootless/rootful や Docker/Podman を問わず追加の UID 設定は不要です。mount なしでも起動しますが、DB はコンテナ内に作られ、コンテナを削除すると失われます。
+> **コンテナ内のデバッグ**:
+> - イメージは Chainguard の最小 Python イメージ（distroless 相当）ベースのためコンテナ内にシェルがありません（`docker compose exec auth-server sh` 等の対話シェルは不可）。ログは `docker compose logs -f` で確認できます。
+> - DB やソースファイルはホスト側の bind mount（`./data`・`./src/python/hw_genie`）、実行中コンテナの環境変数は `docker inspect` / `podman inspect` で確認できます。環境変数には `TURSO_AUTH_TOKEN` 等の秘匿値が含まれるため、出力を共有・スクリーンショットしないでください。
+> - コンテナ内の Python から確認する場合は `docker compose exec auth-server /usr/bin/python3 /opt/launcher/entrypoint.py /usr/bin/python3 -c "..."` を使います（`exec` は ENTRYPOINT を通らないため、entrypoint を明示的に経由して UID を調整します）。rootless Podman では crun の `write to /proc/self/oom_score_adj` 権限エラーで `exec` が失敗する場合があり、その場合は `docker compose run --rm --no-deps auth-server /usr/bin/python3 -c "..."` で一時コンテナを起動します（実行中の auth-server と同じ DB レプリカを開くため、書き込み確認は読み取り専用にするか auth-server を停止してから行ってください）。
+> - `docker run` で直接起動する場合は、ホストポートを公開する前にコンテナ内のバインドを `0.0.0.0` にし、DB の永続化先をマウントしてください（例: `docker run -d --name hw-genie -e HW_GENIE_AUTH_HOST=0.0.0.0 -p 127.0.0.1:8765:8765 -v "$PWD/data:/app/data:z" ghcr.io/joichiroakimoto/hw-genie:latest`。`data/` を削除している場合は先に `mkdir -p data` を実行）。SELinux Enforcing 環境の `:z` を含め、rootless/rootful や Docker/Podman を問わず追加の UID 設定は不要です。
 
 #### コンテナ内での全アカウント一括実行（並列）
 
@@ -189,14 +283,17 @@ bin/hwsa
 
 ### Turso の利用
 
-Turso を使用する場合は、環境変数 `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`（ローカルレプリカ同期）またはリモート URL 形式の `DATABASE_URL` を指定します（pyturso ドライバの Turso Sync を使用します）。設定項目の全文は [.env.example](.env.example) を参照してください（コピーして `.env` を作成します）。
+Turso を使用する場合は、[.env.example](.env.example) をコピーして `.env` を作成し、`TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`（ローカルレプリカ同期）またはリモート URL 形式の `DATABASE_URL` を設定します（pyturso ドライバの Turso Sync を使用します）。`.env` が存在する場合、ホスト実行時は同じキーのシェル環境変数より `.env` の値が優先されるため、設定は `.env` を編集してください（Docker Compose の補間はシェル優先なので、同じキーをシェルに残さないでください）。下の設定例で、ローカル SQLite の `DATABASE_URL` とリモート URL の `DATABASE_URL` は同時に有効にせず、どちらか一方だけを有効にします。
 
-```bash
+```dotenv
 # ローカルファイル (data/hw_genie.db) を Turso Sync レプリカとして使う
-export TURSO_SYNC_URL="libsql://[your-db].turso.io"
-export TURSO_AUTH_TOKEN="[your-token]"
-# またはリモート URL だけを指定（隔離レプリカ data/hw_genie.remote.db を checkout ごとに pull）
-export DATABASE_URL="libsql://[your-db].turso.io?auth_token=[your-token]"
+DATABASE_URL=sqlite:///./data/hw_genie.db
+TURSO_SYNC_URL=libsql://[your-db].turso.io
+TURSO_AUTH_TOKEN=[your-token]
+
+# リモート URL だけを指定する場合は上の DATABASE_URL 行をコメントアウトし、
+# 下の行を有効化する（隔離レプリカ data/hw_genie.remote.db を checkout ごとに pull）
+# DATABASE_URL=libsql://[your-db].turso.io?auth_token=[your-token]
 ```
 
 入力 URL は `libsql://` / `turso://` / `https://` / `http://`（`http://` は `localhost` / `127.0.0.1` / `::1` のループバックホストのみ。それ以外はトークン漏洩防止のため拒否）と `sqlite+libsql://` 形式を受け付けます（`auth_token` / `authToken` クエリや `<token>@host` ユーザー情報のトークンは `connect_args` へ分離します）。ローカルの `DATABASE_URL` は `sqlite:///./data/hw_genie.db` のほか、`sqlite+libsql:///` / `sqlite+turso_sync:///` 形式も受け付けます。
@@ -228,10 +325,16 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 - 自動同期 (`TURSO_SYNC_ON_CONNECT=true`、既定) では、レプリカ接続のたびに `pull()` をブロック実行し、commit のたびに `push()` を実行します。`false` にすると自動の pull/push を止めますが、明示 `hw-genie sync` は実行できます。
 - 書き込みの隔離 (`TURSO_WRITE_REMOTE=true`): ローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成で `TURSO_READ_REMOTE` が無効な場合のみ、`SessionRepository` の書き込み系メソッド（`update_config` 等）は読み取り用レプリカとは別の隔離ライターレプリカ（`<stem>.write.db`、例: `data/hw_genie.write.db`）を使い、commit のたびに push します。読み取りは引き続きローカルレプリカ（`TURSO_SYNC_ON_CONNECT` で最新化）を使用します。`TURSO_READ_REMOTE=true` 併用時およびリモート URL 形式の `DATABASE_URL` 構成では読み書きとも隔離レプリカ `<stem>.remote.db` を共有し、`TURSO_WRITE_REMOTE` は効果を持ちません（リモート URL では `TURSO_SYNC_URL` も無視されます）。`TURSO_WRITE_REMOTE` 未設定時は読み書きとも同じレプリカ経由で動作します。
 - WAL 競合の自動リトライ: 同一プロセス内では接続時 pull / commit 時 push と書き込みトランザクションが共有ロック（RLock）で直列化され、プロセス間の競合のみ指数バックオフ付きで自動リトライされます（非競合エラーは即時失敗）。頻発する場合は `TURSO_READ_REMOTE=true` の隔離レプリカ構成（`<stem>.remote.db` を使い、チェックアウトごとに pull、ホスト CLI のレプリカとは別ファイル）に切り替えることで構造的に回避できます。
+
+<details>
+<summary>実装メモ・パス解決の詳細（クリックで展開）</summary>
+
 - パス解決: plain SQLite（`TURSO_SYNC_URL` なしの `sqlite://`）では、`sqlite:///./data/hw_genie.db`（`./` 付き相対・推奨）が `PKG_ROOT/data/hw_genie.db`、`sqlite:////abs/path.db`（4スラッシュ）が絶対パス、それ以外の3スラッシュ（例: `sqlite:///foo.db`）は SQLAlchemy/SQLite の標準どおり cwd 相対です（`./` 以外の `../` や `.hidden` は PKG_ROOT に変換せず、クエリパラメータは保持します）。一方、plain でも `sqlite+libsql:///` / `sqlite+turso_sync:///` / `sqlite+turso:///` および hostless の `libsql:///` / `turso:///` は Turso 系ローカル URL として同じ規則で解決されます: `./` 付きは `PKG_ROOT` 基準、4スラッシュは絶対パス、`./` なしの3スラッシュ（例: `sqlite+libsql:///foo.db` / `sqlite+libsql:///data/hw_genie.db`）はリテラル絶対パス `/foo.db` / `/data/...` です（`../` や `.hidden` も PKG_ROOT に変換しません）。例外として、`TURSO_SYNC_URL` 未設定のローカル URL 変換時のみ、非メモリの `file:` URI（例: `sqlite+libsql:///file:db?mode=file&cache=shared`）は絶対パスへ展開せず `sqlite:///file:...&uri=true` へ scheme 変換のみ行い、SQLite URI として名前・パス・クエリ（`mode` / `cache` / `uri=false` 等）を保持します（plain `sqlite:///file:...` と同一規則）。Turso Sync レプリカ（`TURSO_SYNC_URL` あり）も同じ規則で、`sqlite+libsql:///./data/hw_genie.db` / `sqlite:///./data/hw_genie.db`（`./` 付き）が `PKG_ROOT/data/hw_genie.db`、4スラッシュが絶対パス、`./` なしの3スラッシュはリテラル絶対パスとして解決されます。ただしレプリカ構成では非メモリの `file:` URI は同期対象の実ファイルパス（絶対パス）へ展開し、`mode` / `cache` 等の対応外クエリは保持されません（`Ignoring unsupported DATABASE_URL query parameter ...` 警告として破棄）。`mode=memory` 等のインメモリ判定になる `file:` URI は同期レプリカではエラーになります。`./` 付き相対パスはコンテナ(/app/data)とホスト(リポジトリの data/)で同じ .env が使えます。
 - リモート URL のみ指定する構成: `DATABASE_URL=libsql://...` の場合は `data/hw_genie.remote.db` を隔離レプリカとして使い、チェックアウトごとに pull します。
 - 既存レプリカのメタデータ移行: `<db>-info` が数値 `version` を持ち、かつ `generation` または `durable_frame_num` を持つ旧 libSQL 形式の場合、初回接続時に `<db>-info` / `<db>-changes` を `*.pre-pyturso.bak` へ退避し、DB ファイルを維持したまま pyturso の同期メタデータを再初期化してクラウドから pull します。
 - 実装メモ: `hw_genie/core/database.py` の `TursoReplicaDialect` が pyturso の `TursoSyncDialect` を拡張し、接続時 pull・commit 時 push・隔離レプリカの checkout 時 pull を担います。`sqlite+turso_sync://` スキームを内部的に使用します。
+
+</details>
 
 ### 表示・運用の環境変数
 
@@ -248,26 +351,23 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 2. ターミナルで実行:
 
 ```bash
-hw-genie auth --curl 'PASTE_CURL_COMMAND_HERE'
-hw-genie auth --list          # DB キャッシュを表示
-hw-genie auth --list --fresh  # 最新ステータスを取得して DB を更新してから表示（全アカウント並列。-a で単一指定可）
+uv run hw-genie auth --curl 'PASTE_CURL_COMMAND_HERE'
+uv run hw-genie auth --list          # DB キャッシュを表示
+uv run hw-genie auth --list --fresh  # 最新ステータスを取得して DB を更新してから表示（全アカウント並列。-a で単一指定可）
 ```
 
 `auth` の JSON 出力（`--curl` / `--update` / `--info`）と、フラグなしで保存済みヘッダーを表示する経路は、秘匿ヘッダー（`x-auth-*` / `authorization` / `cookie`）を伏字（`***`）で表示します（DB に保存される値は実際のトークンのままです）。`Memo` 列は切り捨てられず、端末幅に応じて複数行に折り返して全文表示されます（改行入りメモはそのまま継続行として表示）。幅は `COLUMNS` 環境変数で固定することもできます。
 
 #### 方法2: 自動キャプチャ (推奨)
 
-1. 認証サーバーを起動:
+1. 認証サーバーを起動します（[手順2](#2-認証サーバーを起動)）。
+2. Tampermonkey / Violentmonkey などのユーザースクリプトマネージャーに、[リリース版 Userscript](https://github.com/JoichiroAkimoto/HW-Genie/releases/latest/download/hw-genie-auth-capture.user.js) をインストールします。
+3. Hero Wars を開くと自動的に認証情報がキャプチャされ、セッションが更新されます。
+4. `uv run hw-genie auth --list` で取得済みアカウントを確認できます。手順の詳細は[クイックスタート](#クイックスタート)も参照してください。
 
-```bash
-hw-genie auth-server
-```
+**ポート変更**: 既定は 8765 です。ホスト直接起動時は `--port` または `.env` の `HW_GENIE_AUTH_PORT` で変更し、Docker Compose は `docker-compose.yml` の `ports` / `HW_GENIE_AUTH_PORT` を変更してコンテナを再作成し、Userscript は `src/userscripts/index.ts` の `AUTH_SERVER_URL` を変更して再ビルド・再インストールします。認証サーバーを使う ToE コマンド（`toe attack` / `toe run` / `multi toe`）は `--auth-server-url` を指定します。詳細は[クイックスタート](#クイックスタート)の手順2を参照してください。管理画面はホスト直接起動時のみ利用できます。
 
-2. ブラウザに Userscript (`src/userscripts/index.ts`) を Tampermonkey 等にインストールし、Hero Wars を開くと自動的に認証情報がキャプチャされ、セッションが更新されます
-
-**ポート変更**: 環境変数 `HW_GENIE_AUTH_PORT` で変更可能（デフォルト: 8765。例: `HW_GENIE_AUTH_PORT=9000 hw-genie auth-server`）
-
-**起動方法の使い分け**: 認証サーバーはホスト直接実行（`hw-genie auth-server`）と Docker 実行（`docker compose up -d auth-server`）のどちらでも起動できます。キャプチャ機能に違いはありません。ホスト直接実行はローカルでの一時利用・開発時（ローカルレプリカをそのまま使用）に、Docker 実行は常駐・長時間運用に向きます（コンテナ内では隔離レプリカ構成（`TURSO_READ_REMOTE=true`、`<stem>.remote.db`。既定データは `data/hw_genie.remote.db`）になり、ホスト CLI のレプリカとの WAL 競合を構造的に回避できます）。常駐させる場合は Docker 実行がおすすめです。
+**起動方法の使い分け**: 認証サーバーはホスト直接実行（`uv run hw-genie auth-server`）と Docker 実行（`docker compose up -d auth-server`）のどちらでも起動できます。キャプチャ機能に違いはありません。ホスト直接実行はローカルでの一時利用・開発時に、Docker 実行は常駐・長時間運用に向きます。`TURSO_SYNC_URL` を設定した構成（ホスト側で `TURSO_READ_REMOTE=true` を有効にしていない場合）では、コンテナの auth-server は `TURSO_READ_REMOTE=true` の隔離レプリカ（`<stem>.remote.db`、既定 `data/hw_genie.remote.db`）を使い、ホスト CLI のレプリカ（`data/hw_genie.db`）との WAL 競合を構造的に回避できます。リモート URL 形式の `DATABASE_URL` 構成ではホスト CLI とコンテナが同じ `data/hw_genie.remote.db` を共有するため、同時に書き込む場合は注意してください。Turso 未設定の既定 SQLite 構成ではホスト CLI と同じ `./data/hw_genie.db` を使うため、同時に書き込む場合は注意してください。
 
 **管理画面**: 認証サーバーの `http://127.0.0.1:8765/ui` でアカウント一覧（セッションは表示しません）と実行履歴（`run_logs`。行をクリックするとログ全文）を閲覧できます（読み取り専用で、設定変更はできません）。画面と API（`/api/ui/*`）はループバック接続のみ許可されるため、ホスト直接実行では利用できますが、Docker 公開ポート経由では接続元がブリッジのゲートウェイ IP と判定されて 403 になります（Docker 常駐時はホスト上の CLI / DB で確認してください）。
 
@@ -319,7 +419,7 @@ HW-Genie の開発を継続・改善するために、[GitHub Sponsors](https://
 <details>
 <summary><strong>Q. 複数端末から同じ DB を使いたい</strong></summary>
 
-各端末で同じ Turso リモート URL を `DATABASE_URL`（例: `libsql://[your-db].turso.io?auth_token=...`）に指定すれば、そのまま共有できます（各端末で隔離レプリカ `data/hw_genie.remote.db` を checkout ごとに pull して使います）。ローカルファイルをキャッシュとして高速化したい場合は `TURSO_SYNC_URL`（Turso Sync レプリカ）を設定してください。詳細は「Turso の利用」を参照してください。
+各端末で同じ Turso リモート URL を `.env` の `DATABASE_URL`（例: `libsql://[your-db].turso.io?auth_token=...`。`.env` がある場合はシェル環境変数より優先されるため `.env` を編集）に指定すれば、そのまま共有できます（各端末で隔離レプリカ `data/hw_genie.remote.db` を checkout ごとに pull して使います）。ローカルファイルをキャッシュとして高速化したい場合は `TURSO_SYNC_URL`（Turso Sync レプリカ）を設定してください。詳細は「Turso の利用」を参照してください。
 </details>
 
 ## 免責事項
