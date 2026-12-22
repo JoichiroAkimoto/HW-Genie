@@ -2740,6 +2740,23 @@ def test_attach_auth_refresher_reloads_fresh_session(monkeypatch):
     client.update_headers.assert_called_once_with({"x-auth-token": "fresh"})
 
 
+def test_attach_auth_refresher_logs_load_failure(monkeypatch, caplog):
+    import logging
+
+    from hw_genie.commands.invasion import attach_auth_refresher
+
+    client = MagicMock()
+
+    def boom(alias, fresh=False):
+        raise RuntimeError("session store unavailable")
+
+    monkeypatch.setattr("hw_genie.commands.invasion.load_session_headers", boom)
+    attach_auth_refresher(client, "Alice")
+    with caplog.at_level(logging.WARNING, logger="hw_genie.commands.invasion"):
+        assert client._invasion_refresh_auth() is None
+    assert "auth refresh load failed for Alice: session store unavailable" in caplog.text
+
+
 def test_send_propagates_second_auth_error(
     mock_client, mock_sleep, monkeypatch
 ):

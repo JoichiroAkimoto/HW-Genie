@@ -211,7 +211,10 @@ def attach_auth_refresher(client: HWClient, account_alias: str | None) -> None:
     def _refresh() -> dict[str, str] | None:
         try:
             fresh = load_session_headers(account_alias, fresh=True)
-        except Exception:  # noqa: BLE001 - auth retry is best-effort here
+        except Exception as exc:  # noqa: BLE001 - auth retry is best-effort here
+            logger.warning(
+                "Invasion auth refresh load failed for %s: %s", account_alias, exc
+            )
             return None
         if not isinstance(fresh, dict) or not get_header(fresh, "x-auth-token"):
             return None
@@ -280,7 +283,8 @@ def _poll_refreshed_auth_token(
             )
             return token
     logger.warning(
-        "Invasion auth refresh gave up after %d poll(s): x-auth-token did not change",
+        "Invasion auth refresh could not confirm a refreshed x-auth-token after "
+        "%d poll(s); giving up auth retry",
         polls,
     )
     return None
@@ -640,7 +644,7 @@ def resolve_farm_target(
         progress = detect_invasion_win_progress(_fetch_quests(client), event_id)
     except (HWAuthError, InvasionInterruptedError):
         raise
-    except Exception as exc:  # noqa: BLE001 - parse/RPC failures use the 59-win fallback
+    except Exception as exc:  # noqa: BLE001 - parse/RPC failures use the default fallback
         logger.warning(
             "Invasion target detection failed while reading quests; "
             "using %d-win fallback: %s",
