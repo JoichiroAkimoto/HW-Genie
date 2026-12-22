@@ -82,7 +82,7 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
   待機は上限（120 秒待ち最大 2 回再送 + 同じ章の再試行最大 2 回）を超えません。
   それでも拒否される場合は待機して再実行するよう案内して停止します。
 - **未エントリーの開催中イベント**: `invasion_getInfo` はイベント開催中でも
-  チャプター未エントリーだと `activeChapterId=0` / `actions=[]` / `fragments=[]`
+  チャプター未エントリーだと `activeChapterId=0` / `actions=[]` / `fragments={}`
   を返します。`id` が残っていれば開催中と判定し、`--farm` や章切り替えで
   `invasion_setActiveChapter` を送って開始します。
 - **`--dry-run`**: `invasion_getInfo` / `shopGetAll` / `inventoryGet` / `shopGet`

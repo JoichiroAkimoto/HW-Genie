@@ -34,6 +34,11 @@ DEFAULT_WATCH_MIN_GAP = 15
 # importing the arena command stack. ``commands.arena`` re-exports it.
 DEFAULT_CANDIDATE_RETRIES = 10
 
+# Invasion stall ``BattleConfigStorage`` getters. Shared by the engine's
+# battle-type detection and ``commands.invasion`` so they cannot drift apart.
+INVASION_TITAN_CONFIG_GETTER = "get_invasionTitan"
+INVASION_HERO_CONFIG_GETTER = "get_invasion"
+
 
 @dataclass
 class BattleEstimate:
@@ -659,7 +664,7 @@ def config_getter_for(battle_type: str | None) -> str:
     """
     value = normalize_battle_type(battle_type)
     if value.startswith("invasion"):
-        return "get_invasionTitan"
+        return INVASION_TITAN_CONFIG_GETTER
     if "titan" in value:
         return "get_titanClanPvp"
     if value in ("pvp_manual", "challenge"):
@@ -682,9 +687,9 @@ def config_getter_for_battle(battle: dict[str, Any]) -> str:
     if isinstance(effects, dict):
         battle_config = effects.get("battleConfig")
         if battle_config == "invasion_titan":
-            return "get_invasionTitan"
+            return INVASION_TITAN_CONFIG_GETTER
         if battle_config == "invasion":
-            return "get_invasion"
+            return INVASION_HERO_CONFIG_GETTER
     return config_getter_for(battle.get("type"))
 
 
@@ -783,6 +788,10 @@ class PlaywrightBattleEngine:
         self.timeout = timeout
         self.game_url = game_url
         self.config_getter = config_getter
+
+    def update_headers(self, headers: dict[str, str]) -> None:
+        """Refresh the stored session headers for subsequent battles."""
+        self.headers = dict(headers)
 
     def calc(self, battle: dict[str, Any]) -> BattleEstimate:  # pragma: no cover - browser
         try:

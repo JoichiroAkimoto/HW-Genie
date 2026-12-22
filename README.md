@@ -132,6 +132,9 @@ uv run hw-genie multi daily --parallel 4
 uv run hw-genie multi daily Alice --parallel 2
 uv run hw-genie multi full Alice --iterations 5
 
+# --yes 不要の実操作（Invasion は確認なしで実行）
+uv run hw-genie multi invasion --farm --max-wins 59
+
 # dry-run（実ゲーム操作なし。multi は終了時に run_logs を書き込みます）
 uv run hw-genie multi quests --dry-run  # 初回は既定設定を DB に初期化
 uv run hw-genie multi asgard-raid --dry-run
@@ -150,7 +153,6 @@ uv run hw-genie multi gift-up --yes --parallel 2
 uv run hw-genie multi gift-reset --yes --max-power 100000
 uv run hw-genie multi asgard-raid --yes
 uv run hw-genie multi challenge --yes
-uv run hw-genie multi invasion --farm --max-wins 59
 
 # --dry-run 非対応（実行すると実操作になる）: daily / full / asgard-shop / toe / battle
 # 書き込みを伴うモードは、--dry-run に対応していれば先に付けて確認してください。

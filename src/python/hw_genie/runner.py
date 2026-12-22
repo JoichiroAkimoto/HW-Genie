@@ -751,6 +751,7 @@ def invasion_routine(
             engine_mode=engine,
             auth_server_url=auth_server_url,
             account_alias=account,
+            client=client,
         )
     if farm:
         return run_invasion_farm(
@@ -2373,6 +2374,8 @@ def summarize_invasion(
             note_base = "surrendered before last"
         elif res.stopped_before_last:
             note_base = "stopped before last"
+        elif res.lives_exhausted:
+            note_base = "lives exhausted"
         elif res.team:
             note_base = "team " + ",".join(str(tid) for tid in res.team)
         else:

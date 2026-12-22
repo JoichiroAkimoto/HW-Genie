@@ -27,6 +27,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from hw_genie.battle.engine import (
+    INVASION_HERO_CONFIG_GETTER,
+    INVASION_TITAN_CONFIG_GETTER,
+)
 from hw_genie.core.client import (
     ApiAction,
     Emojis,
@@ -81,11 +85,6 @@ TARGET_TITAN_IDS: tuple[int, ...] = (4054, 4014, 4052, 4051, 4050)
 #: バトル開始時に既定で指定する精霊。
 DEFAULT_FIRST_SPIRIT_ELEMENT = "distortion"
 DEFAULT_SECOND_SPIRIT_ELEMENT = "fire"
-#: ボスバトルのバトル設定 getter。ゲーム側コードの
-#: ``InvasionActionDescBoss`` が Titan ストールは ``get_invasionTitan``、
-#: Hero ストールは ``get_invasion`` を選ぶ。
-INVASION_TITAN_CONFIG_GETTER = "get_invasionTitan"
-INVASION_HERO_CONFIG_GETTER = "get_invasion"
 #: キャラクター種別ごとの fragments ID 帯。
 TITAN_ID_MIN = 4000
 TITAN_ID_MAX = 4500
@@ -211,6 +210,13 @@ def attach_auth_refresher(client: HWClient, account_alias: str | None) -> None:
             return
         if fresh:
             client.update_headers(fresh)
+            listeners = getattr(client, "_invasion_engine_header_listeners", None)
+            if isinstance(listeners, list):
+                for listener in list(listeners):
+                    try:
+                        listener(fresh)
+                    except Exception:  # noqa: BLE001 - engine refresh is best-effort
+                        pass
 
     setattr(client, "_invasion_refresh_auth", _refresh)
 
@@ -582,7 +588,7 @@ def select_battle_team(
         team.append(titan_id)
         if len(team) >= TEAM_SIZE:
             break
-    return tuple(team) if len(team) == TEAM_SIZE else ()
+    return tuple(team)
 
 
 def _boss_actions(info: dict[str, Any]) -> list[dict[str, Any]]:
@@ -923,6 +929,7 @@ def run_shop_phase(
     if _needs_more_shopping(levels, target_ids, kind, hero_powers):
         try:
             shop_response = fetch_shop(client, effective_shop_id)
+            slots = _parse_slots(shop_response)
         except InvasionReadError as exc:
             print(f"{Emojis.WARNING}{prefix}Failed to fetch invasion shop: {exc}", flush=True)
             return fetch_invasion_info(client)
@@ -930,7 +937,6 @@ def run_shop_phase(
         while True:
             if _cancel_requested():
                 raise InvasionInterruptedError("interrupted by user")
-            slots = _parse_slots(shop_response)
             # 買えるめぼしい枠を優先度順に購入する。
             while True:
                 if _cancel_requested():
@@ -998,18 +1004,21 @@ def run_shop_phase(
                 if _cancel_requested():
                     raise InvasionInterruptedError("interrupted by user")
                 try:
-                    shop_response = _success_response(
+                    refreshed = _success_response(
                         client,
                         ApiAction.SHOP_REFRESH,
                         {"shopId": effective_shop_id},
                         max_retries=0,
                     )
+                    refreshed_slots = _parse_slots(refreshed)
                 except InvasionReadError as exc:
                     print(
                         f"{Emojis.WARNING}{prefix}shopRefresh failed: {exc}",
                         flush=True,
                     )
                     break
+                shop_response = refreshed
+                slots = refreshed_slots
                 refreshes += 1
                 coin -= SHOP_REFRESH_COST
                 result.refreshes += 1
@@ -1228,18 +1237,34 @@ def _end_boss_battle(
     return response
 
 
+def _register_engine_header_listener(client: HWClient, engine: Any) -> None:
+    """認証リフレッシュ時に engine.headers も更新する listener を登録する。"""
+    updater = getattr(engine, "update_headers", None)
+    if not callable(updater):
+        return
+    listeners = getattr(client, "_invasion_engine_header_listeners", None)
+    if not isinstance(listeners, list):
+        listeners = []
+        setattr(client, "_invasion_engine_header_listeners", listeners)
+    listeners.append(updater)
+
+
 def build_invasion_engine(
     headers: dict[str, str],
     *,
     engine_mode: str = "hybrid",
     auth_server_url: str = "http://127.0.0.1:8765",
     account_alias: str | None = None,
+    client: HWClient | None = None,
 ) -> Any:
     """Invasion のバトル計算エンジンを返す（hybrid は userscript ブリッジ）。"""
     from hw_genie.battle.engine import PlaywrightBattleEngine, get_default_engine
 
     if engine_mode == "playwright":
-        return PlaywrightBattleEngine(headers=dict(headers))
+        engine = PlaywrightBattleEngine(headers=dict(headers))
+        if client is not None:
+            _register_engine_header_listener(client, engine)
+        return engine
     user_id = str(get_header(headers, "x-auth-user-id") or "")
     if not user_id:
         try:
@@ -1354,10 +1379,14 @@ def _run_invasion_impl(
         if already_complete:
             result.already_complete = True
             result.chapter_completed = True
+            result.battle_kind = kind
+            if kind is not None:
+                result.fragments = extract_unit_levels(info, kind)
             print(f"{Emojis.INFO}{prefix}Chapter is already complete.", flush=True)
             print(f"{Emojis.INFO}{prefix}Dry-run: no Invasion operations executed.", flush=True)
             return result
         if _lives(info) <= 0:
+            result.lives_exhausted = True
             result.error = "no lives left"
             print(f"{Emojis.WARNING}{prefix}No lives left; cannot continue.", flush=True)
             print(f"{Emojis.INFO}{prefix}Dry-run: no Invasion operations executed.", flush=True)
@@ -1407,11 +1436,10 @@ def _run_invasion_impl(
             return result
         result.coin_balance = coin
         slots: dict[int, dict[str, Any]] = {}
-        if shop_id is not None:
-            try:
-                slots = _parse_slots(fetch_shop(client, shop_id))
-            except InvasionReadError as exc:
-                print(f"{Emojis.WARNING}{prefix}shopGet failed: {exc}", flush=True)
+        try:
+            slots = _parse_slots(fetch_shop(client, shop_id))
+        except InvasionReadError as exc:
+            print(f"{Emojis.WARNING}{prefix}shopGet failed: {exc}", flush=True)
         desired = [
             slot_id
             for slot_id, slot in slots.items()
@@ -1422,8 +1450,8 @@ def _run_invasion_impl(
         ]
         print(
             f"{Emojis.INFO}{prefix}Fragments: {levels} | team: {result.team or '-'} | "
-            f"shop: {shop_id if shop_id is not None else '-'} | "
-            f"stall coins: {coin if coin is not None else '-'} | "
+            f"shop: {shop_id} | "
+            f"stall coins: {coin} | "
             f"desired shop slots: {desired or 'none'}",
             flush=True,
         )
@@ -1969,6 +1997,17 @@ def _run_invasion_farm_impl(
             flush=True,
         )
         if active_chapter != resolved_chapter or already_complete or lives <= 0:
+            result.already_complete = already_complete
+            if already_complete:
+                result.chapter_completed = True
+            result.lives_exhausted = lives <= 0
+            result.battle_kind = kind
+            if kind is not None:
+                result.fragments = extract_unit_levels(info, kind)
+            if not already_complete and lives > 0:
+                result.last_error = (
+                    f"dry-run: would re-enter chapter {resolved_chapter}"
+                )
             print(
                 f"{Emojis.INFO}{prefix}Dry-run: would re-enter chapter {resolved_chapter} "
                 "(reset progress and recover lives).",

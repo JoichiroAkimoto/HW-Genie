@@ -3736,6 +3736,7 @@ def test_invasion_routine_non_farm_builds_engine_and_forwards_options(
             "engine_mode": "playwright",
             "auth_server_url": "http://bridge:9999",
             "account_alias": "Alice",
+            "client": client,
         },
     )
     run_client, kwargs = captured["run"]
@@ -3986,3 +3987,210 @@ def test_invasion_run_log_and_summary_interrupted_with_real_error(capsys):
     assert "❌ Failed (1): Alice (invasion failed: shopBuy failed (ServerError))" in out
     assert "⏸ Interrupted" not in out
     assert "✅ 0 account(s) completed, ⏸ 0 interrupted, ❌ 1 failed." in out
+
+
+def test_playwright_engine_headers_follow_auth_refresh(monkeypatch):
+    from hw_genie.commands.invasion import attach_auth_refresher, build_invasion_engine
+    from hw_genie.core.client import HWClient
+
+    client = HWClient(headers={"x-auth-token": "old"})
+    seen: dict = {}
+
+    def fake_load(alias, fresh=False):
+        seen["alias"] = alias
+        seen["fresh"] = fresh
+        return {"x-auth-token": "fresh"}
+
+    monkeypatch.setattr("hw_genie.commands.invasion.load_session_headers", fake_load)
+    attach_auth_refresher(client, "Alice")
+    engine = build_invasion_engine(
+        {"x-auth-token": "old"},
+        engine_mode="playwright",
+        account_alias="Alice",
+        client=client,
+    )
+    assert engine.headers["x-auth-token"] == "old"
+    client._invasion_refresh_auth()
+    assert seen == {"alias": "Alice", "fresh": True}
+    assert client.headers["x-auth-token"] == "fresh"
+    assert engine.headers["x-auth-token"] == "fresh"
+
+
+def test_shop_phase_shop_get_invalid_shape_warns_and_continues(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import InvasionResult, run_shop_phase
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1},
+    )
+    updated = _info([_boss_payload(2758, wins=0)], fragments=info["fragments"])
+    mock_call.side_effect = [
+        _res_from({"coin": {"1080": 40}}),
+        _res_from({"id": 2064}),
+        _res_from(updated),
+    ]
+    result = InvasionResult(chapter_id=CHAPTER_ID)
+    returned = run_shop_phase(client, info, result, "", shop_id=2064)
+    assert returned is updated
+    assert result.failed == 0
+    assert result.items_bought == 0
+    assert ApiAction.SHOP_BUY not in _call_names(mock_call)
+    assert "Failed to fetch invasion shop" in capsys.readouterr().out
+
+
+def test_shop_phase_shop_refresh_invalid_shape_warns_and_stops_refreshing(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import InvasionResult, run_shop_phase
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1},
+    )
+    slot = {
+        "id": 1,
+        "reward": {"invasionFragmentTitan": {"4001": 1}},
+        "bought": False,
+        "cost": {"coin": {"1080": 24}},
+    }
+    updated = _info([_boss_payload(2758, wins=0)], fragments=info["fragments"])
+    mock_call.side_effect = [
+        _res_from({"coin": {"1080": 40}}),
+        _res_from({"id": 2064, "slots": {"1": slot}}),
+        _res_from({"id": 2064}),
+        _res_from(updated),
+    ]
+    result = InvasionResult(chapter_id=CHAPTER_ID)
+    returned = run_shop_phase(client, info, result, "", shop_id=2064)
+    assert returned is updated
+    assert result.failed == 0
+    assert result.refreshes == 0
+    assert _call_names(mock_call) == [
+        ApiAction.INVENTORY_GET,
+        ApiAction.SHOP_GET,
+        ApiAction.SHOP_REFRESH,
+        ApiAction.INVASION_GET_INFO,
+    ]
+    assert "shopRefresh failed" in capsys.readouterr().out
+
+
+def test_dry_run_shop_get_api_failure_warns_and_exits_zero(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1},
+    )
+    mock_call.side_effect = [
+        _res_from(info),
+        _res_from(TITAN_SHOP_ALL),
+        _res_from({"coin": {"1080": 40}}),
+        _err_res("SomeError"),
+    ]
+    result = run_invasion(client, dry_run=True, account_alias="Alice")
+    assert result.is_failure is False
+    assert result.failed == 0
+    assert result.shop_id == 2064
+    assert result.coin_balance == 40
+    assert _call_names(mock_call) == [
+        ApiAction.INVASION_GET_INFO,
+        ApiAction.SHOP_GET_ALL,
+        ApiAction.INVENTORY_GET,
+        ApiAction.SHOP_GET,
+    ]
+    assert "shopGet failed" in capsys.readouterr().out
+
+
+def test_result_payload_prefers_estimate_server_version_over_progress_v():
+    from hw_genie.commands.invasion import _result_payload_from_estimate
+
+    est = BattleEstimate(
+        win=True,
+        stars=3,
+        progress=[{"v": 307, "attackers": {"heroes": {"0": {"hp": 1}}}}],
+        server_version=308,
+    )
+    payload = _result_payload_from_estimate(est)
+    assert payload == {"win": True, "stars": 3, "serverVersion": 308}
+
+
+def test_dry_run_early_return_flags_and_summary_notes(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import run_invasion, run_invasion_farm
+    from hw_genie.runner import summarize_invasion
+
+    client, mock_call = mock_client
+    fragments = {"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1}
+
+    # Already complete dry-run keeps battle_kind/fragments like a real run.
+    complete_info = _info([_boss_payload(2758, wins=1)], fragments=fragments)
+    mock_call.side_effect = [_res_from(complete_info)]
+    complete = run_invasion(client, dry_run=True)
+    assert complete.already_complete is True
+    assert complete.chapter_completed is True
+    assert complete.battle_kind == "titan"
+    assert complete.fragments == {4050: 3, 4051: 3, 4054: 3, 4010: 1, 4014: 1}
+    assert summarize_invasion([("Alice", (complete, None))], dry_run=True) == 0
+    assert "already complete" in capsys.readouterr().out
+
+    # No lives dry-run sets lives_exhausted and has a non-dash Note.
+    dead_info = _info([_boss_payload(2758, wins=0)], fragments=fragments, lives=0)
+    mock_call.reset_mock()
+    mock_call.side_effect = [_res_from(dead_info)]
+    dead = run_invasion(client, dry_run=True)
+    assert dead.lives_exhausted is True
+    assert dead.error == "no lives left"
+    assert summarize_invasion([("Bob", (dead, None))], dry_run=True) == 1
+    out = capsys.readouterr().out
+    assert "no lives left" in out
+
+    # Farm dry-run re-entry path carries kind/fragments and a re-entry Note.
+    reenter_info = _hero_info([_boss_payload(2623, wins=0)], active_chapter=0)
+    mock_call.reset_mock()
+    mock_call.side_effect = [_res_from(reenter_info)]
+    reenter = run_invasion_farm(client, dry_run=True, max_wins=1)
+    assert reenter.is_failure is False
+    assert reenter.battle_kind == "hero"
+    assert reenter.fragments == {10: 3, 41: 3}
+    assert reenter.last_error == "dry-run: would re-enter chapter 3121000024"
+    assert summarize_invasion([("Carol", (reenter, None))], dry_run=True) == 0
+    assert "would re-enter chapter" in capsys.readouterr().out
+
+    # Farm dry-run with no lives reports lives exhausted in the Note.
+    dead_hero = _hero_info(
+        [_boss_payload(2623, wins=0)], lives=0, active_chapter=CHAPTER_ID_HERO
+    )
+    mock_call.reset_mock()
+    mock_call.side_effect = [_res_from(dead_hero)]
+    dead_farm = run_invasion_farm(client, dry_run=True, max_wins=1)
+    assert dead_farm.lives_exhausted is True
+    assert dead_farm.battle_kind == "hero"
+    assert dead_farm.fragments == {10: 3, 41: 3}
+    assert summarize_invasion([("Dave", (dead_farm, None))], dry_run=True) == 0
+    assert "lives exhausted" in capsys.readouterr().out
+
+
+def test_summarize_invasion_already_complete_and_unavailable(capsys):
+    from hw_genie.commands.invasion import InvasionResult
+    from hw_genie.runner import summarize_invasion
+
+    complete = InvasionResult(
+        chapter_id=CHAPTER_ID,
+        already_complete=True,
+        chapter_completed=True,
+    )
+    assert summarize_invasion([("Alice", (complete, None))]) == 0
+    assert "already complete" in capsys.readouterr().out
+
+    assert summarize_invasion([("Bob", (None, None))]) == 1
+    out = capsys.readouterr().out
+    assert "Bob (invasion result unavailable)" in out
+    assert "❌ 1 failed." in out
