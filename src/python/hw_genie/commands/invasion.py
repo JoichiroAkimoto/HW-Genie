@@ -11,7 +11,8 @@
    ``shopRefresh`` で更新し、コインの範囲で購入を続ける。
 3. 現在のフラグメントから 5 体のチームを選び、``invasion_bossStart`` で
    バトルを開始する。サーバーは ``progress`` を再シミュレーションして検証
-   するため、結果は既存のゲームエンジン（Dev userscript ブリッジ）で計算し、
+   するため、結果は選択したゲームエンジン（``hybrid``: Dev userscript ブリッジ /
+   ``playwright``）で計算し、
    ``invasion_bossEnd`` に送る。固定の ``progress`` を送ると ``invalidBattle``
    になる。
 4. ``invasion_getInfo`` で次のボスを確認し、全ボス撃破まで繰り返す。
@@ -1577,6 +1578,14 @@ def _run_invasion_impl(
         return result
     result.chapter_id = resolved_chapter
     active_chapter = safe_int(info.get("activeChapterId"), 0)
+    if dry_run and active_chapter != resolved_chapter:
+        result.last_error = f"dry-run: would set active chapter to {resolved_chapter}"
+        print(
+            f"{Emojis.INFO}{prefix}Dry-run: would set active chapter to {resolved_chapter}.",
+            flush=True,
+        )
+        print(f"{Emojis.INFO}{prefix}Dry-run: no Invasion operations executed.", flush=True)
+        return result
     kind = detect_invasion_kind(info)
     shop_hint: int | None = None
     if dry_run and kind is None:
@@ -1606,16 +1615,6 @@ def _run_invasion_impl(
             result.lives_exhausted = True
             result.error = "no lives left"
             print(f"{Emojis.WARNING}{prefix}No lives left; cannot continue.", flush=True)
-            print(f"{Emojis.INFO}{prefix}Dry-run: no Invasion operations executed.", flush=True)
-            return result
-        if active_chapter != resolved_chapter:
-            result.last_error = (
-                f"dry-run: would set active chapter to {resolved_chapter}"
-            )
-            print(
-                f"{Emojis.INFO}{prefix}Dry-run: would set active chapter to {resolved_chapter}.",
-                flush=True,
-            )
             print(f"{Emojis.INFO}{prefix}Dry-run: no Invasion operations executed.", flush=True)
             return result
         if kind is None:

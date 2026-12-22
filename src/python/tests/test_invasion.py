@@ -1023,6 +1023,7 @@ def test_fetch_hero_powers_filters_non_hero_and_rejects_empty(
         _res_from(
             {
                 "4": {"id": 4, "type": "hero", "power": 1000},
+                "5": {"id": 5, "type": "pet", "power": 999999},
                 "9001": {"id": 9001, "type": "pet", "power": 999999},
                 "6000": {"id": 6000, "power": 888888},
                 "46": {"id": 46, "power": 500},
@@ -1033,7 +1034,11 @@ def test_fetch_hero_powers_filters_non_hero_and_rejects_empty(
 
     for response in (
         {},
+        # In-band id but explicit non-hero type: excluded by type, not id.
+        {"5": {"id": 5, "type": "pet", "power": 999999}},
+        # Out-of-band non-hero type and missing type: both excluded by id.
         {"9001": {"id": 9001, "type": "pet", "power": 999999}},
+        {"6000": {"id": 6000, "power": 888888}},
     ):
         mock_call.reset_mock()
         mock_call.side_effect = [_res_from(response)]
@@ -1436,7 +1441,8 @@ def test_no_lives_stops_before_switching_chapter(mock_client, mock_sleep, capsys
     assert "no lives left" in capsys.readouterr().out
 
     mock_call.reset_mock()
-    mock_call.side_effect = [_res_from(info)]
+    matching_active = _hero_info([], lives=0, active_chapter=CHAPTER_ID_HERO)
+    mock_call.side_effect = [_res_from(matching_active)]
     dry = run_invasion(client, dry_run=True)
     assert dry.is_failure is True
     assert dry.error == "no lives left"
@@ -6094,6 +6100,67 @@ def test_dry_run_active_chapter_mismatch_returns_before_plan(
     out = capsys.readouterr().out
     assert f"would set active chapter to {CHAPTER_ID}" in out
     assert "Dry-run: no Invasion operations executed." in out
+
+
+def test_dry_run_active_chapter_mismatch_with_zero_lives(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={"4050": 3, "4051": 3, "4054": 3},
+        lives=0,
+        active_chapter=111,
+    )
+    mock_call.side_effect = [_res_from(info)]
+    result = run_invasion(client, dry_run=True, chapter_id=CHAPTER_ID)
+    assert result.is_failure is False
+    assert result.error is None
+    assert result.last_error == f"dry-run: would set active chapter to {CHAPTER_ID}"
+    assert result.fragments == {}
+    assert result.team == ()
+    assert result.shop_id is None
+    assert _call_names(mock_call) == [ApiAction.INVASION_GET_INFO]
+    out = capsys.readouterr().out
+    assert f"would set active chapter to {CHAPTER_ID}" in out
+    assert "Dry-run: no Invasion operations executed." in out
+    assert "no lives left" not in out
+    assert "kind=titan" not in out
+    assert "lives=0" not in out
+    assert "boss=2758" not in out
+
+
+def test_dry_run_active_chapter_mismatch_with_unknown_kind_and_shop_failure(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={},
+        active_chapter=111,
+    )
+    # A failing shopGetAll response is queued to prove the mismatch path never
+    # reaches shop detection.
+    mock_call.side_effect = [_res_from(info), _err_res("NotAvailable")]
+    result = run_invasion(client, dry_run=True, chapter_id=CHAPTER_ID)
+    assert result.is_failure is False
+    assert result.error is None
+    assert result.last_error == f"dry-run: would set active chapter to {CHAPTER_ID}"
+    assert result.fragments == {}
+    assert result.team == ()
+    assert result.shop_id is None
+    assert _call_names(mock_call) == [ApiAction.INVASION_GET_INFO]
+    out = capsys.readouterr().out
+    assert f"would set active chapter to {CHAPTER_ID}" in out
+    assert "Dry-run: no Invasion operations executed." in out
+    assert "Could not detect Invasion shop yet" not in out
+    assert "kind=" not in out
+    assert "lives=" not in out
+    assert "boss=" not in out
 
 
 def test_farm_does_not_duplicate_interrupted_message(

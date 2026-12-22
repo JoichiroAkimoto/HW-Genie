@@ -824,10 +824,11 @@ async function computeBattle(
           : battleConfigFor(b.type, b.effects),
       );
     } catch (e) {
-      // Ordinal drift after a game update lands here — the key names above
-      // identify which resolver broke, so compare with HerowarsHelper.
-      lastComputeError = `engine ordinal resolution failed: ${String(e)}`;
-      log("computeBattle: engine ordinal resolution failed:", e);
+      // A missing/renamed config getter (or a broken property mapping) lands
+      // here — the key names above identify which resolver broke, so compare
+      // with HerowarsHelper.
+      lastComputeError = `engine config getter resolution failed: ${String(e)}`;
+      log("computeBattle: engine config getter resolution failed:", e);
       return null;
     }
     let configStorageKey: string | null = null;

@@ -52,7 +52,8 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
 - **バトル結果**: bridge が job queue stall / timeout を返した場合は、可視ゲームタブを
   維持するよう警告しつつ 10 秒待って最大 2 回再計算します。
   `invasion_bossEnd` の `progress` はサーバーが再シミュレーションする
-  ため、固定値は送らず既存のゲームエンジン（Dev userscript ブリッジ）で計算します。
+  ため、固定値は送らず選択したゲームエンジン（`hybrid`: Dev userscript ブリッジ /
+  `playwright`）で計算します。
   ブリッジジョブにはイベント種別に応じた `configGetter` を渡します
   （Titan: `get_invasionTitan`、Hero: `get_invasion`）。固定 `progress` を送ると
   現行サーバーでは `invalidBattle` で拒否されます。ゲームエンジンが両側の heroes が
@@ -157,12 +158,15 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
   み。dry-run は計画表示として exit 0）、イベント未開催は exit 1（`multi` では該当
   アカウントを失敗として集計）。`--dry-run` でもライフ 0・イベント未開催・チャプター
   ID 解決失敗・種別判定不能・`shopGetAll` 失敗・`inventoryGet` 失敗・`heroGetAll`
-  失敗は exit 1 です。ただし `--farm --dry-run` で章の再エントリー予定を表示する
-  早期終了（ライフ 0・別チャプター・完了済みを含む）は計画表示として exit 0 です
-  （単体 `invasion --dry-run` のライフ 0・種別判定不能は exit 1）。また完了済み
-  （`already_complete`）の表示を優先するため、完了済みの単体 `invasion --dry-run`
-  は種別判定不能および `shopGetAll` 失敗でも警告のみで exit 0 です。認証エラーは
-  `HWAuthError` として上位で処理されます。
+  失敗は exit 1 です。ただし単体 `invasion --dry-run` で `activeChapterId` が対象
+  チャプターと異なる場合は、「would set active chapter」の早期終了がライフ 0・
+  種別判定不能・`shopGetAll` 失敗・完了済み表示より優先され、旧チャプターの状態を
+  表示せず exit 0 です。`--farm --dry-run` で章の再エントリー予定を表示する早期終了
+  （ライフ 0・別チャプター・完了済みを含む）も計画表示として exit 0 です（単体
+  `invasion --dry-run` のライフ 0・種別判定不能は、章不一致の早期終了に該当しない
+  場合 exit 1）。また完了済み（`already_complete`）の表示を優先するため、章不一致
+  でない完了済みの単体 `invasion --dry-run` は種別判定不能および `shopGetAll` 失敗
+  でも警告のみで exit 0 です。認証エラーは `HWAuthError` として上位で処理されます。
   例外として、`shopGet` 失敗と `shopRefresh` 失敗は警告のみで戦闘へ継続し、`shopBuy`
   の `NotEnough` は残コイン 0 で購入終了して戦闘へ継続します（いずれも失敗にしません。
   dry-run の `shopGet` 失敗も同じく警告継続です）。

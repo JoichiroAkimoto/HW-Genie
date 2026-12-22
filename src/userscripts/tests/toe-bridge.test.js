@@ -1246,7 +1246,7 @@ test("tick stops draining when shouldStop turns true", async () => {
     assert.strictEqual(claims, 1);
     assert.strictEqual(submits, 1);
     // The dummy payload carries the failing stage for CLI diagnostics.
-    assert.match(submittedBody.result.error, /ordinal resolution failed/);
+    assert.match(submittedBody.result.error, /config getter resolution failed/);
   } finally {
     globalThis.fetch = origFetch;
     if (prevWindow === undefined) delete globalThis.window;

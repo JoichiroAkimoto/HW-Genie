@@ -614,10 +614,11 @@ Clear an Invasion chapter from start to finish: auto-detect Titan/Hero, select e
 fragments in the detected stall shop, and battle bosses through the game-engine bridge. --farm
 repeats chapter clears by re-entering after chapter completion, lives exhausted, 3 consecutive
 losses to the same boss, insufficient units, or --stop-before-last/--surrender-before-last until the
-remaining event quest wins are reached (or --max-wins N). It stops immediately when the win quest is
-already complete and falls back to 59 wins only when quest progress cannot be determined
-(invasion_getInfo / questGetAll read or parse failure, unknown event id, etc.). --dry-run only shows
-state, shop, and team plans without changing anything.
+remaining event quest wins are reached (or --max-wins N, which explicitly adds N wins without
+reading quest progress). When --max-wins is omitted it stops immediately if the win quest is already
+complete and falls back to 59 wins only when quest progress cannot be determined (invasion_getInfo /
+questGetAll read or parse failure, unknown event id, etc.). --dry-run only shows state, shop, and
+team plans without changing anything.
 
 options:
   -h, --help            show this help message and exit
@@ -2499,8 +2500,9 @@ fragments in the detected stall shop, and battle bosses through the game-engine 
 repeats chapter clears per account by re-entering after chapter completion, lives exhausted, 3
 consecutive losses to the same boss, insufficient units, or
 --stop-before-last/--surrender-before-last until the remaining event quest wins are reached (or
---max-wins N). It stops immediately when the win quest is already complete and falls back to 59 wins
-only when quest progress cannot be determined (invasion_getInfo / questGetAll read or parse failure,
+--max-wins N, which explicitly adds N wins without reading quest progress). When --max-wins is
+omitted it stops immediately if the win quest is already complete and falls back to 59 wins only
+when quest progress cannot be determined (invasion_getInfo / questGetAll read or parse failure,
 unknown event id, etc.). --dry-run only shows state/shop/team plans without changing anything.
 
 positional arguments:
