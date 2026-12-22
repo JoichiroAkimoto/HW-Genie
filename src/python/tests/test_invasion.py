@@ -705,7 +705,7 @@ def test_empty_engine_progress_refuses_boss_end(mock_client, mock_sleep):
     mock_call.side_effect = lambda *a, **k: next(responses)
     engine = _FakeEngine(
         win=False,
-        progress=[{"attackers": {"heroes": {}}}],
+        progress=[{"attackers": {"heroes": {}}, "defenders": {"heroes": {}}}],
         diag="config lookup failed",
     )
     result = run_invasion(client, chapter_id=CHAPTER_ID, engine=engine)
@@ -2902,7 +2902,7 @@ def test_missing_lives_defaults_to_three_after_loss_and_warning_emoji(
     assert "🏆 " not in out
 
 
-def test_progress_requires_non_empty_attackers():
+def test_progress_has_heroes_accepts_either_side_and_rejects_both_empty():
     from hw_genie.commands.invasion import _progress_has_heroes
 
     assert (
@@ -2914,7 +2914,7 @@ def test_progress_requires_non_empty_attackers():
                 }
             ]
         )
-        is False
+        is True
     )
     assert (
         _progress_has_heroes(
@@ -2922,42 +2922,77 @@ def test_progress_requires_non_empty_attackers():
         )
         is True
     )
+    assert (
+        _progress_has_heroes(
+            [
+                {
+                    "attackers": {"heroes": {}},
+                    "defenders": {"heroes": {}},
+                }
+            ]
+        )
+        is False
+    )
 
 
-def test_defenders_only_progress_refuses_boss_end(mock_client, mock_sleep):
+def test_all_dead_defeat_progress_is_sent_and_retries_same_boss(
+    mock_client, mock_sleep
+):
     from hw_genie.commands.invasion import run_invasion
 
     client, mock_call = mock_client
-    info = _info(
-        [_boss_payload(2758, wins=0)],
-        fragments={"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1},
-    )
-    responses = iter(
-        [
-            _res_from(info),
-            _res_from(TITAN_SHOP_ALL),
-            _res_from({"emblemIds": []}),
-            _res_from({"coin": {"1080": 0}}),
-            _res_from({"id": 2064, "slots": {}}),
-            _res_from(info),
-            _res_from(_battle(2758)),
-        ]
-    )
-    mock_call.side_effect = lambda *a, **k: next(responses)
+    fragments = {"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1}
+    state = {"losses": 0}
+
+    def info_for():
+        return _info(
+            [_boss_payload(2758, wins=0)],
+            fragments=fragments,
+            lives=max(0, 3 - state["losses"]),
+        )
+
+    def fake_call(payload, **kwargs):
+        call = payload["calls"][0]
+        name = call["name"]
+        if name == ApiAction.INVASION_GET_INFO:
+            return _res_from(info_for())
+        if name == ApiAction.SHOP_GET_ALL:
+            return _res_from(TITAN_SHOP_ALL)
+        if name == ApiAction.INVASION_ROLL_EMBLEMS:
+            return _res_from({"emblemIds": []})
+        if name == ApiAction.INVENTORY_GET:
+            return _res_from({"coin": {"1080": 0}})
+        if name == ApiAction.SHOP_GET:
+            return _res_from({"id": 2064, "slots": {}})
+        if name == ApiAction.INVASION_BOSS_START:
+            return _res_from(_battle(2758))
+        if name == ApiAction.INVASION_BOSS_END:
+            assert call["args"]["result"]["win"] is False
+            state["losses"] += 1
+            return _res_from({"replay": {}, "reward": {}})
+        raise AssertionError(f"unexpected call: {name}")
+
+    mock_call.side_effect = fake_call
     engine = _FakeEngine(
+        win=False,
+        stars=0,
         progress=[
             {
                 "attackers": {"heroes": {}},
                 "defenders": {"heroes": {"0": {"hp": 1}}},
             }
-        ]
+        ],
     )
     result = run_invasion(
         client, chapter_id=CHAPTER_ID, engine=engine, battle_delay=0
     )
-    assert result.is_failure is True
-    assert "empty progress" in (result.last_error or "")
-    assert ApiAction.INVASION_BOSS_END not in _call_names(mock_call)
+    assert result.losses == 3
+    assert result.lives_exhausted is True
+    calls = _all_calls(mock_call)
+    boss_ends = [c for c in calls if c["name"] == ApiAction.INVASION_BOSS_END]
+    assert len(boss_ends) == 3
+    assert all(c["args"]["id"] == 2758 for c in boss_ends)
+    assert _call_names(mock_call).count(ApiAction.INVASION_BOSS_START) == 3
 
 
 def test_run_invasion_unentered_event_sends_set_active_chapter(
@@ -2974,7 +3009,6 @@ def test_run_invasion_unentered_event_sends_set_active_chapter(
     )
     mock_call.side_effect = [
         _res_from(info),
-        _res_from(HERO_SHOP_ALL),
         _res_from({"invasion": complete}),
         _res_from(complete),
     ]
@@ -2984,7 +3018,6 @@ def test_run_invasion_unentered_event_sends_set_active_chapter(
     names = _call_names(mock_call)
     assert names == [
         ApiAction.INVASION_GET_INFO,
-        ApiAction.SHOP_GET_ALL,
         ApiAction.INVASION_SET_ACTIVE_CHAPTER,
         ApiAction.INVASION_GET_INFO,
     ]
@@ -5093,7 +5126,7 @@ def test_shop_phase_skips_shop_rpcs_when_team_all_level_7(
     from hw_genie.commands.invasion import InvasionResult, run_shop_phase
 
     client, mock_call = mock_client
-    maxed = {"4050": 7, "4051": 7, "4054": 7, "4010": 7, "4014": 7}
+    maxed = {"4050": 7, "4051": 7, "4054": 7, "4010": 7, "4014": 7, "4052": 7}
     info = _info([_boss_payload(2758, wins=0)], fragments=maxed)
     updated = _info([_boss_payload(2758, wins=0)], fragments=maxed)
     mock_call.side_effect = [
@@ -5854,3 +5887,71 @@ def test_attach_auth_refresher_logs_listener_failure(monkeypatch, caplog):
         "Invasion engine header refresh listener failed for Alice: listener boom"
         in caplog.text
     )
+
+
+def test_needs_more_shopping_aligns_with_desired_hero_and_titan_targets():
+    from hw_genie.commands.invasion import (
+        TARGET_TITAN_IDS,
+        _desired_slot_key,
+        _needs_more_shopping,
+    )
+
+    hero_levels = {10: 7, 41: 7, 2: 7, 16: 7, 4: 7}
+    base_powers = {10: 1000, 41: 1000, 2: 1000, 16: 1000, 4: 1000}
+    assert _needs_more_shopping(hero_levels, (), "hero", base_powers) is False
+    high_powers = {**base_powers, 46: 2000}
+    assert _needs_more_shopping(hero_levels, (), "hero", high_powers) is True
+    low_powers = {**base_powers, 17: 500}
+    assert _needs_more_shopping(hero_levels, (), "hero", low_powers) is False
+    hero_slot = {
+        "reward": {"invasionFragmentHero": {"46": 1}},
+        "bought": False,
+        "cost": {"coin": {"1080": 12}},
+    }
+    assert _desired_slot_key(1, hero_slot, hero_levels, (), "hero", high_powers)
+
+    titan_levels = {4054: 7, 4014: 7, 4051: 7, 4050: 7, 4010: 7}
+    assert (
+        _needs_more_shopping(titan_levels, TARGET_TITAN_IDS, "titan") is True
+    )
+    titan_slot = {
+        "reward": {"invasionFragmentTitan": {"4052": 1}},
+        "bought": False,
+        "cost": {"coin": {"1080": 12}},
+    }
+    assert _desired_slot_key(
+        1, titan_slot, titan_levels, TARGET_TITAN_IDS, "titan"
+    )
+    titan_all = {**titan_levels, 4052: 7}
+    assert (
+        _needs_more_shopping(titan_all, TARGET_TITAN_IDS, "titan") is False
+    )
+
+
+def test_run_invasion_unknown_kind_calls_shop_get_all_once(
+    mock_client, mock_sleep
+):
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={},
+        active_chapter=CHAPTER_ID,
+    )
+    mock_call.side_effect = [
+        _res_from(info),
+        _res_from(TITAN_SHOP_ALL),
+    ]
+    result = run_invasion(
+        client,
+        chapter_id=CHAPTER_ID,
+        engine=_FakeEngine(),
+        stop_before_last=True,
+        battle_delay=0,
+    )
+    assert result.stopped_before_last is True
+    assert result.is_failure is False
+    names = _call_names(mock_call)
+    assert names == [ApiAction.INVASION_GET_INFO, ApiAction.SHOP_GET_ALL]
+    assert names.count(ApiAction.SHOP_GET_ALL) == 1

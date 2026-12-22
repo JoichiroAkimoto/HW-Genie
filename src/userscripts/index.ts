@@ -324,8 +324,8 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
 
   // document-start で即時に ToE / Invasion トラップだけ仕掛ける（バンドル実行前に
   // 間に合わせるため）。通常版は TOE_ENABLED=false で不実行（#134）。
-  // XHR フック・送信ポーリング・ToE / Invasion poll は従来通り
-  // DOMContentLoaded 以降に遅延させ、HW Goodwin 等のラッパーと共存する。
+  // XHR フック・送信ポーリング・ToE / Invasion poll は DOMContentLoaded 以降に
+  // 遅延させ、HW Goodwin 等のラッパーと共存する。
   ensureEngineBridge();
 
   if (document.readyState === "loading") {

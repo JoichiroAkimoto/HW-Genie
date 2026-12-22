@@ -855,11 +855,29 @@ def _needs_more_shopping(
     kind: str = "titan",
     hero_powers: dict[int, int] | None = None,
 ) -> bool:
-    """まだ購入の余地があるか（5 体未満 or 現在の編成にレベル 7 未満がいる）。"""
+    """まだ購入の余地があるか。
+
+    5 体未満、現在の編成にレベル 7 未満がいる場合に加え、``_desired_slot_key``
+    が購入対象にする未所持ユニット（Hero は編成最弱より高 power、Titan は
+    未取得の目標 ID）も対象にする。
+    """
     if len(levels) < TEAM_SIZE:
         return True
     team = select_battle_team(levels, target_ids, kind, hero_powers)
-    return any(levels.get(unit_id, 0) < MAX_UNIT_LEVEL for unit_id in team)
+    if any(levels.get(unit_id, 0) < MAX_UNIT_LEVEL for unit_id in team):
+        return True
+    if kind == "hero":
+        powers = hero_powers or {}
+        weakest_power = (
+            min(powers.get(unit_id, 0) for unit_id in team)
+            if len(team) == TEAM_SIZE
+            else 0
+        )
+        return any(
+            power > 0 and hero_id not in levels and power > weakest_power
+            for hero_id, power in powers.items()
+        )
+    return any(target_id not in levels for target_id in target_ids)
 
 
 def _desired_slot_key(
@@ -1259,8 +1277,10 @@ def _progress_has_heroes(progress: Any) -> bool:
     for entry in progress:
         if not isinstance(entry, dict):
             continue
-        side_data = entry.get("attackers")
-        if isinstance(side_data, dict):
+        for side in ("attackers", "defenders"):
+            side_data = entry.get(side)
+            if not isinstance(side_data, dict):
+                continue
             heroes = side_data.get("heroes")
             if isinstance(heroes, dict) and heroes:
                 return True
@@ -1545,7 +1565,7 @@ def _run_invasion_impl(
     active_chapter = safe_int(info.get("activeChapterId"), 0)
     kind = detect_invasion_kind(info)
     shop_hint: int | None = None
-    if kind is None:
+    if dry_run and kind is None:
         try:
             shop_hint, kind = resolve_invasion_shop(client)
         except InvasionReadError as exc:

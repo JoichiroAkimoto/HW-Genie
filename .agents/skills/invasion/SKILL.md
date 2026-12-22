@@ -55,8 +55,9 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
   ため、固定値は送らず既存のゲームエンジン（Dev userscript ブリッジ）で計算します。
   ブリッジジョブにはイベント種別に応じた `configGetter` を渡します
   （Titan: `get_invasionTitan`、Hero: `get_invasion`）。固定 `progress` を送ると
-  現行サーバーでは `invalidBattle` で拒否されます。ゲームエンジンが空 progress を返した
-  場合は `invasion_bossEnd` を送らず失敗にします。
+  現行サーバーでは `invalidBattle` で拒否されます。ゲームエンジンが両側の heroes が
+  空の progress（bridge のダミー結果など）を返した場合は `invasion_bossEnd` を送らず
+  失敗にします（全滅敗北では生き残った側の heroes が入るため送信対象です）。
 - **章切り替え**: `activeChapterId` が対象と違う場合だけ `invasion_setActiveChapter`
   を送ります。進行中の同一章は再開し、全ボス撃破済みなら何も変更せず完了扱いにします。
 - **最終ボス手前の停止**: `--stop-before-last` は最後のボスに挑戦せず停止します。
@@ -100,7 +101,7 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
 
 ## ワークフロー
 > **Tip**: 先に `uv run hw-genie auth --list` でアカウント別名を確認してください。
-> 複数アカウントで `hybrid` を使う場合、各アカウントのゲームタブ（ピン留め可）を開き、少なくとも1つを可視状態にします。
+> 複数アカウントで `hybrid` を使う場合、各アカウントのゲームタブ（ピン留め可）を開き、実行する各アカウントのタブを可視状態にします（非表示タブは job を claim しません）。
 
 1. 現況確認（読み取りのみ。イベント種別・ボス・フラグメント・チーム・コイン・ショップ計画を表示）:
    ```bash
@@ -148,7 +149,7 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
   手前の正常停止は exit 0。読み取り失敗（`invasion_getInfo` / `shopGetAll` /
   `inventoryGet` / `heroGetAll` など）、チャプター ID 解決失敗（`--chapter-id`
   未指定）、章切り替え失敗、`shopBuy` の `NotEnough` 以外の失敗、`invasion_bossStart`
-  失敗、エンジン計算失敗、空 progress、`invasion_bossEnd` のエラー（`invalidBattle`
+  失敗、エンジン計算失敗、両側空 progress、`invasion_bossEnd` のエラー（`invalidBattle`
   など）、`invasion_resetChapter` 失敗、ライフ切れ、5 体未満で編成不能（通常実行の
   み。dry-run は計画表示として exit 0）、イベント未開催は exit 1（`multi` では該当
   アカウントを失敗として集計）。`--dry-run` でもライフ 0・イベント未開催・チャプター
@@ -192,11 +193,13 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
   達するか、コインが不足するか、1 回のショップ処理あたり 3 回の更新上限に達するか、
   購入可能な対象枠が無くなると停止します。
 - `multi invasion --farm` を `--engine hybrid` で複数アカウント同時に実行する場合、
-  **いずれか1つのアカウントのゲームタブが可視状態**（最小化しない）であれば、
-  そのタブが `/toe/next` のアカウント無しフォールバック経由で他アカウントの sim ジョブも
-  計算できます。同じウィンドウの別タブをピン留めしたまま（非表示のまま）でも動作します。
-  ただし可視タブが1つも無いとジョブが処理されません。`--engine live` の ToE 実戦は
-  アカウントごとの可視タブが必要です。
+  **アカウントごとのゲームタブを可視状態**（最小化・非表示にしない）に保つ必要が
+  あります。userscript は `x-auth-user-id` が取れているタブでは `?account=<id>` を
+  付けて claim し、auth-server は指定アカウントの job だけを返します。アカウント無し
+  フォールバックは account が空のタブだけで、非表示タブは `document.hidden` のため
+  claim しません。そのため他アカウントのタブを非表示にすると、そのアカウントの job は
+  タイムアウトします。`--engine live` の ToE 実戦も同様にアカウントごとの可視タブが
+  必要です。
 - 実在のプレイヤー名・アカウント名はコード・ドキュメント・テストに書かないでください
   （例は `Alice` / `Bob`）。
 - 詳細: [docs/api/INVASION_API.md](../../../docs/api/INVASION_API.md)
