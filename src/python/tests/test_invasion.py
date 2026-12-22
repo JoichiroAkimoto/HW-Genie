@@ -240,7 +240,7 @@ def test_api_action_has_invasion_and_shop():
     assert ApiAction.SHOP_REFRESH == "shopRefresh"
 
 
-def test_engine_config_getter_maps_invasion_to_titan_config():
+def test_config_getter_maps_invasion_types_and_effects_battle_config():
     from hw_genie.battle.engine import config_getter_for, config_getter_for_battle
 
     assert config_getter_for("invasion_boss_2758") == "get_invasionTitan"
@@ -5017,3 +5017,239 @@ def test_farm_stops_at_max_farm_cycles(monkeypatch, mock_client, capsys):
     assert result.error == "farm cycle limit exceeded (2)"
     assert _call_names(mock_call).count(ApiAction.INVASION_SET_ACTIVE_CHAPTER) == 1
     assert "farm cycle limit exceeded (2)" in capsys.readouterr().out
+
+
+def test_shop_buy_success_frame_not_enough_stops_purchases(mock_client, mock_sleep):
+    from hw_genie.commands.invasion import InvasionResult, run_shop_phase
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1},
+    )
+    slot = {
+        "id": 1,
+        "reward": {"invasionFragmentTitan": {"4050": 1, "4051": 1}},
+        "bought": False,
+        "cost": {"coin": {"1080": 24}},
+    }
+    updated = _info([_boss_payload(2758, wins=0)], fragments=info["fragments"])
+    mock_call.side_effect = [
+        _res_from({"coin": {"1080": 40}}),
+        _res_from({"id": 2064, "slots": {"1": slot}}),
+        _res_from({"error": True, "reason": "NotEnough"}),
+        _res_from(updated),
+    ]
+    result = InvasionResult(chapter_id=CHAPTER_ID)
+    returned = run_shop_phase(client, info, result, "", shop_id=2064)
+    assert returned is updated
+    assert result.coin_balance == 0
+    assert result.items_bought == 0
+    assert result.failed == 0
+    assert result.last_error == "shopBuy failed (NotEnough)"
+    assert _call_names(mock_call).count(ApiAction.SHOP_BUY) == 1
+
+
+def test_farm_target_reached_with_info_fetch_failure_is_failure(
+    monkeypatch, mock_client, capsys
+):
+    from hw_genie.commands import invasion
+
+    client, mock_call = mock_client
+    monkeypatch.setattr(
+        invasion,
+        "fetch_invasion_info",
+        lambda c: _hero_info([_boss_payload(2623, wins=0)]),
+    )
+    monkeypatch.setattr(
+        invasion,
+        "run_invasion",
+        lambda c, **k: invasion.InvasionResult(
+            chapter_id=CHAPTER_ID_HERO,
+            bosses_won=5,
+            failed=1,
+            last_error="invasion_getInfo failed (InternalError)",
+        ),
+    )
+    result = invasion.run_invasion_farm(
+        client, engine=_FakeEngine(), max_wins=5, account_alias="Alice"
+    )
+    assert result.is_failure is True
+    assert result.failed == 1
+    assert result.reached_max_wins is False
+    assert result.last_error == "invasion_getInfo failed (InternalError)"
+    assert "farm stopped" in capsys.readouterr().out
+    assert _call_names(mock_call) == []
+
+
+def test_select_emblem_description_only_error_preserves_detail(mock_client, mock_sleep):
+    from hw_genie.commands.invasion import (
+        InvasionReadError,
+        InvasionResult,
+        _run_emblem_step,
+    )
+
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _res_from({"emblemIds": [8003]}),
+        _res_from({"error": True, "description": "emblem locked detail"}),
+    ]
+    result = InvasionResult(chapter_id=CHAPTER_ID)
+    with pytest.raises(InvasionReadError, match="emblem locked detail"):
+        _run_emblem_step(client, result, "")
+    assert result.emblems_selected == []
+
+
+def test_surrender_description_only_error_preserves_detail(mock_client, mock_sleep):
+    from hw_genie.commands.invasion import (
+        InvasionReadError,
+        InvasionResult,
+        _surrender_chapter,
+    )
+
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _res_from({"error": True, "description": "reset locked detail"})
+    ]
+    result = InvasionResult(chapter_id=CHAPTER_ID)
+    with pytest.raises(InvasionReadError, match="reset locked detail"):
+        _surrender_chapter(client, result, "")
+    assert result.surrendered is False
+
+
+def test_farm_inactive_event_errors_without_fallback_display(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import run_invasion_farm
+
+    client, mock_call = mock_client
+    info = {
+        "id": 0,
+        "actions": [],
+        "fragments": {},
+        "lives": 0,
+        "activeChapterId": 0,
+        "finishedChapters": [],
+        "farmedChapters": [],
+    }
+    mock_call.side_effect = [_res_from(info)]
+    result = run_invasion_farm(
+        client, dry_run=True, engine=_FakeEngine(), account_alias="Alice"
+    )
+    assert result.is_failure is True
+    assert result.error == "Invasion event is not active"
+    out = capsys.readouterr().out
+    assert "Invasion event is not active" in out
+    assert "Farm target" not in out
+    assert "fallback" not in out
+
+
+@pytest.mark.parametrize(
+    "cycle_kwargs",
+    [{"stopped_before_last": True}, {"surrendered": True}],
+)
+def test_farm_reenters_after_stop_cycle(
+    monkeypatch, mock_client, cycle_kwargs
+):
+    from hw_genie.commands import invasion
+
+    client, mock_call = mock_client
+    infos = iter(
+        [
+            _hero_info([_boss_payload(2623, wins=0)]),
+            _hero_info([_boss_payload(2623, wins=0)]),
+        ]
+    )
+    monkeypatch.setattr(invasion, "fetch_invasion_info", lambda c: next(infos))
+    cycles = [
+        invasion.InvasionResult(
+            chapter_id=CHAPTER_ID_HERO, bosses_won=2, **cycle_kwargs
+        ),
+        invasion.InvasionResult(
+            chapter_id=CHAPTER_ID_HERO,
+            bosses_won=1,
+            chapter_completed=True,
+        ),
+    ]
+    monkeypatch.setattr(invasion, "run_invasion", lambda c, **k: cycles.pop(0))
+    mock_call.side_effect = lambda payload, **kwargs: _res_from({"invasion": {}})
+    result = invasion.run_invasion_farm(
+        client, engine=_FakeEngine(), max_wins=3
+    )
+    assert result.is_failure is False
+    assert result.bosses_won == 3
+    assert result.cycles == 2
+    assert _call_names(mock_call) == [ApiAction.INVASION_SET_ACTIVE_CHAPTER]
+
+
+def test_farm_merges_cycle_totals(monkeypatch, mock_client):
+    from hw_genie.commands import invasion
+
+    client, mock_call = mock_client
+    infos = iter(
+        [
+            _hero_info([_boss_payload(2623, wins=0)]),
+            _hero_info([_boss_payload(2623, wins=0)]),
+        ]
+    )
+    monkeypatch.setattr(invasion, "fetch_invasion_info", lambda c: next(infos))
+    cycles = [
+        invasion.InvasionResult(
+            chapter_id=CHAPTER_ID_HERO,
+            bosses_won=2,
+            losses=1,
+            battles_attempted=2,
+            emblems_selected=[1],
+            items_bought=1,
+            refreshes=1,
+            coins_spent=10,
+            coins_earned=20,
+            coin_balance=50,
+            team=(4001, 4002, 4003, 4004, 4005),
+            fragments={4001: 4},
+            rewards={"coin:1080": 20},
+            battle_kind="titan",
+            shop_id=2064,
+            lives_exhausted=True,
+        ),
+        invasion.InvasionResult(
+            chapter_id=CHAPTER_ID_HERO,
+            bosses_won=1,
+            losses=0,
+            battles_attempted=1,
+            emblems_selected=[2],
+            items_bought=2,
+            refreshes=2,
+            coins_spent=30,
+            coins_earned=40,
+            coin_balance=60,
+            team=(4010, 4011, 4012, 4013, 4014),
+            fragments={4001: 5},
+            rewards={"coin:1080": 40, "item:1": 2},
+            battle_kind="hero",
+            shop_id=9967,
+            chapter_completed=True,
+        ),
+    ]
+    monkeypatch.setattr(invasion, "run_invasion", lambda c, **k: cycles.pop(0))
+    mock_call.side_effect = lambda payload, **kwargs: _res_from({"invasion": {}})
+    result = invasion.run_invasion_farm(
+        client, engine=_FakeEngine(), max_wins=3
+    )
+    assert result.is_failure is False
+    assert result.cycles == 2
+    assert result.bosses_won == 3
+    assert result.losses == 1
+    assert result.battles_attempted == 3
+    assert result.emblems_selected == [1, 2]
+    assert result.items_bought == 3
+    assert result.refreshes == 3
+    assert result.coins_spent == 40
+    assert result.coins_earned == 60
+    assert result.coin_balance == 60
+    assert result.team == (4010, 4011, 4012, 4013, 4014)
+    assert result.fragments == {4001: 5}
+    assert result.battle_kind == "hero"
+    assert result.shop_id == 9967
+    assert result.rewards == {"coin:1080": 60, "item:1": 2}
+    assert result.reached_max_wins is True

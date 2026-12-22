@@ -1522,3 +1522,36 @@ def test_invasion_battle_delay_error_mentions_finite_non_negative(
     with pytest.raises(SystemExit):
         parser.parse_args(["invasion", "--battle-delay", value])
     assert "finite non-negative" in capsys.readouterr().err
+
+
+def test_single_invasion_defaults_and_option_values(parser):
+    single = _parse(parser, ["invasion"])
+    assert single.dry_run is False
+    assert single.chapter_id is None
+    assert single.stop_before_last is False
+    assert single.surrender_before_last is False
+    assert single.farm is False
+    assert single.max_wins is None
+    assert single.battle_delay is None
+    assert single.engine == "hybrid"
+    assert single.auth_server_url == DEFAULT_AUTH_SERVER_URL
+
+    opts = _parse(
+        parser,
+        [
+            "invasion",
+            "--chapter-id",
+            "3121000024",
+            "--stop-before-last",
+            "--surrender-before-last",
+            "--engine",
+            "playwright",
+            "--auth-server-url",
+            "http://127.0.0.1:9999",
+        ],
+    )
+    assert opts.chapter_id == 3121000024
+    assert opts.stop_before_last is True
+    assert opts.surrender_before_last is True
+    assert opts.engine == "playwright"
+    assert opts.auth_server_url == "http://127.0.0.1:9999"

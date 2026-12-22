@@ -590,8 +590,11 @@ def resolve_farm_target(
         return int(max_wins), None, "option"
     try:
         info = fetch_invasion_info(client)
-        if _event_inactive(info):
-            return DEFAULT_FARM_MAX_WINS, None, "fallback"
+    except InvasionReadError:
+        return DEFAULT_FARM_MAX_WINS, None, "fallback"
+    if _event_inactive(info):
+        raise InvasionReadError("Invasion event is not active")
+    try:
         event_id = safe_int(info.get("id"), 0)
         progress = detect_invasion_win_progress(_fetch_quests(client), event_id)
     except InvasionReadError:
@@ -948,7 +951,12 @@ def _run_emblem_step(
     detail = res.detail
     select_response = detail.get("response") if isinstance(detail, dict) else None
     if isinstance(select_response, dict) and select_response.get("error"):
-        reason = select_response.get("reason") or response_error_name(res)
+        reason = (
+            select_response.get("reason")
+            or select_response.get("description")
+            or response_error_name(res)
+            or "error"
+        )
         raise InvasionReadError(f"invasion_selectEmblem failed ({reason})")
     result.emblems_selected.append(emblem_id)
     print(
@@ -1038,6 +1046,26 @@ def run_shop_phase(
                         result.coin_balance = 0
                         break
                     raise InvasionReadError(f"shopBuy failed ({error_name})")
+                raw_detail = res.detail if isinstance(res.detail, dict) else {}
+                raw_response = raw_detail.get("response")
+                if isinstance(raw_response, dict) and raw_response.get("error"):
+                    reason = str(
+                        raw_response.get("reason")
+                        or raw_response.get("description")
+                        or response_error_name(res)
+                        or "error"
+                    )
+                    if reason == "NotEnough":
+                        result.last_error = f"shopBuy failed ({reason})"
+                        print(
+                            f"{Emojis.WARNING}{prefix}shopBuy slot {slot_id} "
+                            f"failed ({reason}); stopping purchases.",
+                            flush=True,
+                        )
+                        coin = 0
+                        result.coin_balance = 0
+                        break
+                    raise InvasionReadError(f"shopBuy failed ({reason})")
                 response = _response_from_detail(res.detail, "shopBuy")
                 coin -= cost
                 result.items_bought += 1
@@ -1146,7 +1174,12 @@ def _surrender_chapter(
     detail = res.detail
     response = detail.get("response") if isinstance(detail, dict) else None
     if isinstance(response, dict) and response.get("error"):
-        reason = response.get("reason") or response_error_name(res)
+        reason = (
+            response.get("reason")
+            or response.get("description")
+            or response_error_name(res)
+            or "error"
+        )
         raise InvasionReadError(f"invasion_resetChapter failed ({reason})")
     result.surrendered = True
     print(f"{Emojis.INFO}{prefix}Chapter surrendered (invasion_resetChapter).", flush=True)
@@ -2025,7 +2058,12 @@ def _run_invasion_farm_impl(
         result.failed += 1
         print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
         return result
-    target, quest_progress, target_source = resolve_farm_target(client, max_wins)
+    try:
+        target, quest_progress, target_source = resolve_farm_target(client, max_wins)
+    except InvasionReadError as exc:
+        result.error = str(exc)
+        print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
+        return result
     result.max_wins = target
     if target <= 0:
         result.reached_max_wins = True
@@ -2251,18 +2289,6 @@ def _run_invasion_farm_impl(
             print(f"{Emojis.WARNING}{prefix}Interrupted by user.", flush=True)
             return result
 
-        if total_wins >= target:
-            result.reached_max_wins = True
-            result.error = None
-            result.last_error = None
-            result.failed = 0
-            print(
-                f"\n{Emojis.FINISH}{prefix}Invasion farm complete: "
-                f"{total_wins}/{target} win(s) in {cycles} cycle(s).",
-                flush=True,
-            )
-            return result
-
         if cycle.is_failure and not (
             cycle.lives_exhausted
             or cycle.insufficient_units
@@ -2273,6 +2299,18 @@ def _run_invasion_farm_impl(
             print(
                 f"{Emojis.ERROR}{prefix}Error: farm stopped: "
                 f"{result.error or result.last_error or 'operation failed'}",
+                flush=True,
+            )
+            return result
+
+        if total_wins >= target:
+            result.reached_max_wins = True
+            result.error = None
+            result.last_error = None
+            result.failed = 0
+            print(
+                f"\n{Emojis.FINISH}{prefix}Invasion farm complete: "
+                f"{total_wins}/{target} win(s) in {cycles} cycle(s).",
                 flush=True,
             )
             return result
