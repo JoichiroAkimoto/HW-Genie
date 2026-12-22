@@ -141,16 +141,17 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
   撃破数を表示します。完了時は `Invasion chapter <id> complete.` を表示します。
 - 終了コード: 全ボス撃破（または既に全ボス撃破済み）、正常な `--dry-run`、最終ボス
   手前の正常停止は exit 0。読み取り失敗（`invasion_getInfo` / `shopGetAll` /
-  `inventoryGet` / `shopGet` / `heroGetAll` など）、チャプター ID 解決失敗
-  （`--chapter-id` 未指定）、章切り替え失敗、`shopBuy` の `NotEnough` 以外の失敗、
-  `invasion_bossStart` 失敗、エンジン計算失敗、空 progress、`invasion_bossEnd` の
-  エラー（`invalidBattle` など）、`invasion_resetChapter` 失敗、ライフ切れ、
-  5 体未満で編成不能、イベント未開催は exit 1（`multi` では該当アカウントを失敗と
-  して集計）。`--dry-run` でもライフ 0・イベント未開催・チャプター ID 解決失敗・
-  種別判定不能・`inventoryGet` 失敗・`heroGetAll` 失敗は exit 1 です。認証エラーは
-  `HWAuthError` として上位で処理されます。
-  なお `shopGet` 失敗と `shopRefresh` 失敗は警告のみで戦闘へ継続し、`shopBuy` の
-  `NotEnough` は残コイン 0 で購入終了して戦闘へ継続します（いずれも失敗にしません）。
+  `inventoryGet` / `heroGetAll` など）、チャプター ID 解決失敗（`--chapter-id`
+  未指定）、章切り替え失敗、`shopBuy` の `NotEnough` 以外の失敗、`invasion_bossStart`
+  失敗、エンジン計算失敗、空 progress、`invasion_bossEnd` のエラー（`invalidBattle`
+  など）、`invasion_resetChapter` 失敗、ライフ切れ、5 体未満で編成不能、イベント
+  未開催は exit 1（`multi` では該当アカウントを失敗として集計）。`--dry-run` でも
+  ライフ 0・イベント未開催・チャプター ID 解決失敗・種別判定不能・`shopGetAll` 失敗・
+  `inventoryGet` 失敗・`heroGetAll` 失敗は exit 1 です。認証エラーは `HWAuthError`
+  として上位で処理されます。
+  例外として、`shopGet` 失敗と `shopRefresh` 失敗は警告のみで戦闘へ継続し、`shopBuy`
+  の `NotEnough` は残コイン 0 で購入終了して戦闘へ継続します（いずれも失敗にしません。
+  dry-run の `shopGet` 失敗も同じく警告継続です）。
 - 敗北シミュレーション（`win: false`）はその結果を送信して同じボスへ再挑戦します。
   ライフが尽きた場合は通常実行では失敗で停止します。`--farm` ではライフ切れ・章完了・
   停止/サレンダーを周回の区切りとして再エントリーし、目標勝利数に達するか致命的エラー

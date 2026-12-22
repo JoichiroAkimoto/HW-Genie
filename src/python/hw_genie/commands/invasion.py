@@ -37,12 +37,7 @@ from hw_genie.core.client import (
     raise_if_unexpected,
     response_error_name,
 )
-from hw_genie.core.shop import (
-    ShopReadError,
-    fetch_shops,
-    get_shop_slots,
-    is_bought,
-)
+from hw_genie.core.shop import ShopReadError, fetch_shops, is_bought
 from hw_genie.core.utils import merge_reward_entries, safe_int
 
 #: ストールコインの coin ID。
@@ -336,20 +331,6 @@ def detect_invasion_kind(info: dict[str, Any]) -> str | None:
         return "titan"
     if hero and not titan:
         return "hero"
-    if titan and hero:
-        # 両方のキーがある場合は実値のある方を優先する。
-        titan_nz = any(
-            TITAN_ID_MIN <= unit_id < TITAN_ID_MAX and parsed.get(unit_id, 0) > 0
-            for unit_id in parsed
-        )
-        hero_nz = any(
-            HERO_ID_MIN <= unit_id < HERO_ID_MAX and parsed.get(unit_id, 0) > 0
-            for unit_id in parsed
-        )
-        if titan_nz and not hero_nz:
-            return "titan"
-        if hero_nz and not titan_nz:
-            return "hero"
     return None
 
 
@@ -406,10 +387,7 @@ def resolve_invasion_shop(
     for raw_id, shop in response.items():
         if not isinstance(shop, dict):
             continue
-        try:
-            slots = get_shop_slots(response, raw_id)
-        except ShopReadError:
-            continue
+        slots = shop.get("slots")
         if not isinstance(slots, dict):
             continue
         count = 0
@@ -450,11 +428,10 @@ def fetch_shop(client: HWClient, shop_id: int) -> dict[str, Any]:
 def fetch_hero_powers(client: HWClient) -> dict[int, int]:
     """``heroGetAll`` から heroId -> power の辞書を作る。"""
     response = _success_response(client, ApiAction.HERO_GET_ALL)
-    heroes: Any = response.get("heroes") if isinstance(response.get("heroes"), dict) else response
-    if not isinstance(heroes, dict):
+    if not isinstance(response, dict):
         raise InvasionReadError("heroGetAll returned unexpected response (not a dict)")
     powers: dict[int, int] = {}
-    for raw_id, hero in heroes.items():
+    for raw_id, hero in response.items():
         if not isinstance(hero, dict):
             continue
         hero_id = safe_int(hero.get("id"), safe_int(raw_id, 0))
@@ -683,24 +660,15 @@ def fetch_event_coin_balance(client: HWClient) -> int | None:
         return None
 
 
-def _parse_slots(
-    shop_response: dict[str, Any], shop_id: int | None = None
-) -> dict[int, dict[str, Any]]:
+def _parse_slots(shop_response: dict[str, Any]) -> dict[int, dict[str, Any]]:
     """shop レスポンスの ``slots`` を ``{slot_id: slot}`` に正規化する。"""
     raw_slots = shop_response.get("slots")
     if not isinstance(raw_slots, dict):
         raise InvasionReadError(
             "shop response returned unexpected shape (missing 'slots')"
         )
-    key = shop_id if shop_id is not None else shop_response.get("id")
-    try:
-        parsed_slots = get_shop_slots({str(key): shop_response}, key)
-    except ShopReadError as exc:
-        raise InvasionReadError(
-            f"shop response returned unexpected shape: {exc}"
-        ) from exc
     slots: dict[int, dict[str, Any]] = {}
-    for raw_key, slot in parsed_slots.items():
+    for raw_key, slot in raw_slots.items():
         if not isinstance(slot, dict):
             continue
         try:
@@ -757,8 +725,6 @@ def _needs_more_shopping(
     if len(levels) < TEAM_SIZE:
         return True
     team = select_battle_team(levels, target_ids, kind, hero_powers)
-    if not team:
-        return True
     return any(levels.get(unit_id, 0) < MAX_UNIT_LEVEL for unit_id in team)
 
 
@@ -959,7 +925,7 @@ def run_shop_phase(
         while True:
             if _cancel_requested():
                 raise InvasionInterruptedError("interrupted by user")
-            slots = _parse_slots(shop_response, effective_shop_id)
+            slots = _parse_slots(shop_response)
             # 買えるめぼしい枠を優先度順に購入する。
             while True:
                 if _cancel_requested():
@@ -1406,7 +1372,10 @@ def _run_invasion_impl(
             try:
                 shop_id, _ = resolve_invasion_shop(client, kind)
             except InvasionReadError as exc:
-                print(f"{Emojis.WARNING}{prefix}Failed to detect Invasion shop: {exc}", flush=True)
+                result.error = str(exc)
+                result.failed += 1
+                print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
+                return result
         result.shop_id = shop_id
         hero_powers: dict[int, int] | None = None
         if kind == "hero":
@@ -1533,6 +1502,7 @@ def _run_invasion_impl(
 
     if engine is None:
         result.error = "battle engine is required (use --engine hybrid or --engine playwright)"
+        result.failed += 1
         print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
         return result
     config_getter = (
@@ -1929,6 +1899,7 @@ def _run_invasion_farm_impl(
     prefix = f"[{account_alias}] " if account_alias else ""
     if max_wins is not None and int(max_wins) <= 0:
         result.error = "max_wins must be positive"
+        result.failed += 1
         print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
         return result
     target, quest_progress, target_source = resolve_farm_target(client, max_wins)
@@ -2024,7 +1995,7 @@ def _run_invasion_farm_impl(
         flush=True,
     )
 
-    while total_wins < target:
+    while True:
         if _cancel_requested():
             result.interrupted = True
             print(f"{Emojis.WARNING}{prefix}Interrupted by user.", flush=True)
@@ -2096,6 +2067,17 @@ def _run_invasion_farm_impl(
         if cycle.speed_limited:
             _merge_farm_cycle(result, cycle)
             total_wins = result.bosses_won
+            if total_wins >= target:
+                result.reached_max_wins = True
+                result.error = None
+                result.last_error = None
+                result.failed = 0
+                print(
+                    f"\n{Emojis.FINISH}{prefix}Invasion farm complete: "
+                    f"{total_wins}/{target} win(s) in {cycles} cycle(s).",
+                    flush=True,
+                )
+                return result
             speed_limit_retries_used += 1
             if speed_limit_retries_used > MAX_FARM_SPEED_LIMIT_RETRIES:
                 result.error = cycle.last_error or "invasion speed limit persisted"
@@ -2154,8 +2136,6 @@ def _run_invasion_farm_impl(
         ):
             result.error = cycle.error
             result.last_error = cycle.last_error
-            if not result.error and not result.last_error and result.failed == 0:
-                result.failed = 1
             print(
                 f"{Emojis.ERROR}{prefix}Error: farm stopped: "
                 f"{result.error or result.last_error or 'operation failed'}",
@@ -2190,9 +2170,6 @@ def _run_invasion_farm_impl(
                 return result
         else:
             consecutive_zero = 0
-
-    result.reached_max_wins = True
-    return result
 
 
 def run_invasion_farm(

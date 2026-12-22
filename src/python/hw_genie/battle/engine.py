@@ -561,7 +561,12 @@ PLAYWRIGHT_BATTLE_JS = """(arg) => {
                         const ds = game.DataStorage;
                         const prop = getF(game.BattleConfigStorage, configGetter);
                         const keys = Object.keys(ds);
-                        let store = ds[getFn(ds, 25)];
+                        let store = null;
+                        try {
+                            store = ds[getFn(ds, 25)];
+                        } catch (e) {
+                            store = null;
+                        }
                         if (!store || typeof store[prop] !== 'function') {
                             store = keys.map(k => ds[k]).find(v => v && typeof v === 'object' && v.__class__ === game.BattleConfigStorage && typeof v[prop] === 'function')
                                 || keys.map(k => ds[k]).find(v => v && typeof v === 'object' && typeof v[prop] === 'function');

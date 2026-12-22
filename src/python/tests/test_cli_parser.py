@@ -1482,3 +1482,32 @@ def test_zsh_completion_skips_option_values_for_path(parser, tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "status" in result.stdout.splitlines()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["invasion", "--battle-delay", "-1"],
+        ["invasion", "--battle-delay", "nan"],
+        ["invasion", "--battle-delay", "inf"],
+        ["invasion", "--battle-delay", "abc"],
+        ["multi", "invasion", "--battle-delay", "-1"],
+        ["multi", "invasion", "--battle-delay", "nan"],
+        ["multi", "invasion", "--battle-delay", "inf"],
+        ["multi", "invasion", "--battle-delay", "abc"],
+    ],
+)
+def test_invasion_battle_delay_rejects_invalid_values(parser, argv):
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(argv)
+    assert exc.value.code == 2
+
+
+def test_multi_invasion_max_wins_requires_farm(parser, capsys):
+    from hw_genie import main
+
+    args = parser.parse_args(["multi", "invasion", "Alice", "--max-wins", "5"])
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+    assert exc.value.code == 2
+    assert "--max-wins requires --farm" in capsys.readouterr().err
