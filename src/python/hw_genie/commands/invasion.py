@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -45,6 +46,8 @@ from hw_genie.core.client import (
 )
 from hw_genie.core.shop import ShopReadError, fetch_shops, is_bought
 from hw_genie.core.utils import merge_reward_entries, safe_int
+
+logger = logging.getLogger(__name__)
 
 #: ストールコインの coin ID。
 EVENT_COIN_ID = 1080
@@ -225,6 +228,64 @@ def attach_auth_refresher(client: HWClient, account_alias: str | None) -> None:
     setattr(client, "_invasion_refresh_auth", _refresh)
 
 
+def _refresh_headers_best_effort(refresh: Any, *, context: str) -> dict[str, str] | None:
+    """認証リフレッシュ callback を呼び、失敗時は None を返す。"""
+    try:
+        candidate = refresh()
+    except Exception as exc:  # noqa: BLE001 - refresh is best-effort and must not abort the RPC
+        logger.warning("Invasion auth refresh failed during %s: %s", context, exc)
+        return None
+    return candidate if isinstance(candidate, dict) else None
+
+
+def _poll_refreshed_auth_token(
+    client: HWClient,
+    refresh: Any,
+    previous_token: str | None,
+) -> str | None:
+    """期限切れ後に userscript が書き込む新トークンを上限付きで待つ。
+
+    待機回数・間隔は ``runner`` の認証リトライ定数に従う。キャンセル要求は
+    待機中にも確認し、総待機時間は ``polls * wait`` 秒で打ち切る。
+    """
+    from hw_genie.runner import _AUTH_REFRESH_POLLS, _AUTH_REFRESH_WAIT
+
+    polls = max(0, int(_AUTH_REFRESH_POLLS))
+    wait = max(0.0, float(_AUTH_REFRESH_WAIT))
+    if polls == 0:
+        logger.warning("Invasion auth refresh has a zero poll budget; not retrying")
+        return None
+    logger.warning(
+        "Invasion x-auth-token expired; polling for refreshed session token "
+        "up to %d time(s) (%ss each)",
+        polls,
+        wait,
+    )
+    for attempt in range(1, polls + 1):
+        _interruptible_sleep(wait)
+        candidate = _refresh_headers_best_effort(refresh, context="auth retry")
+        if candidate is None:
+            current = getattr(client, "headers", None)
+            candidate = current if isinstance(current, dict) else None
+        token = (
+            get_header(candidate, "x-auth-token")
+            if isinstance(candidate, dict)
+            else None
+        )
+        if token and token != previous_token:
+            logger.warning(
+                "Invasion refreshed x-auth-token detected after %d/%d poll(s); retrying RPC",
+                attempt,
+                polls,
+            )
+            return token
+    logger.warning(
+        "Invasion auth refresh gave up after %d poll(s): x-auth-token did not change",
+        polls,
+    )
+    return None
+
+
 def _send(
     client: HWClient,
     action: ApiAction | str,
@@ -236,7 +297,7 @@ def _send(
     payload = {"calls": [{"name": action, "args": args or {}, "ident": "body"}]}
     refresh = getattr(client, "_invasion_refresh_auth", None)
     if callable(refresh):
-        refresh()
+        _refresh_headers_best_effort(refresh, context="pre-request sync")
     try:
         res = client.call(payload, max_retries=max_retries)
     except HWAuthError:
@@ -248,33 +309,8 @@ def _send(
             if isinstance(prev_headers, dict)
             else None
         )
-        from hw_genie.runner import _AUTH_REFRESH_POLLS, _AUTH_REFRESH_WAIT
-
-        refreshed: dict[str, str] | None = None
-        for _ in range(_AUTH_REFRESH_POLLS):
-            if _cancel_requested():
-                raise InvasionInterruptedError("interrupted by user")
-            _interruptible_sleep(_AUTH_REFRESH_WAIT)
-            if _cancel_requested():
-                raise InvasionInterruptedError("interrupted by user")
-            candidate = refresh()
-            if isinstance(candidate, dict):
-                refreshed = candidate
-            else:
-                current = getattr(client, "headers", None)
-                refreshed = current if isinstance(current, dict) else None
-            if (
-                isinstance(refreshed, dict)
-                and get_header(refreshed, "x-auth-token")
-                and get_header(refreshed, "x-auth-token") != prev_token
-            ):
-                break
-        new_token = (
-            get_header(refreshed, "x-auth-token")
-            if isinstance(refreshed, dict)
-            else None
-        )
-        if not new_token or new_token == prev_token:
+        new_token = _poll_refreshed_auth_token(client, refresh, prev_token)
+        if not new_token:
             raise
         if _cancel_requested():
             raise InvasionInterruptedError("interrupted by user")
@@ -590,14 +626,27 @@ def resolve_farm_target(
         return int(max_wins), None, "option"
     try:
         info = fetch_invasion_info(client)
-    except InvasionReadError:
+    except (HWAuthError, InvasionInterruptedError):
+        raise
+    except Exception as exc:  # noqa: BLE001 - target detection must not abort farming
+        logger.warning(
+            "Invasion target detection failed while reading event info: %s", exc
+        )
         return DEFAULT_FARM_MAX_WINS, None, "fallback"
     if _event_inactive(info):
         raise InvasionReadError("Invasion event is not active")
     try:
         event_id = safe_int(info.get("id"), 0)
         progress = detect_invasion_win_progress(_fetch_quests(client), event_id)
-    except InvasionReadError:
+    except (HWAuthError, InvasionInterruptedError):
+        raise
+    except Exception as exc:  # noqa: BLE001 - parse/RPC failures use the 59-win fallback
+        logger.warning(
+            "Invasion target detection failed while reading quests; "
+            "using %d-win fallback: %s",
+            DEFAULT_FARM_MAX_WINS,
+            exc,
+        )
         return DEFAULT_FARM_MAX_WINS, None, "fallback"
     if progress is None:
         return DEFAULT_FARM_MAX_WINS, None, "fallback"

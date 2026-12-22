@@ -3358,6 +3358,50 @@ def test_quest_parsing_failures_fallback_to_59(
         assert resolve_farm_target(client, None) == (59, None, "fallback")
 
 
+def test_resolve_farm_target_unexpected_failures_fallback_but_preserve_errors(
+    mock_client, monkeypatch
+):
+    from hw_genie.commands import invasion
+    from hw_genie.commands.invasion import (
+        InvasionInterruptedError,
+        resolve_farm_target,
+    )
+    from hw_genie.core.client import HWAuthError
+
+    client, _ = mock_client
+    info = _hero_info([_boss_payload(2623, wins=0)])
+
+    def raiser(exc: Exception):
+        def _raise(*_args, **_kwargs):
+            raise exc
+
+        return _raise
+
+    monkeypatch.setattr(
+        invasion, "fetch_invasion_info", raiser(RuntimeError("info boom"))
+    )
+    assert resolve_farm_target(client, None) == (59, None, "fallback")
+
+    monkeypatch.setattr(invasion, "fetch_invasion_info", lambda c: info)
+    monkeypatch.setattr(invasion, "_fetch_quests", lambda c: [])
+    monkeypatch.setattr(
+        invasion,
+        "detect_invasion_win_progress",
+        raiser(RuntimeError("quest parse boom")),
+    )
+    assert resolve_farm_target(client, None) == (59, None, "fallback")
+
+    for exc in (HWAuthError("expired"), InvasionInterruptedError("stop")):
+        monkeypatch.setattr(invasion, "fetch_invasion_info", raiser(exc))
+        with pytest.raises(type(exc)):
+            resolve_farm_target(client, None)
+        monkeypatch.setattr(invasion, "fetch_invasion_info", lambda c: info)
+        monkeypatch.setattr(invasion, "_fetch_quests", raiser(exc))
+        with pytest.raises(type(exc)):
+            resolve_farm_target(client, None)
+        monkeypatch.setattr(invasion, "_fetch_quests", lambda c: [])
+
+
 def test_speed_limit_detected_in_success_framed_response(
     mock_client, mock_sleep
 ):
@@ -4488,6 +4532,43 @@ def test_send_rejects_empty_or_missing_new_token(
     mock_call.side_effect = [HWAuthError("expired")]
     with pytest.raises(HWAuthError, match="expired"):
         _send(client, ApiAction.INVASION_GET_INFO)
+    assert mock_call.call_count == 1
+
+
+def test_send_auth_refresh_zero_poll_budget_gives_up_without_sleep(
+    mock_client, mock_sleep, monkeypatch
+):
+    from hw_genie import runner
+    from hw_genie.commands.invasion import _send, attach_auth_refresher
+    from hw_genie.core.client import HWAuthError
+
+    client, mock_call = mock_client
+    client.update_headers({"x-auth-token": "old"})
+    monkeypatch.setattr(
+        "hw_genie.commands.invasion.load_session_headers",
+        lambda alias, fresh=False: {"x-auth-token": "old"},
+    )
+    monkeypatch.setattr(runner, "_AUTH_REFRESH_POLLS", 0)
+    attach_auth_refresher(client, "Alice")
+    mock_call.side_effect = [HWAuthError("expired")]
+    with pytest.raises(HWAuthError, match="expired"):
+        _send(client, ApiAction.INVASION_GET_INFO)
+    assert mock_call.call_count == 1
+    assert mock_sleep.call_count == 0
+
+
+def test_send_pre_request_refresh_failure_is_best_effort(mock_client, mock_sleep):
+    from hw_genie.commands.invasion import _send
+
+    client, mock_call = mock_client
+
+    def boom():
+        raise RuntimeError("session store locked")
+
+    setattr(client, "_invasion_refresh_auth", boom)
+    ok = _res_from({"ok": True})
+    mock_call.side_effect = [ok]
+    assert _send(client, ApiAction.INVASION_GET_INFO) is ok
     assert mock_call.call_count == 1
 
 
