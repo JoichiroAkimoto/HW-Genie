@@ -386,10 +386,11 @@ def _record_future_result(
     maps to ``Interrupted``; other exceptions are preserved for reporting.
     ``SystemExit`` (2nd Ctrl+C from the main signal handler) force-aborts:
     the pool is shut down and the exit propagates. On the 2nd press the main
-    SIGINT handler restores the original handler (``SIG_DFL`` only when none
-    was captured), so subsequent Ctrl+C presses terminate immediately; worker
-    threads are still joined at interpreter shutdown (atexit), so a long
-    in-flight API call is not abandoned instantly.
+    SIGINT handler restores ``SIG_DFL`` and raises ``SystemExit(130)`` so any
+    further Ctrl+C during interpreter/ThreadPoolExecutor shutdown terminates
+    via the OS signal instead of raising KeyboardInterrupt inside atexit.
+    Worker threads are still joined at interpreter shutdown (atexit), so a
+    long in-flight API call is not abandoned instantly.
     """
     from concurrent.futures import CancelledError as _CancelledError
 
@@ -432,8 +433,11 @@ def run_all_accounts(
         cooperative_wait: When True, a still-running worker is awaited after
             a user cancel so its partial result is preserved. Only enable for
             routines that poll the cooperative cancel flag (ToE tier loop /
-            hybrid engine); other routines would block until they finish.
-            Ignored for pending futures, which stay ``Interrupted``.
+            hybrid engine, asgard-raid, arena-watch, and Invasion's emblem /
+            shop / boss loop, which returns an ``InvasionResult`` with
+            ``interrupted=True`` and partial wins/buys/cycles); other routines
+            would block until they finish. Ignored for pending futures, which
+            stay ``Interrupted``.
 
     Returns:
         Mapping of ``account -> (result, error)``. Entries with an error are the
@@ -473,11 +477,11 @@ def run_all_accounts(
                 except Exception:  # pragma: no cover - defensive
                     pass
         # Cooperative wait: a still-running worker was signalled via
-        # request_cancel() and, when it polls the cancel flag (ToE tier loop),
-        # returns its partial summary after the current attempt. Waiting keeps
-        # that progress (wins/total) instead of a dashes-only row; pending
-        # and non-cooperative routines stay Interrupted. A 2nd Ctrl+C raises
-        # SystemExit here and force-aborts.
+        # request_cancel() and, when it polls the cancel flag (ToE tier loop /
+        # Invasion boss loop), returns its partial summary/result after the
+        # current attempt. Waiting keeps that progress (wins/total, buys/cycles)
+        # instead of a dashes-only row; pending and non-cooperative routines
+        # stay Interrupted. A 2nd Ctrl+C raises SystemExit here and force-aborts.
         waiting_printed = False
         for fut, acc in futures.items():
             if acc in results:
@@ -2305,17 +2309,26 @@ def summarize_invasion(
 
     Results come from :func:`invasion_routine`: per account an
     ``InvasionResult``. Accounts whose routine errored, whose result is
-    unavailable, or whose result reports an error / failed operation count
-    as failed. ``losses`` alone do not fail an account that later completes
-    the chapter (``run_invasion`` sets ``error`` if it stops before clearing).
+    unavailable, or whose result reports a real error / failed operation count
+    as failed. A cooperative user cancel (``InvasionResult.interrupted=True``
+    or an interrupt exception) without real errors is shown in the
+    ``⏸ Interrupted`` bucket and Note column as ``interrupted``, and is not
+    counted as failed; partial wins/buys/cycles stay visible in the row and
+    note. ``losses`` alone do not fail an account that later completes the
+    chapter (``run_invasion`` sets ``error`` if it stops before clearing).
     """
     from hw_genie.commands.invasion import InvasionResult
 
     ok = 0
+    interrupted: list[str] = []
     failed: list[str] = []
     rows: list[list[str]] = []
     totals: dict[str, int] = {}
     for account, (res, err) in results:
+        if err is not None and _is_toe_interrupt_exc(err):
+            rows.append([account, "-", "-", "-", "interrupted"])
+            interrupted.append(account)
+            continue
         if err is not None:
             message = str(err).strip().splitlines()
             reason = message[0] if message else type(err).__name__
@@ -2327,8 +2340,16 @@ def summarize_invasion(
             rows.append([account, "-", "-", "-", reason])
             failed.append(f"{account} ({reason})")
             continue
-        if res.already_complete:
-            note_base: str | None = "already complete"
+        if res.interrupted and not res.is_failure:
+            if res.max_wins is not None:
+                note_base: str | None = (
+                    f"interrupted (farm {res.bosses_won}/{res.max_wins} wins "
+                    f"in {res.cycles} cycle(s))"
+                )
+            else:
+                note_base = "interrupted"
+        elif res.already_complete:
+            note_base = "already complete"
         elif res.is_failure:
             note_base = res.error or res.last_error
         elif res.max_wins is not None and res.reached_max_wins:
@@ -2366,6 +2387,8 @@ def summarize_invasion(
                 else f"{res.failed} operation(s) failed"
             )
             failed.append(f"{account} ({reason})")
+        elif res.interrupted:
+            interrupted.append(account)
         else:
             ok += 1
 
@@ -2380,12 +2403,17 @@ def summarize_invasion(
             f"{key} x{amount}" for key, amount in sorted(totals.items())
         )
         print(f"🎁 Total rewards: {totals_str}")
+    if interrupted:
+        print(f"⏸ Interrupted ({len(interrupted)}): {', '.join(interrupted)}")
     if failed:
         print("-" * width)
         print(f"❌ Failed ({len(failed)}): {', '.join(failed)}")
     print("=" * width)
     verb = "planned" if dry_run else "completed"
-    print(f"✅ {ok} account(s) {verb}, ❌ {len(failed)} failed.\n")
+    print(
+        f"✅ {ok} account(s) {verb}, ⏸ {len(interrupted)} interrupted, "
+        f"❌ {len(failed)} failed.\n"
+    )
     return len(failed)
 
 

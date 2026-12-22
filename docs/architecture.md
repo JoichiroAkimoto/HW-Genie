@@ -81,7 +81,7 @@ flowchart LR
 
 1. `runner.run_all_accounts` がアカウントごとの routine をスレッドプールに投入する（並列度は `--parallel`）。
 2. routine は `commands/*` を呼び、成功・失敗をアカウント単位で隔離する。
-3. 最後に要約表を描画する。中断は共有キャンセルイベントで伝播し、`cooperative_wait` が有効な routine（ToE / asgard-raid / arena-watch）だけが実行中の試行を待って停止する。それ以外は `InterruptedError("interrupted by user")` として記録する（要約では `⏸ Interrupted`）。
+3. 最後に要約表を描画する。中断は共有キャンセルイベントで伝播し、`cooperative_wait` が有効な routine（ToE / asgard-raid / arena-watch / invasion）だけが実行中の試行を待って停止する。invasion は実行中のボス試行・ショップ操作を終えた時点で `InvasionResult(interrupted=True)` を返し、partial result（wins / buys / cycles）を保持したまま要約の `⏸ Interrupted` 扱い（失敗にしない）と `run_logs` の `interrupted` フラグに反映する。それ以外は `InterruptedError("interrupted by user")` として記録する（要約では `⏸ Interrupted`）。
 
 ## データの置き場所
 

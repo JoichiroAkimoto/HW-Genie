@@ -137,7 +137,6 @@ uv run hw-genie multi quests --dry-run  # 初回は既定設定を DB に初期�
 uv run hw-genie multi asgard-raid --dry-run
 uv run hw-genie multi seers-game --dry-run
 uv run hw-genie multi invasion --dry-run
-uv run hw-genie multi invasion --farm --max-wins 59
 uv run hw-genie multi power-tournament --dry-run
 uv run hw-genie multi consumable --dry-run
 uv run hw-genie multi challenge --dry-run
@@ -151,6 +150,7 @@ uv run hw-genie multi gift-up --yes --parallel 2
 uv run hw-genie multi gift-reset --yes --max-power 100000
 uv run hw-genie multi asgard-raid --yes
 uv run hw-genie multi challenge --yes
+uv run hw-genie multi invasion --farm --max-wins 59
 
 # --dry-run 非対応（実行すると実操作になる）: daily / full / asgard-shop / toe / battle
 # 書き込みを伴うモードは、--dry-run に対応していれば先に付けて確認してください。

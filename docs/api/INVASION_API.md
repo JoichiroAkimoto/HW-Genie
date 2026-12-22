@@ -9,7 +9,7 @@ description: Invasion のチャプター進行・エンブレム・ストール�
 Invasion はチャプターごとにボスを順番に攻略するイベントです。Titan ストールと
 Hero ストールの 2 種類があり、`invasion_getInfo.fragments` の ID 帯
 （Titan: `4000..4499`、Hero: `1..999`）で見分けます。ストールショップの shopId は
-イベントごとに変わるため `shopGetAll` から動的に検出します（実績: Titan `2064`、
+イベントごとに変わるため `shopGetAll` から動的に検出します（例: Titan `2064`、
 Hero `9967`）。ボス戦の `progress` はサーバーが再シミュレーションして検証するため、
 クライアント側のゲームエンジンで計算した正確な値を送る必要があります。
 
@@ -108,13 +108,15 @@ HW-Genie の Invasion リクエストは `context` を含めず、単一コー�
 | `id` | イベント ID。下 2 桁が `34` の場合、イベント ID - 10 がチャプター 1 の ID（例: `3961000034` -> `3961000024`、`3121000034` -> `3121000024`） |
 | `fragments` | Invasion 内ユニットのフラグメントレベル。Titan は `4000..4499` 帯（例: `4050`）、Hero は `1..999` 帯（例: `10` / `41`）。精霊スキルは `45xx`。`0` は未所持 |
 | `lives` | 残りライフ（初期値 3） |
-| `activeChapterId` | 現在のチャプター ID（Titan の実績: `3961000024`、Hero の実績: `3121000024`） |
+| `activeChapterId` | 現在のチャプター ID（例: Titan `3961000024`、Hero `3121000024`） |
 | `farmedChapters` / `finishedChapters` | 過去にファーム / クリアしたチャプター ID の履歴 |
 | `emblems` / `rolledEmblems` | 選択済みエンブレム / ロール済み候補 |
 
 Hero イベントでは `fragments` が `{"10": 3, "41": 3}` のように Hero ID 帯になり、
-`actions[].payload.id` も Hero イベント用のボス ID（実績: `2623` から始まる 9 ボス）に
+`actions[].payload.id` も Hero イベント用のボス ID（例: `2623` から始まる 9 ボス）に
 なります。`invasion_getInfo` 自体の形は Titan / Hero で共通です。
+`activeChapterId` と `id` の両方から対象チャプターを解決できない場合は、
+HW-Genie は `--chapter-id` の明示指定を求めて失敗します。
 
 ---
 
@@ -126,7 +128,7 @@ Hero イベントでは `fragments` が `{"10": 3, "41": 3}` のように Hero I
 
 `response.invasion` に切り替え後の Invasion 状態、`response.reward` に現在の報酬表示が入ります。
 同じチャプター ID を指定すると進行状態（フラグメント・ボス wins）が初期化されることがあるため、
-進行中の実行では不要に送りません（実機確認: 購入済みフラグメントが 6 -> 3 に戻った）。
+進行中の実行では不要に送りません（観測例: 購入済みフラグメントが 6 -> 3 に戻る）。
 一方、`--farm` では意図的な再エントリー（進行リセット＆ライフ回復）のために
 章完了・ライフ切れ・サレンダー後にこの RPC を送ります。
 
@@ -159,8 +161,7 @@ Hero イベントでは `fragments` が `{"10": 3, "41": 3}` のように Hero I
 
 `shopGetAll` の応答は `shopId` をキーにした辞書で、各ショップの `slots` に
 `invasionFragment*` の報酬が含まれます。HW-Genie はここから Invasion ショップを
-動的に選びます（同じ報酬種別のショップを優先。Titan の実績 `2064`、Hero の実績
-`9967`）。
+動的に選びます（同じ報酬種別のショップを優先。例: Titan `2064`、Hero `9967`）。
 
 ```json
 {"calls": [{"name": "shopGetAll", "args": {}, "ident": "body"}]}
@@ -186,8 +187,8 @@ response: {
 Hero イベントでは検出した shopId（例: `9967`）を `shopId` に指定します。
 
 `response.slots` は `"1"` からの連番辞書で、各 slot に `id` / `reward` / `bought` / `cost` があります。
-ストールレベルが上がると枠が増えます（実測 level 3 で 8 枠）。`shopRefresh` はストールコイン
-（coin ID `1080`）を 3 消費します（実機確認: 110 -> 107）。
+ストールレベルが上がると枠が増えます（level 3 で 8 枠）。`shopRefresh` はストールコイン
+（coin ID `1080`）を 3 消費します（例: 110 -> 107）。
 
 ```json
 {
@@ -294,7 +295,7 @@ Response は通常のバトル開始データ（Titan: `type: "invasion_boss_275
 ## invasion_bossEnd - ボス戦結果送信
 
 `progress` はサーバーが再シミュレーションして検証します。固定の `progress` を送ると
-現行サーバー（`serverVersion: 308`、2026-12-21 実測）では
+現行サーバー（`serverVersion: 308`）では
 `{"error": true, "reason": "invalidBattle", "serverVersion": 308}` で拒否されます。
 ゲームクライアントのバトル設定 getter は Titan ストールで `get_invasionTitan`、
 Hero ストールで `get_invasion` です（`InvasionActionDescBoss` が選択）。

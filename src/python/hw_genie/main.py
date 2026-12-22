@@ -2080,22 +2080,25 @@ def _is_interrupted_account(mode: str, result: object | None, err: BaseException
     """True when the account's outcome was shaped by a cooperative user cancel.
 
     This is the run-log ``interrupted`` *flag* (per-entry marker), not the
-    ``summarize_toe`` display *bucket*: the flag is set for any
-    interrupt-shaped outcome (interrupt exception in toe mode, or a tier
-    summary with ``interrupted=True``), even when real errors ride along
-    (flag=True + ok=False). The summarize bucket instead shows
-    ``interrupted=True`` summaries *with* real errors as failed. A
-    non-toe ``InterruptedError`` (e.g. Ctrl+C during a daily run) is a real
-    failure there, so the exception branch is mode-gated to ``"toe"`` and
-    never leaks toe semantics into other modes.
+    ``summarize_toe`` / ``summarize_invasion`` display *bucket*: the flag is
+    set for any interrupt-shaped outcome (interrupt exception in toe/invasion
+    mode, a tier summary with ``interrupted=True``, or an ``InvasionResult``
+    with ``interrupted=True``), even when real errors ride along (flag=True +
+    ok=False). The summarize buckets instead show interrupted results *with*
+    real errors as failed. A non-cooperative ``InterruptedError`` (e.g. Ctrl+C
+    during a daily run) is a real failure there, so the exception branch is
+    mode-gated to ``"toe"`` / ``"invasion"`` and never leaks those semantics
+    into other modes.
     """
-    if mode == "toe" and _is_toe_interrupt_exc(err):
+    if mode in ("toe", "invasion") and _is_toe_interrupt_exc(err):
         return True
     if (
         mode == "toe"
         and isinstance(result, dict)
         and bool(result.get("interrupted"))
     ):
+        return True
+    if mode == "invasion" and bool(getattr(result, "interrupted", False)):
         return True
     return False
 
@@ -2879,14 +2882,13 @@ def _run_log_account_failure(
     heroes, hero skill errors / failed RPCs and unavailable statuses all count
     as failures, matching the ``failed`` counter returned by ``summarize``.
     For Fats' Wish, ``error`` or the ``failed`` count mark failure while a
-    ``NotEnough`` clean stop is ok. A
-    cooperative user cancel counts as COMPLETE (ok) for ``toe``:
-    ``InterruptedError`` entries and ``interrupted=True`` tier summaries without
-    real bridge/API errors map to None. Exceptions are reported by their first
-    message line.
+    ``NotEnough`` clean stop is ok. A cooperative user cancel counts as
+    COMPLETE (ok) for ``toe`` and ``invasion``: ``InterruptedError`` entries
+    and interrupted summaries/results without real bridge/API errors map to
+    None. Exceptions are reported by their first message line.
     """
     if err is not None:
-        if mode == "toe" and _is_toe_interrupt_exc(err):
+        if mode in ("toe", "invasion") and _is_toe_interrupt_exc(err):
             return None
         message = str(err).strip().splitlines()
         return message[0] if message else type(err).__name__
@@ -2967,6 +2969,8 @@ def _run_log_account_failure(
         from hw_genie.commands.invasion import InvasionResult
 
         if isinstance(result, InvasionResult):
+            if result.interrupted and not result.error and not result.failed:
+                return None
             if result.error:
                 return result.error
             if result.failed:

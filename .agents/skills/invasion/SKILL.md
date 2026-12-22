@@ -6,13 +6,16 @@ description: HW-Genie を使用して Invasion のチャプター1を、Titan / 
 
 ## 概要
 Invasion の対象チャプターを開始状態からクリアまで 1 セット自動実行します。
-イベント種別は `invasion_getInfo.fragments` の ID 帯から判定します。
+イベント種別は `invasion_getInfo.fragments` の ID 帯から判定します。判定できない
+場合は `shopGetAll` の `invasionFragment*` 報酬（Hero / Titan の別）からフォールバック
+判定します。
 
 - **Titan イベント**: フラグメント ID は `4000..4499`（精霊スキル `45xx` は除外）。
 - **Hero イベント**: フラグメント ID は `1..999`。
 
 チャプターは `--chapter-id` の明示指定がなければ、`activeChapterId`（なければ
-`invasion_getInfo.id` のイベント ID から算出）で自動解決します。
+`invasion_getInfo.id` のイベント ID から算出）で自動解決します。どちらからも
+解決できない場合はエラー終了するため、`--chapter-id` を明示指定してください。
 
 ボスごとに「エンブレム候補をロールして 1 つ選択 → ストールショップでフラグメントを
 購入・不足なら更新 → チームを選んでボス戦 → 次のボス確認」を繰り返します。
@@ -20,11 +23,16 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
 - **エンブレム**: `invasion_rollEmblems` で候補があれば先頭の 1 件を
   `invasion_selectEmblem` で選択します。
 - **ショップ検出**: `shopGetAll` から `invasionFragment*` の報酬を持つショップを
-  動的に選びます（Titan の実績は `2064`、Hero の実績は `9967`）。フラグメント種別が
-  確定している場合は同じ種別のショップを優先します。
+  動的に選びます（例: Titan `2064`、Hero `9967`）。フラグメント種別が
+  確定している場合は同じ種別のショップを優先します。`shopGet` の失敗は警告を
+  出して戦闘へ継続し、`shopRefresh` の失敗は警告を出して更新を打ち切って戦闘へ
+  継続します。
 - **Titan ショップ**: 目標チタン（`4054` / `4014` / `4052` / `4051` / `4050`）の
-  特定フラグメントを優先し、次にランダム枠、5 体未満のときだけ目標外の特定枠を
-  買います。
+  特定フラグメントを優先し、次にランダム枠、編成内の目標外チタンの特定枠は
+  強化可（レベル 7 未満なら購入）です。5 体未満の補充用の特定枠も対象に
+  なります。空の報酬や全対象がレベル 7 到達済みの枠は購入しません。
+  購入で `NotEnough` が返った場合は残コイン 0 として購入を終了し、それ以外の
+  `shopBuy` 失敗は即失敗します（後続のボス戦へ進みません）。
 - **Hero ショップ**: 5 体未満でも所持済みヒーローの強化枠を購入対象にし、
   所持済みは `power × 獲得レベル`、未所持は編成候補になるヒーローを
   `power × amount` で評価して高い順に買います（低レベル5体より最大強化1体が
@@ -58,15 +66,19 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
   ライフを回復し、次の周回へ進みます。
   `--max-wins N` はこの実行で追加する勝利数です。省略時は `questGetAll` から
   イベント勝利数クエストの現在 progress を読み、必要勝利数 59 までの残り回数を
-  自動目標にします（例: 32/59 なら 27 勝）。勝利数クエスト群が既に受取済みで
-  消えている場合は 0 勝（クエスト完了）として何も実行しません。クエスト進捗を
-  判定できない場合のみ 59 勝にフォールバックします。`--farm` を付けない通常実行は
-  従来どおり 1 周のみです。`--farm --dry-run` は現状と再エントリー予定だけを表示します。
+  自動目標にします（例: 32/59 なら 27 勝）。`questGetAll` が成功してイベント系
+  クエストが 0 件の場合、または勝利数クエスト群が既に受取済みで残っていない場合は
+  クエスト完了（残り 0）として何も実行しません。`questGetAll` の RPC 失敗・
+  パース失敗・イベント ID 不明で判定できない場合のみ 59 勝にフォールバックします。
+  `--farm` を付けない通常実行は 1 周のみです。`--farm --dry-run` は現状と
+  再エントリー予定だけを表示します。
 - **速度調整**: サーバーは短時間に連続して Invasion を完了すると
   `NotAvailable`（"abnormal speed of completing invasion"）で拒否します。
   `--battle-delay SECONDS`（既定 30 秒）で各 `invasion_bossEnd` の前に待機します。
   速度検知時は 120 秒待って同じ結果を最大 2 回再送し、`--farm` ではさらに
-  同じ章のまま待機・ディレイ増加（+15秒、最大90秒）して最大 2 回再試行します。
+  同じ章のまま待機・ディレイ増加（現在値に +15 秒、上限 90 秒）して最大 2 回
+  再試行します。`--farm` の外側再試行では内側の再送を行わないため、合計試行・
+  待機は上限（120 秒待ち最大 2 回再送 + 同じ章の再試行最大 2 回）を超えません。
   それでも拒否される場合は待機して再実行するよう案内して停止します。
 - **未エントリーの開催中イベント**: `invasion_getInfo` はイベント開催中でも
   チャプター未エントリーだと `activeChapterId=0` / `actions=[]` / `fragments=[]`
@@ -77,8 +89,8 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
   ボス開始/終了・リセットは送りません。
 - **バトルエンジン**: 既定は `--engine hybrid`（auth-server の `/toe/*` キュー経由で
   Dev userscript が計算）。`--engine playwright` も選択できますが、ゲームページの
-  読み込みには別途 Playwright 環境が必要です。`hybrid` の実機確認には auth-server と
-  対象アカウントのゲームタブ（Dev userscript 1.0.39 以降）が必要です。
+  読み込みには別途 Playwright 環境が必要です。`hybrid` の実行には auth-server と
+  対象アカウントのゲームタブ（Dev userscript 1.0.40 以降）が必要です。
 
 ## ワークフロー
 > **Tip**: 先に `uv run hw-genie auth --list` でアカウント別名を確認してください。
@@ -113,7 +125,7 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
 | コマンド | 引数 | 既定 | 説明 |
 |---|---|---|---|
 | `invasion` / `multi invasion` | `--dry-run` | off | 読み取りのみ（章切り替え・購入・戦闘・リセットなし） |
-| `invasion` / `multi invasion` | `--chapter-id N` | 自動 | 対象チャプター ID（正の整数）。未指定時は進行中チャプター / イベント ID から解決 |
+| `invasion` / `multi invasion` | `--chapter-id N` | 自動 | 対象チャプター ID（正の整数）。未指定時は進行中チャプター / イベント ID から解決し、解決できなければエラー終了（明示指定が必要） |
 | `invasion` / `multi invasion` | `--stop-before-last` | off | 最後のボスに挑戦せず停止 |
 | `invasion` / `multi invasion` | `--surrender-before-last` | off | 最後のボス手前で停止し `invasion_resetChapter` を送る |
 | `invasion` / `multi invasion` | `--farm` | off | 章完了・ライフ切れ・停止/サレンダー後に章を再エントリーして目標勝利数まで周回 |
@@ -126,19 +138,27 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
 ## 出力と終了コード
 - 各ボスで選択エンブレム、購入枠と残りコイン、更新回数、`bossStart`/`bossEnd` の結果、
   撃破数を表示します。完了時は `Invasion chapter <id> complete.` を表示します。
-- 終了コード: 全ボス撃破（または既に全ボス撃破済み）、`--dry-run`、最終ボス手前の
-  正常停止は exit 0。読み取り失敗、章切り替え失敗、`shopBuy`/`shopRefresh` の想定外
-  エラー、`invasion_bossStart` 失敗、エンジン計算失敗、空 progress、
+- 終了コード: 全ボス撃破（または既に全ボス撃破済み）、正常な `--dry-run`、最終ボス
+  手前の正常停止は exit 0。読み取り失敗（`invasion_getInfo` / `inventoryGet` など）、
+  チャプター ID 解決失敗（`--chapter-id` 未指定）、章切り替え失敗、`shopBuy` の
+  `NotEnough` 以外の失敗、`invasion_bossStart` 失敗、エンジン計算失敗、空 progress、
   `invasion_bossEnd` のエラー（`invalidBattle` など）、`invasion_resetChapter` 失敗、
   ライフ切れ、5 体未満で編成不能、イベント未開催は exit 1（`multi` では該当アカウントを
-  失敗として集計）。認証エラーは `HWAuthError` として上位で処理されます。
+  失敗として集計）。`--dry-run` でもライフ 0・イベント未開催・チャプター ID 解決失敗・
+  種別判定不能は exit 1 です。認証エラーは `HWAuthError` として上位で処理されます。
+  なお `shopGet` 失敗と `shopRefresh` 失敗は警告のみで戦闘へ継続し、`shopBuy` の
+  `NotEnough` は残コイン 0 で購入終了して戦闘へ継続します（いずれも失敗にしません）。
 - 敗北シミュレーション（`win: false`）はその結果を送信して同じボスへ再挑戦します。
   ライフが尽きた場合は通常実行では失敗で停止します。`--farm` ではライフ切れ・章完了・
   停止/サレンダーを周回の区切りとして再エントリーし、目標勝利数に達するか致命的エラー
-  （`invalidBattle` など）・連続 0 勝・周回上限で停止します。`multi` のサマリーは
-  `Account | 🏆 Wins | 🛒 Buys | 🔄 Refresh | ℹ️ Note` で、失敗は表下の一覧と exit code に
-  反映されます。最終ボス手前停止は Note に `stopped before last` / `surrendered before last`、
-  目標達成時は `farm <wins>/<target> wins in <cycles> cycle(s)` を表示します。
+  （`invalidBattle` / `shopBuy` 失敗など）・連続 0 勝・周回上限で停止します。`multi` の
+  サマリーは `Account | 🏆 Wins | 🛒 Buys | 🔄 Refresh | ℹ️ Note` で、失敗は表下の一覧と
+  exit code に反映されます。最終ボス手前停止は Note に `stopped before last` /
+  `surrendered before last`、目標達成時は `farm <wins>/<target> wins in <cycles> cycle(s)`
+  を表示します。協調キャンセル（Ctrl+C）は追加の状態変更 RPC を送らず中断し、
+  `interrupted` 表示・`multi` の `⏸ Interrupted` 扱い・`run_logs` の `interrupted` フラグ
+  になり、部分的な wins / buys / cycles は保持されます（実エラーが無ければ失敗では
+  ありません）。
 
 ## 制限事項
 - ボス戦はゲームエンジンによる正確な `progress` が必要です。通常版 userscript は
@@ -147,9 +167,9 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
   ordinal が変わった場合は `invalidBattle` になります。`bash src/userscripts/build.sh --dev`
   で Dev 版をビルドし、上書きインストールしてゲームタブをリロードしてください。
   `--dry-run` や状態取得は CLI が直接 API を読むため通常版でも動作します。
-- Titan ストールのバトル設定 getter は `get_invasionTitan` で実機確認済みです。
-  Hero ストールは `get_invasion` を送ります。最新の Dev userscript（`configGetter`
-  対応版）をインストールしてから Hero イベントの実機検証を行ってください。
+- Titan ストールのバトル設定 getter は `get_invasionTitan`、Hero ストールは
+  `get_invasion` です。`configGetter` 対応の Dev userscript（1.0.40 以降）を
+  インストールしてください。
 - ショップの購入・更新はストールコインの範囲で行われ、強化対象が全部レベル 7 に
   達するか、コインが不足すると停止します。
 - `multi invasion --farm` を `--engine hybrid` で複数アカウント同時に実行する場合、

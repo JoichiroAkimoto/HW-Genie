@@ -1,5 +1,5 @@
-// ToE bridge: lets the Python CLI ask the running game to compute a titan
-// battle via the auth server's ``/toe/*`` job queue. The script runs entirely
+// ToE / Invasion bridge: lets the Python CLI ask the running game to compute a
+// ToE or Invasion battle via the auth server's ``/toe/*`` job queue. The script runs entirely
 // in the browser (Tampermonkey / Greasemonkey / Violentmonkey) using
 // ``fetch``, so it does not need the XHR interceptor.
 //
@@ -7,7 +7,7 @@
 //   1. Python CLI posts a battle to /toe/job (auth server stores it).
 //   2. This script polls /toe/next?account=<player>; if it gets a job it
 //      calls into the in-page ``Game.BattlePresets / BattleInstantPlay`` to
-//      run a real titan battle, producing a server-valid progress/result.
+//      run a real battle (ToE / Invasion), producing a server-valid progress/result.
 //   3. Result is POSTed back to /toe/job/<id>/result and Python picks it up.
 
 const AUTH_SERVER_URL = "http://localhost:8765";
@@ -42,7 +42,7 @@ const TOE_VARIANT: string = "__TOE_VARIANT_NORMAL__";
 const TOE_VARIANT_DEV: string = "__TOE_VARIANT_DEV__";
 
 /**
- * Whether this build runs the ToE bridge (traps + polling).
+ * Whether this build runs the ToE / Invasion bridge (traps + polling / sim).
  *
  * Normal builds: false (auth capture only). DEV builds: true via the
  * build-time sentinel rewrite. Tests flip it with
@@ -640,13 +640,13 @@ export function resolveSignalKey(
 }
 
 /**
- * Battle ``type`` -> ``BattleConfigStorage`` getter. This bridge only runs ToE.
+ * Battle ``type`` / ``effects`` -> ``BattleConfigStorage`` getter. This bridge
+ * computes ToE and Invasion battles.
  *
  * The game's own ``TitanArenaBattleThread`` builds its presets with
  * ``get_titanClanPvp`` (``BattleThreadFactory`` maps ``titan_arena`` to
- * ``I.qj.f7a()``). The 2026-11-26 update (serverVersion 302) started
- * rejecting ``get_titanPvpManual`` progress as ``Invalid battle``, so the
- * offline sim must use the same config as the client.
+ * ``I.qj.f7a()``). Offline sim must use the same config as the client so the
+ * server accepts the submitted progress.
  */
 // Same aliases as Python's ``BATTLE_TYPE_ALIASES`` in ``battle.engine``.
 // A Map (not an object literal) so a type like ``constructor`` or
@@ -686,8 +686,9 @@ export function battleConfigFor(
   ) {
     return "get_pvp";
   }
-  // This bridge is ToE-only: an unknown type must not silently use the arena
-  // config, because its result is submitted to EndBattle.
+  // This bridge computes ToE/Invasion battles: an unknown type must not
+  // silently use the arena config, because its result is submitted to
+  // EndBattle / invasion_bossEnd.
   return "get_titanPvpManual";
 }
 
@@ -764,7 +765,7 @@ export async function submitResult(
 let lastComputeError: string | null = null;
 
 /**
- * Compute a titan battle using the in-page game engine.
+ * Compute a ToE / Invasion battle using the in-page game engine.
  *
  * Returns ``null`` when the game bundle is not loaded, ``DataStorage`` is
  * unavailable, or the calc fails / times out. ``tick`` submits a fast loss
