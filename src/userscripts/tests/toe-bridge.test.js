@@ -1157,6 +1157,19 @@ test("battleConfigFor maps Invasion battles to the client's stall config", () =>
     battleConfigFor("invasion_boss_2758", { battleConfig: "invasion" }),
     "get_invasion",
   );
+  // effects.battleConfig takes precedence for any type string (Python parity).
+  assert.strictEqual(
+    battleConfigFor("arena", { battleConfig: "invasion" }),
+    "get_invasion",
+  );
+  assert.strictEqual(
+    battleConfigFor("titan_arena", { battleConfig: "invasion_titan" }),
+    "get_invasionTitan",
+  );
+  assert.strictEqual(
+    battleConfigFor(undefined, { battleConfig: "invasion_titan" }),
+    "get_invasionTitan",
+  );
 });
 
 test("battleConfigFor expands the Python battle-type aliases", () => {

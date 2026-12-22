@@ -679,16 +679,18 @@ export function battleConfigFor(
   const raw =
     typeof battleType === "string" ? battleType.trim().toLowerCase() : "";
   const value = BATTLE_TYPE_ALIASES.get(raw) ?? raw;
+  // Invasion boss payloads carry the stall type in effects.battleConfig and
+  // take precedence over the generic type string (mirrors Python's
+  // config_getter_for_battle).
+  let battleConfig: unknown = undefined;
+  if (battleEffects && typeof battleEffects === "object") {
+    battleConfig = (battleEffects as { battleConfig?: unknown }).battleConfig;
+  }
+  if (battleConfig === "invasion_titan") return "get_invasionTitan";
+  if (battleConfig === "invasion") return "get_invasion";
   if (value.startsWith("invasion")) {
-    // Invasion boss payloads carry the stall type in effects.battleConfig.
     // Titan stalls use get_invasionTitan (game's InvasionActionDescBoss);
     // hero stalls use get_invasion.
-    let battleConfig: unknown = undefined;
-    if (battleEffects && typeof battleEffects === "object") {
-      battleConfig = (battleEffects as { battleConfig?: unknown }).battleConfig;
-    }
-    if (battleConfig === "invasion_titan") return "get_invasionTitan";
-    if (battleConfig === "invasion") return "get_invasion";
     return value === "invasion" ? "get_invasion" : "get_invasionTitan";
   }
   if (value.includes("titan")) return "get_titanClanPvp";

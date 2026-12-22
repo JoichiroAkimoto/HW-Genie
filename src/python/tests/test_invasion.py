@@ -272,6 +272,20 @@ def test_config_getter_maps_invasion_types_and_effects_battle_config():
         )
         == "get_invasion"
     )
+    # effects.battleConfig also wins for non-invasion type strings, matching
+    # the JS bridge.
+    assert (
+        config_getter_for_battle(
+            {"type": "arena", "effects": {"battleConfig": "invasion"}}
+        )
+        == "get_invasion"
+    )
+    assert (
+        config_getter_for_battle(
+            {"type": "titan_arena", "effects": {"battleConfig": "invasion_titan"}}
+        )
+        == "get_invasionTitan"
+    )
 
 
 def test_bridge_result_and_playwright_preserve_server_version():
@@ -5341,3 +5355,49 @@ def test_build_invasion_engine_swallows_session_load_error(monkeypatch):
         == "engine"
     )
     assert seen["user_id"] == ""
+
+
+def test_dry_run_unknown_kind_noncomplete_fails_after_shop_detection_failure(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={},
+        lives=3,
+        active_chapter=CHAPTER_ID,
+    )
+    mock_call.side_effect = [_res_from(info), _res_from({"9999": {"id": 9999, "slots": {}}})]
+    result = run_invasion(client, dry_run=True, account_alias="Alice")
+    assert result.is_failure is True
+    assert result.already_complete is False
+    assert "could not detect Invasion battle kind" in (result.error or "")
+    assert _call_names(mock_call) == [
+        ApiAction.INVASION_GET_INFO,
+        ApiAction.SHOP_GET_ALL,
+    ]
+    assert "could not detect Invasion battle kind" in capsys.readouterr().out
+
+
+def test_dry_run_already_complete_unknown_kind_is_success(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=1)],
+        fragments={},
+        lives=3,
+        active_chapter=CHAPTER_ID,
+    )
+    mock_call.side_effect = [_res_from(info), _res_from({"9999": {"id": 9999, "slots": {}}})]
+    result = run_invasion(client, dry_run=True, account_alias="Alice")
+    assert result.is_failure is False
+    assert result.already_complete is True
+    assert result.chapter_completed is True
+    assert result.battle_kind is None
+    out = capsys.readouterr().out
+    assert "Chapter is already complete." in out

@@ -841,9 +841,8 @@ def _desired_slot_key(
                 else:
                     level = levels.get(hero_id, 0)
                     if level < MAX_UNIT_LEVEL:
+                        # increments は正の amount のみ、level は MAX 未満なので gain は正。
                         gain = min(amount, MAX_UNIT_LEVEL - level)
-                        if gain <= 0:
-                            continue
                         # 5体未満でも所持済みヒーローは強化対象にする
                         # （低レベル5体より最大強化1体が強い場合がある）。
                         if (
@@ -1014,7 +1013,7 @@ def run_shop_phase(
                     if key is None:
                         continue
                     cost = _slot_cost(slot)
-                    if cost is None or cost <= 0 or cost > coin:
+                    if cost is None or cost > coin:
                         continue
                     candidates.append((key, slot_id, cost))
                 if not candidates:
@@ -1773,8 +1772,7 @@ def _run_invasion_impl(
             f"team={','.join(str(unit_id) for unit_id in team)} kind={kind}.",
             flush=True,
         )
-        battle = start_response
-        if not isinstance(battle, dict) or not battle.get("type"):
+        if not start_response.get("type"):
             result.last_error = "invasion_bossStart returned unexpected battle payload"
             result.failed += 1
             print(f"{Emojis.ERROR}{prefix}Error: {result.last_error}", flush=True)
@@ -1782,7 +1780,7 @@ def _run_invasion_impl(
         calc_attempt = 0
         while True:
             try:
-                est = engine.calc(battle)
+                est = engine.calc(start_response)
                 break
             except KeyboardInterrupt:
                 raise
