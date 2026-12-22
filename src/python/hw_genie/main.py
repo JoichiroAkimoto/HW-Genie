@@ -1284,7 +1284,7 @@ def cmd_toe_attack(args: argparse.Namespace) -> None:
                 user_id = ""
         engine = get_default_engine(
             mode=engine_mode,
-            auth_server_url=getattr(args, "auth_server_url", "http://127.0.0.1:8765"),
+            auth_server_url=getattr(args, "auth_server_url", _DEFAULT_AUTH_SERVER_URL),
             user_id=user_id,
         )
     rival = getattr(args, "rival", None)
@@ -1326,7 +1326,7 @@ def cmd_toe_run(args: argparse.Namespace) -> None:
         try:
             summary = run_live_tier(
                 client,
-                auth_server_url=getattr(args, "auth_server_url", "http://127.0.0.1:8765"),
+                auth_server_url=getattr(args, "auth_server_url", _DEFAULT_AUTH_SERVER_URL),
                 user_id=user_id,
                 titans=titans,
                 threshold=args.threshold,
@@ -1355,7 +1355,7 @@ def cmd_toe_run(args: argparse.Namespace) -> None:
                 user_id = ""
         engine = get_default_engine(
             mode=mode,
-            auth_server_url=getattr(args, "auth_server_url", "http://127.0.0.1:8765"),
+            auth_server_url=getattr(args, "auth_server_url", _DEFAULT_AUTH_SERVER_URL),
             user_id=user_id,
         )
     else:
@@ -2511,7 +2511,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
             engine=getattr(args, "engine", "hybrid") or "hybrid",
             seeds_per_team=int(getattr(args, "seeds", 10) or 10),
             threshold=int(getattr(args, "threshold", 250) or 250),
-            auth_server_url=getattr(args, "auth_server_url", "http://127.0.0.1:8765") or "http://127.0.0.1:8765",
+            auth_server_url=getattr(args, "auth_server_url", _DEFAULT_AUTH_SERVER_URL) or _DEFAULT_AUTH_SERVER_URL,
             max_total_attempts=int(_max_attempts) if _max_attempts is not None else None,
             end_on_loss=_resolve_toe_end_on_loss(args),
             bank_best_loss=_resolve_toe_bank_best_loss(args),
@@ -2573,9 +2573,9 @@ def cmd_multi(args: argparse.Namespace) -> None:
             _toe_engine = "hybrid"
         if _toe_engine in ("hybrid", "live") and ready_accounts:
             try:
-                _toe_url = getattr(args, "auth_server_url", "http://127.0.0.1:8765") or "http://127.0.0.1:8765"
+                _toe_url = getattr(args, "auth_server_url", _DEFAULT_AUTH_SERVER_URL) or _DEFAULT_AUTH_SERVER_URL
             except Exception:
-                _toe_url = "http://127.0.0.1:8765"
+                _toe_url = _DEFAULT_AUTH_SERVER_URL
             _probe_bridge: Callable[[str], None] | None
             try:
                 from hw_genie.runner import _warn_if_bridge_unreachable as _probe_bridge
@@ -3965,7 +3965,7 @@ def _add_toe_tier_options(parser: argparse.ArgumentParser, *, engine_default: st
     )
     parser.add_argument(
         "--auth-server-url",
-        default="http://127.0.0.1:8765",
+        default=_DEFAULT_AUTH_SERVER_URL,
         help="auth server base URL for the JS bridge (used with --engine hybrid or live)",
     )
     parser.add_argument(
@@ -4973,7 +4973,8 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=_SIMULATE_CONFIG_GETTERS,
         help=(
             "Override the BattleConfigStorage getter. Default: automatic "
-            "(arena/grand -> get_pvp, titan_arena -> get_titanClanPvp)."
+            "(arena/grand -> get_pvp, titan_arena -> get_titanClanPvp, "
+            "invasion -> get_invasionTitan/get_invasion)."
         ),
     )
     p_battle_simulate.add_argument(
@@ -5471,7 +5472,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_toe_attack.add_argument(
         "--auth-server-url",
-        default="http://127.0.0.1:8765",
+        default=_DEFAULT_AUTH_SERVER_URL,
         help="auth server base URL for the JS bridge (used with --engine hybrid)",
     )
     _output_group(p_toe_attack).add_argument(

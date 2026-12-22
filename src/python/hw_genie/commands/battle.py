@@ -24,6 +24,8 @@ from rich.table import Table
 from sqlalchemy.exc import SQLAlchemyError
 
 from hw_genie.battle.engine import (
+    INVASION_HERO_CONFIG_GETTER,
+    INVASION_TITAN_CONFIG_GETTER,
     BattleEngine,
     BattleEstimate,
     BridgeError,
@@ -366,15 +368,26 @@ def _resolve_config_getter(battle_type: str, config_getter: str | None) -> str:
         raise BattleLogError(str(exc)) from exc
     if config_getter is None:
         return expected
+    invasion_getters = (
+        INVASION_TITAN_CONFIG_GETTER,
+        INVASION_HERO_CONFIG_GETTER,
+    )
+    if expected in invasion_getters:
+        if config_getter != expected:
+            raise BattleLogError(
+                f"--type {battle_type} requires {expected} "
+                f"(got {config_getter!r})."
+            )
+        return config_getter
     titan = expected == "get_titanClanPvp"
     if titan and config_getter != "get_titanClanPvp":
         raise BattleLogError(
             f"--type {battle_type} requires get_titanClanPvp "
             f"(got {config_getter!r})."
         )
-    if not titan and config_getter == "get_titanClanPvp":
+    if not titan and config_getter in ("get_titanClanPvp", *invasion_getters):
         raise BattleLogError(
-            f"--type {battle_type} cannot use get_titanClanPvp; omit "
+            f"--type {battle_type} cannot use {config_getter}; omit "
             "--config-getter to use the automatic mapping."
         )
     return config_getter

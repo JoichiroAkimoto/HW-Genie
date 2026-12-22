@@ -708,7 +708,7 @@ def invasion_routine(
     max_wins: int | None = None,
     battle_delay: float | None = None,
 ) -> object:
-    """Run Invasion for ``account`` (optionally farming multiple chapters).
+    """Run Invasion for ``account`` (optionally farming the resolved chapter repeatedly until the win target).
 
     ``dry_run`` only reads ``invasion_getInfo`` / ``shopGetAll`` /
     ``inventoryGet`` / ``shopGet`` (and ``heroGetAll`` for Hero events, plus
@@ -1065,7 +1065,7 @@ def toe_routine(
     engine: str = "hybrid",
     seeds_per_team: int = 10,
     threshold: int = 250,
-    auth_server_url: str = "http://127.0.0.1:8765",
+    auth_server_url: str = DEFAULT_AUTH_SERVER_URL,
     max_total_attempts: int | None = None,
     end_on_loss: bool | None = None,
     bank_best_loss: bool = True,
@@ -2360,6 +2360,13 @@ def summarize_invasion(
                 )
             else:
                 note_base = "interrupted"
+        elif (
+            res.dry_run
+            and res.max_wins is not None
+            and res.last_error
+            and res.last_error.startswith("dry-run: would re-enter")
+        ):
+            note_base = res.last_error
         elif res.already_complete:
             note_base = "already complete"
         elif res.is_failure:

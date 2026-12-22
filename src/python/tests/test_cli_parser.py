@@ -8,6 +8,8 @@ import argparse
 
 import pytest
 
+from hw_genie.battle.engine import DEFAULT_AUTH_SERVER_URL
+
 from hw_genie.main import (
     _MULTI_MODES,
     _build_parser,
@@ -253,7 +255,7 @@ def test_multi_mode_defaults(parser):
     assert toe.progress == "line"
     assert toe.rounds == 1
     assert toe.max_attempts is None
-    assert toe.auth_server_url == "http://127.0.0.1:8765"
+    assert toe.auth_server_url == DEFAULT_AUTH_SERVER_URL
     assert toe.no_bank_best_loss is False
     assert toe.end_on_loss is False
     assert toe.no_end_on_loss is False
@@ -278,7 +280,7 @@ def test_multi_mode_defaults(parser):
     assert invasion.dry_run is False
     assert invasion.chapter_id is None
     assert invasion.engine == "hybrid"
-    assert invasion.auth_server_url == "http://127.0.0.1:8765"
+    assert invasion.auth_server_url == DEFAULT_AUTH_SERVER_URL
     assert invasion.stop_before_last is False
     assert invasion.surrender_before_last is False
     assert invasion.farm is False

@@ -78,6 +78,61 @@ def test_fetch_shops_call_exception():
         fetch_shops(client)
 
 
+def test_fetch_shops_injected_call_success():
+    """call 注入で送信を差し替えても response を解析できる。"""
+    detail = {"response": {"13": {"slots": {"18": {"reward": {}, "cost": {}}}}}}
+    client = _make_client([])
+    seen = []
+
+    def injected(c):
+        seen.append(c)
+        return _ok_response(detail)
+
+    assert fetch_shops(client, call=injected) == detail["response"]
+    assert seen == [client]
+    assert client.call.call_count == 0
+
+
+def test_fetch_shops_injected_call_exception_is_wrapped():
+    """注入 call の一般例外は ShopReadError に包まれる。"""
+    client = _make_client([])
+
+    def injected(_c):
+        raise OSError("callback network down")
+
+    with pytest.raises(ShopReadError, match="callback network down") as exc_info:
+        fetch_shops(client, call=injected)
+    assert isinstance(exc_info.value.__cause__, OSError)
+
+
+def test_fetch_shops_passthrough_exception_is_reraised_same_object():
+    """passthrough_exceptions に一致する例外は同一オブジェクトのまま伝播する。"""
+    client = _make_client([])
+
+    class StopFlow(Exception):
+        pass
+
+    stop = StopFlow("stop now")
+
+    def injected(_c):
+        raise stop
+
+    with pytest.raises(StopFlow) as exc_info:
+        fetch_shops(client, call=injected, passthrough_exceptions=(StopFlow,))
+    assert exc_info.value is stop
+
+
+def test_fetch_shops_injected_call_auth_error_reraises():
+    """注入 call の HWAuthError も握りつぶさず再送出する。"""
+    client = _make_client([])
+
+    def injected(_c):
+        raise HWAuthError("expired")
+
+    with pytest.raises(HWAuthError):
+        fetch_shops(client, call=injected)
+
+
 # --- get_shop_slots ---
 
 

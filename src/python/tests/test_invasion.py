@@ -675,10 +675,13 @@ def test_empty_engine_progress_refuses_boss_end(mock_client, mock_sleep):
     )
     mock_call.side_effect = lambda *a, **k: next(responses)
     engine = _FakeEngine(
-        progress=[{"attackers": {"heroes": {}}}], diag="config lookup failed"
+        win=False,
+        progress=[{"attackers": {"heroes": {}}}],
+        diag="config lookup failed",
     )
     result = run_invasion(client, chapter_id=CHAPTER_ID, engine=engine)
     assert result.is_failure is True
+    assert result.losses == 0
     assert "empty progress" in (result.last_error or "")
     assert "config lookup failed" in (result.last_error or "")
     assert ApiAction.INVASION_BOSS_END not in _call_names(mock_call)
@@ -4598,3 +4601,113 @@ def test_farm_dry_run_reentry_plan_exits_zero_with_unknown_kind(
     out = capsys.readouterr().out
     assert "would re-enter chapter" in out
     assert "Dry-run: no Invasion operations executed." in out
+
+
+def test_result_payload_ignores_non_positive_or_bool_server_version():
+    from hw_genie.commands.invasion import _result_payload_from_estimate
+
+    est_zero = BattleEstimate(
+        win=True,
+        stars=3,
+        progress=[{"v": 307}],
+        server_version=0,
+    )
+    assert _result_payload_from_estimate(est_zero)["serverVersion"] == 307
+
+    est_negative = BattleEstimate(
+        win=True,
+        stars=3,
+        progress=[{"v": 309}],
+        server_version=-5,
+    )
+    assert _result_payload_from_estimate(est_negative)["serverVersion"] == 309
+
+    est_bool = BattleEstimate(
+        win=True,
+        stars=3,
+        progress=[
+            {"v": True},
+            {"v": 0},
+            {"v": -2},
+            {"v": 310},
+        ],
+        server_version=True,
+    )
+    assert _result_payload_from_estimate(est_bool)["serverVersion"] == 310
+
+    est_none = BattleEstimate(
+        win=True,
+        stars=3,
+        progress=[{"v": 0}, {"v": -1}, {"v": False}],
+        server_version=None,
+    )
+    assert "serverVersion" not in _result_payload_from_estimate(est_none)
+
+
+def test_farm_dry_run_completed_chapter_reentry_note_not_already_complete(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import run_invasion_farm
+    from hw_genie.runner import summarize_invasion
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=1)],
+        fragments={"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1},
+    )
+    mock_call.side_effect = [_res_from(info)]
+    result = run_invasion_farm(client, dry_run=True, max_wins=1)
+    assert result.is_failure is False
+    assert result.already_complete is True
+    assert result.chapter_completed is True
+    assert result.battle_kind == "titan"
+    assert result.fragments == {4050: 3, 4051: 3, 4054: 3, 4010: 1, 4014: 1}
+    out = capsys.readouterr().out
+    assert "would re-enter chapter" in out
+    assert summarize_invasion([("Alice", (result, None))], dry_run=True) == 0
+    summary_out = capsys.readouterr().out
+    assert "would re-enter chapter" in summary_out
+    assert "already complete" not in summary_out
+
+
+def test_speed_limit_failure_does_not_count_simulated_loss(
+    mock_client, mock_sleep
+):
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1},
+    )
+    desc = "We detected an abnormal speed of completing invasion on your account."
+    limit_res = MagicMock()
+    limit_res.is_success = False
+    limit_res.status = ResponseStatus.ERROR
+    limit_res.error_name = "NotAvailable"
+    limit_res.detail = {"name": "NotAvailable", "description": desc}
+    responses = iter(
+        [
+            _res_from(info),
+            _res_from(TITAN_SHOP_ALL),
+            _res_from({"emblemIds": []}),
+            _res_from({"coin": {"1080": 0}}),
+            _res_from({"id": 2064, "slots": {}}),
+            _res_from(info),
+            _res_from(_battle(2758)),
+            limit_res,
+        ]
+    )
+    mock_call.side_effect = lambda *a, **k: next(responses)
+    engine = _FakeEngine(win=False, stars=0)
+    result = run_invasion(
+        client,
+        chapter_id=CHAPTER_ID,
+        engine=engine,
+        battle_delay=0,
+        speed_limit_wait=0,
+        speed_limit_retries=0,
+    )
+    assert result.is_failure is True
+    assert result.speed_limited is True
+    assert result.losses == 0

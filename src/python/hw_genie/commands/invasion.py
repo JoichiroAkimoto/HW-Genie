@@ -480,8 +480,6 @@ def fetch_shop(client: HWClient, shop_id: int) -> dict[str, Any]:
 def fetch_hero_powers(client: HWClient) -> dict[int, int]:
     """``heroGetAll`` から heroId -> power の辞書を作る。"""
     response = _success_response(client, ApiAction.HERO_GET_ALL)
-    if not isinstance(response, dict):
-        raise InvasionReadError("heroGetAll returned unexpected response (not a dict)")
     powers: dict[int, int] = {}
     for raw_id, hero in response.items():
         if not isinstance(hero, dict):
@@ -1172,7 +1170,11 @@ def _result_payload_from_estimate(est: Any) -> dict[str, Any]:
         "stars": safe_int(getattr(est, "stars", 0), 0),
     }
     server_version = getattr(est, "server_version", None)
-    if isinstance(server_version, int) and not isinstance(server_version, bool):
+    if (
+        isinstance(server_version, int)
+        and not isinstance(server_version, bool)
+        and server_version > 0
+    ):
         payload["serverVersion"] = server_version
     else:
         progress = getattr(est, "progress", None)
@@ -1180,7 +1182,11 @@ def _result_payload_from_estimate(est: Any) -> dict[str, Any]:
             for entry in progress:
                 if isinstance(entry, dict):
                     value = entry.get("v")
-                    if isinstance(value, int) and not isinstance(value, bool):
+                    if (
+                        isinstance(value, int)
+                        and not isinstance(value, bool)
+                        and value > 0
+                    ):
                         payload["serverVersion"] = value
                         break
     return payload
@@ -1767,13 +1773,6 @@ def _run_invasion_impl(
                 result.failed += 1
                 print(f"{Emojis.ERROR}{prefix}Error: {result.last_error}", flush=True)
                 return result
-        if not getattr(est, "win", False):
-            result.losses += 1
-            print(
-                f"{Emojis.WARNING}{prefix}Simulated loss against boss {boss_id} "
-                f"(stars={safe_int(getattr(est, 'stars', 0), 0)}).",
-                flush=True,
-            )
         try:
             end_response = _end_boss_battle(
                 client,
@@ -1799,6 +1798,13 @@ def _run_invasion_impl(
             result.failed += 1
             print(f"{Emojis.ERROR}{prefix}{exc}", flush=True)
             return result
+        if not getattr(est, "win", False):
+            result.losses += 1
+            print(
+                f"{Emojis.WARNING}{prefix}Simulated loss against boss {boss_id} "
+                f"(stars={safe_int(getattr(est, 'stars', 0), 0)}).",
+                flush=True,
+            )
         _merge_battle_reward(result, end_response.get("reward"))
         if bool(getattr(est, "win", False)):
             result.bosses_won += 1
@@ -2075,7 +2081,7 @@ def _run_invasion_farm_impl(
             result.battle_kind = kind
             if kind is not None:
                 result.fragments = extract_unit_levels(info, kind)
-            if not already_complete and lives > 0:
+            if already_complete or lives > 0:
                 result.last_error = (
                     f"dry-run: would re-enter chapter {resolved_chapter}"
                 )

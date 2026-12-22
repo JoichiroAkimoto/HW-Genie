@@ -43,6 +43,7 @@ def fetch_shops(
 
     Raises:
         HWAuthError: 認証エラー（握りつぶさず再送出）
+        passthrough_exceptions: 指定された例外はそのまま再送出
         ShopReadError: 通信・API エラー、または予期しないレスポンス形式
     """
     try:

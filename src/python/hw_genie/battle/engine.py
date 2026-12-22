@@ -438,7 +438,7 @@ def battle_estimate_from_bridge_result(envelope: dict[str, Any]) -> BattleEstima
     win/stars (and optional positive ``serverVersion``, exposed as
     :attr:`BattleEstimate.server_version`) and take ``progress`` from the
     envelope top level. A flat ``{"win", "stars", "progress"}`` dict is also
-    accepted for backwards compatibility.
+    with the same fields is also accepted.
     """
     if not isinstance(envelope, dict):
         raise BridgeError("invalid oracle response: expected object")
@@ -644,6 +644,8 @@ SIMULATE_CONFIG_GETTERS: tuple[str, ...] = (
     "get_pvp",
     "get_pvpManual",
     "get_titanClanPvp",
+    INVASION_TITAN_CONFIG_GETTER,
+    INVASION_HERO_CONFIG_GETTER,
 )
 
 
@@ -668,6 +670,8 @@ def config_getter_for(battle_type: str | None) -> str:
     ToE callers pin the getter explicitly (``get_default_engine``).
     """
     value = normalize_battle_type(battle_type)
+    if value == "invasion":
+        return INVASION_HERO_CONFIG_GETTER
     if value.startswith("invasion"):
         return INVASION_TITAN_CONFIG_GETTER
     if "titan" in value:
