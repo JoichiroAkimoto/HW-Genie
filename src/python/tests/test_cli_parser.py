@@ -1511,3 +1511,12 @@ def test_multi_invasion_max_wins_requires_farm(parser, capsys):
         main.cmd_multi(args)
     assert exc.value.code == 2
     assert "--max-wins requires --farm" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["-1", "nan", "inf"])
+def test_invasion_battle_delay_error_mentions_finite_non_negative(
+    parser, value, capsys
+):
+    with pytest.raises(SystemExit):
+        parser.parse_args(["invasion", "--battle-delay", value])
+    assert "finite non-negative" in capsys.readouterr().err

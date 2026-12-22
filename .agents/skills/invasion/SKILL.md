@@ -167,10 +167,14 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
 ## 制限事項
 - ボス戦はゲームエンジンによる正確な `progress` が必要です。通常版 userscript は
   auth capture のみで bridge（trap / `/toe/next` polling / エンジン計算）を実行しないため、
-  `--engine hybrid` の実戦には Dev 版が必須です。Dev 版が古い場合やゲーム更新で設定 getter /
-  ordinal が変わった場合は `invalidBattle` になります。`bash src/userscripts/build.sh --dev`
-  で Dev 版をビルドし、上書きインストールしてゲームタブをリロードしてください。
-  `--dry-run` や状態取得は CLI が直接 API を読むため通常版でも動作します。
+  `--engine hybrid` の実戦には Dev 版が必須です。現行の `configGetter` 対応 Dev userscript
+  （1.0.40 以降）でゲーム更新により設定 getter / ordinal の解決に失敗した場合、bridge は
+  計算不能として空 progress のダミー結果を返し、CLI は `invasion_bossEnd` を送らず
+  空 progress（`empty progress`）として失敗します。一方、古い Dev 版が誤った config getter
+  で計算した progress を送る場合は、サーバーが `invalidBattle` で拒否します。
+  `bash src/userscripts/build.sh --dev` で Dev 版をビルドし、上書きインストールして
+  ゲームタブをリロードしてください。`--dry-run` や状態取得は CLI が直接 API を読むため
+  通常版でも動作します。
 - Titan ストールのバトル設定 getter は `get_invasionTitan`、Hero ストールは
   `get_invasion` です。`configGetter` 対応の Dev userscript（1.0.40 以降）を
   インストールしてください。

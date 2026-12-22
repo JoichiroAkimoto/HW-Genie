@@ -1,8 +1,10 @@
 """shopGetAll の取得・在庫（slots）パースの共通ヘルパー。
 
-``quests.py``（デイリー自動実行時の shopBuy reward/cost 動的解決）と
-``hero_shopping.py``（デフォルト購入対象の抽出）はどちらも同じ契約
-（``detail["response"][<shop_id>]["slots"]``）で shopGetAll を扱っていたため、
+``quests.py``（デイリー自動実行時の shopBuy reward/cost 動的解決）、
+``hero_shopping.py``（デフォルト購入対象の抽出）、``commands/invasion.py``
+（Invasion ショップ検出。``fetch_shops(call=...)`` で認証リフレッシュ・
+リトライ・sleep 付きの送信を注入）は同じ契約
+（``detail["response"][<shop_id>]["slots"]``）で shopGetAll を扱う。
 取得・パース・購入済み判定をここに一元化し、契約のドリフト（``.get("slots")``
 と ``.get("slots", {})`` の違い、bought フィルタの有無等）を防ぐ。
 """

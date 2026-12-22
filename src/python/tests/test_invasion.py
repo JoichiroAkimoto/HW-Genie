@@ -2734,6 +2734,9 @@ def test_farm_speed_limit_retry_budget_and_delay_backoff(
     )
     assert result.is_failure is True
     assert "speed limit" in (result.error or "")
+    assert result.bosses_won == 0
+    assert result.max_wins == 1
+    assert result.bosses_won < result.max_wins
     assert len(seen) == 3
     assert [r["speed_limit_retries"] for r in seen] == [2, 0, 0]
     assert [r["battle_delay"] for r in seen] == [0, 15, 30]
@@ -2765,6 +2768,9 @@ def test_farm_speed_limit_delay_caps_at_90(monkeypatch, mock_client):
         client, max_wins=1, battle_delay=85, speed_limit_wait=0
     )
     assert result.is_failure is True
+    assert result.bosses_won == 0
+    assert result.max_wins == 1
+    assert result.bosses_won < result.max_wins
     assert [r["battle_delay"] for r in seen] == [85, 90, 90]
 
 
@@ -3266,6 +3272,15 @@ def test_quest_parsing_failures_fallback_to_59(
             ],
             3121000034,
         )
+
+    # Unexpected transport exceptions from _send are wrapped and fall back.
+    mock_call.reset_mock()
+    mock_call.side_effect = [RuntimeError("network down")]
+    with pytest.raises(InvasionReadError, match="questGetAll failed: network down"):
+        _fetch_quests(client)
+    mock_call.reset_mock()
+    mock_call.side_effect = [_res_from(info), RuntimeError("network down")]
+    assert resolve_farm_target(client, None) == (59, None, "fallback")
 
     # resolve_farm_target converts all parse failures to the 59 fallback.
     bad_payloads = [
@@ -3875,3 +3890,99 @@ def test_run_invasion_farm_rejects_non_positive_max_wins(
     assert result.failed == 1
     assert result.error == "max_wins must be positive"
     assert mock_call.call_count == 0
+
+
+def test_final_boss_closed_completion_state_is_not_error(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1},
+    )
+
+    def closed_info():
+        closed = _info([], fragments=info["fragments"], active_chapter=0)
+        closed["finishedChapters"] = [str(CHAPTER_ID)]
+        return closed
+
+    responses = iter(
+        [
+            _res_from(info),
+            _res_from(TITAN_SHOP_ALL),
+            _res_from({"emblemIds": []}),
+            _res_from({"coin": {"1080": 0}}),
+            _res_from({"id": 2064, "slots": {}}),
+            _res_from(info),
+            _res_from(_battle(2758)),
+            _res_from({"replay": {}, "reward": {"coin": {"1080": 36}}}),
+            _res_from(closed_info()),
+        ]
+    )
+    mock_call.side_effect = lambda *a, **k: next(responses)
+    result = run_invasion(
+        client,
+        chapter_id=CHAPTER_ID,
+        engine=_FakeEngine(),
+        battle_delay=0,
+    )
+    assert result.is_failure is False
+    assert result.error is None
+    assert result.bosses_won == 1
+    assert result.chapter_completed is True
+    out = capsys.readouterr().out
+    assert "no available boss found" not in out
+    assert "Invasion chapter 3961000024 complete" in out
+
+
+@pytest.mark.parametrize(
+    "kwargs,expected_note",
+    [
+        ({"stopped_before_last": True}, "stopped before last"),
+        ({"surrendered": True}, "surrendered before last"),
+    ],
+)
+def test_summarize_invasion_stop_notes(kwargs, expected_note, capsys):
+    from hw_genie.commands.invasion import InvasionResult
+    from hw_genie.runner import summarize_invasion
+
+    res = InvasionResult(chapter_id=CHAPTER_ID, bosses_won=7, **kwargs)
+    assert summarize_invasion([("Alice", (res, None))]) == 0
+    out = capsys.readouterr().out
+    assert expected_note in out
+    assert "✅ 1 account(s) completed, ⏸ 0 interrupted, ❌ 0 failed." in out
+
+
+def test_invasion_run_log_and_summary_interrupted_with_real_error(capsys):
+    from hw_genie.commands.invasion import InvasionResult
+    from hw_genie.main import _build_run_log_summary
+    from hw_genie.runner import summarize_invasion
+
+    res = InvasionResult(
+        chapter_id=CHAPTER_ID,
+        bosses_won=1,
+        interrupted=True,
+        failed=1,
+        last_error="shopBuy failed (ServerError)",
+    )
+    entries, summary = _build_run_log_summary("invasion", {"Alice": (res, None)})
+    assert entries == [
+        {
+            "account": "Alice",
+            "ok": False,
+            "error": "invasion failed: shopBuy failed (ServerError)",
+            "interrupted": True,
+        }
+    ]
+    assert summary == (
+        "1 account(s) failed: Alice (invasion failed: shopBuy failed (ServerError))"
+    )
+
+    failed = summarize_invasion([("Alice", (res, None))])
+    assert failed == 1
+    out = capsys.readouterr().out
+    assert "❌ Failed (1): Alice (invasion failed: shopBuy failed (ServerError))" in out
+    assert "⏸ Interrupted" not in out
+    assert "✅ 0 account(s) completed, ⏸ 0 interrupted, ❌ 1 failed." in out

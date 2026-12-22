@@ -138,6 +138,17 @@ test("getFn/getProtoFn resolve by ordinal", () => {
   assert.strictEqual(getProtoFn({ prototype: { p: 1, q: 2 } }, 0), "p");
 });
 
+test("getFn/getProtoFn throw on out-of-range ordinals like the Python engine", () => {
+  assert.throws(
+    () => getFn({ x: 1, y: 2 }, 5),
+    /Ordinal 5 out of range in Haxe class keys/,
+  );
+  assert.throws(
+    () => getProtoFn({ prototype: { p: 1, q: 2 } }, 5),
+    /Ordinal 5 out of range in Haxe prototype keys/,
+  );
+});
+
 const signalLike = () => ({ add: () => {}, dispatch: () => {} });
 // Real game shape (signals.Signal1): ``add`` inherited from signals.Base and a
 // ``subscribe`` method; its dispatch method is minified per build (no literal

@@ -126,7 +126,9 @@ def _non_negative_float(value: str) -> float:
             f"invalid non-negative float value: {value!r}"
         ) from exc
     if not math.isfinite(n) or n < 0:
-        raise argparse.ArgumentTypeError(f"must be non-negative: {value!r}")
+        raise argparse.ArgumentTypeError(
+            f"must be a finite non-negative number: {value!r}"
+        )
     return n
 
 

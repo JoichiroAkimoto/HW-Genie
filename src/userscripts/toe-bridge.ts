@@ -572,8 +572,8 @@ function pickGame(): { BattlePresets?: unknown; BattleInstantPlay?: unknown } | 
  * current minified key, ported verbatim from HerowarsHelper's working
  * ``BattleCalc`` (ordinals DataStorage key 25 / BattleInstantPlay signal 10
  * are hints; resolution falls back to scanning by signal shape when the pinned
- * ordinal drifts). Every throw below is diag-logged with the failing key.
- * Exported for unit tests.
+ * ordinal drifts). Resolution failures carry the failing key or ordinal and
+ * are caught/logged by ``computeBattle``. Exported for unit tests.
  */
 export function getF(classF: unknown, nameF: string): string {
   const props = (classF as { prototype?: { __properties__?: Record<string, string> } })?.prototype?.__properties__ ?? {};
@@ -585,11 +585,19 @@ export function getF(classF: unknown, nameF: string): string {
 }
 
 export function getFn(classF: unknown, nF: number): string {
-  return Object.keys(classF as object)[nF];
+  const key = Object.keys(classF as object)[nF];
+  if (key === undefined) {
+    throw new Error(`Ordinal ${nF} out of range in Haxe class keys`);
+  }
+  return key;
 }
 
 export function getProtoFn(classF: unknown, nF: number): string {
-  return Object.keys((classF as { prototype?: object })?.prototype ?? {})[nF];
+  const key = Object.keys((classF as { prototype?: object })?.prototype ?? {})[nF];
+  if (key === undefined) {
+    throw new Error(`Ordinal ${nF} out of range in Haxe prototype keys`);
+  }
+  return key;
 }
 
 /**
@@ -616,7 +624,12 @@ export function resolveSignalKey(
     typeof (v as { add?: unknown }).add === "function" &&
     (typeof (v as { dispatch?: unknown }).dispatch === "function" ||
       typeof (v as { subscribe?: unknown }).subscribe === "function");
-  const preferred = getProtoFn(classF, preferredIndex);
+  let preferred: string | null = null;
+  try {
+    preferred = getProtoFn(classF, preferredIndex);
+  } catch {
+    preferred = null;
+  }
   if (preferred && isSignal(instance[preferred])) {
     return { key: preferred, index: preferredIndex };
   }
@@ -795,10 +808,8 @@ async function computeBattle(
     const b = battle as { progress?: unknown; type?: unknown; effects?: unknown };
     const dataStorage = game["DataStorage"] as Record<string, unknown>;
     log("computeBattle: resolving config");
-    let configStorageKey: string;
     let configGetter: string;
     try {
-      configStorageKey = getFn(dataStorage, 25);
       configGetter = getF(
         game["BattleConfigStorage"],
         typeof configGetterOverride === "string" && configGetterOverride
@@ -812,6 +823,12 @@ async function computeBattle(
       log("computeBattle: engine ordinal resolution failed:", e);
       return null;
     }
+    let configStorageKey: string | null = null;
+    try {
+      configStorageKey = getFn(dataStorage, 25);
+    } catch {
+      configStorageKey = null;
+    }
     const dataStores = dataStorage as unknown as Record<string, unknown>;
     log(`computeBattle: config key=${String(configStorageKey)} getter=${configGetter}`);
     let config: unknown;
@@ -819,9 +836,9 @@ async function computeBattle(
       // Ordinal 25 is only a hint: Haxe static field order drifts between
       // game builds. Verify the pinned store exposes the getter, then fall
       // back to the BattleConfigStorage instance by its Haxe __class__ link.
-      let configStore = dataStores[configStorageKey] as
-        | Record<string, unknown>
-        | undefined;
+      let configStore = configStorageKey !== null
+        ? (dataStores[configStorageKey] as Record<string, unknown> | undefined)
+        : undefined;
       if (!configStore || typeof configStore[configGetter] !== "function") {
         const keys = Object.keys(dataStorage);
         for (const key of keys) {

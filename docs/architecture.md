@@ -59,8 +59,8 @@ flowchart LR
 | [core/consumables.py][consumables] | consumable の libId → `(名前, メソッド)` 定義レジストリ | なし |
 | [core/utils.py][utils] | 表示幅・色・タイムゾーンなどの表示ユーティリティ | なし |
 | [core/reload_schedule.py][reload_schedule] | Userscript に返すリロード時刻の計算 | なし |
-| [battle/engine.py][battle_engine] | 戦闘の推定・シミュレーション（ToE の live 対戦用ブリッジ / Playwright エンジンを含む） | `runner.py`（キャンセル判定のみ遅延 import） |
-| [commands/auth_server.py][auth_server] + [`src/userscripts/`][userscripts] | ブラウザ側で認証ヘッダーを捕捉して DB に渡す経路と、ToE のジョブキュー | `core/auth.py`, `core/database.py`, `core/reload_schedule.py` |
+| [battle/engine.py][battle_engine] | 戦闘の推定・シミュレーション（ToE の live 対戦用ブリッジ / Invasion の progress 計算 / Playwright エンジンを含む） | `runner.py`（キャンセル判定のみ遅延 import） |
+| [commands/auth_server.py][auth_server] + [`src/userscripts/`][userscripts] | ブラウザ側で認証ヘッダーを捕捉して DB に渡す経路と、ToE / Invasion のジョブキュー | `core/auth.py`, `core/database.py`, `core/reload_schedule.py` |
 
 ## 実行フロー
 

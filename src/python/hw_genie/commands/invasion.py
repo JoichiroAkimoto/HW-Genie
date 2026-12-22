@@ -443,7 +443,12 @@ def fetch_hero_powers(client: HWClient) -> dict[int, int]:
 
 def _fetch_quests(client: HWClient) -> list[dict[str, Any]]:
     """``questGetAll`` の配列を返す。"""
-    res = _send(client, ApiAction.QUEST_GET_ALL)
+    try:
+        res = _send(client, ApiAction.QUEST_GET_ALL)
+    except HWAuthError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise InvasionReadError(f"questGetAll failed: {exc}") from exc
     raise_if_unexpected(res, "questGetAll", InvasionReadError)
     if not res.is_success:
         raise InvasionReadError(
@@ -1527,7 +1532,7 @@ def _run_invasion_impl(
             return result
         boss = next_available_boss(info)
         if boss is None:
-            if _all_bosses_defeated(info):
+            if _chapter_already_complete(info, resolved_chapter):
                 result.chapter_completed = True
                 result.fragments = extract_unit_levels(info, kind)
                 print(f"\n{Emojis.FINISH}{prefix}Invasion chapter {resolved_chapter} complete.", flush=True)
@@ -1714,7 +1719,7 @@ def _run_invasion_impl(
             )
             if max_wins is not None and result.bosses_won >= max_wins:
                 result.reached_max_wins = True
-                if _all_bosses_defeated(info):
+                if _chapter_already_complete(info, resolved_chapter):
                     result.chapter_completed = True
                 result.fragments = extract_unit_levels(info, kind)
                 print(
@@ -1739,7 +1744,9 @@ def _run_invasion_impl(
                 )
                 print(f"{Emojis.WARNING}{prefix}{result.error}", flush=True)
                 return result
-        if next_available_boss(info) is None and _all_bosses_defeated(info):
+        if next_available_boss(info) is None and _chapter_already_complete(
+            info, resolved_chapter
+        ):
             result.chapter_completed = True
             result.fragments = extract_unit_levels(info, kind)
             print(f"\n{Emojis.FINISH}{prefix}Invasion chapter {resolved_chapter} complete.", flush=True)
@@ -2065,19 +2072,10 @@ def _run_invasion_farm_impl(
             ),
         )
         if cycle.speed_limited:
+            # run_invasion の max_wins により目標達成時は通常完了で返るため、
+            # speed_limited は残り勝利数未満の結果だけを表す。
             _merge_farm_cycle(result, cycle)
             total_wins = result.bosses_won
-            if total_wins >= target:
-                result.reached_max_wins = True
-                result.error = None
-                result.last_error = None
-                result.failed = 0
-                print(
-                    f"\n{Emojis.FINISH}{prefix}Invasion farm complete: "
-                    f"{total_wins}/{target} win(s) in {cycles} cycle(s).",
-                    flush=True,
-                )
-                return result
             speed_limit_retries_used += 1
             if speed_limit_retries_used > MAX_FARM_SPEED_LIMIT_RETRIES:
                 result.error = cycle.last_error or "invasion speed limit persisted"

@@ -202,18 +202,20 @@ python3 .github/scripts/render_brand_assets.py --check
 
 したがって**アイコンの変更を既存インストールに届けるには `@version` のバンプとタグリリースが必要**。手順は RELEASE_PROCESS.md（Source of Truth）に記載どおりであり、本READMEでは繰り返さない。
 
-### DEV版ビルド（ToE自動化時のみONにする開発版）
+### DEV版ビルド（ToE / Invasion 自動化時のみONにする開発版）
 
-HW Goodwin 等との干渉を避けるため、ToE自動化を行うときだけDEV版を有効化し、
-終わったら無効化して通常版に戻す運用を推奨します。
+HW Goodwin 等との干渉を避けるため、ToE / Invasion 自動化を行うときだけDEV版を
+有効化し、終わったら無効化して通常版に戻す運用を推奨します。
 
-**通常版では ToE 機能は実行されません**（#134）。通常版のバンドルは ToE の
-トラップ設置もポーリングも一切行わず、認証キャプチャ専用です（コード自体は
-バンドルに残ります）。ToE の実行に
+**通常版では ToE / Invasion の bridge 機能は実行されません**（#134）。通常版の
+バンドルは ToE / Invasion 用のトラップ設置もポーリングも一切行わず、認証
+キャプチャ専用です（コード自体はバンドルに残ります）。ToE / Invasion の実行に
 必要なエンジントラップ（`Object.prototype` への設置）は Goodwin の自動攻略と
 干渉するため、DEV 版でのみ有効化されます（ビルド時番兵 `TOE_VARIANT`
 （`__TOE_VARIANT_NORMAL__`/`__TOE_VARIANT_DEV__`）。`TOE_ENABLED` は派生フラグ。
 通常版ビルドに DEV 番兵が混入していないことは `build.sh` が検証します）。
+Invasion の `--engine hybrid` 実戦には `configGetter` 対応の DEV 版 1.0.40 以降が
+必須です。
 
 ```bash
 bash build.sh --dev
@@ -250,7 +252,7 @@ bash ./build.sh --dev \
   --inject-update-url "$BASE"
 gh release create "$TAG" --prerelease \
   --title "DEV build ($TAG)" \
-  --notes "開発版（ToE 自動化用）。通常版と併用時は ToE 実行時のみ ON にすること。" \
+  --notes "開発版（ToE / Invasion 自動化用）。通常版と併用時は ToE / Invasion 実行時のみ ON にすること。" \
   ./dist/hw-genie-auth-capture-dev.user.js
 ```
 
