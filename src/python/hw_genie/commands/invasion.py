@@ -868,11 +868,7 @@ def _needs_more_shopping(
         return True
     if kind == "hero":
         powers = hero_powers or {}
-        weakest_power = (
-            min(powers.get(unit_id, 0) for unit_id in team)
-            if len(team) == TEAM_SIZE
-            else 0
-        )
+        weakest_power = min(powers.get(unit_id, 0) for unit_id in team)
         return any(
             power > 0 and hero_id not in levels and power > weakest_power
             for hero_id, power in powers.items()

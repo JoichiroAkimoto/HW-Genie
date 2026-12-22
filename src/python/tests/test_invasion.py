@@ -3852,6 +3852,52 @@ Promise.resolve(fn({ battle: JSON.stringify({ type: "invasion_boss_2758" }), con
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
+def test_playwright_battle_js_finds_store_without_class_link():
+    import json
+    import shutil
+    import subprocess
+
+    from hw_genie.battle.engine import PLAYWRIGHT_BATTLE_JS
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the embedded Playwright JS")
+    harness = """
+const PLAYWRIGHT_BATTLE_JS = %s;
+function BattleConfigStorage() {}
+BattleConfigStorage.prototype.__properties__ = { g: "get_config" };
+const config = { id: 1 };
+const store = { g: () => config };
+const ds = { a: {}, b: {}, moved: store };
+function BattlePresets() {}
+function BattleInstantPlay() {
+  const progress = [{ attackers: { heroes: { "0": { hp: 1 } } } }];
+  const result = { win: true, stars: 3 };
+  let cb = null;
+  this.sig = { add: (f) => { cb = f; }, dispatch: () => {} };
+  this.start = () => cb({ r: () => ({ p: () => progress, r: () => result }) });
+}
+BattleInstantPlay.prototype.__properties__ = { r: "get_result" };
+function MultiBattleResult() {}
+MultiBattleResult.prototype.__properties__ = { p: "get_progress", r: "get_result" };
+global.window = { Game: { BattlePresets, BattleInstantPlay, DataStorage: ds, BattleConfigStorage, MultiBattleResult } };
+global.setTimeout = () => 0;
+const fn = eval("(" + PLAYWRIGHT_BATTLE_JS + ")");
+Promise.resolve(fn({ battle: JSON.stringify({ type: "invasion_boss_2758" }), configGetter: "get_config" }))
+  .then((res) => {
+    if (!res) process.exit(1);
+    const parsed = JSON.parse(res);
+    if (!parsed.progress.length || parsed.result.win !== true) process.exit(2);
+    process.exit(0);
+  })
+  .catch((err) => { console.error(String(err)); process.exit(3); });
+""" % json.dumps(PLAYWRIGHT_BATTLE_JS)
+    proc = subprocess.run(
+        [node, "-e", harness], capture_output=True, text=True, timeout=20
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
 def test_invasion_routine_non_farm_builds_engine_and_forwards_options(
     monkeypatch,
 ):
