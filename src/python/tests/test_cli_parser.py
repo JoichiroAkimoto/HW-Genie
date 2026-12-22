@@ -222,6 +222,7 @@ MULTI_MODES = [
     "toe",
     "seers-game",
     "fats-wish",
+    "invasion",
     "power-tournament",
     "gift-up",
     "gift-reset",
@@ -273,6 +274,43 @@ def test_multi_mode_defaults(parser):
     assert seers.dry_run is False
     fats = _parse(parser, ["multi", "fats-wish"])
     assert fats.dry_run is False
+    invasion = _parse(parser, ["multi", "invasion"])
+    assert invasion.dry_run is False
+    assert invasion.chapter_id is None
+    assert invasion.engine == "hybrid"
+    assert invasion.auth_server_url == "http://127.0.0.1:8765"
+    assert invasion.stop_before_last is False
+    assert invasion.surrender_before_last is False
+    assert invasion.farm is False
+    assert invasion.max_wins is None
+    assert invasion.battle_delay is None
+    invasion_stop = _parse(
+        parser,
+        [
+            "multi",
+            "invasion",
+            "--chapter-id",
+            "3121000024",
+            "--stop-before-last",
+            "--surrender-before-last",
+        ],
+    )
+    assert invasion_stop.chapter_id == 3121000024
+    assert invasion_stop.stop_before_last is True
+    assert invasion_stop.surrender_before_last is True
+    invasion_farm = _parse(
+        parser, ["multi", "invasion", "--farm", "--max-wins", "53"]
+    )
+    assert invasion_farm.farm is True
+    assert invasion_farm.max_wins == 53
+    assert invasion_farm.battle_delay is None
+    invasion_delay = _parse(
+        parser, ["multi", "invasion", "--battle-delay", "12.5"]
+    )
+    assert invasion_delay.battle_delay == 12.5
+    single_farm = _parse(parser, ["invasion", "--farm", "--max-wins", "12"])
+    assert single_farm.farm is True
+    assert single_farm.max_wins == 12
     watch = _parse(parser, ["multi", "arena-watch"])
     assert watch.interval == 60
     assert watch.team is None
@@ -790,7 +828,7 @@ def test_epilog_examples_parse(parser):
             tokens = shlex.split(_strip_trailing_comment(stripped))
             assert tokens and tokens[0] == "hw-genie"
             examples.append((sub.prog, tokens[1:]))
-    assert len(examples) == 97
+    assert len(examples) == 101
     failures = []
     for prog, argv in examples:
         try:

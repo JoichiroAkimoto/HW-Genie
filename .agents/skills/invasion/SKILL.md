@@ -1,0 +1,170 @@
+---
+name: invasion
+description: HW-Genie を使用して Invasion のチャプター1を、Titan / Hero イベントを自動判定し、エンブレム選択・ストールショップ購入・ボス戦まで自動で1セット実行します（単体および multi 対応）。
+---
+# Invasion (HW-Genie 版)
+
+## 概要
+Invasion の対象チャプターを開始状態からクリアまで 1 セット自動実行します。
+イベント種別は `invasion_getInfo.fragments` の ID 帯から判定します。
+
+- **Titan イベント**: フラグメント ID は `4000..4499`（精霊スキル `45xx` は除外）。
+- **Hero イベント**: フラグメント ID は `1..999`。
+
+チャプターは `--chapter-id` の明示指定がなければ、`activeChapterId`（なければ
+`invasion_getInfo.id` のイベント ID から算出）で自動解決します。
+
+ボスごとに「エンブレム候補をロールして 1 つ選択 → ストールショップでフラグメントを
+購入・不足なら更新 → チームを選んでボス戦 → 次のボス確認」を繰り返します。
+
+- **エンブレム**: `invasion_rollEmblems` で候補があれば先頭の 1 件を
+  `invasion_selectEmblem` で選択します。
+- **ショップ検出**: `shopGetAll` から `invasionFragment*` の報酬を持つショップを
+  動的に選びます（Titan の実績は `2064`、Hero の実績は `9967`）。フラグメント種別が
+  確定している場合は同じ種別のショップを優先します。
+- **Titan ショップ**: 目標チタン（`4054` / `4014` / `4052` / `4051` / `4050`）の
+  特定フラグメントを優先し、次にランダム枠、5 体未満のときだけ目標外の特定枠を
+  買います。
+- **Hero ショップ**: 5 体未満でも所持済みヒーローの強化枠を購入対象にし、
+  所持済みは `power × 獲得レベル`、未所持は編成候補になるヒーローを
+  `power × amount` で評価して高い順に買います（低レベル5体より最大強化1体が
+  強い場合を許容）。所持済みヒーローは編成内または編成最弱より高 power の
+  場合に強化し、レベル7到達済みは対象外です。5 体を揃えられない場合は
+  `--farm` が章を再エントリーして立て直します。
+  ユニットのフラグメントは最大レベル 7 まで強化でき、更新（`shopRefresh`）は
+  3 コイン消費します。買えるめぼしい枠が無いときのみ更新し、1 ボスあたり最大 3 回です。
+- **チーム**: 所持フラグメントから 5 体を選びます。Titan は目標順に 5 体を選び、
+  残りをフラグメントレベル降順・ID 昇順で補完します。Hero は `heroGetAll.power` の
+  降順（同率はフラグメントレベル降順・ID 昇順）で上位 5 体を選びます。
+  5 体に満たない場合は失敗します。
+- **バトル開始引数**: Titan は精霊引数（first: `distortion`、second: `fire`、
+  スキルは空）を送ります。Hero は `heroes` / `favor` のみを送り、精霊引数は付けません。
+- **バトル結果**: bridge が job queue stall / timeout を返した場合は、可視ゲームタブを
+  維持するよう警告しつつ 10 秒待って最大 2 回再計算します。
+  `invasion_bossEnd` の `progress` はサーバーが再シミュレーションする
+  ため、固定値は送らず既存のゲームエンジン（Dev userscript ブリッジ）で計算します。
+  ブリッジジョブにはイベント種別に応じた `configGetter` を渡します
+  （Titan: `get_invasionTitan`、Hero: `get_invasion`）。固定 `progress` を送ると
+  現行サーバーでは `invalidBattle` で拒否されます。ゲームエンジンが空 progress を返した
+  場合は `invasion_bossEnd` を送らず失敗にします。
+- **章切り替え**: `activeChapterId` が対象と違う場合だけ `invasion_setActiveChapter`
+  を送ります。進行中の同一章は再開し、全ボス撃破済みなら何も変更せず完了扱いにします。
+- **最終ボス手前の停止**: `--stop-before-last` は最後のボスに挑戦せず停止します。
+  `--surrender-before-last` は停止後に `invasion_resetChapter` を送って章を
+  サレンダーします。
+- **周回（`--farm`）**: 章完了・ライフ切れ・同じボスへの連続敗北（3回）・
+  編成不能・最終ボス手前停止/サレンダーで 1 周回を終了し、まだ目標勝利数に達して
+  いなければ `invasion_setActiveChapter` で章を再エントリーして進行をリセット＆
+  ライフを回復し、次の周回へ進みます。
+  `--max-wins N` はこの実行で追加する勝利数です。省略時は `questGetAll` から
+  イベント勝利数クエストの現在 progress を読み、必要勝利数 59 までの残り回数を
+  自動目標にします（例: 32/59 なら 27 勝）。勝利数クエスト群が既に受取済みで
+  消えている場合は 0 勝（クエスト完了）として何も実行しません。クエスト進捗を
+  判定できない場合のみ 59 勝にフォールバックします。`--farm` を付けない通常実行は
+  従来どおり 1 周のみです。`--farm --dry-run` は現状と再エントリー予定だけを表示します。
+- **速度調整**: サーバーは短時間に連続して Invasion を完了すると
+  `NotAvailable`（"abnormal speed of completing invasion"）で拒否します。
+  `--battle-delay SECONDS`（既定 30 秒）で各 `invasion_bossEnd` の前に待機します。
+  速度検知時は 120 秒待って同じ結果を最大 2 回再送し、`--farm` ではさらに
+  同じ章のまま待機・ディレイ増加（+15秒、最大90秒）して最大 2 回再試行します。
+  それでも拒否される場合は待機して再実行するよう案内して停止します。
+- **未エントリーの開催中イベント**: `invasion_getInfo` はイベント開催中でも
+  チャプター未エントリーだと `activeChapterId=0` / `actions=[]` / `fragments=[]`
+  を返します。`id` が残っていれば開催中と判定し、`--farm` や章切り替えで
+  `invasion_setActiveChapter` を送って開始します。
+- **`--dry-run`**: `invasion_getInfo` / `shopGetAll` / `inventoryGet` / `shopGet`
+  （Hero では `heroGetAll` も）の読み取りのみ。章切り替え・エンブレム・購入・更新・
+  ボス開始/終了・リセットは送りません。
+- **バトルエンジン**: 既定は `--engine hybrid`（auth-server の `/toe/*` キュー経由で
+  Dev userscript が計算）。`--engine playwright` も選択できますが、ゲームページの
+  読み込みには別途 Playwright 環境が必要です。`hybrid` の実機確認には auth-server と
+  対象アカウントのゲームタブ（Dev userscript 1.0.39 以降）が必要です。
+
+## ワークフロー
+> **Tip**: 先に `uv run hw-genie auth --list` でアカウント別名を確認してください。
+> 複数アカウントで `hybrid` を使う場合、各アカウントのゲームタブ（ピン留め可）を開き、少なくとも1つを可視状態にします。
+
+1. 現況確認（読み取りのみ。イベント種別・ボス・フラグメント・チーム・コイン・ショップ計画を表示）:
+   ```bash
+   uv run hw-genie invasion -a Alice --dry-run
+   ```
+2. 実行（1 セット）:
+   ```bash
+   uv run hw-genie invasion -a Alice
+   ```
+3. 最終ボス手前で停止 / サレンダー:
+   ```bash
+   uv run hw-genie invasion -a Alice --stop-before-last
+   uv run hw-genie invasion -a Alice --surrender-before-last
+   ```
+4. 勝利数まで周回:
+   ```bash
+   uv run hw-genie invasion -a Alice --farm
+   uv run hw-genie invasion -a Alice --farm --max-wins 53 --stop-before-last
+   ```
+5. 全アカウント一括:
+   ```bash
+   uv run hw-genie multi invasion --dry-run
+   uv run hw-genie multi invasion --parallel 2
+   uv run hw-genie multi invasion --farm --max-wins 59
+   ```
+
+## 引数
+| コマンド | 引数 | 既定 | 説明 |
+|---|---|---|---|
+| `invasion` / `multi invasion` | `--dry-run` | off | 読み取りのみ（章切り替え・購入・戦闘・リセットなし） |
+| `invasion` / `multi invasion` | `--chapter-id N` | 自動 | 対象チャプター ID（正の整数）。未指定時は進行中チャプター / イベント ID から解決 |
+| `invasion` / `multi invasion` | `--stop-before-last` | off | 最後のボスに挑戦せず停止 |
+| `invasion` / `multi invasion` | `--surrender-before-last` | off | 最後のボス手前で停止し `invasion_resetChapter` を送る |
+| `invasion` / `multi invasion` | `--farm` | off | 章完了・ライフ切れ・停止/サレンダー後に章を再エントリーして目標勝利数まで周回 |
+| `invasion` / `multi invasion` | `--max-wins N` | クエスト残り勝利数（判定不能時59） | `--farm` で追加する勝利数（`--farm` 必須、正の整数） |
+| `invasion` / `multi invasion` | `--battle-delay SECONDS` | 30 | 各 `invasion_bossEnd` 前の待機秒数（速度検知対策、0 で無効） |
+| `invasion` / `multi invasion` | `--engine hybrid\|playwright` | `hybrid` | ボス戦 progress を計算するゲームエンジン |
+| `invasion` / `multi invasion` | `--auth-server-url URL` | `http://127.0.0.1:8765` | `hybrid` の auth-server URL |
+| `multi invasion` | accounts（位置引数） / `--parallel N` / `--debug` / `--quiet` | | 対象アカウントと並列数。`--dry-run` は逐次実行 |
+
+## 出力と終了コード
+- 各ボスで選択エンブレム、購入枠と残りコイン、更新回数、`bossStart`/`bossEnd` の結果、
+  撃破数を表示します。完了時は `Invasion chapter <id> complete.` を表示します。
+- 終了コード: 全ボス撃破（または既に全ボス撃破済み）、`--dry-run`、最終ボス手前の
+  正常停止は exit 0。読み取り失敗、章切り替え失敗、`shopBuy`/`shopRefresh` の想定外
+  エラー、`invasion_bossStart` 失敗、エンジン計算失敗、空 progress、
+  `invasion_bossEnd` のエラー（`invalidBattle` など）、`invasion_resetChapter` 失敗、
+  ライフ切れ、5 体未満で編成不能、イベント未開催は exit 1（`multi` では該当アカウントを
+  失敗として集計）。認証エラーは `HWAuthError` として上位で処理されます。
+- 敗北シミュレーション（`win: false`）はその結果を送信して同じボスへ再挑戦します。
+  ライフが尽きた場合は通常実行では失敗で停止します。`--farm` ではライフ切れ・章完了・
+  停止/サレンダーを周回の区切りとして再エントリーし、目標勝利数に達するか致命的エラー
+  （`invalidBattle` など）・連続 0 勝・周回上限で停止します。`multi` のサマリーは
+  `Account | 🏆 Wins | 🛒 Buys | 🔄 Refresh | ℹ️ Note` で、失敗は表下の一覧と exit code に
+  反映されます。最終ボス手前停止は Note に `stopped before last` / `surrendered before last`、
+  目標達成時は `farm <wins>/<target> wins in <cycles> cycle(s)` を表示します。
+
+## 制限事項
+- ボス戦はゲームエンジンによる正確な `progress` が必要です。通常版 userscript は
+  auth capture のみで bridge（trap / `/toe/next` polling / エンジン計算）を実行しないため、
+  `--engine hybrid` の実戦には Dev 版が必須です。Dev 版が古い場合やゲーム更新で設定 getter /
+  ordinal が変わった場合は `invalidBattle` になります。`bash src/userscripts/build.sh --dev`
+  で Dev 版をビルドし、上書きインストールしてゲームタブをリロードしてください。
+  `--dry-run` や状態取得は CLI が直接 API を読むため通常版でも動作します。
+- Titan ストールのバトル設定 getter は `get_invasionTitan` で実機確認済みです。
+  Hero ストールは `get_invasion` を送ります。最新の Dev userscript（`configGetter`
+  対応版）をインストールしてから Hero イベントの実機検証を行ってください。
+- ショップの購入・更新はストールコインの範囲で行われ、強化対象が全部レベル 7 に
+  達するか、コインが不足すると停止します。
+- `multi invasion --farm` を `--engine hybrid` で複数アカウント同時に実行する場合、
+  **いずれか1つのアカウントのゲームタブが可視状態**（最小化しない）であれば、
+  そのタブが `/toe/next` のアカウント無しフォールバック経由で他アカウントの sim ジョブも
+  計算できます。同じウィンドウの別タブをピン留めしたまま（非表示のまま）でも動作します。
+  ただし可視タブが1つも無いとジョブが処理されません。`--engine live` の ToE 実戦は
+  アカウントごとの可視タブが必要です。
+- 実在のプレイヤー名・アカウント名はコード・ドキュメント・テストに書かないでください
+  （例は `Alice` / `Bob`）。
+- 詳細: [docs/api/INVASION_API.md](../../../docs/api/INVASION_API.md)
+
+## 実装
+- ロジック: `src/python/hw_genie/commands/invasion.py`
+- バトルエンジン: `src/python/hw_genie/battle/engine.py`
+  （`config_getter` / `get_invasionTitan` / `get_invasion`）、
+  `src/userscripts/toe-bridge.ts`（`battleConfigFor` と `configGetter` 上書き）
+- multi: `runner.invasion_routine` / `runner.summarize_invasion`

@@ -65,6 +65,8 @@ interface ToeJob {
   action?: string;
   rivalId?: string;
   titans?: number[];
+  /** Optional explicit BattleConfigStorage getter (e.g. get_invasion). */
+  configGetter?: string;
 }
 
 interface BattleProgressHero {
@@ -654,13 +656,26 @@ const BATTLE_TYPE_ALIASES = new Map<string, string>([
   ["ga", "grand"],
 ]);
 
-export function battleConfigFor(battleType: unknown): string {
+export function battleConfigFor(
+  battleType: unknown,
+  battleEffects?: unknown,
+): string {
   // Mirror Python's config_getter_for: trim, lowercase and expand aliases
   // before matching so an API value like " Arena " or "toe" maps the same in
   // both paths.
   const raw =
     typeof battleType === "string" ? battleType.trim().toLowerCase() : "";
   const value = BATTLE_TYPE_ALIASES.get(raw) ?? raw;
+  if (value.startsWith("invasion")) {
+    // Invasion boss payloads carry the stall type in effects.battleConfig.
+    // Titan stalls use get_invasionTitan (game's InvasionActionDescBoss);
+    // hero stalls use get_invasion.
+    let battleConfig: unknown = undefined;
+    if (battleEffects && typeof battleEffects === "object") {
+      battleConfig = (battleEffects as { battleConfig?: unknown }).battleConfig;
+    }
+    return battleConfig === "invasion" ? "get_invasion" : "get_invasionTitan";
+  }
   if (value.includes("titan")) return "get_titanClanPvp";
   if (value === "pvp_manual" || value === "challenge") return "get_pvpManual";
   if (
@@ -755,7 +770,10 @@ let lastComputeError: string | null = null;
  * unavailable, or the calc fails / times out. ``tick`` submits a fast loss
  * only after such a genuine calc failure on an engine frame.
  */
-async function computeBattle(battle: unknown): Promise<BattleResultPayload | null> {
+async function computeBattle(
+  battle: unknown,
+  configGetterOverride?: unknown,
+): Promise<BattleResultPayload | null> {
   lastComputeError = null;
   const game = pickGame() as unknown as Record<string, unknown> | null;
   // Same callable gate as the frame gate: a cohabitant may have replaced
@@ -772,14 +790,19 @@ async function computeBattle(battle: unknown): Promise<BattleResultPayload | nul
     // client's isReplay flag; the instant play reports via a Haxe signal
     // (NOT DOM addEventListener), and results come from MultiBattleResult
     // getters.
-    const b = battle as { progress?: unknown; type?: unknown };
+    const b = battle as { progress?: unknown; type?: unknown; effects?: unknown };
     const dataStorage = game["DataStorage"] as Record<string, unknown>;
     log("computeBattle: resolving config");
     let configStorageKey: string;
     let configGetter: string;
     try {
       configStorageKey = getFn(dataStorage, 25);
-      configGetter = getF(game["BattleConfigStorage"], battleConfigFor(b.type));
+      configGetter = getF(
+        game["BattleConfigStorage"],
+        typeof configGetterOverride === "string" && configGetterOverride
+          ? configGetterOverride
+          : battleConfigFor(b.type, b.effects),
+      );
     } catch (e) {
       // Ordinal drift after a game update lands here — the key names above
       // identify which resolver broke, so compare with HerowarsHelper.
@@ -787,11 +810,54 @@ async function computeBattle(battle: unknown): Promise<BattleResultPayload | nul
       log("computeBattle: engine ordinal resolution failed:", e);
       return null;
     }
-    const dataStores = dataStorage as unknown as Record<string, Record<string, () => unknown>>;
+    const dataStores = dataStorage as unknown as Record<string, unknown>;
     log(`computeBattle: config key=${String(configStorageKey)} getter=${configGetter}`);
     let config: unknown;
     try {
-      config = dataStores[configStorageKey][configGetter]();
+      // Ordinal 25 is only a hint: Haxe static field order drifts between
+      // game builds. Verify the pinned store exposes the getter, then fall
+      // back to the BattleConfigStorage instance by its Haxe __class__ link.
+      let configStore = dataStores[configStorageKey] as
+        | Record<string, unknown>
+        | undefined;
+      if (!configStore || typeof configStore[configGetter] !== "function") {
+        const keys = Object.keys(dataStorage);
+        for (const key of keys) {
+          const candidate = dataStores[key];
+          if (
+            candidate &&
+            typeof candidate === "object" &&
+            (candidate as Record<string, unknown>).__class__ ===
+              game["BattleConfigStorage"] &&
+            typeof (candidate as Record<string, unknown>)[configGetter] ===
+              "function"
+          ) {
+            configStore = candidate as Record<string, unknown>;
+            break;
+          }
+        }
+      }
+      if (!configStore || typeof configStore[configGetter] !== "function") {
+        for (const key of Object.keys(dataStorage)) {
+          const candidate = dataStores[key];
+          if (
+            candidate &&
+            typeof candidate === "object" &&
+            typeof (candidate as Record<string, unknown>)[configGetter] ===
+              "function"
+          ) {
+            configStore = candidate as Record<string, unknown>;
+            break;
+          }
+        }
+      }
+      const configFn = configStore?.[configGetter];
+      if (typeof configFn !== "function") {
+        throw new Error(
+          `BattleConfigStorage getter ${configGetter} not found in DataStorage`,
+        );
+      }
+      config = (configFn as () => unknown).call(configStore);
     } catch (e) {
       lastComputeError = `config lookup failed: ${String(e)}`;
       log("computeBattle: config lookup failed:", e);
@@ -1526,7 +1592,7 @@ export async function tick(
       }
       continue;
     }
-    const computed = await computeBattle(job.battle);
+    const computed = await computeBattle(job.battle, job.configGetter);
     if (!computed) {
       // The engine exists but this battle failed to compute (calc error or
       // timeout). Submit a fast loss so Python proceeds instead of waiting

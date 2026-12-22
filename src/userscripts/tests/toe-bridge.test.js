@@ -612,6 +612,130 @@ test("tick computes a titan_arena battle with get_titanClanPvp and replay preset
   assert.deepStrictEqual(submittedBody.result.result, { win: true, stars: 3 });
 });
 
+test("tick honors job.configGetter override for Invasion hero battles", async () => {
+  __resetBridgeForTests();
+  __setToeEnabledForTests(true);
+  const prevWindow = globalThis.window;
+  const origFetch = globalThis.fetch;
+  const origSetTimeout = globalThis.setTimeout;
+  const timers = [];
+
+  function BattleConfigStorage() {}
+  BattleConfigStorage.prototype.__properties__ = {
+    X: "get_invasionTitan",
+    Y: "get_invasion",
+  };
+
+  const resolvedGetters = [];
+  const config = { configId: "invasion_hero" };
+  const store = {
+    X: () => {
+      resolvedGetters.push("get_invasionTitan");
+      return config;
+    },
+    Y: () => {
+      resolvedGetters.push("get_invasion");
+      return config;
+    },
+  };
+  const dataStorage = {};
+  for (let i = 0; i < 30; i += 1) dataStorage[`k${i}`] = {};
+  // Simulate Haxe DataStorage ordinal drift: the BattleConfigStorage instance
+  // moved away from index 25. The bridge must find it via its __class__ link.
+  store.__class__ = BattleConfigStorage;
+  dataStorage.moved = store;
+
+  const presetsArgs = [];
+  function BattlePresets(...args) {
+    presetsArgs.push(args);
+  }
+
+  function BattleInstantPlay() {
+    this.sigCallbacks = [];
+    this.sig = {
+      add: (cb) => {
+        this.sigCallbacks.push(cb);
+      },
+      dispatch: () => {},
+    };
+  }
+  BattleInstantPlay.prototype.__properties__ = { a: "get_result" };
+  BattleInstantPlay.prototype.start = function () {
+    const progress = [
+      { attackers: { heroes: { "1": { hp: 100 } } }, defenders: { heroes: {} } },
+    ];
+    const result = { win: true, stars: 3 };
+    const battleInstant = {
+      a: () => ({
+        p: () => progress,
+        r: () => result,
+      }),
+    };
+    for (const cb of this.sigCallbacks) cb(battleInstant);
+  };
+
+  function MultiBattleResult() {}
+  MultiBattleResult.prototype.__properties__ = {
+    p: "get_progress",
+    r: "get_result",
+  };
+
+  globalThis.window = {
+    Game: {
+      BattlePresets,
+      BattleInstantPlay,
+      DataStorage: dataStorage,
+      BattleConfigStorage,
+      MultiBattleResult,
+    },
+  };
+
+  let submittedBody = null;
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes("/toe/next")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "inv1",
+          account: "",
+          battle: {
+            type: "invasion_boss_2623",
+            effects: { battleConfig: "invasion_titan" },
+          },
+          configGetter: "get_invasion",
+        }),
+      };
+    }
+    if (u.includes("/result")) {
+      submittedBody = JSON.parse(String(opts.body ?? "{}"));
+      return { ok: true, status: 200 };
+    }
+    return { ok: false, status: 404 };
+  };
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    const id = origSetTimeout(fn, ms, ...rest);
+    timers.push(id);
+    return id;
+  };
+  try {
+    await tick("", "http://127.0.0.1:1");
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.fetch = origFetch;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    __resetBridgeForTests();
+  }
+
+  assert.deepStrictEqual(resolvedGetters, ["get_invasion"]);
+  assert.strictEqual(presetsArgs.length, 1);
+  assert.deepStrictEqual(presetsArgs[0], [false, false, true, config, false]);
+  assert.deepStrictEqual(submittedBody.result.result, { win: true, stars: 3 });
+});
+
 test("installToeBridge exposes the DEV debug handle only in dev builds", () => {
   const prevWindow = globalThis.window;
   const origSetInterval = globalThis.setInterval;
@@ -994,6 +1118,20 @@ test("battleConfigFor maps PvP types and keeps ToE fallback", () => {
   assert.strictEqual(battleConfigFor(""), "get_titanPvpManual");
   assert.strictEqual(battleConfigFor(null), "get_titanPvpManual");
   assert.strictEqual(battleConfigFor(undefined), "get_titanPvpManual");
+});
+
+test("battleConfigFor maps Invasion battles to the client's stall config", () => {
+  // InvasionActionDescBoss uses get_invasionTitan for titan stalls and
+  // get_invasion for hero stalls. Offline progress must use the same config.
+  assert.strictEqual(
+    battleConfigFor("invasion_boss_2758", { battleConfig: "invasion_titan" }),
+    "get_invasionTitan",
+  );
+  assert.strictEqual(battleConfigFor("invasion_boss_2758"), "get_invasionTitan");
+  assert.strictEqual(
+    battleConfigFor("invasion_boss_2758", { battleConfig: "invasion" }),
+    "get_invasion",
+  );
 });
 
 test("battleConfigFor expands the Python battle-type aliases", () => {

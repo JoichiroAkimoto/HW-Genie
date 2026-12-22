@@ -281,3 +281,19 @@ def test_toe_live_http_roundtrip(client):
     assert done.status_code == 200
     got = client.get(f"/toe/job/{job_id}", params={"account": "LIVE"})
     assert got.json()["result"]["ok"] is True
+
+
+def test_toe_sim_job_preserves_config_getter(client):
+    """An explicit BattleConfigStorage getter survives /toe/job -> /toe/next."""
+    push = client.post(
+        "/toe/job",
+        json={
+            "account": "Dave",
+            "battle": {"type": "invasion_boss_2623"},
+            "configGetter": "get_invasion",
+        },
+    )
+    assert push.status_code == 200
+    poll = client.get("/toe/next?account=Dave")
+    assert poll.status_code == 200
+    assert poll.json()["configGetter"] == "get_invasion"

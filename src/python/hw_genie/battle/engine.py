@@ -16,7 +16,7 @@ import logging
 import math
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, cast
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +45,9 @@ class BattleEstimate:
     # Calc-failure reason reported by the userscript on dummy results
     # (ordinal drift, config lookup failure, ...). Display/diagnosis only.
     diag: str | None = None
+    # Server/battle version reported by the game engine result, when present.
+    # Invasion's ``invasion_bossEnd`` accepts the same shape the client sends.
+    server_version: int | None = None
 
 
 class BattleEngine(Protocol):
@@ -154,12 +157,16 @@ class JsBridgeBattleEngine:
     """
 
     def __init__(self, auth_server_url: str, user_id: str, poll_interval: float = 0.1, timeout: float = 30.0,
-                 heartbeat_interval: float = 10.0):
+                 heartbeat_interval: float = 10.0, config_getter: str | None = None):
         self.auth_server_url = auth_server_url.rstrip("/")
         self.user_id = user_id
         self.poll_interval = poll_interval
         self.timeout = timeout
         self.heartbeat_interval = heartbeat_interval
+        # Optional explicit BattleConfigStorage getter for the job payload.
+        # Invasion hero/titan events share the ``invasion_boss_<id>`` type but
+        # need different getters (get_invasion / get_invasionTitan).
+        self.config_getter = config_getter
         self.timings: list[BridgeTiming] = []
 
     # -- job plumbing ----------------------------------------------------
@@ -171,7 +178,10 @@ class JsBridgeBattleEngine:
         import urllib.request
 
         posted_at = time.time()
-        job_body = json.dumps({"account": self.user_id, "battle": battle}).encode("utf-8")
+        job_payload: dict[str, Any] = {"account": self.user_id, "battle": battle}
+        if self.config_getter:
+            job_payload["configGetter"] = self.config_getter
+        job_body = json.dumps(job_payload).encode("utf-8")
         req = urllib.request.Request(
             f"{self.auth_server_url}/toe/job",
             data=job_body,
@@ -398,10 +408,16 @@ def _estimate_from_playwright_result(result: Any) -> BattleEstimate:
     inner = result.get("result")
     if not isinstance(inner, dict):
         inner = {}
+    raw_version = inner.get("serverVersion")
+    server_version = None
+    if raw_version is not None and not isinstance(raw_version, bool):
+        parsed_version = _safe_int(raw_version)
+        server_version = parsed_version if parsed_version > 0 else None
     return BattleEstimate(
         win=_coerce_win(inner.get("win")),
         stars=_safe_int(inner.get("stars", 0)),
         progress=_coerce_progress(result.get("progress")),
+        server_version=server_version,
     )
 
 
@@ -426,11 +442,17 @@ def battle_estimate_from_bridge_result(envelope: dict[str, Any]) -> BattleEstima
     diag = None
     if raw_diag is not None:
         diag = " ".join(str(raw_diag).split())[:300] or None
+    raw_version = inner.get("serverVersion")
+    server_version = None
+    if raw_version is not None and not isinstance(raw_version, bool):
+        parsed_version = _safe_int(raw_version)
+        server_version = parsed_version if parsed_version > 0 else None
     return BattleEstimate(
         win=_coerce_win(inner.get("win")),
         stars=_safe_int(inner.get("stars")),
         progress=_coerce_progress(progress),
         diag=diag,
+        server_version=server_version,
     )
 
 
@@ -537,7 +559,17 @@ PLAYWRIGHT_BATTLE_JS = """(arg) => {
                         const game = window.Game;
                         if (!game || !game.BattlePresets || !game.BattleInstantPlay || !game.DataStorage) return null;
                         const ds = game.DataStorage;
-                        const config = ds[getFn(ds, 25)][getF(game.BattleConfigStorage, configGetter)]();
+                        const prop = getF(game.BattleConfigStorage, configGetter);
+                        const keys = Object.keys(ds);
+                        let store = ds[getFn(ds, 25)];
+                        if (!store || typeof store[prop] !== 'function') {
+                            store = keys.map(k => ds[k]).find(v => v && typeof v === 'object' && v.__class__ === game.BattleConfigStorage && typeof v[prop] === 'function')
+                                || keys.map(k => ds[k]).find(v => v && typeof v === 'object' && typeof v[prop] === 'function');
+                        }
+                        if (!store || typeof store[prop] !== 'function') {
+                            throw new Error("BattleConfigStorage getter " + configGetter + " not found in DataStorage");
+                        }
+                        const config = store[prop]();
                         const presets = new game.BattlePresets(false, false, true, config, false);
                         const instant = new game.BattleInstantPlay(battle, presets);
                         const isSignal = (v) => !!v && typeof v.add === 'function' && (typeof v.dispatch === 'function' || typeof v.subscribe === 'function');
@@ -620,6 +652,8 @@ def config_getter_for(battle_type: str | None) -> str:
     ToE callers pin the getter explicitly (``get_default_engine``).
     """
     value = normalize_battle_type(battle_type)
+    if value.startswith("invasion"):
+        return "get_invasionTitan"
     if "titan" in value:
         return "get_titanClanPvp"
     if value in ("pvp_manual", "challenge"):
@@ -629,6 +663,23 @@ def config_getter_for(battle_type: str | None) -> str:
     raise ValueError(
         f"unknown battle type {battle_type!r}; pass an explicit config getter"
     )
+
+
+def config_getter_for_battle(battle: dict[str, Any]) -> str:
+    """Map a live battle payload to its ``BattleConfigStorage`` getter.
+
+    Invasion battles carry ``effects.battleConfig`` (``invasion_titan`` for
+    titan stalls, ``invasion`` for hero stalls). Prefer that over the generic
+    ``type`` string because all invasion bosses share ``invasion_boss_<id>``.
+    """
+    effects = battle.get("effects")
+    if isinstance(effects, dict):
+        battle_config = effects.get("battleConfig")
+        if battle_config == "invasion_titan":
+            return "get_invasionTitan"
+        if battle_config == "invasion":
+            return "get_invasion"
+    return config_getter_for(battle.get("type"))
 
 
 def _browser_headers(headers: dict[str, str] | None) -> dict[str, str] | None:
@@ -738,7 +789,7 @@ class PlaywrightBattleEngine:
         import json
 
         try:
-            playwright: _SyncPlaywrightLike = sync_playwright()
+            playwright = cast(_SyncPlaywrightLike, sync_playwright())
             with playwright as p:
                 browser = p.chromium.launch(headless=self.headless)
                 try:
@@ -777,7 +828,7 @@ class PlaywrightBattleEngine:
                         {
                             "battle": js_battle,
                             "configGetter": self.config_getter
-                            or config_getter_for(battle.get("type")),
+                            or config_getter_for_battle(battle),
                         },
                     )
                     if not result_json:
@@ -849,7 +900,7 @@ class PersistentPlaywrightBattleEngine:
                 "playwright not installed; run `pip install playwright && playwright install chromium`"
             ) from exc
         try:
-            self._playwright = sync_playwright().start()
+            self._playwright = cast(_PlaywrightLike, sync_playwright().start())
             self._browser = self._playwright.chromium.launch(headless=self.headless)
             self._context = self._browser.new_context(
                 extra_http_headers=_browser_headers(self.headers)
@@ -882,7 +933,7 @@ class PersistentPlaywrightBattleEngine:
                 {
                     "battle": json.dumps(battle),
                     "configGetter": self.config_getter
-                    or config_getter_for(battle.get("type")),
+                    or config_getter_for_battle(battle),
                 },
             )
         except Exception as exc:

@@ -122,7 +122,7 @@ class ToeJobStore:
             # Copy only the request fields the userscript needs. Never merge
             # the whole body: callers must not be able to set status/result/id/
             # claimed_by (which would let a POST fake a completed job).
-            for key in ("battle", "action", "rivalId", "titans"):
+            for key in ("battle", "action", "rivalId", "titans", "configGetter"):
                 if key in payload:
                     job[key] = payload[key]
             job["kind"] = kind
