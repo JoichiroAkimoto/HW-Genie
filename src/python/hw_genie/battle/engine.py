@@ -34,6 +34,9 @@ DEFAULT_WATCH_MIN_GAP = 15
 # importing the arena command stack. ``commands.arena`` re-exports it.
 DEFAULT_CANDIDATE_RETRIES = 10
 
+# Default local auth-server URL shared by the ToE/Invasion bridge CLI paths.
+DEFAULT_AUTH_SERVER_URL = "http://127.0.0.1:8765"
+
 # Invasion stall ``BattleConfigStorage`` getters. Shared by the engine's
 # battle-type detection and ``commands.invasion`` so they cannot drift apart.
 INVASION_TITAN_CONFIG_GETTER = "get_invasionTitan"
@@ -430,10 +433,12 @@ def battle_estimate_from_bridge_result(envelope: dict[str, Any]) -> BattleEstima
     """Unwrap a userscript-submitted bridge result into a :class:`BattleEstimate`.
 
     The userscript posts ``{"progress": [...], "result": {"win": bool,
-    "stars": int}}`` and the auth server stores that object verbatim as the
-    job ``result``. Unwrap the inner ``result`` for win/stars and take
-    ``progress`` from the envelope top level. A flat ``{"win", "stars",
-    "progress"}`` dict is also accepted for backwards compatibility.
+    "stars": int, "serverVersion"?: int}}`` and the auth server stores that
+    object verbatim as the job ``result``. Unwrap the inner ``result`` for
+    win/stars (and optional positive ``serverVersion``, exposed as
+    :attr:`BattleEstimate.server_version`) and take ``progress`` from the
+    envelope top level. A flat ``{"win", "stars", "progress"}`` dict is also
+    accepted for backwards compatibility.
     """
     if not isinstance(envelope, dict):
         raise BridgeError("invalid oracle response: expected object")
@@ -1031,7 +1036,7 @@ class PersistentPlaywrightBattleEngine:
 def get_default_engine(
     mode: str = "estimate",
     *,
-    auth_server_url: str = "http://127.0.0.1:8765",
+    auth_server_url: str = DEFAULT_AUTH_SERVER_URL,
     user_id: str = "",
     headers: dict[str, str] | None = None,
 ) -> BattleEngine:

@@ -33,11 +33,13 @@ def fetch_shops(
     client: HWClient,
     *,
     call: Callable[[HWClient], Any] | None = None,
+    passthrough_exceptions: tuple[type[BaseException], ...] = (),
 ) -> dict[str, Any]:
     """shopGetAll を呼び、``{shop_id(str): shop}`` の辞書を返す。
 
     ``call`` を渡すと RPC 送信をその callable に委譲する（呼び出し側で
     認証リフレッシュ・リトライ・sleep などの前後処理を注入するため）。
+    ``passthrough_exceptions`` に一致する例外は汎用エラーに包まず再送出する。
 
     Raises:
         HWAuthError: 認証エラー（握りつぶさず再送出）
@@ -49,6 +51,8 @@ def fetch_shops(
         else:
             res = client.call({"calls": [{"name": ApiAction.SHOP_GET_ALL, "args": {}, "ident": "shopGetAll"}]})
     except HWAuthError:
+        raise
+    except passthrough_exceptions:
         raise
     except Exception as exc:  # noqa: BLE001
         raise ShopReadError(f"shopGetAll failed: {exc}") from exc

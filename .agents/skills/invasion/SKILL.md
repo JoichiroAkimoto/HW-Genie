@@ -148,8 +148,10 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
   など）、`invasion_resetChapter` 失敗、ライフ切れ、5 体未満で編成不能、イベント
   未開催は exit 1（`multi` では該当アカウントを失敗として集計）。`--dry-run` でも
   ライフ 0・イベント未開催・チャプター ID 解決失敗・種別判定不能・`shopGetAll` 失敗・
-  `inventoryGet` 失敗・`heroGetAll` 失敗は exit 1 です。認証エラーは `HWAuthError`
-  として上位で処理されます。
+  `inventoryGet` 失敗・`heroGetAll` 失敗は exit 1 です。ただし `--farm --dry-run` で
+  章の再エントリー予定を表示する早期終了（ライフ 0・別チャプター・完了済みを含む）は
+  計画表示として exit 0 です（単体 `invasion --dry-run` のライフ 0・種別判定不能は
+  exit 1）。認証エラーは `HWAuthError` として上位で処理されます。
   例外として、`shopGet` 失敗と `shopRefresh` 失敗は警告のみで戦闘へ継続し、`shopBuy`
   の `NotEnough` は残コイン 0 で購入終了して戦闘へ継続します（いずれも失敗にしません。
   dry-run の `shopGet` 失敗も同じく警告継続です）。

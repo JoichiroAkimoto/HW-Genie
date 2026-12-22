@@ -23,6 +23,7 @@ import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
+from hw_genie.battle.engine import DEFAULT_AUTH_SERVER_URL
 from hw_genie.core.client import (
     Emojis,
     HWAuthError,
@@ -700,7 +701,7 @@ def invasion_routine(
     dry_run: bool = False,
     chapter_id: int | None = None,
     engine: str = "hybrid",
-    auth_server_url: str = "http://127.0.0.1:8765",
+    auth_server_url: str = DEFAULT_AUTH_SERVER_URL,
     stop_before_last: bool = False,
     surrender_before_last: bool = False,
     farm: bool = False,
@@ -776,11 +777,6 @@ def invasion_routine(
         surrender_before_last=surrender_before_last,
         battle_delay=effective_battle_delay,
     )
-
-
-# Long Invasion runs can outlive a session token; run_for_account may reload
-# the userscript-refreshed session and rerun from the start.
-invasion_routine.retry_on_auth = True  # type: ignore[attr-defined]
 
 
 def challenge_routine(

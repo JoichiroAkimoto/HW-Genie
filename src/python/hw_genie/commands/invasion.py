@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from hw_genie.battle.engine import (
+    DEFAULT_AUTH_SERVER_URL,
     INVASION_HERO_CONFIG_GETTER,
     INVASION_TITAN_CONFIG_GETTER,
 )
@@ -53,8 +54,8 @@ SHOP_REFRESH_COST = 3
 SHOP_MIN_SLOT_COST = 12
 #: 1 ボスあたりのショップ更新上限（無限にコインを溶かさないため）。
 MAX_REFRESHES_PER_BATTLE = 3
-#: 1 回の実行で処理する最大反復数（チャプターのボス数 + 損失リトライの暴走防止）。
-MAX_BATTLE_ITERATIONS = 24
+#: ボス数×連敗上限の反復数に加えるマージン（暴走防止）。
+BATTLE_ITERATION_MARGIN = 6
 #: --farm の既定目標勝利数（イベントクエストの最大勝利数。questGetAll に目標値が無い場合のフォールバック）。
 DEFAULT_FARM_MAX_WINS = 59
 #: --farm で章を再エントリーする最大周回数（無限ループ防止）。
@@ -114,7 +115,7 @@ class InvasionSpeedLimitError(InvasionReadError):
     """サーバーの Invasion 速度検知（abnormal speed）による拒否。"""
 
 
-class InvasionInterruptedError(InvasionReadError):
+class InvasionInterruptedError(Exception):
     """協調キャンセル（Ctrl+C）による中断。"""
 
 
@@ -246,16 +247,15 @@ def _send(
             if isinstance(prev_headers, dict)
             else None
         )
-        try:
-            from hw_genie.runner import (
-                _AUTH_REFRESH_POLLS,
-                _AUTH_REFRESH_WAIT,
-            )
-        except Exception:  # pragma: no cover - defensive
-            _AUTH_REFRESH_POLLS, _AUTH_REFRESH_WAIT = 30, 2.0
+        from hw_genie.runner import _AUTH_REFRESH_POLLS, _AUTH_REFRESH_WAIT
+
         refreshed: dict[str, str] | None = None
         for _ in range(_AUTH_REFRESH_POLLS):
-            time.sleep(_AUTH_REFRESH_WAIT)
+            if _cancel_requested():
+                raise InvasionInterruptedError("interrupted by user")
+            _interruptible_sleep(_AUTH_REFRESH_WAIT)
+            if _cancel_requested():
+                raise InvasionInterruptedError("interrupted by user")
             candidate = refresh()
             if isinstance(candidate, dict):
                 refreshed = candidate
@@ -263,16 +263,20 @@ def _send(
                 current = getattr(client, "headers", None)
                 refreshed = current if isinstance(current, dict) else None
             if (
-                refreshed is not None
-                and get_header(refreshed, "x-auth-token") != prev_token
+                isinstance(refreshed, dict)
                 and get_header(refreshed, "x-auth-token")
+                and get_header(refreshed, "x-auth-token") != prev_token
             ):
                 break
-        if (
-            refreshed is None
-            or get_header(refreshed, "x-auth-token") == prev_token
-        ):
+        new_token = (
+            get_header(refreshed, "x-auth-token")
+            if isinstance(refreshed, dict)
+            else None
+        )
+        if not new_token or new_token == prev_token:
             raise
+        if _cancel_requested():
+            raise InvasionInterruptedError("interrupted by user")
         res = client.call(payload, max_retries=max_retries)
     client.sleep()
     return res
@@ -293,7 +297,7 @@ def _success_response(
     """
     try:
         res = _send(client, action, args, max_retries=max_retries)
-    except HWAuthError:
+    except (HWAuthError, InvasionInterruptedError):
         raise
     except Exception as exc:  # noqa: BLE001
         raise InvasionReadError(f"{action.value} failed: {exc}") from exc
@@ -399,6 +403,12 @@ def _lives(info: dict[str, Any]) -> int:
     return safe_int(info.get("lives"), DEFAULT_LIVES)
 
 
+def _max_battle_iterations(info: dict[str, Any]) -> int:
+    """取得したボス数と ``MAX_LOSSES_PER_BOSS`` から反復上限を算出する。"""
+    bosses = max(1, len(_boss_actions(info)))
+    return bosses * MAX_LOSSES_PER_BOSS + BATTLE_ITERATION_MARGIN
+
+
 def _kind_from_slot_reward(reward: dict[str, Any]) -> str | None:
     if "invasionFragmentHero" in reward or "invasionFragmentHeroRand" in reward:
         return "hero"
@@ -417,7 +427,9 @@ def resolve_invasion_shop(
     """
     try:
         response = fetch_shops(
-            client, call=lambda c: _send(c, ApiAction.SHOP_GET_ALL)
+            client,
+            call=lambda c: _send(c, ApiAction.SHOP_GET_ALL),
+            passthrough_exceptions=(InvasionInterruptedError,),
         )
     except ShopReadError as exc:
         raise InvasionReadError(str(exc)) from exc
@@ -485,7 +497,7 @@ def _fetch_quests(client: HWClient) -> list[dict[str, Any]]:
     """``questGetAll`` の配列を返す。"""
     try:
         res = _send(client, ApiAction.QUEST_GET_ALL)
-    except HWAuthError:
+    except (HWAuthError, InvasionInterruptedError):
         raise
     except Exception as exc:  # noqa: BLE001
         raise InvasionReadError(f"questGetAll failed: {exc}") from exc
@@ -696,13 +708,10 @@ def _parse_event_coin_balance(response: dict[str, Any]) -> int:
     return 0
 
 
-def fetch_event_coin_balance(client: HWClient) -> int | None:
-    """``inventoryGet`` の coin からストールコイン残高を返す（不明なら None）。"""
-    try:
-        response = _success_response(client, ApiAction.INVENTORY_GET)
-        return _parse_event_coin_balance(response)
-    except InvasionReadError:
-        return None
+def fetch_event_coin_balance(client: HWClient) -> int:
+    """``inventoryGet`` の coin からストールコイン残高を返す。"""
+    response = _success_response(client, ApiAction.INVENTORY_GET)
+    return _parse_event_coin_balance(response)
 
 
 def _parse_slots(shop_response: dict[str, Any]) -> dict[int, dict[str, Any]]:
@@ -961,9 +970,12 @@ def run_shop_phase(
         raise InvasionReadError("invasion shop id is required")
     if _cancel_requested():
         raise InvasionInterruptedError("interrupted by user")
-    coin = fetch_event_coin_balance(client)
-    if coin is None:
-        raise InvasionReadError("Failed to fetch stall coin balance from inventoryGet")
+    try:
+        coin = fetch_event_coin_balance(client)
+    except InvasionReadError as exc:
+        raise InvasionReadError(
+            f"Failed to fetch stall coin balance from inventoryGet: {exc}"
+        ) from exc
     result.coin_balance = coin
     levels = extract_unit_levels(info, kind)
     effective_shop_id = shop_id
@@ -1063,6 +1075,12 @@ def run_shop_phase(
                 result.refreshes += 1
                 result.coins_spent += SHOP_REFRESH_COST
                 result.coin_balance = coin
+                print(
+                    f"  Result: {prefix}{Emojis.SUCCESS}shopRefresh "
+                    f"(refresh {refreshes}/{MAX_REFRESHES_PER_BATTLE}, "
+                    f"-{SHOP_REFRESH_COST} coin, left {coin}).",
+                    flush=True,
+                )
                 try:
                     slots = _parse_slots(refreshed)
                 except InvasionReadError as exc:
@@ -1299,7 +1317,7 @@ def build_invasion_engine(
     headers: dict[str, str],
     *,
     engine_mode: str = "hybrid",
-    auth_server_url: str = "http://127.0.0.1:8765",
+    auth_server_url: str = DEFAULT_AUTH_SERVER_URL,
     account_alias: str | None = None,
     client: HWClient | None = None,
 ) -> Any:
@@ -1592,9 +1610,10 @@ def _run_invasion_impl(
     if hasattr(engine, "config_getter"):
         setattr(engine, "config_getter", config_getter)
 
+    max_iterations = _max_battle_iterations(info)
     loss_streak_boss_id: int | None = None
     loss_streak = 0
-    for iteration in range(1, MAX_BATTLE_ITERATIONS + 1):
+    for iteration in range(1, max_iterations + 1):
         if _cancel_requested():
             result.interrupted = True
             print(f"{Emojis.WARNING}{prefix}Interrupted by user.", flush=True)
@@ -1702,6 +1721,11 @@ def _run_invasion_impl(
             print(f"{Emojis.ERROR}{prefix}bossStart failed: {exc}", flush=True)
             return result
         result.battles_attempted += 1
+        print(
+            f"  Result: {prefix}{Emojis.START}bossStart id={boss_id} "
+            f"team={','.join(str(unit_id) for unit_id in team)} kind={kind}.",
+            flush=True,
+        )
         battle = start_response
         if not isinstance(battle, dict) or not battle.get("type"):
             result.last_error = "invasion_bossStart returned unexpected battle payload"
@@ -1827,7 +1851,7 @@ def _run_invasion_impl(
             print(f"\n{Emojis.FINISH}{prefix}Invasion chapter {resolved_chapter} complete.", flush=True)
             return result
 
-    result.error = f"battle iteration limit exceeded ({MAX_BATTLE_ITERATIONS})"
+    result.error = f"battle iteration limit exceeded ({max_iterations})"
     print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
     return result
 
@@ -1889,7 +1913,7 @@ def run_invasion(
             speed_limit_wait=speed_limit_wait,
             speed_limit_retries=speed_limit_retries,
         )
-    except KeyboardInterrupt:
+    except (InvasionInterruptedError, KeyboardInterrupt):
         _print_interrupted(prefix)
         result.interrupted = True
         return result
@@ -2299,7 +2323,7 @@ def run_invasion_farm(
             speed_limit_wait=speed_limit_wait,
             speed_limit_retries=speed_limit_retries,
         )
-    except KeyboardInterrupt:
+    except (InvasionInterruptedError, KeyboardInterrupt):
         _print_interrupted(prefix)
         result.interrupted = True
         return result

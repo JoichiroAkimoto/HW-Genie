@@ -450,6 +450,9 @@ def test_full_run_rolls_emblem_selects_shop_ends_battles(mock_client, mock_sleep
         name = call.args[0]["calls"][0]["name"]
         if name in state_names:
             assert call.kwargs.get("max_retries") == 0
+    out = capsys.readouterr().out
+    assert "Selected emblem: 8006" in out
+    assert "bossStart id=2758" in out
 
 
 def test_shop_phase_buys_target_and_random_then_stops_without_coins(mock_client, mock_sleep):
@@ -535,7 +538,9 @@ def test_shop_phase_buys_target_and_random_then_stops_without_coins(mock_client,
     assert bought == [1, 2]
 
 
-def test_shop_phase_refreshes_when_no_desired_slots(mock_client, mock_sleep):
+def test_shop_phase_refreshes_when_no_desired_slots(
+    mock_client, mock_sleep, capsys
+):
     from hw_genie.commands.invasion import InvasionResult, run_shop_phase
 
     client, mock_call = mock_client
@@ -607,6 +612,9 @@ def test_shop_phase_refreshes_when_no_desired_slots(mock_client, mock_sleep):
         ApiAction.SHOP_BUY,
         ApiAction.INVASION_GET_INFO,
     ]
+    out = capsys.readouterr().out
+    assert "shopRefresh" in out
+    assert "refresh 1/3" in out
     for call in mock_call.call_args_list:
         name = call.args[0]["calls"][0]["name"]
         if name in (ApiAction.SHOP_REFRESH, ApiAction.SHOP_BUY):
@@ -1766,7 +1774,6 @@ def test_speed_limit_not_available_waits_and_retries(mock_client, mock_sleep):
 def test_send_refreshes_auth_on_expired_session(
     mock_client, mock_sleep, monkeypatch
 ):
-    from hw_genie import runner
     from hw_genie.commands.invasion import _send, attach_auth_refresher
     from hw_genie.core.client import HWAuthError
 
@@ -1792,7 +1799,7 @@ def test_send_refreshes_auth_on_expired_session(
     assert mock_call.call_count == 2
     assert client.headers["x-auth-token"] == "new"
     sleeps = [c.args[0] for c in mock_sleep.call_args_list if c.args]
-    assert sleeps.count(runner._AUTH_REFRESH_WAIT) >= 2
+    assert sleeps.count(0.5) >= 8
 
 
 def test_hero_shop_allows_upgrades_below_five_heroes():
@@ -3873,6 +3880,7 @@ def test_shop_phase_inventory_failure_fails_without_shop_or_boss(
     assert result.is_failure is True
     assert result.failed == 1
     assert "Failed to fetch stall coin balance" in (result.last_error or "")
+    assert "inventoryGet failed (InternalError)" in (result.last_error or "")
     names = _call_names(mock_call)
     assert ApiAction.SHOP_GET not in names
     assert ApiAction.INVASION_BOSS_START not in names
@@ -4311,7 +4319,7 @@ def test_end_boss_battle_clamps_negative_speed_limit_retries(mock_client, mock_s
     assert mock_call.call_count == 1
 
 
-def test_multi_invasion_non_dry_forwards_farm_options_and_retry_on_auth(
+def test_multi_invasion_non_dry_forwards_farm_options_without_retry_on_auth(
     monkeypatch,
 ):
     import hw_genie.main as main_mod
@@ -4356,8 +4364,8 @@ def test_multi_invasion_non_dry_forwards_farm_options_and_retry_on_auth(
     assert captured["max_parallel"] == 4
     assert captured["cooperative_wait"] is True
     assert captured["routine"].func is runner_mod.invasion_routine
-    assert getattr(captured["routine"], "retry_on_auth") is True
-    assert runner_mod.invasion_routine.retry_on_auth is True
+    assert getattr(captured["routine"], "retry_on_auth", False) is False
+    assert getattr(runner_mod.invasion_routine, "retry_on_auth", False) is False
     assert captured["routine"].keywords == {
         "dry_run": False,
         "chapter_id": CHAPTER_ID,
@@ -4369,3 +4377,224 @@ def test_multi_invasion_non_dry_forwards_farm_options_and_retry_on_auth(
         "max_wins": 7,
         "battle_delay": 12.5,
     }
+
+
+def test_send_auth_wait_cancellation_raises_interrupted(
+    mock_client, mock_sleep, monkeypatch
+):
+    from hw_genie import runner
+    from hw_genie.commands.invasion import (
+        InvasionInterruptedError,
+        _send,
+        attach_auth_refresher,
+    )
+    from hw_genie.core.client import HWAuthError
+
+    client, mock_call = mock_client
+    client.update_headers({"x-auth-token": "old"})
+    monkeypatch.setattr(
+        "hw_genie.commands.invasion.load_session_headers",
+        lambda alias, fresh=False: {"x-auth-token": "old"},
+    )
+    attach_auth_refresher(client, "Alice")
+    mock_call.side_effect = [HWAuthError("expired")]
+
+    def cancel_on_sleep(_seconds):
+        runner.request_cancel()
+
+    mock_sleep.side_effect = cancel_on_sleep
+    try:
+        with pytest.raises(InvasionInterruptedError):
+            _send(client, ApiAction.INVASION_GET_INFO)
+    finally:
+        runner.reset_cancel()
+    assert mock_call.call_count == 1
+
+
+def test_send_gives_up_when_auth_token_never_changes(
+    mock_client, mock_sleep, monkeypatch
+):
+    from hw_genie import runner
+    from hw_genie.commands.invasion import _send, attach_auth_refresher
+    from hw_genie.core.client import HWAuthError
+
+    client, mock_call = mock_client
+    client.update_headers({"x-auth-token": "old"})
+    monkeypatch.setattr(
+        "hw_genie.commands.invasion.load_session_headers",
+        lambda alias, fresh=False: {"x-auth-token": "old"},
+    )
+    monkeypatch.setattr(runner, "_AUTH_REFRESH_POLLS", 2)
+    attach_auth_refresher(client, "Alice")
+    mock_call.side_effect = [HWAuthError("expired")]
+    with pytest.raises(HWAuthError, match="expired"):
+        _send(client, ApiAction.INVASION_GET_INFO)
+    assert mock_call.call_count == 1
+    sleeps = [c.args[0] for c in mock_sleep.call_args_list if c.args]
+    assert sleeps.count(0.5) >= 8
+
+
+@pytest.mark.parametrize(
+    "fresh_headers",
+    [{"x-auth-token": ""}, {}],
+)
+def test_send_rejects_empty_or_missing_new_token(
+    mock_client, mock_sleep, monkeypatch, fresh_headers
+):
+    from hw_genie import runner
+    from hw_genie.commands.invasion import _send, attach_auth_refresher
+    from hw_genie.core.client import HWAuthError
+
+    client, mock_call = mock_client
+    client.update_headers({"x-auth-token": "old"})
+    monkeypatch.setattr(
+        "hw_genie.commands.invasion.load_session_headers",
+        lambda alias, fresh=False: fresh_headers,
+    )
+    monkeypatch.setattr(runner, "_AUTH_REFRESH_POLLS", 1)
+    attach_auth_refresher(client, "Alice")
+    mock_call.side_effect = [HWAuthError("expired")]
+    with pytest.raises(HWAuthError, match="expired"):
+        _send(client, ApiAction.INVASION_GET_INFO)
+    assert mock_call.call_count == 1
+
+
+def test_nine_boss_chapter_with_losses_completes_within_dynamic_iterations(
+    mock_client, mock_sleep
+):
+    from hw_genie.commands.invasion import (
+        MAX_LOSSES_PER_BOSS,
+        _max_battle_iterations,
+        run_invasion,
+    )
+
+    client, mock_call = mock_client
+    fragments = {"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1}
+    boss_ids = list(range(2758, 2767))
+    wins = {boss_id: 0 for boss_id in boss_ids}
+
+    def info_for():
+        actions = [
+            _boss_payload(boss_id, wins=wins[boss_id], prev_defeated=True)
+            for boss_id in boss_ids
+        ]
+        return _info(actions, fragments=fragments, active_chapter=CHAPTER_ID)
+
+    assert _max_battle_iterations(info_for()) > 9 * MAX_LOSSES_PER_BOSS
+
+    def fake_call(payload, **kwargs):
+        call = payload["calls"][0]
+        name = call["name"]
+        if name == ApiAction.INVASION_GET_INFO:
+            return _res_from(info_for())
+        if name == ApiAction.SHOP_GET_ALL:
+            return _res_from(TITAN_SHOP_ALL)
+        if name == ApiAction.INVASION_ROLL_EMBLEMS:
+            return _res_from({"emblemIds": []})
+        if name == ApiAction.INVENTORY_GET:
+            return _res_from({"coin": {"1080": 0}})
+        if name == ApiAction.SHOP_GET:
+            return _res_from({"id": 2064, "slots": {}})
+        if name == ApiAction.INVASION_BOSS_START:
+            return _res_from(_battle(int(call["args"]["id"])))
+        if name == ApiAction.INVASION_BOSS_END:
+            if call["args"]["result"]["win"]:
+                wins[int(call["args"]["id"])] = 1
+            return _res_from({"replay": {}, "reward": {}})
+        raise AssertionError(f"unexpected call: {name}")
+
+    mock_call.side_effect = fake_call
+
+    class LossThenWinEngine(_FakeEngine):
+        def __init__(self):
+            super().__init__()
+            self.attempts: dict[int, int] = {}
+
+        def calc(self, battle: dict) -> BattleEstimate:
+            self.battles.append(battle)
+            boss_id = int(battle["type"].rsplit("_", 1)[1])
+            attempt = self.attempts.get(boss_id, 0) + 1
+            self.attempts[boss_id] = attempt
+            return BattleEstimate(
+                win=attempt >= MAX_LOSSES_PER_BOSS,
+                stars=3 if attempt >= MAX_LOSSES_PER_BOSS else 0,
+                progress=self.progress,
+                server_version=308,
+            )
+
+    result = run_invasion(
+        client,
+        chapter_id=CHAPTER_ID,
+        engine=LossThenWinEngine(),
+        battle_delay=0,
+    )
+    assert result.is_failure is False
+    assert result.error is None
+    assert result.chapter_completed is True
+    assert result.bosses_won == 9
+    assert result.losses == 9 * (MAX_LOSSES_PER_BOSS - 1)
+    assert result.battles_attempted == 9 * MAX_LOSSES_PER_BOSS
+
+
+def test_invasion_auth_failure_does_not_rerun_and_exceed_max_wins(monkeypatch):
+    from functools import partial
+
+    from hw_genie import runner
+    from hw_genie.commands import invasion
+    from hw_genie.core.client import HWAuthError
+
+    monkeypatch.setattr(
+        runner,
+        "load_session_headers",
+        lambda account, fresh=False: {
+            "x-auth-token": "t",
+            "x-auth-user-id": "1",
+        },
+    )
+    monkeypatch.setattr(
+        runner,
+        "HWClient",
+        lambda headers: MagicMock(headers=dict(headers or {})),
+    )
+    monkeypatch.setattr(invasion, "attach_auth_refresher", lambda c, a: None)
+    calls = {"count": 0}
+    wins = {"total": 0}
+
+    def fake_farm(client, **kwargs):
+        calls["count"] += 1
+        wins["total"] += 4
+        raise HWAuthError("expired")
+
+    monkeypatch.setattr(invasion, "run_invasion_farm", fake_farm)
+    routine = partial(
+        runner.invasion_routine,
+        dry_run=True,
+        farm=True,
+        max_wins=5,
+    )
+    account, result, err = runner.run_for_account("Alice", routine)
+    assert account == "Alice"
+    assert result is None
+    assert isinstance(err, HWAuthError)
+    assert calls["count"] == 1
+    assert wins["total"] == 4
+    assert wins["total"] <= 5
+
+
+def test_farm_dry_run_reentry_plan_exits_zero_with_unknown_kind(
+    mock_client, mock_sleep, capsys
+):
+    # --farm --dry-run re-entry plan is exit 0 even when kind/lives would make
+    # the single-run dry-run path fail (see SKILL exit-code exception).
+    from hw_genie.commands.invasion import run_invasion_farm
+
+    client, mock_call = mock_client
+    info = _info([], fragments={}, lives=0, active_chapter=0)
+    mock_call.side_effect = [_res_from(info)]
+    result = run_invasion_farm(client, dry_run=True, max_wins=1)
+    assert result.is_failure is False
+    assert result.lives_exhausted is True
+    assert result.battle_kind is None
+    out = capsys.readouterr().out
+    assert "would re-enter chapter" in out
+    assert "Dry-run: no Invasion operations executed." in out

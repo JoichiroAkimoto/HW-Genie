@@ -15,6 +15,9 @@ from functools import partial
 from collections.abc import Callable, Iterable
 from types import FrameType
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, overload
+from hw_genie.battle.engine import (
+    DEFAULT_AUTH_SERVER_URL as _DEFAULT_AUTH_SERVER_URL,
+)
 from hw_genie.core.client import (
     HWClient,
     PlayerStatus,
@@ -823,7 +826,9 @@ def cmd_invasion(args: argparse.Namespace) -> None:
         engine = build_invasion_engine(
             dict(headers or {}),
             engine_mode=getattr(args, "engine", "hybrid") or "hybrid",
-            auth_server_url=getattr(args, "auth_server_url", "http://127.0.0.1:8765"),
+            auth_server_url=getattr(
+                args, "auth_server_url", _DEFAULT_AUTH_SERVER_URL
+            ),
             account_alias=account,
             client=client,
         )
@@ -2426,7 +2431,9 @@ def cmd_multi(args: argparse.Namespace) -> None:
             dry_run=dry_run,
             chapter_id=int(_chapter) if _chapter else None,
             engine=getattr(args, "engine", "hybrid") or "hybrid",
-            auth_server_url=getattr(args, "auth_server_url", "http://127.0.0.1:8765"),
+            auth_server_url=getattr(
+                args, "auth_server_url", _DEFAULT_AUTH_SERVER_URL
+            ),
             stop_before_last=bool(getattr(args, "stop_before_last", False)),
             surrender_before_last=bool(getattr(args, "surrender_before_last", False)),
             farm=bool(getattr(args, "farm", False)),
@@ -2435,7 +2442,6 @@ def cmd_multi(args: argparse.Namespace) -> None:
         )
         # dry-run は read-only の計画表示のため逐次実行
         max_parallel = 1 if dry_run else args.parallel
-        routine.retry_on_auth = True  # type: ignore[attr-defined]
     elif mode == "power-tournament":
         _top = int(getattr(args, "top", POWER_TOURNAMENT_DEFAULT_TOP))
         if not 1 <= _top <= POWER_TOURNAMENT_MAX_TOP:
@@ -4412,8 +4418,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_inv.add_argument(
         "--auth-server-url",
-        default="http://127.0.0.1:8765",
-        help="Auth server URL for the hybrid battle bridge (default: http://127.0.0.1:8765)",
+        default=_DEFAULT_AUTH_SERVER_URL,
+        help=f"Auth server URL for the hybrid battle bridge (default: {_DEFAULT_AUTH_SERVER_URL})",
     )
     _add_common_options(p_inv)
     p_inv.set_defaults(func=cmd_invasion)
@@ -5893,8 +5899,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_multi_invasion.add_argument(
         "--auth-server-url",
-        default="http://127.0.0.1:8765",
-        help="Auth server URL for the hybrid battle bridge (default: http://127.0.0.1:8765)",
+        default=_DEFAULT_AUTH_SERVER_URL,
+        help=f"Auth server URL for the hybrid battle bridge (default: {_DEFAULT_AUTH_SERVER_URL})",
     )
     _add_multi_common(p_multi_invasion)
     p_multi_invasion.set_defaults(func=cmd_multi)
