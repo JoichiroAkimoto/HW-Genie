@@ -138,10 +138,11 @@ def test_config_getter_rejects_unknown_battle_type(battle_type):
     [
         ("titan_arena", "get_pvp", "requires get_titanClanPvp"),
         ("arena", "get_bogus", "must be one of"),
-        ("invasion", "get_invasionTitan", "requires get_invasion"),
-        ("invasion_titan", "get_invasion", "requires get_invasionTitan"),
-        ("arena", "get_invasion", "cannot use get_invasion"),
-        ("titan_arena", "get_invasionTitan", "requires get_titanClanPvp"),
+        ("invasion", "get_invasionTitan", "must be one of"),
+        ("invasion_titan", "get_invasion", "must be one of"),
+        ("arena", "get_invasion", "must be one of"),
+        ("titan_arena", "get_invasionTitan", "must be one of"),
+        ("invasion", "get_invasion", "must be one of"),
     ],
 )
 def test_simulate_rejects_mismatched_or_unknown_config_getter(
@@ -155,22 +156,6 @@ def test_simulate_rejects_mismatched_or_unknown_config_getter(
             config_getter=config_getter,
             oracle=FakeOracle(),
         )
-
-
-@pytest.mark.parametrize(
-    ("battle_type", "config_getter"),
-    [
-        ("invasion", "get_invasion"),
-        ("invasion_titan", "get_invasionTitan"),
-        ("invasion_boss_2758", "get_invasionTitan"),
-    ],
-)
-def test_resolve_config_getter_allows_matching_invasion_getter(
-    battle_type, config_getter
-):
-    from hw_genie.commands.battle import _resolve_config_getter
-
-    assert _resolve_config_getter(battle_type, config_getter) == config_getter
 
 
 def test_simulate_dry_run_writes_nothing():

@@ -1221,7 +1221,7 @@ examples:
 usage: hw-genie battle simulate [-h] [--type {arena,grand,titan_arena,toe}] [--limit LIMIT]
                                 [--offset OFFSET] [--battle-id BATTLE_ID]
                                 [--recycle-every RECYCLE_EVERY]
-                                [--config-getter {get_pvp,get_pvpManual,get_titanClanPvp,get_invasionTitan,get_invasion}]
+                                [--config-getter {get_pvp,get_pvpManual,get_titanClanPvp}]
                                 [--seeds SEEDS] [--headed] [--timeout TIMEOUT] [--dry-run]
                                 [--allow-partial] [--no-sync] [--json] [--account ACCOUNT] [--debug]
                                 [--quiet]
@@ -1241,10 +1241,9 @@ options:
                         Simulate only this replay id
   --recycle-every RECYCLE_EVERY
                         Recreate the headless page after N battles (default: 100; 0 = never recycle)
-  --config-getter {get_pvp,get_pvpManual,get_titanClanPvp,get_invasionTitan,get_invasion}
+  --config-getter {get_pvp,get_pvpManual,get_titanClanPvp}
                         Override the BattleConfigStorage getter. Default: automatic (arena/grand ->
-                        get_pvp, titan_arena -> get_titanClanPvp, invasion ->
-                        get_invasionTitan/get_invasion).
+                        get_pvp, titan_arena -> get_titanClanPvp).
   --seeds SEEDS         Total simulations per replay including the observed seed (default: 1). Extra
                         deterministic seeds estimate the win rate.
   --headed              Run the browser headed (use when WAF blocks headless Chromium)

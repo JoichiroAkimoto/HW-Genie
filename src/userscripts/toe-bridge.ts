@@ -687,7 +687,9 @@ export function battleConfigFor(
     if (battleEffects && typeof battleEffects === "object") {
       battleConfig = (battleEffects as { battleConfig?: unknown }).battleConfig;
     }
-    return battleConfig === "invasion" ? "get_invasion" : "get_invasionTitan";
+    return value === "invasion" || battleConfig === "invasion"
+      ? "get_invasion"
+      : "get_invasionTitan";
   }
   if (value.includes("titan")) return "get_titanClanPvp";
   if (value === "pvp_manual" || value === "challenge") return "get_pvpManual";

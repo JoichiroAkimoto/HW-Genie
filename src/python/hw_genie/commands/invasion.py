@@ -210,15 +210,16 @@ def attach_auth_refresher(client: HWClient, account_alias: str | None) -> None:
             fresh = load_session_headers(account_alias, fresh=True)
         except Exception:  # noqa: BLE001 - auth retry is best-effort here
             return None
-        if fresh:
-            client.update_headers(fresh)
-            listeners = getattr(client, "_invasion_engine_header_listeners", None)
-            if isinstance(listeners, list):
-                for listener in list(listeners):
-                    try:
-                        listener(fresh)
-                    except Exception:  # noqa: BLE001 - engine refresh is best-effort
-                        pass
+        if not isinstance(fresh, dict) or not get_header(fresh, "x-auth-token"):
+            return None
+        client.update_headers(fresh)
+        listeners = getattr(client, "_invasion_engine_header_listeners", None)
+        if isinstance(listeners, list):
+            for listener in list(listeners):
+                try:
+                    listener(fresh)
+                except Exception:  # noqa: BLE001 - engine refresh is best-effort
+                    pass
         return fresh
 
     setattr(client, "_invasion_refresh_auth", _refresh)
@@ -531,13 +532,17 @@ def _required_quest_int(value: Any, label: str, *, minimum: int = 0) -> int:
 def detect_invasion_win_progress(
     quests: list[dict[str, Any]], event_id: int
 ) -> int | None:
-    """イベント勝利数クエストの現在 progress を返す（判定不能なら None）。
+    """イベント勝利数クエストの現在 progress を返す。
 
     ``questGetAll`` には目標値が無く、勝利数クエスト群はイベント報酬コインの
     通貨 ID（イベント ID の先頭 6 桁と一致）を持ち、ID 末尾 0001〜0015 の
     最初の 15 連番で構成される。イベント系クエストが 0 件（全件が受取済みで
     消えた場合を含む）や勝利数クエスト群が残っていない場合は目標到達済み
-    （``DEFAULT_FARM_MAX_WINS``）とみなす。イベント ID が無い場合のみ None。
+    （``DEFAULT_FARM_MAX_WINS``）とみなす。戻り値が ``None`` になるのは
+    イベント ID からプレフィックスを作れない（イベント ID 不明）場合のみ。
+    イベント系クエストの reward/id/progress が不正な場合は
+    ``InvasionReadError`` を送出し、``resolve_farm_target`` が
+    ``DEFAULT_FARM_MAX_WINS`` にフォールバックする。
     """
     prefix = str(event_id)[:6] if event_id > 0 else ""
     if not prefix:
@@ -1543,6 +1548,12 @@ def _run_invasion_impl(
         print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
         return result
 
+    if engine is None:
+        result.error = "battle engine is required (use --engine hybrid or --engine playwright)"
+        result.failed += 1
+        print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
+        return result
+
     # 章が違う場合だけ切り替える。同一章の進行中状態は再開する。
     if active_chapter != resolved_chapter:
         if _cancel_requested():
@@ -1603,11 +1614,6 @@ def _run_invasion_impl(
             print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
             return result
 
-    if engine is None:
-        result.error = "battle engine is required (use --engine hybrid or --engine playwright)"
-        result.failed += 1
-        print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
-        return result
     config_getter = (
         INVASION_TITAN_CONFIG_GETTER
         if kind == "titan"
@@ -2105,6 +2111,12 @@ def _run_invasion_farm_impl(
         single.max_wins = target
         return single
 
+    if engine is None:
+        result.error = "battle engine is required (use --engine hybrid or --engine playwright)"
+        result.failed += 1
+        print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
+        return result
+
     total_wins = 0
     cycles = 0
     consecutive_zero = 0
@@ -2198,9 +2210,12 @@ def _run_invasion_farm_impl(
                 print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
                 return result
             inner_speed_limit_retries_enabled = False
-            battle_delay = min(
-                FARM_SPEED_LIMIT_MAX_DELAY,
-                battle_delay + FARM_SPEED_LIMIT_BACKOFF_STEP,
+            battle_delay = max(
+                battle_delay,
+                min(
+                    FARM_SPEED_LIMIT_MAX_DELAY,
+                    battle_delay + FARM_SPEED_LIMIT_BACKOFF_STEP,
+                ),
             )
             print(
                 f"{Emojis.WARNING}{prefix}Speed limit still active; "

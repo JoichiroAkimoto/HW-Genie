@@ -4973,8 +4973,7 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=_SIMULATE_CONFIG_GETTERS,
         help=(
             "Override the BattleConfigStorage getter. Default: automatic "
-            "(arena/grand -> get_pvp, titan_arena -> get_titanClanPvp, "
-            "invasion -> get_invasionTitan/get_invasion)."
+            "(arena/grand -> get_pvp, titan_arena -> get_titanClanPvp)."
         ),
     )
     p_battle_simulate.add_argument(

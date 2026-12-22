@@ -437,8 +437,8 @@ def battle_estimate_from_bridge_result(envelope: dict[str, Any]) -> BattleEstima
     object verbatim as the job ``result``. Unwrap the inner ``result`` for
     win/stars (and optional positive ``serverVersion``, exposed as
     :attr:`BattleEstimate.server_version`) and take ``progress`` from the
-    envelope top level. A flat ``{"win", "stars", "progress"}`` dict is also
-    with the same fields is also accepted.
+    envelope top level. A flat ``{"win", "stars", "progress"}`` dict with the
+    same fields is also accepted.
     """
     if not isinstance(envelope, dict):
         raise BridgeError("invalid oracle response: expected object")
@@ -644,8 +644,6 @@ SIMULATE_CONFIG_GETTERS: tuple[str, ...] = (
     "get_pvp",
     "get_pvpManual",
     "get_titanClanPvp",
-    INVASION_TITAN_CONFIG_GETTER,
-    INVASION_HERO_CONFIG_GETTER,
 )
 
 
@@ -660,9 +658,10 @@ def config_getter_for(battle_type: str | None) -> str:
 
     Arena / Grand Arena / regular PvP use ``get_pvp``; manual PvP and Combat
     Training use ``get_pvpManual``; Titan Arena uses ``get_titanClanPvp``;
-    Invasion uses ``get_invasionTitan`` here and callers override with
-    ``config_getter_for_battle`` / ``job.configGetter`` for Hero stalls
-    (``get_invasion``).
+    Invasion ``invasion`` (Hero) uses ``get_invasion`` and other ``invasion*``
+    values (Titan) use ``get_invasionTitan``. Live battle payload callers use
+    ``config_getter_for_battle`` / ``job.configGetter`` to select via
+    ``effects.battleConfig``.
 
     An unrecognised or missing type raises ``ValueError`` when the caller has
     no explicit getter: silently falling back to the ToE getter would let

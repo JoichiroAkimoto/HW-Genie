@@ -232,11 +232,11 @@ Hero イベントでは検出した shopId（例: `9967`）を `shopId` に指�
 ### shopBuy - 購入
 
 ```json
-{"calls": [{"name": "shopBuy", "args": {"shopId": 2064, "slot": 5, "cost": {"coin": {"1080": 24}}, "reward": {}}, "ident": "body"}]}
+{"calls": [{"name": "shopBuy", "args": {"shopId": 2064, "slot": 1, "cost": {"coin": {"1080": 24}}, "reward": {}}, "ident": "body"}]}
 ```
 
 ```
-response: {"invasionFragmentTitan": {"4010": 1, "4014": 1}, "quests": [...]}
+response: {"invasionFragmentTitan": {"4050": 1, "4051": 1}, "quests": [...]}
 ```
 
 `cost` は slot の値をそのまま送ります。`reward` は空オブジェクトでも受理され、応答の

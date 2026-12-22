@@ -245,6 +245,7 @@ def test_engine_config_getter_maps_invasion_to_titan_config():
 
     assert config_getter_for("invasion_boss_2758") == "get_invasionTitan"
     assert config_getter_for("invasion_titan") == "get_invasionTitan"
+    assert config_getter_for("invasion") == "get_invasion"
     assert (
         config_getter_for_battle(
             {"type": "invasion_boss_2758", "effects": {"battleConfig": "invasion_titan"}}
@@ -1415,7 +1416,7 @@ def test_run_invasion_farm_reenters_and_aggregates(monkeypatch, mock_client, cap
     monkeypatch.setattr(invasion, "run_invasion", fake_run)
     mock_call.side_effect = lambda payload, **kwargs: _res_from({"invasion": {}})
     result = invasion.run_invasion_farm(
-        client, max_wins=5, account_alias="Alice"
+        client, engine=_FakeEngine(), max_wins=5, account_alias="Alice"
     )
     assert result.is_failure is False
     assert result.cycles == 2
@@ -1453,7 +1454,7 @@ def test_run_invasion_farm_reenters_first_when_closed(monkeypatch, mock_client):
 
     monkeypatch.setattr(invasion, "run_invasion", fake_run)
     mock_call.side_effect = lambda payload, **kwargs: _res_from({"invasion": {}})
-    result = invasion.run_invasion_farm(client, max_wins=1)
+    result = invasion.run_invasion_farm(client, engine=_FakeEngine(), max_wins=1)
     assert result.is_failure is False
     assert result.bosses_won == 1
     assert result.cycles == 1
@@ -1486,7 +1487,7 @@ def test_run_invasion_farm_stops_on_fatal_cycle_error(monkeypatch, mock_client):
         )
 
     monkeypatch.setattr(invasion, "run_invasion", fake_run)
-    result = invasion.run_invasion_farm(client, max_wins=5)
+    result = invasion.run_invasion_farm(client, engine=_FakeEngine(), max_wins=5)
     assert result.is_failure is True
     assert "invalidBattle" in (result.last_error or "")
     assert _call_names(mock_call) == []
@@ -1511,7 +1512,7 @@ def test_run_invasion_farm_aborts_after_zero_win_cycles(monkeypatch, mock_client
         ),
     )
     mock_call.side_effect = lambda payload, **kwargs: _res_from({"invasion": {}})
-    result = invasion.run_invasion_farm(client, max_wins=5)
+    result = invasion.run_invasion_farm(client, engine=_FakeEngine(), max_wins=5)
     assert result.is_failure is True
     assert "no boss wins" in (result.error or "")
     assert result.cycles == 3
@@ -1673,7 +1674,7 @@ def test_event_with_id_is_active_even_before_chapter_entry(
     monkeypatch.setattr(invasion, "run_invasion", fake_run)
     mock_call.side_effect = lambda payload, **kwargs: _res_from({"invasion": {}})
     assert invasion._event_inactive(info) is False
-    result = invasion.run_invasion_farm(client, max_wins=1)
+    result = invasion.run_invasion_farm(client, engine=_FakeEngine(), max_wins=1)
     assert result.is_failure is False
     assert result.bosses_won == 1
     calls = _all_calls(mock_call)
@@ -1875,7 +1876,7 @@ def test_farm_reenters_after_insufficient_units(monkeypatch, mock_client, capsys
 
     monkeypatch.setattr(invasion, "run_invasion", fake_run)
     mock_call.side_effect = lambda payload, **kwargs: _res_from({"invasion": {}})
-    result = invasion.run_invasion_farm(client, max_wins=1)
+    result = invasion.run_invasion_farm(client, engine=_FakeEngine(), max_wins=1)
     assert result.is_failure is False
     assert result.bosses_won == 1
     assert result.failed == 0
@@ -1916,7 +1917,7 @@ def test_farm_speed_limit_waits_and_retries_same_chapter(
         return cycles.pop(0)
 
     monkeypatch.setattr(invasion, "run_invasion", fake_run)
-    result = invasion.run_invasion_farm(client, max_wins=1)
+    result = invasion.run_invasion_farm(client, engine=_FakeEngine(), max_wins=1)
     assert result.is_failure is False
     assert result.bosses_won == 1
     assert result.failed == 0
@@ -1996,7 +1997,7 @@ def test_farm_reenters_after_boss_stalled(monkeypatch, mock_client, capsys):
     ]
     monkeypatch.setattr(invasion, "run_invasion", lambda c, **k: cycles.pop(0))
     mock_call.side_effect = lambda payload, **kwargs: _res_from({"invasion": {}})
-    result = invasion.run_invasion_farm(client, max_wins=8)
+    result = invasion.run_invasion_farm(client, engine=_FakeEngine(), max_wins=8)
     assert result.is_failure is False
     assert result.bosses_won == 8
     assert result.cycles == 2
@@ -2513,7 +2514,7 @@ def test_farm_stops_on_shop_buy_failure_without_hiding_it(
             last_error="shopBuy failed (ServerError)",
         ),
     )
-    result = invasion.run_invasion_farm(client, max_wins=5)
+    result = invasion.run_invasion_farm(client, engine=_FakeEngine(), max_wins=5)
     assert result.is_failure is True
     assert result.failed == 1
     assert "shopBuy failed (ServerError)" in (result.last_error or "")
@@ -2757,7 +2758,7 @@ def test_farm_speed_limit_retry_budget_and_delay_backoff(
 
     monkeypatch.setattr(invasion, "run_invasion", fake_run)
     result = invasion.run_invasion_farm(
-        client, max_wins=1, battle_delay=0, speed_limit_wait=0
+        client, engine=_FakeEngine(), max_wins=1, battle_delay=0, speed_limit_wait=0
     )
     assert result.is_failure is True
     assert "speed limit" in (result.error or "")
@@ -2792,7 +2793,7 @@ def test_farm_speed_limit_delay_caps_at_90(monkeypatch, mock_client):
 
     monkeypatch.setattr(invasion, "run_invasion", fake_run)
     result = invasion.run_invasion_farm(
-        client, max_wins=1, battle_delay=85, speed_limit_wait=0
+        client, engine=_FakeEngine(), max_wins=1, battle_delay=85, speed_limit_wait=0
     )
     assert result.is_failure is True
     assert result.bosses_won == 0
@@ -3501,7 +3502,7 @@ def test_farm_reentry_flag_cleared_and_reenters_once(
 
     monkeypatch.setattr(invasion, "run_invasion", fake_run)
     mock_call.side_effect = lambda payload, **kwargs: _res_from({"invasion": {}})
-    result = invasion.run_invasion_farm(client, max_wins=2)
+    result = invasion.run_invasion_farm(client, engine=_FakeEngine(), max_wins=2)
     assert result.is_failure is False
     assert result.bosses_won == 2
     assert result.cycles == 2
@@ -3569,7 +3570,7 @@ def test_run_invasion_farm_keyboard_interrupt_returns_interrupted(
         raise KeyboardInterrupt
 
     monkeypatch.setattr(invasion, "fetch_invasion_info", interrupt)
-    result = invasion.run_invasion_farm(client, max_wins=1)
+    result = invasion.run_invasion_farm(client, engine=_FakeEngine(), max_wins=1)
     assert result.interrupted is True
     assert result.is_failure is False
     assert result.error is None
@@ -3905,7 +3906,7 @@ def test_run_invasion_requires_engine_and_sends_no_boss_start(
     assert result.failed == 1
     assert "battle engine is required" in (result.error or "")
     names = _call_names(mock_call)
-    assert names == [ApiAction.INVASION_GET_INFO, ApiAction.SHOP_GET_ALL]
+    assert names == [ApiAction.INVASION_GET_INFO]
     assert ApiAction.INVASION_BOSS_START not in names
 
 
@@ -4711,3 +4712,95 @@ def test_speed_limit_failure_does_not_count_simulated_loss(
     assert result.is_failure is True
     assert result.speed_limited is True
     assert result.losses == 0
+
+
+def test_run_invasion_requires_engine_before_set_active_chapter(
+    mock_client, mock_sleep
+):
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1},
+        active_chapter=111,
+    )
+    mock_call.side_effect = [_res_from(info)]
+    result = run_invasion(client, chapter_id=CHAPTER_ID)
+    assert result.is_failure is True
+    assert result.failed == 1
+    assert "battle engine is required" in (result.error or "")
+    assert _call_names(mock_call) == [ApiAction.INVASION_GET_INFO]
+    assert ApiAction.INVASION_SET_ACTIVE_CHAPTER not in _call_names(mock_call)
+
+
+def test_run_invasion_farm_requires_engine_before_reentry(
+    mock_client, mock_sleep
+):
+    from hw_genie.commands.invasion import run_invasion_farm
+
+    client, mock_call = mock_client
+    info = _hero_info([_boss_payload(2623, wins=0)], active_chapter=0)
+    mock_call.side_effect = [_res_from(info)]
+    result = run_invasion_farm(client, max_wins=1)
+    assert result.is_failure is True
+    assert result.failed == 1
+    assert "battle engine is required" in (result.error or "")
+    assert ApiAction.INVASION_SET_ACTIVE_CHAPTER not in _call_names(mock_call)
+
+
+def test_farm_speed_limit_delay_above_cap_is_not_lowered(monkeypatch, mock_client):
+    from hw_genie.commands import invasion
+
+    client, _mock_call = mock_client
+    monkeypatch.setattr(
+        invasion,
+        "fetch_invasion_info",
+        lambda c: _hero_info([_boss_payload(2623, wins=0)]),
+    )
+    seen: list[dict] = []
+
+    def fake_run(client_arg, **kwargs):
+        seen.append(kwargs)
+        return invasion.InvasionResult(
+            chapter_id=CHAPTER_ID_HERO,
+            speed_limited=True,
+            last_error="invasion speed limit reached",
+            failed=1,
+        )
+
+    monkeypatch.setattr(invasion, "run_invasion", fake_run)
+    result = invasion.run_invasion_farm(
+        client, engine=_FakeEngine(), max_wins=1, battle_delay=120, speed_limit_wait=0
+    )
+    assert result.is_failure is True
+    assert [r["battle_delay"] for r in seen] == [120, 120, 120]
+
+
+@pytest.mark.parametrize(
+    "fresh",
+    [
+        {},
+        {"x-auth-token": ""},
+        {"x-auth-token": None},
+        None,
+        "not-a-dict",
+    ],
+)
+def test_attach_auth_refresher_ignores_empty_or_missing_token(
+    monkeypatch, fresh
+):
+    from hw_genie.commands.invasion import attach_auth_refresher
+
+    client = MagicMock()
+    client.headers = {"x-auth-token": "old"}
+    listener = MagicMock()
+    client._invasion_engine_header_listeners = [listener]
+    monkeypatch.setattr(
+        "hw_genie.commands.invasion.load_session_headers",
+        lambda alias, fresh=False, _v=fresh: _v,
+    )
+    attach_auth_refresher(client, "Alice")
+    assert client._invasion_refresh_auth() is None
+    client.update_headers.assert_not_called()
+    listener.assert_not_called()

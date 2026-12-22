@@ -1138,11 +1138,17 @@ test("battleConfigFor maps PvP types and keeps ToE fallback", () => {
 test("battleConfigFor maps Invasion battles to the client's stall config", () => {
   // InvasionActionDescBoss uses get_invasionTitan for titan stalls and
   // get_invasion for hero stalls. Offline progress must use the same config.
+  // Exact "invasion" matches Python's config_getter_for (Hero getter).
+  assert.strictEqual(battleConfigFor("invasion"), "get_invasion");
+  assert.strictEqual(
+    battleConfigFor("invasion", { battleConfig: "invasion_titan" }),
+    "get_invasion",
+  );
+  assert.strictEqual(battleConfigFor("invasion_boss_2758"), "get_invasionTitan");
   assert.strictEqual(
     battleConfigFor("invasion_boss_2758", { battleConfig: "invasion_titan" }),
     "get_invasionTitan",
   );
-  assert.strictEqual(battleConfigFor("invasion_boss_2758"), "get_invasionTitan");
   assert.strictEqual(
     battleConfigFor("invasion_boss_2758", { battleConfig: "invasion" }),
     "get_invasion",
