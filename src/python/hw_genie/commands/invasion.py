@@ -225,8 +225,12 @@ def attach_auth_refresher(client: HWClient, account_alias: str | None) -> None:
             for listener in list(listeners):
                 try:
                     listener(fresh)
-                except Exception:  # noqa: BLE001 - engine refresh is best-effort
-                    pass
+                except Exception as exc:  # noqa: BLE001 - engine refresh is best-effort
+                    logger.warning(
+                        "Invasion engine header refresh listener failed for %s: %s",
+                        account_alias,
+                        exc,
+                    )
         return fresh
 
     setattr(client, "_invasion_refresh_auth", _refresh)
@@ -1349,6 +1353,8 @@ def _end_boss_battle(
     場合は ``speed_limit_wait`` 秒待って同じ結果を再送する。
     """
     speed_limit_retries = max(0, int(speed_limit_retries))
+    if _cancel_requested():
+        raise InvasionInterruptedError("interrupted by user")
     progress = getattr(est, "progress", None)
     if not _progress_has_heroes(progress):
         diag = getattr(est, "diag", None)
@@ -1446,7 +1452,12 @@ def build_invasion_engine(
             player = data.get("player") if isinstance(data, dict) else None
             if isinstance(player, dict):
                 user_id = str(player.get("id") or player.get("userId") or "")
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Invasion user_id fallback session load failed for %s: %s",
+                account_alias,
+                exc,
+            )
             user_id = ""
     return get_default_engine(
         mode="hybrid",
@@ -1839,6 +1850,10 @@ def _run_invasion_impl(
             result.last_error = "invasion_bossStart returned unexpected battle payload"
             result.failed += 1
             print(f"{Emojis.ERROR}{prefix}Error: {result.last_error}", flush=True)
+            return result
+        if _cancel_requested():
+            result.interrupted = True
+            print(f"{Emojis.WARNING}{prefix}Interrupted by user.", flush=True)
             return result
         calc_attempt = 0
         while True:
@@ -2347,11 +2362,6 @@ def _run_invasion_farm_impl(
         speed_limit_retries_used = 0
         inner_speed_limit_retries_enabled = True
 
-        if cycle.interrupted or _cancel_requested():
-            result.interrupted = True
-            print(f"{Emojis.WARNING}{prefix}Interrupted by user.", flush=True)
-            return result
-
         if cycle.is_failure and not (
             cycle.lives_exhausted
             or cycle.insufficient_units
@@ -2364,6 +2374,11 @@ def _run_invasion_farm_impl(
                 f"{result.error or result.last_error or 'operation failed'}",
                 flush=True,
             )
+            return result
+
+        if cycle.interrupted or _cancel_requested():
+            result.interrupted = True
+            print(f"{Emojis.WARNING}{prefix}Interrupted by user.", flush=True)
             return result
 
         if total_wins >= target:

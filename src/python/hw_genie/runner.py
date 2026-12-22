@@ -44,8 +44,8 @@ from hw_genie.core.utils import (
 if TYPE_CHECKING:
     from hw_genie.core.battle_log import ImportStats
 
-# Auth-expiry recovery for opt-in long-running routines (ToE live): wait for
-# the auth-capture userscript to re-sync the stored session, then retry.
+# Auth-expiry recovery for opt-in long-running routines (ToE live / Invasion):
+# wait for the auth-capture userscript to re-sync the stored session, then retry.
 _AUTH_RETRY_ATTEMPTS = 3
 _AUTH_REFRESH_POLLS = 30
 _AUTH_REFRESH_WAIT = 2.0

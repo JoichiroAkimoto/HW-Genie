@@ -234,7 +234,7 @@ npm run build:dev
   URL のみ注入可。通常版 latest を指す URL はビルドエラー。
   自動更新で通常版を上書きしないための保護です
 
-運用手順: ToE実行前にDEV版をON → 実行後にOFF → 通常版に戻す。
+運用手順: ToE / Invasion 実行前にDEV版をON → 実行後にOFF → 通常版に戻す。
 挙動自体は通常版と同一に保つため、DEV版で動いたものは通常版でも動きます。
 
 ### DEV版の pre-release 配布
@@ -278,9 +278,9 @@ auth-server の `/auth` レスポンスに `reload_schedule` が含まれます�
 - スケジュールは `x-auth-user-id` ごとに `localStorage` にキャッシュします。新しいタブ
   では `x-auth-user-id` を捕捉した時点でそのアカウントのキャッシュを復元し、
   アクティブユーザーとして記録するため、auth-server 停止中でも復元できます。
-- 時刻リロードは `nextDayTs` の境界でゲームタブを再読み込みするため、ToE の live job
-  や Goodwin の自動操作を一日のどの時刻でも中断し得ます（live job ガードは置かない
-  という意図的な決定です）。
+- 時刻リロードは `nextDayTs` の境界でゲームタブを再読み込みするため、ToE / Invasion
+  の live job やブリッジ job、Goodwin の自動操作を一日のどの時刻でも中断し得ます
+  （live job ガードは置かないという意図的な決定です）。
 - kill-switch `hw-genie-auto-reload-disabled` は、セッション失効リロードと時刻リロードの
   両方を止めます。
 - `sessionStorage` が使えない環境では、二重リロードを防げないため時刻リロードを
@@ -331,8 +331,8 @@ systemctl --user enable --now hw-genie-firefox-restart.timer
 - 手動確認: `./scripts/hw-genie-firefox-restart.sh --dry-run`
 - スクリプトの回帰テスト: `bash scripts/tests/firefox_restart_test.sh`
 - ログ: `journalctl --user -u hw-genie-firefox-restart`
-- 11:00 に操作中でも再起動します。ToE の live job を実行している場合は中断されるので、
-  11:00 前後の ToE 実行は避けてください。
+- 11:00 に操作中でも再起動します。ToE / Invasion の live job / ブリッジ job を
+  実行している場合は中断されるので、11:00 前後の ToE / Invasion 実行は避けてください。
 
 ## テスト
 

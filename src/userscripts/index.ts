@@ -64,7 +64,7 @@ import {
 } from "./auth-recovery";
 // 時刻リロードの storage/配線層（純関数 + 注入可能な storage。詳細は reload-controller.ts）。
 import { createReloadController } from "./reload-controller";
-// ToE ブリッジ: Titan Arena のバトル計算を本物のゲームエンジンに委譲する
+// ToE / Invasion ブリッジ: ToE / Invasion のバトル計算を本物のゲームエンジンに委譲する
 // ポーラー。DEV 版でのみ有効（通常版は TOE_ENABLED=false で不実行。
 // Goodwin 干渉の分離 #134）。auth server の /toe/* キューを介して
 // Python CLI から依頼される。
@@ -322,9 +322,9 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
     );
   }
 
-  // document-start で即時に ToE トラップだけ仕掛ける（バンドル実行前に
+  // document-start で即時に ToE / Invasion トラップだけ仕掛ける（バンドル実行前に
   // 間に合わせるため）。通常版は TOE_ENABLED=false で不実行（#134）。
-  // XHR フック・送信ポーリング・ToE poll は従来通り
+  // XHR フック・送信ポーリング・ToE / Invasion poll は従来通り
   // DOMContentLoaded 以降に遅延させ、HW Goodwin 等のラッパーと共存する。
   ensureEngineBridge();
 

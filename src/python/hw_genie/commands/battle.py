@@ -364,6 +364,11 @@ def _resolve_config_getter(battle_type: str, config_getter: str | None) -> str:
         expected = config_getter_for(battle_type)
     except ValueError as exc:
         raise BattleLogError(str(exc)) from exc
+    if expected not in SIMULATE_CONFIG_GETTERS:
+        raise BattleLogError(
+            f"--type {battle_type} maps to unsupported config getter {expected}; "
+            f"supported getters: {', '.join(SIMULATE_CONFIG_GETTERS)}."
+        )
     if config_getter is None:
         return expected
     titan = expected == "get_titanClanPvp"

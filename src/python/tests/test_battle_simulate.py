@@ -134,6 +134,20 @@ def test_config_getter_rejects_unknown_battle_type(battle_type):
 
 
 @pytest.mark.parametrize(
+    "battle_type", ["invasion", "invasion_titan", "invasion_boss_2758"]
+)
+def test_simulate_rejects_unsupported_auto_config_getter(battle_type):
+    with pytest.raises(BattleLogError, match="unsupported config getter"):
+        run_battle_simulate(
+            FakeClient(_detail(_replay(battle_type=battle_type))),
+            "Alice",
+            battle_type=battle_type,
+            config_getter=None,
+            oracle=FakeOracle(),
+        )
+
+
+@pytest.mark.parametrize(
     ("battle_type", "config_getter", "match"),
     [
         ("titan_arena", "get_pvp", "requires get_titanClanPvp"),

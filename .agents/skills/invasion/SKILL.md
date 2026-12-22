@@ -149,14 +149,15 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
   `inventoryGet` / `heroGetAll` など）、チャプター ID 解決失敗（`--chapter-id`
   未指定）、章切り替え失敗、`shopBuy` の `NotEnough` 以外の失敗、`invasion_bossStart`
   失敗、エンジン計算失敗、空 progress、`invasion_bossEnd` のエラー（`invalidBattle`
-  など）、`invasion_resetChapter` 失敗、ライフ切れ、5 体未満で編成不能、イベント
-  未開催は exit 1（`multi` では該当アカウントを失敗として集計）。`--dry-run` でも
-  ライフ 0・イベント未開催・チャプター ID 解決失敗・種別判定不能・`shopGetAll` 失敗・
-  `inventoryGet` 失敗・`heroGetAll` 失敗は exit 1 です。ただし `--farm --dry-run` で
-  章の再エントリー予定を表示する早期終了（ライフ 0・別チャプター・完了済みを含む）は
-  計画表示として exit 0 です（単体 `invasion --dry-run` のライフ 0・種別判定不能は
-  exit 1）。ただし既に全ボス撃破済み（`already_complete`）の表示を優先するため、
-  完了済みの単体 `invasion --dry-run` は種別判定不能でも exit 0 です。認証エラーは
+  など）、`invasion_resetChapter` 失敗、ライフ切れ、5 体未満で編成不能（通常実行の
+  み。dry-run は計画表示として exit 0）、イベント未開催は exit 1（`multi` では該当
+  アカウントを失敗として集計）。`--dry-run` でもライフ 0・イベント未開催・チャプター
+  ID 解決失敗・種別判定不能・`shopGetAll` 失敗・`inventoryGet` 失敗・`heroGetAll`
+  失敗は exit 1 です。ただし `--farm --dry-run` で章の再エントリー予定を表示する
+  早期終了（ライフ 0・別チャプター・完了済みを含む）は計画表示として exit 0 です
+  （単体 `invasion --dry-run` のライフ 0・種別判定不能は exit 1）。また完了済み
+  （`already_complete`）の表示を優先するため、完了済みの単体 `invasion --dry-run`
+  は種別判定不能および `shopGetAll` 失敗でも警告のみで exit 0 です。認証エラーは
   `HWAuthError` として上位で処理されます。
   例外として、`shopGet` 失敗と `shopRefresh` 失敗は警告のみで戦闘へ継続し、`shopBuy`
   の `NotEnough` は残コイン 0 で購入終了して戦闘へ継続します（いずれも失敗にしません。

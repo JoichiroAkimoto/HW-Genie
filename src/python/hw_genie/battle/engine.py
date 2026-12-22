@@ -5,8 +5,9 @@ Pluggable interface so we can swap implementations:
   the server rejects its ``progress/result`` as ``Invalid battle`` because it
   re-simulates with its own engine. Use it for tier planning / dry-run only.
 * :class:`JsBridgeBattleEngine` — delegates the simulation to the running
-  userscript via the auth server job queue. Needs a browser tab open with
-  ``hw-genie-toe-bridge.user.js`` loaded.
+  userscript via the auth server job queue. Needs a browser tab open with the
+  Dev userscript ``hw-genie-auth-capture-dev.user.js`` (source
+  ``src/userscripts/toe-bridge.ts``) loaded.
 * :func:`get_default_engine` returns a strategy based on ``mode`` so callers
   can flip between estimate-only and live bridges without code changes.
 """

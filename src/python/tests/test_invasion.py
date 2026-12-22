@@ -5444,7 +5444,9 @@ def test_build_invasion_engine_falls_back_to_stored_session_player(
     assert loaded_aliases == ["Alice"]
 
 
-def test_build_invasion_engine_swallows_session_load_error(monkeypatch):
+def test_build_invasion_engine_swallows_session_load_error(monkeypatch, caplog):
+    import logging
+
     from hw_genie.commands import invasion
     from hw_genie.core.session_manager import SessionManager
 
@@ -5459,11 +5461,16 @@ def test_build_invasion_engine_swallows_session_load_error(monkeypatch):
 
     monkeypatch.setattr("hw_genie.battle.engine.get_default_engine", fake_default_engine)
     monkeypatch.setattr(SessionManager, "load", staticmethod(raising_load))
-    assert (
-        invasion.build_invasion_engine({}, engine_mode="hybrid", account_alias="Alice")
-        == "engine"
-    )
+    with caplog.at_level(logging.WARNING, logger="hw_genie.commands.invasion"):
+        assert (
+            invasion.build_invasion_engine({}, engine_mode="hybrid", account_alias="Alice")
+            == "engine"
+        )
     assert seen["user_id"] == ""
+    assert (
+        "Invasion user_id fallback session load failed for Alice: db unavailable"
+        in caplog.text
+    )
 
 
 def test_dry_run_unknown_kind_noncomplete_fails_after_shop_detection_failure(
@@ -5700,3 +5707,150 @@ def test_send_logs_poll_refresh_exception_and_falls_back(
         with pytest.raises(HWAuthError, match="expired"):
             _send(client, ApiAction.INVASION_GET_INFO)
     assert "Invasion auth refresh failed during auth retry: poll refresh boom" in caplog.text
+
+
+def test_farm_fatal_error_preserved_when_cancel_flag_is_set(
+    monkeypatch, mock_client
+):
+    from hw_genie import runner
+    from hw_genie.commands import invasion
+
+    client, mock_call = mock_client
+    monkeypatch.setattr(
+        invasion,
+        "fetch_invasion_info",
+        lambda c: _hero_info([_boss_payload(2623, wins=0)]),
+    )
+
+    def fake_run(client_arg, **kwargs):
+        runner.request_cancel()
+        return invasion.InvasionResult(
+            chapter_id=CHAPTER_ID_HERO,
+            error="invasion_getInfo failed (InternalError)",
+            failed=0,
+        )
+
+    monkeypatch.setattr(invasion, "run_invasion", fake_run)
+    mock_call.side_effect = lambda payload, **kwargs: _res_from({"invasion": {}})
+    try:
+        result = invasion.run_invasion_farm(
+            client, engine=_FakeEngine(), max_wins=1
+        )
+    finally:
+        runner.reset_cancel()
+    assert result.is_failure is True
+    assert result.error == "invasion_getInfo failed (InternalError)"
+    assert _call_names(mock_call) == []
+
+
+def test_cancel_after_boss_start_skips_engine_calc(mock_client, mock_sleep):
+    from hw_genie import runner
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1},
+    )
+    responses = iter(
+        [
+            _res_from(info),
+            _res_from(TITAN_SHOP_ALL),
+            _res_from({"emblemIds": []}),
+            _res_from({"coin": {"1080": 0}}),
+            _res_from({"id": 2064, "slots": {}}),
+            _res_from(info),
+            _res_from(_battle(2758)),
+        ]
+    )
+
+    def fake_call(payload, **kwargs):
+        call = payload["calls"][0]
+        result = next(responses)
+        if call["name"] == ApiAction.INVASION_BOSS_START:
+            runner.request_cancel()
+        return result
+
+    mock_call.side_effect = fake_call
+    engine = _FakeEngine()
+    try:
+        result = run_invasion(
+            client, chapter_id=CHAPTER_ID, engine=engine, battle_delay=0
+        )
+    finally:
+        runner.reset_cancel()
+    assert result.interrupted is True
+    assert result.is_failure is False
+    assert result.error is None
+    assert engine.battles == []
+    assert ApiAction.INVASION_BOSS_END not in _call_names(mock_call)
+
+
+def test_cancel_during_calc_with_empty_progress_is_interrupted(
+    mock_client, mock_sleep
+):
+    from hw_genie import runner
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1},
+    )
+    responses = iter(
+        [
+            _res_from(info),
+            _res_from(TITAN_SHOP_ALL),
+            _res_from({"emblemIds": []}),
+            _res_from({"coin": {"1080": 0}}),
+            _res_from({"id": 2064, "slots": {}}),
+            _res_from(info),
+            _res_from(_battle(2758)),
+        ]
+    )
+
+    class CancelDuringCalcEngine(_FakeEngine):
+        def calc(self, battle: dict) -> BattleEstimate:
+            self.battles.append(battle)
+            runner.request_cancel()
+            return BattleEstimate(win=False, stars=0, progress=[])
+
+    mock_call.side_effect = lambda *a, **k: next(responses)
+    try:
+        result = run_invasion(
+            client,
+            chapter_id=CHAPTER_ID,
+            engine=CancelDuringCalcEngine(),
+            battle_delay=0,
+        )
+    finally:
+        runner.reset_cancel()
+    assert result.interrupted is True
+    assert result.is_failure is False
+    assert result.error is None
+    assert result.last_error is None
+    assert result.losses == 0
+    assert ApiAction.INVASION_BOSS_END not in _call_names(mock_call)
+
+
+def test_attach_auth_refresher_logs_listener_failure(monkeypatch, caplog):
+    import logging
+
+    from hw_genie.commands.invasion import attach_auth_refresher
+
+    client = MagicMock()
+    client.headers = {"x-auth-token": "old"}
+    listener = MagicMock(side_effect=RuntimeError("listener boom"))
+    client._invasion_engine_header_listeners = [listener]
+    monkeypatch.setattr(
+        "hw_genie.commands.invasion.load_session_headers",
+        lambda alias, fresh=False: {"x-auth-token": "fresh"},
+    )
+    attach_auth_refresher(client, "Alice")
+    with caplog.at_level(logging.WARNING, logger="hw_genie.commands.invasion"):
+        assert client._invasion_refresh_auth() == {"x-auth-token": "fresh"}
+    client.update_headers.assert_called_once_with({"x-auth-token": "fresh"})
+    assert (
+        "Invasion engine header refresh listener failed for Alice: listener boom"
+        in caplog.text
+    )
