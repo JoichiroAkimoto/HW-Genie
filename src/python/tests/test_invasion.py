@@ -258,6 +258,20 @@ def test_engine_config_getter_maps_invasion_to_titan_config():
         )
         == "get_invasion"
     )
+    # effects.battleConfig takes precedence over the generic type string,
+    # matching the JS bridge's battleConfigFor.
+    assert (
+        config_getter_for_battle(
+            {"type": "invasion", "effects": {"battleConfig": "invasion_titan"}}
+        )
+        == "get_invasionTitan"
+    )
+    assert (
+        config_getter_for_battle(
+            {"type": "invasion", "effects": {"battleConfig": "invasion"}}
+        )
+        == "get_invasion"
+    )
 
 
 def test_bridge_result_and_playwright_preserve_server_version():
@@ -4804,3 +4818,202 @@ def test_attach_auth_refresher_ignores_empty_or_missing_token(
     assert client._invasion_refresh_auth() is None
     client.update_headers.assert_not_called()
     listener.assert_not_called()
+
+
+@pytest.mark.parametrize("max_wins", [0, -1])
+def test_run_invasion_rejects_non_positive_max_wins_without_rpc(
+    mock_client, mock_sleep, max_wins
+):
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    result = run_invasion(client, max_wins=max_wins, engine=_FakeEngine())
+    assert result.is_failure is True
+    assert result.failed == 1
+    assert result.error == "max_wins must be positive"
+    assert result.max_wins == max_wins
+    assert mock_call.call_count == 0
+
+
+def test_engine_interrupted_error_returns_partial_result_without_boss_end(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    wins = {"won_first": False}
+    shop_gets = {"count": 0}
+
+    def info_for():
+        return _info(
+            [
+                _boss_payload(2758, wins=1 if wins["won_first"] else 0),
+                _boss_payload(2759, wins=0, prev_defeated=True),
+            ],
+            fragments={"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1},
+        )
+
+    slot = {
+        "id": 1,
+        "reward": {"invasionFragmentTitan": {"4050": 1}},
+        "bought": False,
+        "cost": {"coin": {"1080": 12}},
+    }
+
+    def fake_call(payload, **kwargs):
+        call = payload["calls"][0]
+        name = call["name"]
+        if name == ApiAction.INVASION_GET_INFO:
+            return _res_from(info_for())
+        if name == ApiAction.SHOP_GET_ALL:
+            return _res_from(TITAN_SHOP_ALL)
+        if name == ApiAction.INVASION_ROLL_EMBLEMS:
+            return _res_from({"emblemIds": []})
+        if name == ApiAction.INVENTORY_GET:
+            return _res_from({"coin": {"1080": 25}})
+        if name == ApiAction.SHOP_GET:
+            shop_gets["count"] += 1
+            slots = {"1": dict(slot)} if shop_gets["count"] == 1 else {}
+            return _res_from({"id": 2064, "slots": slots})
+        if name == ApiAction.SHOP_BUY:
+            return _res_from({"invasionFragmentTitan": {"4050": 1}})
+        if name == ApiAction.INVASION_BOSS_START:
+            return _res_from(_battle(int(call["args"]["id"])))
+        if name == ApiAction.INVASION_BOSS_END:
+            wins["won_first"] = True
+            return _res_from({"replay": {}, "reward": {}})
+        raise AssertionError(f"unexpected call: {name}")
+
+    class InterruptingEngine(_FakeEngine):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def calc(self, battle: dict) -> BattleEstimate:
+            self.calls += 1
+            if self.calls == 1:
+                return super().calc(battle)
+            raise InterruptedError("interrupted by user")
+
+    mock_call.side_effect = fake_call
+    result = run_invasion(
+        client,
+        chapter_id=CHAPTER_ID,
+        engine=InterruptingEngine(),
+        battle_delay=0,
+    )
+    assert result.interrupted is True
+    assert result.is_failure is False
+    assert result.error is None
+    assert result.bosses_won == 1
+    assert result.items_bought == 1
+    assert _call_names(mock_call).count(ApiAction.INVASION_BOSS_END) == 1
+    assert "Interrupted by user" in capsys.readouterr().out
+
+
+def test_resolve_invasion_shop_detects_pet_and_skill_reward_keys(
+    mock_client, mock_sleep
+):
+    from hw_genie.commands.invasion import resolve_invasion_shop
+
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _res_from(
+            {
+                "1234": {
+                    "id": 1234,
+                    "slots": {
+                        "1": {"reward": {"invasionFragmentPet": {"7": 1}}},
+                        "2": {"reward": {"invasionFragmentPetRand": [1, 1]}},
+                        "3": {"reward": {"invasionFragmentSkillRand": [1, 1]}},
+                    },
+                }
+            }
+        )
+    ]
+    assert resolve_invasion_shop(client) == (1234, None)
+
+
+def test_shop_phase_stops_after_max_refreshes(mock_client, mock_sleep):
+    from hw_genie.commands.invasion import (
+        MAX_REFRESHES_PER_BATTLE,
+        InvasionResult,
+        run_shop_phase,
+    )
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={"4050": 1, "4051": 1, "4054": 1, "4010": 1, "4014": 1},
+    )
+    updated = _info([_boss_payload(2758, wins=0)], fragments=info["fragments"])
+    empty_shop = {"id": 2064, "slots": {}}
+    responses: list = [_res_from({"coin": {"1080": 100}}), _res_from(empty_shop)]
+    for _ in range(MAX_REFRESHES_PER_BATTLE):
+        responses.append(_res_from(empty_shop))
+    responses.append(_res_from(updated))
+    mock_call.side_effect = list(responses)
+    result = InvasionResult(chapter_id=CHAPTER_ID)
+    returned = run_shop_phase(client, info, result, "", shop_id=2064)
+    assert returned is updated
+    assert result.refreshes == MAX_REFRESHES_PER_BATTLE
+    assert result.coins_spent == MAX_REFRESHES_PER_BATTLE * 3
+    assert result.coin_balance == 100 - MAX_REFRESHES_PER_BATTLE * 3
+    names = _call_names(mock_call)
+    assert names.count(ApiAction.SHOP_REFRESH) == MAX_REFRESHES_PER_BATTLE
+    assert names[-1] == ApiAction.INVASION_GET_INFO
+
+
+def test_shop_phase_skips_shop_rpcs_when_team_all_level_7(
+    mock_client, mock_sleep
+):
+    from hw_genie.commands.invasion import InvasionResult, run_shop_phase
+
+    client, mock_call = mock_client
+    maxed = {"4050": 7, "4051": 7, "4054": 7, "4010": 7, "4014": 7}
+    info = _info([_boss_payload(2758, wins=0)], fragments=maxed)
+    updated = _info([_boss_payload(2758, wins=0)], fragments=maxed)
+    mock_call.side_effect = [
+        _res_from({"coin": {"1080": 100}}),
+        _res_from(updated),
+    ]
+    result = InvasionResult(chapter_id=CHAPTER_ID)
+    returned = run_shop_phase(client, info, result, "", shop_id=2064)
+    assert returned is updated
+    assert _call_names(mock_call) == [
+        ApiAction.INVENTORY_GET,
+        ApiAction.INVASION_GET_INFO,
+    ]
+    assert ApiAction.SHOP_GET not in _call_names(mock_call)
+    assert ApiAction.SHOP_REFRESH not in _call_names(mock_call)
+
+
+def test_farm_stops_at_max_farm_cycles(monkeypatch, mock_client, capsys):
+    from hw_genie.commands import invasion
+
+    client, mock_call = mock_client
+    monkeypatch.setattr(invasion, "MAX_FARM_CYCLES", 2)
+    monkeypatch.setattr(
+        invasion,
+        "fetch_invasion_info",
+        lambda c: _hero_info([_boss_payload(2623, wins=0)]),
+    )
+
+    def fake_run(client_arg, **kwargs):
+        return invasion.InvasionResult(
+            chapter_id=CHAPTER_ID_HERO,
+            bosses_won=1,
+            chapter_completed=True,
+        )
+
+    monkeypatch.setattr(invasion, "run_invasion", fake_run)
+    mock_call.side_effect = lambda payload, **kwargs: _res_from({"invasion": {}})
+    result = invasion.run_invasion_farm(
+        client, engine=_FakeEngine(), max_wins=5, account_alias="Alice"
+    )
+    assert result.is_failure is True
+    assert result.cycles == 2
+    assert result.bosses_won == 2
+    assert result.error == "farm cycle limit exceeded (2)"
+    assert _call_names(mock_call).count(ApiAction.INVASION_SET_ACTIVE_CHAPTER) == 1
+    assert "farm cycle limit exceeded (2)" in capsys.readouterr().out

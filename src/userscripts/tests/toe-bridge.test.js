@@ -1142,6 +1142,10 @@ test("battleConfigFor maps Invasion battles to the client's stall config", () =>
   assert.strictEqual(battleConfigFor("invasion"), "get_invasion");
   assert.strictEqual(
     battleConfigFor("invasion", { battleConfig: "invasion_titan" }),
+    "get_invasionTitan",
+  );
+  assert.strictEqual(
+    battleConfigFor("invasion", { battleConfig: "invasion" }),
     "get_invasion",
   );
   assert.strictEqual(battleConfigFor("invasion_boss_2758"), "get_invasionTitan");

@@ -227,7 +227,13 @@ Hero イベントでは検出した shopId（例: `9967`）を `shopId` に指�
 | `invasionFragmentTitanRand` | ランダムなチタンのフラグメント `[count, ?]` |
 | `invasionFragmentHero` | 指定ヒーローのフラグメントを `{heroId: amount}` 加算。ユニットごとに最大レベル 7 |
 | `invasionFragmentHeroRand` | ランダムなヒーローのフラグメント `[count, ?]` |
-| `invasionFragmentSkill` | 指定の精霊スキルフラグメントを `{skillId: amount}` 加算 |
+| `invasionFragmentSkill` | 指定の精霊スキルフラグメントを `{skillId: amount}` 加算（検出専用・購入対象外） |
+| `invasionFragmentSkillRand` | ランダムな精霊スキルフラグメント `[count, ?]`（検出専用・購入対象外） |
+| `invasionFragmentPet` | 指定ペットフラグメント `{petId: amount}`（検出専用・購入対象外） |
+| `invasionFragmentPetRand` | ランダムなペットフラグメント `[count, ?]`（検出専用・購入対象外） |
+
+Titan / Hero の特定・ランダム枠が購入対象です。Pet / Skill 系は Invasion ショップの
+検出（`shopGetAll` からの動的選択）には使いますが、HW-Genie では購入しません。
 
 ### shopBuy - 購入
 

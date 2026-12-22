@@ -1909,6 +1909,11 @@ def run_invasion(
     result = InvasionResult(
         chapter_id=chapter_id or 0, dry_run=dry_run, max_wins=max_wins
     )
+    if max_wins is not None and int(max_wins) <= 0:
+        result.error = "max_wins must be positive"
+        result.failed += 1
+        print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
+        return result
     try:
         return _run_invasion_impl(
             client,
