@@ -97,7 +97,8 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
 - **バトルエンジン**: 既定は `--engine hybrid`（auth-server の `/toe/*` キュー経由で
   Dev userscript が計算）。`--engine playwright` も選択できますが、ゲームページの
   読み込みには別途 Playwright 環境が必要です。`hybrid` の実行には auth-server と
-  対象アカウントのゲームタブ（Dev userscript 1.0.40 以降）が必要です。
+  **少なくとも1つの可視エンジンタブ**（Dev userscript 1.0.40 以降）が必要です。
+  可視タブは account 無しフォールバック経由で他アカウントの sim ジョブも計算できます。
 
 ## ワークフロー
 > **Tip**: 先に `uv run hw-genie auth --list` でアカウント別名を確認してください。
@@ -192,13 +193,14 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
 - ショップの購入・更新はストールコインの範囲で行われ、強化対象が全部レベル 7 に
   達するか、コインが不足するか、1 回のショップ処理あたり 3 回の更新上限に達するか、
   購入可能な対象枠が無くなると停止します。
-- `multi invasion --farm` を `--engine hybrid` で複数アカウント同時に実行する場合、
-  **少なくとも1つのアカウントのゲームタブを可視状態**（最小化・非表示にしない）に
-  保ちます。可視のエンジンタブは自アカウントの `/toe/next?account=<id>` が 204 の
-  とき account 無し `/toe/next` にフォールバックし、auth-server は `claimed_by == ""`
-  の sim ジョブを返して他アカウント名義の結果送信も受理するため、他アカウントの
-  sim ジョブも計算できます。非表示タブは `document.hidden` のため claim しません。
-  `--engine live` の ToE 実戦のみアカウントごとの可視タブが必要です。
+- `invasion` / `multi invasion` を `--engine hybrid` で実行する場合（単体・`--farm`・
+  複数アカウントのすべて）、**少なくとも1つのアカウントのゲームタブを可視状態**
+  （最小化・非表示にしない）に保ちます。可視のエンジンタブは自アカウントの
+  `/toe/next?account=<id>` が 204 のとき account 無し `/toe/next` にフォールバックし、
+  auth-server は `claimed_by == ""` の sim ジョブを返して他アカウント名義の結果送信も
+  受理するため、他アカウントの sim ジョブも計算できます。非表示タブは
+  `document.hidden` のため claim しません。`--engine live` の ToE 実戦のみアカウント
+  ごとの可視タブが必要です。
 - 実在のプレイヤー名・アカウント名はコード・ドキュメント・テストに書かないでください
   （例は `Alice` / `Bob`）。
 - 詳細: [docs/api/INVASION_API.md](../../../docs/api/INVASION_API.md)

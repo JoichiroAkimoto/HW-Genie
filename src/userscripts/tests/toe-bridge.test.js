@@ -852,6 +852,97 @@ test("tick falls back to scanning any object with the config getter when __class
   });
 });
 
+test("tick falls back to account-less /toe/next on 204 and computes another account's sim job", async () => {
+  __resetBridgeForTests();
+  __setToeEnabledForTests(true);
+  const prevWindow = globalThis.window;
+  const origFetch = globalThis.fetch;
+  const origSetTimeout = globalThis.setTimeout;
+  const timers = [];
+
+  function BattleConfigStorage() {}
+  BattleConfigStorage.prototype.__properties__ = { Y: "get_invasion" };
+  const config = { configId: "fallback_multi" };
+  const store = { __class__: BattleConfigStorage, Y: () => config };
+  const dataStorage = { moved: store };
+
+  function BattlePresets() {}
+  function BattleInstantPlay() {
+    this.sigCallbacks = [];
+    this.sig = { add: (cb) => this.sigCallbacks.push(cb), dispatch: () => {} };
+  }
+  BattleInstantPlay.prototype.__properties__ = { a: "get_result" };
+  BattleInstantPlay.prototype.start = function () {
+    const progress = [
+      { attackers: { heroes: { "1": { hp: 100 } } }, defenders: { heroes: {} } },
+    ];
+    const result = { win: true, stars: 3 };
+    const battleInstant = { a: () => ({ p: () => progress, r: () => result }) };
+    for (const cb of this.sigCallbacks) cb(battleInstant);
+  };
+  function MultiBattleResult() {}
+  MultiBattleResult.prototype.__properties__ = { p: "get_progress", r: "get_result" };
+
+  globalThis.window = {
+    Game: {
+      BattlePresets,
+      BattleInstantPlay,
+      DataStorage: dataStorage,
+      BattleConfigStorage,
+      MultiBattleResult,
+    },
+  };
+
+  const pollUrls = [];
+  let submittedBody = null;
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes("/toe/next")) {
+      pollUrls.push(u);
+      if (u.includes("account=Alice")) {
+        return { ok: false, status: 204 };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "bob-sim",
+          account: "Bob",
+          battle: { type: "invasion_boss_2623" },
+          configGetter: "get_invasion",
+        }),
+      };
+    }
+    if (u.includes("/result")) {
+      submittedBody = JSON.parse(String(opts.body ?? "{}"));
+      return { ok: true, status: 200 };
+    }
+    return { ok: false, status: 404 };
+  };
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    const id = origSetTimeout(fn, ms, ...rest);
+    timers.push(id);
+    return id;
+  };
+  try {
+    await tick("Alice", "http://127.0.0.1:1");
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.fetch = origFetch;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    __resetBridgeForTests();
+  }
+
+  assert.deepStrictEqual(pollUrls, [
+    "http://127.0.0.1:1/toe/next?account=Alice",
+    "http://127.0.0.1:1/toe/next",
+  ]);
+  assert.ok(submittedBody);
+  assert.deepStrictEqual(submittedBody.result.result, { win: true, stars: 3 });
+});
+
 test("installToeBridge exposes the DEV debug handle only in dev builds", () => {
   const prevWindow = globalThis.window;
   const origSetInterval = globalThis.setInterval;

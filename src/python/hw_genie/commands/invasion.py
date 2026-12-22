@@ -37,6 +37,7 @@ from hw_genie.battle.engine import (
 from hw_genie.core.client import (
     ApiAction,
     Emojis,
+    ErrorName,
     HWAuthError,
     HWClient,
     get_header,
@@ -1117,7 +1118,7 @@ def run_shop_phase(
                 raise_if_unexpected(res, "shopBuy", InvasionReadError)
                 if not res.is_success:
                     error_name = response_error_name(res)
-                    if error_name == "NotEnough":
+                    if error_name == ErrorName.NOT_ENOUGH.value:
                         result.last_error = f"shopBuy failed ({error_name})"
                         print(
                             f"{Emojis.WARNING}{prefix}shopBuy slot {slot_id} "
@@ -1137,7 +1138,7 @@ def run_shop_phase(
                         or response_error_name(res)
                         or "error"
                     )
-                    if reason == "NotEnough":
+                    if reason == ErrorName.NOT_ENOUGH.value:
                         result.last_error = f"shopBuy failed ({reason})"
                         print(
                             f"{Emojis.WARNING}{prefix}shopBuy slot {slot_id} "
@@ -1396,7 +1397,10 @@ def _end_boss_battle(
         error_kind, description, server_version = _boss_end_error_info(res)
         if not error_kind:
             break
-        if error_kind == "NotAvailable" and "abnormal speed" in description.lower():
+        if (
+            error_kind == ErrorName.NOT_AVAILABLE.value
+            and "abnormal speed" in description.lower()
+        ):
             if attempt < speed_limit_retries:
                 print(
                     f"{Emojis.WARNING}{prefix}Invasion speed limit detected; "
