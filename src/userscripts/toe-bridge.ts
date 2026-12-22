@@ -84,7 +84,7 @@ interface BattleProgress {
 
 interface BattleResultPayload {
   progress: BattleProgress[];
-  result: { win: boolean; stars: number };
+  result: { win: boolean; stars: number; serverVersion?: number };
   /** Calc-failure reason carried on dummy submissions (diagnostics only). */
   error?: string;
 }
@@ -571,10 +571,8 @@ function pickGame(): { BattlePresets?: unknown; BattleInstantPlay?: unknown } | 
  * ``__properties__`` map (minified -> original). These helpers resolve the
  * current minified key, ported verbatim from HerowarsHelper's working
  * ``BattleCalc`` (ordinals DataStorage key 25 / BattleInstantPlay signal 10
- * pinned to that source; re-validate there when a game update breaks
- * resolution — every throw below is diag-logged with the failing key).
- * The signal moved from 9 to 10 with the 2026-11-20 game update
- * (HerowarsHelper 2.476 made the same change).
+ * are hints; resolution falls back to scanning by signal shape when the pinned
+ * ordinal drifts). Every throw below is diag-logged with the failing key.
  * Exported for unit tests.
  */
 export function getF(classF: unknown, nameF: string): string {
@@ -643,10 +641,12 @@ export function resolveSignalKey(
  * Battle ``type`` / ``effects`` -> ``BattleConfigStorage`` getter. This bridge
  * computes ToE and Invasion battles.
  *
- * The game's own ``TitanArenaBattleThread`` builds its presets with
- * ``get_titanClanPvp`` (``BattleThreadFactory`` maps ``titan_arena`` to
- * ``I.qj.f7a()``). Offline sim must use the same config as the client so the
- * server accepts the submitted progress.
+ * An explicit ``job.configGetter`` takes precedence; otherwise
+ * ``effects.battleConfig`` selects the Invasion stall getter
+ * (``invasion_titan`` -> ``get_invasionTitan``,
+ * ``invasion`` -> ``get_invasion``) and ToE maps to ``get_titanClanPvp``
+ * (matching the client's ``TitanArenaBattleThread``). Offline sim must use the
+ * same config as the client so the server accepts the submitted progress.
  */
 // Same aliases as Python's ``BATTLE_TYPE_ALIASES`` in ``battle.engine``.
 // A Map (not an object literal) so a type like ``constructor`` or
@@ -786,9 +786,10 @@ async function computeBattle(
   }
   try {
     // Ported from HerowarsHelper's working BattleCalc (ordinals pinned, see
-    // getF/getFn/getProtoFn docs): presets take the ToE battle config
-    // (get_titanClanPvp, matching the game's TitanArenaBattleThread) and the
-    // client's isReplay flag; the instant play reports via a Haxe signal
+    // getF/getFn/getProtoFn docs): presets take the config resolved from
+    // job.configGetter / effects.battleConfig / battle type (ToE:
+    // get_titanClanPvp; Invasion stalls: get_invasionTitan / get_invasion) and
+    // the client's isReplay flag; the instant play reports via a Haxe signal
     // (NOT DOM addEventListener), and results come from MultiBattleResult
     // getters.
     const b = battle as { progress?: unknown; type?: unknown; effects?: unknown };
@@ -870,7 +871,7 @@ async function computeBattle(
     // TitanArenaRaid). isReplay=true would make BattleInstantPlay build the
     // BattleReseedSession from effects.ultReseed; an offline sim has no
     // battleSeed_next seeds/proof, so the server rejects that progress as
-    // ``Invalid battle`` (2026-11-26, serverVersion 302).
+    // ``Invalid battle``.
     // showBothTeams only affects rendering, so the battle thread's true is
     // irrelevant here; the instant path uses false.
     const presets = new (
@@ -924,6 +925,7 @@ async function computeBattle(
             const res = getters[getF(game["MultiBattleResult"], "get_result")]() as {
               win: boolean;
               stars: number;
+              serverVersion?: number;
             };
             result = { progress: progress ?? [], result: res ?? { win: false, stars: 0 } };
             resolve(result);
@@ -1342,9 +1344,9 @@ export function toeDataReady(): boolean {
 /**
  * Drive a real ToE battle through the game's own client.
  *
- * The live path is required after the 2026-11-26 update: offline instant
- * simulations cannot produce the ``battleSeed_next`` proof the server now
- * validates. ``PlayerTitanArenaData.cmc`` (``bmc`` as fallback) runs the real
+ * The live path is required because offline instant simulations cannot
+ * produce the ``battleSeed_next`` proof the server validates.
+ * ``PlayerTitanArenaData.cmc`` (``bmc`` as fallback) runs the real
  * battle thread and the client submits ``titanArenaEndBattle`` with a valid
  * proof by itself. Tier transitions are a separate ``reload`` job handled by
  * ``tick``.

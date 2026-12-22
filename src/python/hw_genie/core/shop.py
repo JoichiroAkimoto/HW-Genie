@@ -8,7 +8,7 @@
 """
 
 import logging
-from typing import Any
+from typing import Any, Callable
 
 from hw_genie.core.client import ApiAction, HWAuthError, HWClient
 
@@ -27,15 +27,25 @@ class ShopNotFoundError(ShopReadError):
     """在庫の取得自体は成功したが、指定 shop が在庫に存在しない。"""
 
 
-def fetch_shops(client: HWClient) -> dict[str, Any]:
+def fetch_shops(
+    client: HWClient,
+    *,
+    call: Callable[[HWClient], Any] | None = None,
+) -> dict[str, Any]:
     """shopGetAll を呼び、``{shop_id(str): shop}`` の辞書を返す。
+
+    ``call`` を渡すと RPC 送信をその callable に委譲する（呼び出し側で
+    認証リフレッシュ・リトライ・sleep などの前後処理を注入するため）。
 
     Raises:
         HWAuthError: 認証エラー（握りつぶさず再送出）
         ShopReadError: 通信・API エラー、または予期しないレスポンス形式
     """
     try:
-        res = client.call({"calls": [{"name": ApiAction.SHOP_GET_ALL, "args": {}, "ident": "shopGetAll"}]})
+        if call is not None:
+            res = call(client)
+        else:
+            res = client.call({"calls": [{"name": ApiAction.SHOP_GET_ALL, "args": {}, "ident": "shopGetAll"}]})
     except HWAuthError:
         raise
     except Exception as exc:  # noqa: BLE001

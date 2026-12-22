@@ -51,7 +51,7 @@ class BattleEstimate:
 
 
 class BattleEngine(Protocol):
-    """Simulate a titan arena battle and return the server-valid progress."""
+    """Simulate a ToE or Invasion battle and return the server-valid progress."""
 
     def calc(self, battle: dict[str, Any]) -> BattleEstimate:  # pragma: no cover - protocol
         ...
@@ -642,9 +642,10 @@ def config_getter_for(battle_type: str | None) -> str:
     """Map a battle type to its ``BattleConfigStorage`` getter.
 
     Arena / Grand Arena / regular PvP use ``get_pvp``; manual PvP and Combat
-    Training use ``get_pvpManual``; Titan Arena uses ``get_titanClanPvp`` (the
-    getter the game client itself uses; the server rejects
-    ``get_titanPvpManual`` progress as ``Invalid battle``).
+    Training use ``get_pvpManual``; Titan Arena uses ``get_titanClanPvp``;
+    Invasion uses ``get_invasionTitan`` here and callers override with
+    ``config_getter_for_battle`` / ``job.configGetter`` for Hero stalls
+    (``get_invasion``).
 
     An unrecognised or missing type raises ``ValueError`` when the caller has
     no explicit getter: silently falling back to the ToE getter would let
@@ -809,19 +810,17 @@ class PlaywrightBattleEngine:
                     # computeBattle (ported from HerowarsHelper's BattleCalc): Haxe
                     # signal subscription, NOT DOM addEventListener.
                     # NOTE: Haxe minified ordinals below (DataStorage key 25,
-                    # BattleInstantPlay signal 10) are brittle across game builds.
-                    # The signal moved from 9 to 10 with the 2026-11-20 game update
-                    # (HerowarsHelper 2.476+ uses 10); the snippet also falls back to
-                    # scanning for the signal shape when the pinned ordinal drifts.
-                    # The battle config is get_titanClanPvp, matching the game's
-                    # TitanArenaBattleThread: the 2026-11-26 update (serverVersion
-                    # 302) rejects get_titanPvpManual progress as ``Invalid battle``.
+                    # BattleInstantPlay signal 10) are brittle across game builds;
+                    # the snippet falls back to scanning for the signal shape when
+                    # the pinned ordinal drifts.
+                    # The BattleConfigStorage getter is selected from configGetter or
+                    # effects.battleConfig (ToE: get_titanClanPvp; Invasion titan/hero
+                    # stalls: get_invasionTitan / get_invasion).
                     # Presets use isReplay=false (the client's instant/skip path):
                     # isReplay=true enables the effects.ultReseed session, whose
                     # battleSeed_next proof an offline sim cannot produce.
-                    # They were ported from HerowarsHelper's working BattleCalc;
-                    # re-validate against that source when resolution throws
-                    # (the page.evaluate error below carries the failing key).
+                    # Re-validate against HerowarsHelper's BattleCalc when resolution
+                    # throws (the page.evaluate error below carries the failing key).
                     js_battle = json.dumps(battle)
                     result_json = page.evaluate(
                         PLAYWRIGHT_BATTLE_JS,

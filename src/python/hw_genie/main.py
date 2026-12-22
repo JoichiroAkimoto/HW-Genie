@@ -849,6 +849,13 @@ def cmd_invasion(args: argparse.Namespace) -> None:
             surrender_before_last=surrender_before_last,
             battle_delay=battle_delay,
         )
+    if result.interrupted:
+        print(
+            f"{Emojis.WARNING}Invasion interrupted: "
+            f"wins={result.bosses_won}, buys={result.items_bought}, "
+            f"cycles={result.cycles} (no further state changes).",
+            flush=True,
+        )
     if result.is_failure:
         reason = result.error or result.last_error
         if reason:
@@ -4346,7 +4353,7 @@ def _build_parser() -> argparse.ArgumentParser:
         subparsers,
         "invasion",
         help="Clear Invasion chapter 1 (emblems, stall shop, boss battles)",
-        description="Clear an Invasion chapter from start to finish: auto-detect Titan/Hero, select emblems, buy fragments in the detected stall shop, and battle bosses through the game-engine bridge.\n--farm repeats chapter clears by re-entering after completion/lives-out/surrender until --max-wins (default 59).\n--dry-run only shows state, shop, and team plans without changing anything.",
+        description="Clear an Invasion chapter from start to finish: auto-detect Titan/Hero, select emblems, buy fragments in the detected stall shop, and battle bosses through the game-engine bridge.\n--farm repeats chapter clears by re-entering after chapter completion, lives exhausted, 3 consecutive losses to the same boss, insufficient units, or --stop-before-last/--surrender-before-last until the remaining event quest wins are reached (or --max-wins N). It stops immediately when the win quest is already complete and falls back to 59 wins only when questGetAll progress is unavailable.\n--dry-run only shows state, shop, and team plans without changing anything.",
         epilog='examples:\n  hw-genie invasion -a Alice --dry-run\n  hw-genie invasion -a Alice',
     )
     _execution_group(p_inv).add_argument(
@@ -4373,13 +4380,13 @@ def _build_parser() -> argparse.ArgumentParser:
     _execution_group(p_inv).add_argument(
         "--farm",
         action="store_true",
-        help="Repeat chapter clears by re-entering until --max-wins (default: remaining event quest wins, fallback 59)",
+        help="Repeat chapter clears by re-entering after completion/lives-out/3 consecutive boss losses/insufficient units/stop or surrender until remaining event quest wins (or --max-wins; fallback 59 only if quest progress is unavailable)",
     )
     _execution_group(p_inv).add_argument(
         "--max-wins",
         type=_positive_int,
         default=None,
-        help="Additional wins to stop --farm at (default: auto remaining event quest wins, fallback 59; requires --farm)",
+        help="Additional wins to stop --farm at (default: remaining event quest wins; fallback 59 only when quest progress is unavailable; requires --farm)",
     )
     _execution_group(p_inv).add_argument(
         "--battle-delay",
@@ -5827,7 +5834,7 @@ def _build_parser() -> argparse.ArgumentParser:
         multi_sub,
         "invasion",
         help="Clear Invasion chapter 1 for each account",
-        description="Clear an Invasion chapter for each selected account: auto-detect Titan/Hero, select emblems, buy fragments in the detected stall shop, and battle bosses through the game-engine bridge.\n--farm repeats chapter clears per account by re-entering until --max-wins (default 59).\n--dry-run only shows state/shop/team plans without changing anything.",
+        description="Clear an Invasion chapter for each selected account: auto-detect Titan/Hero, select emblems, buy fragments in the detected stall shop, and battle bosses through the game-engine bridge.\n--farm repeats chapter clears per account by re-entering after chapter completion, lives exhausted, 3 consecutive losses to the same boss, insufficient units, or --stop-before-last/--surrender-before-last until the remaining event quest wins are reached (or --max-wins N). It stops immediately when the win quest is already complete and falls back to 59 wins only when questGetAll progress is unavailable.\n--dry-run only shows state/shop/team plans without changing anything.",
         epilog="examples:\n  hw-genie multi invasion --dry-run\n  hw-genie multi invasion Alice",
     )
     _execution_group(p_multi_invasion).add_argument(
@@ -5854,13 +5861,13 @@ def _build_parser() -> argparse.ArgumentParser:
     _execution_group(p_multi_invasion).add_argument(
         "--farm",
         action="store_true",
-        help="Repeat chapter clears by re-entering until --max-wins (default: remaining event quest wins, fallback 59)",
+        help="Repeat chapter clears by re-entering after completion/lives-out/3 consecutive boss losses/insufficient units/stop or surrender until remaining event quest wins (or --max-wins; fallback 59 only if quest progress is unavailable)",
     )
     _execution_group(p_multi_invasion).add_argument(
         "--max-wins",
         type=_positive_int,
         default=None,
-        help="Additional wins to stop --farm at (default: auto remaining event quest wins, fallback 59; requires --farm)",
+        help="Additional wins to stop --farm at (default: remaining event quest wins; fallback 59 only when quest progress is unavailable; requires --farm)",
     )
     _execution_group(p_multi_invasion).add_argument(
         "--battle-delay",

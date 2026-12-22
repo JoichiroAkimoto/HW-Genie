@@ -211,8 +211,8 @@ test("resolveSignalKey finds a signal that is an own instance field", () => {
 });
 
 test("battleConfigFor maps titan_arena to clan PvP (client TitanArenaBattleThread)", () => {
-  // 2026-11-26 (serverVersion 302): get_titanPvpManual progress is rejected
-  // as Invalid battle; the game's own thread uses get_titanClanPvp.
+  // The game's own ToE thread uses get_titanClanPvp; get_titanPvpManual
+  // progress is rejected as Invalid battle.
   assert.strictEqual(battleConfigFor("titan_arena"), "get_titanClanPvp");
   assert.strictEqual(battleConfigFor("titan_arena_wall"), "get_titanClanPvp");
   assert.strictEqual(battleConfigFor("mission"), "get_titanPvpManual");
@@ -664,7 +664,7 @@ test("tick honors job.configGetter override for Invasion hero battles", async ()
     const progress = [
       { attackers: { heroes: { "1": { hp: 100 } } }, defenders: { heroes: {} } },
     ];
-    const result = { win: true, stars: 3 };
+    const result = { win: true, stars: 3, serverVersion: 308 };
     const battleInstant = {
       a: () => ({
         p: () => progress,
@@ -733,7 +733,11 @@ test("tick honors job.configGetter override for Invasion hero battles", async ()
   assert.deepStrictEqual(resolvedGetters, ["get_invasion"]);
   assert.strictEqual(presetsArgs.length, 1);
   assert.deepStrictEqual(presetsArgs[0], [false, false, true, config, false]);
-  assert.deepStrictEqual(submittedBody.result.result, { win: true, stars: 3 });
+  assert.deepStrictEqual(submittedBody.result.result, {
+    win: true,
+    stars: 3,
+    serverVersion: 308,
+  });
 });
 
 test("installToeBridge exposes the DEV debug handle only in dev builds", () => {

@@ -145,6 +145,10 @@ def _interruptible_sleep(seconds: float) -> None:
         raise InvasionInterruptedError("interrupted by user")
 
 
+def _print_interrupted(prefix: str) -> None:
+    print(f"{Emojis.WARNING}{prefix}Interrupted by user.", flush=True)
+
+
 @dataclass
 class InvasionResult:
     """Invasion 実行結果サマリー（単体 CLI / multi 共通）。"""
@@ -194,6 +198,9 @@ def _response_from_detail(detail: Any, action: str) -> dict[str, Any]:
     response = detail.get("response")
     if not isinstance(response, dict):
         raise InvasionReadError(f"{action} returned unexpected response (missing 'response' dict)")
+    if response.get("error"):
+        reason = response.get("reason") or response.get("description") or "error"
+        raise InvasionReadError(f"{action} failed ({reason})")
     return response
 
 
@@ -236,7 +243,13 @@ def _send(
     return res
 
 
-def _success_response(client: HWClient, action: ApiAction, args: dict[str, Any] | None = None) -> dict[str, Any]:
+def _success_response(
+    client: HWClient,
+    action: ApiAction,
+    args: dict[str, Any] | None = None,
+    *,
+    max_retries: int | None = None,
+) -> dict[str, Any]:
     """読み取り/操作 RPC を送り、成功時の ``response`` dict を返す。
 
     Raises:
@@ -244,7 +257,7 @@ def _success_response(client: HWClient, action: ApiAction, args: dict[str, Any] 
         InvasionReadError: transport/API エラーまたは想定外レスポンス
     """
     try:
-        res = _send(client, action, args)
+        res = _send(client, action, args, max_retries=max_retries)
     except HWAuthError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -382,7 +395,9 @@ def resolve_invasion_shop(
     現れるショップを動的に選ぶ。
     """
     try:
-        response = fetch_shops(client)
+        response = fetch_shops(
+            client, call=lambda c: _send(c, ApiAction.SHOP_GET_ALL)
+        )
     except ShopReadError as exc:
         raise InvasionReadError(str(exc)) from exc
     best_id: int | None = None
@@ -461,7 +476,24 @@ def _fetch_quests(client: HWClient) -> list[dict[str, Any]]:
     response = detail.get("response") if isinstance(detail, dict) else detail
     if not isinstance(response, list):
         raise InvasionReadError("questGetAll returned unexpected response")
-    return [q for q in response if isinstance(q, dict)]
+    quests: list[dict[str, Any]] = []
+    for quest in response:
+        if not isinstance(quest, dict):
+            raise InvasionReadError(
+                "questGetAll returned unexpected response (invalid quest entry)"
+            )
+        quests.append(quest)
+    return quests
+
+
+def _required_quest_int(value: Any, label: str, *, minimum: int = 0) -> int:
+    """クエストの必須整数フィールドを検証して返す（不正ならパース失敗）。"""
+    parsed = safe_int(value, None)
+    if parsed is None or parsed < minimum:
+        raise InvasionReadError(
+            f"questGetAll returned unexpected response ({label})"
+        )
+    return parsed
 
 
 def detect_invasion_win_progress(
@@ -478,7 +510,7 @@ def detect_invasion_win_progress(
     prefix = str(event_id)[:6] if event_id > 0 else ""
     if not prefix:
         return None
-    season_quests: list[tuple[int, dict[str, Any]]] = []
+    season_quests: list[tuple[int, int]] = []
     for quest in quests:
         reward = quest.get("reward")
         if not isinstance(reward, dict):
@@ -488,20 +520,22 @@ def detect_invasion_win_progress(
             continue
         if not any(str(key).startswith(prefix) for key in coin):
             continue
-        qid = safe_int(quest.get("id"), 0)
-        if qid > 0:
-            season_quests.append((qid, quest))
+        qid = _required_quest_int(quest.get("id"), "invalid quest id", minimum=1)
+        progress = _required_quest_int(
+            quest.get("progress"), "invalid quest progress", minimum=0
+        )
+        season_quests.append((qid, progress))
     if not season_quests:
         return DEFAULT_FARM_MAX_WINS
     base = (min(qid for qid, _ in season_quests) // 10000) * 10000
-    win_quests = [
-        quest
-        for qid, quest in season_quests
+    win_progress = [
+        progress
+        for qid, progress in season_quests
         if 1 <= qid - base <= 15
     ]
-    if not win_quests:
+    if not win_progress:
         return DEFAULT_FARM_MAX_WINS
-    return max(safe_int(q.get("progress"), 0) for q in win_quests)
+    return max(win_progress)
 
 
 def resolve_farm_target(
@@ -627,19 +661,26 @@ def _chapter_already_complete(info: dict[str, Any], chapter_id: int) -> bool:
     return any(safe_int(item, 0) == chapter_id for item in finished)
 
 
-def fetch_event_coin_balance(client: HWClient) -> int | None:
-    """``inventoryGet`` の coin からストールコイン残高を返す（不明なら None）。"""
-    try:
-        response = _success_response(client, ApiAction.INVENTORY_GET)
-    except InvasionReadError:
-        return None
+def _parse_event_coin_balance(response: dict[str, Any]) -> int:
+    """``inventoryGet`` 応答からストールコイン残高を取り出す。"""
     coins = response.get("coin")
     if not isinstance(coins, dict):
-        return None
+        raise InvasionReadError(
+            "inventoryGet returned unexpected response (missing 'coin')"
+        )
     for key in (str(EVENT_COIN_ID), EVENT_COIN_ID):
         if key in coins:
             return safe_int(coins[key])
     return 0
+
+
+def fetch_event_coin_balance(client: HWClient) -> int | None:
+    """``inventoryGet`` の coin からストールコイン残高を返す（不明なら None）。"""
+    try:
+        response = _success_response(client, ApiAction.INVENTORY_GET)
+        return _parse_event_coin_balance(response)
+    except InvasionReadError:
+        return None
 
 
 def _parse_slots(
@@ -846,7 +887,9 @@ def _run_emblem_step(
     """エンブレム候補があれば 1 つ選ぶ。"""
     if _cancel_requested():
         raise InvasionInterruptedError("interrupted by user")
-    roll_response = _success_response(client, ApiAction.INVASION_ROLL_EMBLEMS, {})
+    roll_response = _success_response(
+        client, ApiAction.INVASION_ROLL_EMBLEMS, {}, max_retries=0
+    )
     emblem_ids = roll_response.get("emblemIds")
     if not isinstance(emblem_ids, list):
         raise InvasionReadError(
@@ -936,6 +979,8 @@ def run_shop_phase(
                     break
                 _, slot_id, cost = min(candidates)
                 slot = slots[slot_id]
+                if _cancel_requested():
+                    raise InvasionInterruptedError("interrupted by user")
                 res = _send(
                     client,
                     ApiAction.SHOP_BUY,
@@ -986,6 +1031,7 @@ def run_shop_phase(
                         client,
                         ApiAction.SHOP_REFRESH,
                         {"shopId": effective_shop_id},
+                        max_retries=0,
                     )
                 except InvasionReadError as exc:
                     print(
@@ -1039,6 +1085,8 @@ def _surrender_chapter(
     client: HWClient, result: InvasionResult, prefix: str
 ) -> None:
     """``invasion_resetChapter`` で現在のチャプターをサレンダーする。"""
+    if _cancel_requested():
+        raise InvasionInterruptedError("interrupted by user")
     res = _send(
         client, ApiAction.INVASION_RESET_CHAPTER, {}, max_retries=0
     )
@@ -1093,6 +1141,44 @@ def _result_payload_from_estimate(est: Any) -> dict[str, Any]:
     return payload
 
 
+def _boss_end_error_info(res: Any) -> tuple[str, str, int | None]:
+    """``invasion_bossEnd`` 応答からエラー種別・説明・serverVersion を取り出す。
+
+    非成功応答（``res.is_success == False``）と成功枠内の
+    ``response.error == True`` を共通に扱う。エラーが無ければ
+    ``("", "", None)`` を返す。
+    """
+    detail_obj = res.detail if isinstance(res.detail, dict) else {}
+    response_obj = detail_obj.get("response")
+    if not isinstance(response_obj, dict):
+        response_obj = {}
+    success = bool(getattr(res, "is_success", False))
+    if success and not response_obj.get("error"):
+        return "", "", None
+    raw_name = "" if success else response_error_name(res, "")
+    error_kind = str(
+        response_obj.get("reason")
+        or detail_obj.get("reason")
+        or (detail_obj.get("name") if not success else "")
+        or raw_name
+        or ""
+    ).strip()
+    description = str(
+        response_obj.get("description")
+        or detail_obj.get("description")
+        or ""
+    ).strip()
+    if not description and not success:
+        description = str(detail_obj.get("reason") or "").strip()
+    raw_version = response_obj.get("serverVersion")
+    server_version = (
+        raw_version
+        if isinstance(raw_version, int) and not isinstance(raw_version, bool)
+        else None
+    )
+    return error_kind or raw_name or "error", description, server_version
+
+
 def _end_boss_battle(
     client: HWClient,
     boss_id: int,
@@ -1121,20 +1207,20 @@ def _end_boss_battle(
         "result": _result_payload_from_estimate(est),
         "progress": progress,
     }
+    if _cancel_requested():
+        raise InvasionInterruptedError("interrupted by user")
     if battle_delay > 0:
         _interruptible_sleep(battle_delay)
     res: Any = None
     for attempt in range(speed_limit_retries + 1):
+        if _cancel_requested():
+            raise InvasionInterruptedError("interrupted by user")
         res = _send(client, ApiAction.INVASION_BOSS_END, args, max_retries=0)
         raise_if_unexpected(res, "invasion_bossEnd", InvasionReadError)
-        if res.is_success:
+        error_kind, description, server_version = _boss_end_error_info(res)
+        if not error_kind:
             break
-        error_name = response_error_name(res)
-        detail_obj = res.detail if isinstance(res.detail, dict) else {}
-        description = str(
-            detail_obj.get("description") or detail_obj.get("reason") or ""
-        ).strip()
-        if error_name == "NotAvailable" and "abnormal speed" in description.lower():
+        if error_kind == "NotAvailable" and "abnormal speed" in description.lower():
             if attempt < speed_limit_retries:
                 print(
                     f"{Emojis.WARNING}{prefix}Invasion speed limit detected; "
@@ -1149,19 +1235,17 @@ def _end_boss_battle(
                 "invasion_bossEnd failed (NotAvailable: abnormal speed limit; "
                 f"wait and retry with --battle-delay): {description}"
             )
-        if description and description != error_name:
-            raise InvasionReadError(
-                f"invasion_bossEnd failed ({error_name}: {description})"
-            )
-        raise InvasionReadError(f"invasion_bossEnd failed ({error_name})")
-    if res is None or not res.is_success:
+        detail = (
+            f"{error_kind}: {description}"
+            if description and description != error_kind
+            else error_kind
+        )
+        if server_version is not None:
+            detail = f"{detail} (serverVersion {server_version})"
+        raise InvasionReadError(f"invasion_bossEnd failed ({detail})")
+    if res is None or not getattr(res, "is_success", False):
         raise InvasionReadError("invasion_bossEnd failed (no response)")
     response = _response_from_detail(res.detail, "invasion_bossEnd")
-    if response.get("error"):
-        reason = response.get("reason") or "error"
-        server_version = response.get("serverVersion")
-        detail = f"{reason} (serverVersion {server_version})" if server_version is not None else str(reason)
-        raise InvasionReadError(f"invasion_bossEnd failed ({detail})")
     result_emoji = (
         Emojis.VICTORY if bool(getattr(est, "win", False)) else Emojis.WARNING
     )
@@ -1236,8 +1320,9 @@ def _event_inactive(info: dict[str, Any]) -> bool:
     )
 
 
-def run_invasion(
+def _run_invasion_impl(
     client: HWClient,
+    result: InvasionResult,
     *,
     dry_run: bool = False,
     chapter_id: int | None = None,
@@ -1251,28 +1336,8 @@ def run_invasion(
     speed_limit_wait: float = DEFAULT_SPEED_LIMIT_WAIT_SECONDS,
     speed_limit_retries: int = MAX_SPEED_LIMIT_RETRIES,
 ) -> InvasionResult:
-    """Invasion のチャプターを 1 セット自動実行する。
-
-    Titan / Hero のどちらのイベントかは ``invasion_getInfo.fragments`` の ID 帯
-    から判定する。Hero イベントでは ``heroGetAll`` の power が高い英雄を優先して
-    編成し、ショップでも高 power 英雄のフラグメントを優先購入する。
-
-    Args:
-        client: 認証済み API クライアント。
-        dry_run: 読み取りのみ。状態を変更する RPC とバトル計算は行わない。
-        chapter_id: 対象チャプター ID（None なら active / イベント ID から自動解決）。
-        engine: ``BattleEstimate`` を返すバトル計算エンジン。dry-run では不要。
-        account_alias: ログ用のアカウント別名。
-        target_titan_ids: Titan イベントで優先するチタン ID。
-        stop_before_last: 最終ボスに挑戦せず停止する。
-        surrender_before_last: 最終ボス手前で停止し ``invasion_resetChapter`` を送る。
-        max_wins: この呼び出しで停止する勝利数上限（None は章完了/ライフ切れまで）。
-        battle_delay: ボス結果送信前の待機秒数（速度検知対策）。
-        speed_limit_wait: 速度検知時の再送前待機秒数。
-        speed_limit_retries: 速度検知時の最大再送回数。
-    """
+    """Internal implementation for :func:`run_invasion`."""
     prefix = f"[{account_alias}] " if account_alias else ""
-    result = InvasionResult(chapter_id=chapter_id or 0, dry_run=dry_run)
 
     print(f"\n{Emojis.STEP}{prefix}--- Fetching Invasion state ---", flush=True)
     try:
@@ -1280,6 +1345,10 @@ def run_invasion(
     except InvasionReadError as exc:
         print(f"{Emojis.ERROR}{prefix}Error: Failed to fetch Invasion state. {exc}", flush=True)
         result.error = str(exc)
+        return result
+    if _cancel_requested():
+        result.interrupted = True
+        print(f"{Emojis.WARNING}{prefix}Interrupted by user.", flush=True)
         return result
 
     if _event_inactive(info):
@@ -1335,10 +1404,7 @@ def run_invasion(
         shop_id = shop_hint
         if shop_id is None:
             try:
-                shop_id, shop_kind = resolve_invasion_shop(client, kind)
-                if kind is None and shop_kind is not None:
-                    kind = shop_kind
-                    result.battle_kind = kind
+                shop_id, _ = resolve_invasion_shop(client, kind)
             except InvasionReadError as exc:
                 print(f"{Emojis.WARNING}{prefix}Failed to detect Invasion shop: {exc}", flush=True)
         result.shop_id = shop_id
@@ -1347,13 +1413,24 @@ def run_invasion(
             try:
                 hero_powers = fetch_hero_powers(client)
             except InvasionReadError as exc:
-                print(f"{Emojis.WARNING}{prefix}Failed to fetch hero roster: {exc}", flush=True)
+                result.error = f"failed to fetch hero roster: {exc}"
+                result.failed += 1
+                print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
+                return result
         levels = extract_unit_levels(info, kind)
         result.fragments = levels
         result.team = select_battle_team(
             levels, target_titan_ids, kind, hero_powers
         )
-        coin = fetch_event_coin_balance(client)
+        try:
+            coin = _parse_event_coin_balance(
+                _success_response(client, ApiAction.INVENTORY_GET)
+            )
+        except InvasionReadError as exc:
+            result.error = str(exc)
+            result.failed += 1
+            print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
+            return result
         result.coin_balance = coin
         slots: dict[int, dict[str, Any]] = {}
         if shop_id is not None:
@@ -1396,11 +1473,16 @@ def run_invasion(
 
     # 章が違う場合だけ切り替える。同一章の進行中状態は再開する。
     if active_chapter != resolved_chapter:
+        if _cancel_requested():
+            result.interrupted = True
+            print(f"{Emojis.WARNING}{prefix}Interrupted by user.", flush=True)
+            return result
         try:
             set_response = _success_response(
                 client,
                 ApiAction.INVASION_SET_ACTIVE_CHAPTER,
                 {"chapterId": resolved_chapter},
+                max_retries=0,
             )
             invasion_data = set_response.get("invasion")
             if isinstance(invasion_data, dict):
@@ -1445,6 +1527,7 @@ def run_invasion(
             hero_powers = fetch_hero_powers(client)
         except InvasionReadError as exc:
             result.error = f"failed to fetch hero roster: {exc}"
+            result.failed += 1
             print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
             return result
 
@@ -1500,6 +1583,9 @@ def run_invasion(
             if surrender_before_last:
                 try:
                     _surrender_chapter(client, result, prefix)
+                except InvasionInterruptedError:
+                    result.interrupted = True
+                    print(f"{Emojis.WARNING}{prefix}Interrupted by user.", flush=True)
                 except InvasionReadError as exc:
                     result.last_error = str(exc)
                     result.failed += 1
@@ -1559,6 +1645,7 @@ def run_invasion(
                 client,
                 ApiAction.INVASION_BOSS_START,
                 _boss_start_args(resolved_chapter, boss_id, team, kind),
+                max_retries=0,
             )
         except InvasionReadError as exc:
             result.last_error = str(exc)
@@ -1693,10 +1780,75 @@ def run_invasion(
     return result
 
 
+
+def run_invasion(
+    client: HWClient,
+    *,
+    dry_run: bool = False,
+    chapter_id: int | None = None,
+    engine: Any | None = None,
+    account_alias: str | None = None,
+    target_titan_ids: tuple[int, ...] = TARGET_TITAN_IDS,
+    stop_before_last: bool = False,
+    surrender_before_last: bool = False,
+    max_wins: int | None = None,
+    battle_delay: float = DEFAULT_BATTLE_DELAY_SECONDS,
+    speed_limit_wait: float = DEFAULT_SPEED_LIMIT_WAIT_SECONDS,
+    speed_limit_retries: int = MAX_SPEED_LIMIT_RETRIES,
+) -> InvasionResult:
+    """Invasion のチャプターを 1 セット自動実行する。
+
+    Titan / Hero のどちらのイベントかは ``invasion_getInfo.fragments`` の ID 帯
+    から判定する。Hero イベントでは ``heroGetAll`` の power が高い英雄を優先して
+    編成し、ショップでも高 power 英雄のフラグメントを優先購入する。
+
+    Args:
+        client: 認証済み API クライアント。
+        dry_run: 読み取りのみ。状態を変更する RPC とバトル計算は行わない。
+        chapter_id: 対象チャプター ID（None なら active / イベント ID から自動解決。
+            解決できない場合は ``--chapter-id`` の指定を促して失敗）。
+        engine: ``BattleEstimate`` を返すバトル計算エンジン。dry-run では不要。
+        account_alias: ログ用のアカウント別名。
+        target_titan_ids: Titan イベントで優先するチタン ID。
+        stop_before_last: 最終ボスに挑戦せず停止する。
+        surrender_before_last: 最終ボス手前で停止し ``invasion_resetChapter`` を送る。
+        max_wins: この呼び出しで停止する勝利数上限（None は章完了/ライフ切れまで）。
+        battle_delay: ボス結果送信前の待機秒数（速度検知対策）。
+        speed_limit_wait: 速度検知時の再送前待機秒数。
+        speed_limit_retries: 速度検知時の最大再送回数。
+    """
+    prefix = f"[{account_alias}] " if account_alias else ""
+    result = InvasionResult(
+        chapter_id=chapter_id or 0, dry_run=dry_run, max_wins=max_wins
+    )
+    try:
+        return _run_invasion_impl(
+            client,
+            result,
+            dry_run=dry_run,
+            chapter_id=chapter_id,
+            engine=engine,
+            account_alias=account_alias,
+            target_titan_ids=target_titan_ids,
+            stop_before_last=stop_before_last,
+            surrender_before_last=surrender_before_last,
+            max_wins=max_wins,
+            battle_delay=battle_delay,
+            speed_limit_wait=speed_limit_wait,
+            speed_limit_retries=speed_limit_retries,
+        )
+    except KeyboardInterrupt:
+        _print_interrupted(prefix)
+        result.interrupted = True
+        return result
+
+
 def _reenter_invasion_chapter(
     client: HWClient, chapter_id: int, prefix: str
 ) -> None:
     """``invasion_setActiveChapter`` で章を再エントリーし進行をリセットする。"""
+    if _cancel_requested():
+        raise InvasionInterruptedError("interrupted by user")
     print(
         f"{Emojis.INFO}{prefix}Re-entering chapter {chapter_id} "
         "(reset progress and recover lives).",
@@ -1706,6 +1858,7 @@ def _reenter_invasion_chapter(
         client,
         ApiAction.INVASION_SET_ACTIVE_CHAPTER,
         {"chapterId": chapter_id},
+        max_retries=0,
     )
     invasion_data = set_response.get("invasion")
     if isinstance(invasion_data, dict):
@@ -1756,8 +1909,9 @@ def _merge_farm_cycle(aggregate: InvasionResult, cycle: InvasionResult) -> None:
     aggregate.last_error = cycle.last_error
 
 
-def run_invasion_farm(
+def _run_invasion_farm_impl(
     client: HWClient,
+    result: InvasionResult,
     *,
     dry_run: bool = False,
     chapter_id: int | None = None,
@@ -1771,24 +1925,14 @@ def run_invasion_farm(
     speed_limit_wait: float = DEFAULT_SPEED_LIMIT_WAIT_SECONDS,
     speed_limit_retries: int = MAX_SPEED_LIMIT_RETRIES,
 ) -> InvasionResult:
-    """章を再エントリーしながら目標勝利数まで Invasion を周回する。
-
-    章完了・ライフ切れ・最終ボス手前停止/サレンダーで 1 周回を終了し、
-    まだ勝利数が足りなければ ``invasion_setActiveChapter`` で章を再エントリー
-    して進行をリセット＆ライフを回復し、次の周回へ進む。
-    """
+    """Internal implementation for :func:`run_invasion_farm`."""
     prefix = f"[{account_alias}] " if account_alias else ""
     if max_wins is not None and int(max_wins) <= 0:
-        result = InvasionResult(chapter_id=chapter_id or 0, dry_run=dry_run)
         result.error = "max_wins must be positive"
         print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
         return result
     target, quest_progress, target_source = resolve_farm_target(client, max_wins)
-    result = InvasionResult(
-        chapter_id=chapter_id or 0,
-        dry_run=dry_run,
-        max_wins=target,
-    )
+    result.max_wins = target
     if target <= 0:
         result.reached_max_wins = True
         print(
@@ -1814,6 +1958,10 @@ def run_invasion_farm(
         except InvasionReadError as exc:
             print(f"{Emojis.ERROR}{prefix}Error: Failed to fetch Invasion state. {exc}", flush=True)
             result.error = str(exc)
+            return result
+        if _cancel_requested():
+            result.interrupted = True
+            print(f"{Emojis.WARNING}{prefix}Interrupted by user.", flush=True)
             return result
         if _event_inactive(info):
             result.error = "Invasion event is not active"
@@ -1891,6 +2039,10 @@ def run_invasion_farm(
             print(f"{Emojis.ERROR}{prefix}Error: Failed to fetch Invasion state. {exc}", flush=True)
             result.error = str(exc)
             return result
+        if _cancel_requested():
+            result.interrupted = True
+            print(f"{Emojis.WARNING}{prefix}Interrupted by user.", flush=True)
+            return result
         if _event_inactive(info):
             result.error = "Invasion event is not active"
             print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
@@ -1914,10 +2066,15 @@ def run_invasion_farm(
         if need_reenter:
             try:
                 _reenter_invasion_chapter(client, resolved_chapter, prefix)
+            except InvasionInterruptedError:
+                result.interrupted = True
+                print(f"{Emojis.WARNING}{prefix}Interrupted by user.", flush=True)
+                return result
             except InvasionReadError as exc:
                 print(f"{Emojis.ERROR}{prefix}Error: Failed to re-enter chapter. {exc}", flush=True)
                 result.error = str(exc)
                 return result
+            reenter_next = False
 
         remaining = target - total_wins
         cycle = run_invasion(
@@ -2036,3 +2193,51 @@ def run_invasion_farm(
 
     result.reached_max_wins = True
     return result
+
+
+def run_invasion_farm(
+    client: HWClient,
+    *,
+    dry_run: bool = False,
+    chapter_id: int | None = None,
+    engine: Any | None = None,
+    account_alias: str | None = None,
+    target_titan_ids: tuple[int, ...] = TARGET_TITAN_IDS,
+    stop_before_last: bool = False,
+    surrender_before_last: bool = False,
+    max_wins: int | None = None,
+    battle_delay: float = DEFAULT_BATTLE_DELAY_SECONDS,
+    speed_limit_wait: float = DEFAULT_SPEED_LIMIT_WAIT_SECONDS,
+    speed_limit_retries: int = MAX_SPEED_LIMIT_RETRIES,
+) -> InvasionResult:
+    """章を再エントリーしながら目標勝利数まで Invasion を周回する。
+
+    章完了・ライフ切れ・同じボスへの3連敗・編成不能・最終ボス手前停止/
+    サレンダーで 1 周回を終了し、まだ勝利数が足りなければ
+    ``invasion_setActiveChapter`` で章を再エントリーして進行をリセット＆
+    ライフを回復し、次の周回へ進む。目標勝利数は ``questGetAll`` の
+    クエスト残り勝利数（明示 ``max_wins`` 優先）で、クエスト完了時は即終了、
+    進捗を取得・パースできない場合のみ 59 勝にフォールバックする。
+    """
+    prefix = f"[{account_alias}] " if account_alias else ""
+    result = InvasionResult(chapter_id=chapter_id or 0, dry_run=dry_run)
+    try:
+        return _run_invasion_farm_impl(
+            client,
+            result,
+            dry_run=dry_run,
+            chapter_id=chapter_id,
+            engine=engine,
+            account_alias=account_alias,
+            target_titan_ids=target_titan_ids,
+            stop_before_last=stop_before_last,
+            surrender_before_last=surrender_before_last,
+            max_wins=max_wins,
+            battle_delay=battle_delay,
+            speed_limit_wait=speed_limit_wait,
+            speed_limit_retries=speed_limit_retries,
+        )
+    except KeyboardInterrupt:
+        _print_interrupted(prefix)
+        result.interrupted = True
+        return result
