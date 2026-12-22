@@ -892,6 +892,8 @@ def _apply_buy_response(
     increments = response.get(key)
     if isinstance(increments, dict):
         for unit_id, amount in _parse_int_id_map(increments).items():
+            if amount <= 0:
+                continue
             updated_level = max(0, levels.get(unit_id, 0) + amount)
             levels[unit_id] = min(MAX_UNIT_LEVEL, updated_level)
     fragments = response.get("fragments")

@@ -66,6 +66,12 @@ def fetch_shops(
     shops = detail.get("response")
     if not isinstance(shops, dict):
         raise ShopReadError("shopGetAll returned unexpected response (missing 'response' dict)")
+    if shops.get("error"):
+        reason = shops.get("reason")
+        description = shops.get("description")
+        parts = [str(part) for part in (reason, description) if part]
+        detail_text = ": ".join(parts) if parts else "error"
+        raise ShopReadError(f"shopGetAll failed ({detail_text})")
     return shops
 
 

@@ -56,6 +56,28 @@ def test_fetch_shops_auth_error_reraises():
         fetch_shops(client)
 
 
+def test_fetch_shops_success_frame_error_preserves_detail():
+    """成功枠内の response.error は reason/description を保持した ShopReadError になる。"""
+    client = _make_client(
+        [
+            _ok_response(
+                {
+                    "response": {
+                        "error": True,
+                        "reason": "NotAvailable",
+                        "description": "stall unavailable detail",
+                    }
+                }
+            )
+        ]
+    )
+    with pytest.raises(ShopReadError) as exc_info:
+        fetch_shops(client)
+    message = str(exc_info.value)
+    assert "NotAvailable" in message
+    assert "stall unavailable detail" in message
+
+
 def test_fetch_shops_unexpected_response():
     """response キー欠落など予期しない形式は ShopReadError になる。"""
     client = _make_client([_ok_response({"response": None})])

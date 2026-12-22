@@ -1,7 +1,8 @@
 """Auth server module for automatic authentication header capture.
 
-Also hosts a tiny in-memory ToE job queue so the Python CLI can request a
-``progress/result`` from the userscript's in-page battle engine over HTTP.
+Also hosts a tiny in-memory ToE / Invasion bridge job queue so the Python
+CLI can request a ``progress/result`` from the userscript's in-page battle
+engine over HTTP (Invasion sim jobs can carry an explicit ``configGetter``).
 Routes: ``POST /toe/job``, ``GET /toe/next``, ``GET /toe/job/{id}``,
 ``POST /toe/job/{id}/result``.
 """
@@ -86,13 +87,14 @@ class AuthSuccessResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# ToE job queue (in-memory). The Python CLI pushes a battle and waits for the
-# userscript to compute the result via the in-page ``Game.BattleCalc``.
+# ToE / Invasion bridge job queue (in-memory). The Python CLI pushes a battle
+# and waits for the userscript to compute the result via the in-page battle
+# engine (``Game.BattlePresets`` / ``Game.BattleInstantPlay``).
 # ---------------------------------------------------------------------------
 
 
 class ToeJobStore:
-    """Thread-safe in-memory FIFO for ToE bridge jobs.
+    """Thread-safe in-memory FIFO for ToE / Invasion bridge jobs.
 
     For a real deployment this would be backed by the Turso DB; the in-memory
     implementation is enough to validate the round trip while the userscript
@@ -637,7 +639,7 @@ def create_app(on_auth_success: Callable[[], None] | None = None) -> FastAPI:
             )
             raise HTTPException(status_code=500, detail=message)
 
-    # ---- ToE bridge ----------------------------------------------------
+    # ---- ToE / Invasion bridge -----------------------------------------
     # NOTE: Pydantic models declared as inner classes inside create_app() are
     # not picked up correctly as request bodies by FastAPI in this project's
     # pinned versions (they get treated as query parameters and 422). Use plain

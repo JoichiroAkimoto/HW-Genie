@@ -5253,3 +5253,91 @@ def test_farm_merges_cycle_totals(monkeypatch, mock_client):
     assert result.shop_id == 9967
     assert result.rewards == {"coin:1080": 60, "item:1": 2}
     assert result.reached_max_wins is True
+
+
+def test_apply_buy_response_ignores_zero_and_negative_amounts():
+    from hw_genie.commands.invasion import _apply_buy_response
+
+    levels = {4050: 3, 4051: 6}
+    _apply_buy_response(
+        {
+            "invasionFragmentTitan": {
+                "4050": 0,
+                "4051": -2,
+                "4010": -1,
+            },
+            "fragments": {"4050": 0, "4010": -3},
+        },
+        levels,
+        "titan",
+    )
+    assert levels == {4050: 3, 4051: 6}
+
+    _apply_buy_response(
+        {"invasionFragmentTitan": {"4050": 2, "4010": 1}},
+        levels,
+        "titan",
+    )
+    assert levels == {4050: 5, 4051: 6, 4010: 1}
+
+
+@pytest.mark.parametrize(
+    ("session_data", "expected_user_id"),
+    [
+        ({"player": {"id": 777}}, "777"),
+        ({"player": {"userId": 888}}, "888"),
+        ({"player": {"id": 777, "userId": 888}}, "777"),
+        ({}, ""),
+        ({"player": "not-a-dict"}, ""),
+        ("not-a-dict", ""),
+    ],
+)
+def test_build_invasion_engine_falls_back_to_stored_session_player(
+    monkeypatch, session_data, expected_user_id
+):
+    from hw_genie.commands import invasion
+    from hw_genie.core.session_manager import SessionManager
+
+    seen: dict = {}
+    loaded_aliases: list[str] = []
+
+    def fake_default_engine(mode="estimate", *, auth_server_url="", user_id="", headers=None):
+        seen.update(mode=mode, auth_server_url=auth_server_url, user_id=user_id)
+        return "engine"
+
+    def fake_load(alias):
+        loaded_aliases.append(alias)
+        if isinstance(session_data, BaseException):
+            raise session_data
+        return session_data
+
+    monkeypatch.setattr("hw_genie.battle.engine.get_default_engine", fake_default_engine)
+    monkeypatch.setattr(SessionManager, "load", staticmethod(fake_load))
+    result = invasion.build_invasion_engine(
+        {}, engine_mode="hybrid", account_alias="Alice"
+    )
+    assert result == "engine"
+    assert seen["user_id"] == expected_user_id
+    assert loaded_aliases == ["Alice"]
+
+
+def test_build_invasion_engine_swallows_session_load_error(monkeypatch):
+    from hw_genie.commands import invasion
+    from hw_genie.core.session_manager import SessionManager
+
+    seen: dict = {}
+
+    def fake_default_engine(mode="estimate", *, auth_server_url="", user_id="", headers=None):
+        seen.update(user_id=user_id)
+        return "engine"
+
+    def raising_load(alias):
+        raise RuntimeError("db unavailable")
+
+    monkeypatch.setattr("hw_genie.battle.engine.get_default_engine", fake_default_engine)
+    monkeypatch.setattr(SessionManager, "load", staticmethod(raising_load))
+    assert (
+        invasion.build_invasion_engine({}, engine_mode="hybrid", account_alias="Alice")
+        == "engine"
+    )
+    assert seen["user_id"] == ""
