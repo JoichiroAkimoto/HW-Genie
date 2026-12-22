@@ -57,8 +57,8 @@ uv run hw-genie auth --list --fresh
 3. Hero Wars を開くと自動的に認証情報がキャプチャされ、セッションが更新されます
 4. `uv run hw-genie auth --list` で取得済みアカウントを確認します
 
-- 通常利用はリリース版を使ってください。userscript の開発ビルド（Bun が必要）や DEV 版・ToE ブリッジの詳細は `src/userscripts/README.md` を参照してください。
-- ポートを変更する場合は、ホスト直接起動時は `--port` または `.env` の `HW_GENIE_AUTH_PORT` で変更し、Docker Compose は `docker-compose.yml` の `ports` / `HW_GENIE_AUTH_PORT` を変更してコンテナを再作成し、Userscript は `src/userscripts/index.ts` の `AUTH_SERVER_URL` を変更して再ビルド・再インストールします。認証サーバーを使う ToE コマンド（`toe attack` / `toe run` / `multi toe`）は `--auth-server-url` を指定します。
+- 通常利用はリリース版を使ってください。userscript の開発ビルド（Bun が必要）や DEV 版・ToE / Invasion ブリッジの詳細は `src/userscripts/README.md` を参照してください。ToE / Invasion の `--engine hybrid` 実行には Dev userscript（Invasion は `configGetter` 対応の 1.0.40 以降）が必要です。
+- ポートを変更する場合は、ホスト直接起動時は `--port` または `.env` の `HW_GENIE_AUTH_PORT` で変更し、Docker Compose は `docker-compose.yml` の `ports` / `HW_GENIE_AUTH_PORT` を変更してコンテナを再作成し、Userscript は `src/userscripts/index.ts` の `AUTH_SERVER_URL` を変更して再ビルド・再インストールします。認証サーバーを使う ToE / Invasion コマンド（`toe attack` / `toe run` / `multi toe` / `invasion` / `multi invasion`）は `--auth-server-url` を指定します。
 
 ### サーバーオプション
 - `--port`, `-p`: 待ち受けポートを指定（デフォルト: 8765, 環境変数 `HW_GENIE_AUTH_PORT` で上書き可能。`.env` に値がある場合はシェル環境変数より `.env` が優先されるため、`.env` を編集するか `--port` を指定します）

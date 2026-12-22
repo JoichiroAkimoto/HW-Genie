@@ -36,8 +36,9 @@ export const AUTH_USER_ID_STORAGE_KEY = "hwgenie-x-auth-user-id";
 export const TOE_DIAG_KEY = "hwgenie-toe-diag";
 
 // Build variant sentinel. Normal builds ship with the NORMAL value and never
-// execute any ToE code (Goodwin separation, see #134); `build.sh --dev`
-// rewrites it to the DEV value so DEV builds run the full ToE bridge.
+// execute any ToE / Invasion bridge code (Goodwin separation, see #134);
+// `build.sh --dev` rewrites it to the DEV value so DEV builds run the full
+// ToE / Invasion bridge.
 const TOE_VARIANT: string = "__TOE_VARIANT_NORMAL__";
 const TOE_VARIANT_DEV: string = "__TOE_VARIANT_DEV__";
 

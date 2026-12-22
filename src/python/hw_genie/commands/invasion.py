@@ -533,16 +533,27 @@ def fetch_shop(client: HWClient, shop_id: int) -> dict[str, Any]:
 
 
 def fetch_hero_powers(client: HWClient) -> dict[int, int]:
-    """``heroGetAll`` から heroId -> power の辞書を作る。"""
+    """``heroGetAll`` から heroId -> power の辞書を作る。
+
+    ``type`` が明示的に ``hero`` 以外（ペット等）の項目と Hero ID 帯外の
+    項目は除外する。有効なヒーローが 0 件なら ``InvasionReadError``。
+    """
     response = _success_response(client, ApiAction.HERO_GET_ALL)
     powers: dict[int, int] = {}
     for raw_id, hero in response.items():
         if not isinstance(hero, dict):
             continue
+        hero_type = hero.get("type")
+        if hero_type is not None and hero_type != "hero":
+            continue
         hero_id = safe_int(hero.get("id"), safe_int(raw_id, 0))
+        if not (HERO_ID_MIN <= hero_id < HERO_ID_MAX):
+            continue
         power = safe_int(hero.get("power"), 0)
-        if hero_id > 0 and power > 0:
+        if power > 0:
             powers[hero_id] = power
+    if not powers:
+        raise InvasionReadError("heroGetAll returned no valid hero entries")
     return powers
 
 
@@ -871,7 +882,10 @@ def _needs_more_shopping(
         powers = hero_powers or {}
         weakest_power = min(powers.get(unit_id, 0) for unit_id in team)
         return any(
-            power > 0 and hero_id not in levels and power > weakest_power
+            power > 0
+            and HERO_ID_MIN <= hero_id < HERO_ID_MAX
+            and hero_id not in levels
+            and power > weakest_power
             for hero_id, power in powers.items()
         )
     return any(target_id not in levels for target_id in target_ids)
@@ -1595,10 +1609,15 @@ def _run_invasion_impl(
             print(f"{Emojis.INFO}{prefix}Dry-run: no Invasion operations executed.", flush=True)
             return result
         if active_chapter != resolved_chapter:
+            result.last_error = (
+                f"dry-run: would set active chapter to {resolved_chapter}"
+            )
             print(
                 f"{Emojis.INFO}{prefix}Dry-run: would set active chapter to {resolved_chapter}.",
                 flush=True,
             )
+            print(f"{Emojis.INFO}{prefix}Dry-run: no Invasion operations executed.", flush=True)
+            return result
         if kind is None:
             result.error = "could not detect Invasion battle kind (hero/titan)"
             print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
@@ -1706,7 +1725,7 @@ def _run_invasion_impl(
             print(f"{Emojis.ERROR}{prefix}Error: Failed to switch chapter. {exc}", flush=True)
             result.error = str(exc)
             return result
-        kind = detect_invasion_kind(info) or kind
+        kind = detect_invasion_kind(info)
 
     if _chapter_already_complete(info, resolved_chapter):
         result.already_complete = True
@@ -2398,7 +2417,8 @@ def _run_invasion_farm_impl(
 
         if cycle.interrupted or _cancel_requested():
             result.interrupted = True
-            print(f"{Emojis.WARNING}{prefix}Interrupted by user.", flush=True)
+            if not cycle.interrupted:
+                print(f"{Emojis.WARNING}{prefix}Interrupted by user.", flush=True)
             return result
 
         if total_wins >= target:

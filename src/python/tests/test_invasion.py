@@ -1013,6 +1013,34 @@ def test_fetch_hero_powers_reads_direct_hero_map(mock_client, mock_sleep):
     assert _call_names(mock_call) == [ApiAction.HERO_GET_ALL]
 
 
+def test_fetch_hero_powers_filters_non_hero_and_rejects_empty(
+    mock_client, mock_sleep
+):
+    from hw_genie.commands.invasion import InvasionReadError, fetch_hero_powers
+
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _res_from(
+            {
+                "4": {"id": 4, "type": "hero", "power": 1000},
+                "9001": {"id": 9001, "type": "pet", "power": 999999},
+                "6000": {"id": 6000, "power": 888888},
+                "46": {"id": 46, "power": 500},
+            }
+        )
+    ]
+    assert fetch_hero_powers(client) == {4: 1000, 46: 500}
+
+    for response in (
+        {},
+        {"9001": {"id": 9001, "type": "pet", "power": 999999}},
+    ):
+        mock_call.reset_mock()
+        mock_call.side_effect = [_res_from(response)]
+        with pytest.raises(InvasionReadError, match="no valid hero entries"):
+            fetch_hero_powers(client)
+
+
 def test_select_battle_team_hero_prefers_power_then_level():
     from hw_genie.commands.invasion import select_battle_team
 
@@ -5949,6 +5977,8 @@ def test_needs_more_shopping_aligns_with_desired_hero_and_titan_targets():
     assert _needs_more_shopping(hero_levels, (), "hero", high_powers) is True
     low_powers = {**base_powers, 17: 500}
     assert _needs_more_shopping(hero_levels, (), "hero", low_powers) is False
+    pet_powers = {**base_powers, 6001: 999999}
+    assert _needs_more_shopping(hero_levels, (), "hero", pet_powers) is False
     hero_slot = {
         "reward": {"invasionFragmentHero": {"46": 1}},
         "bought": False,
@@ -6001,3 +6031,94 @@ def test_run_invasion_unknown_kind_calls_shop_get_all_once(
     names = _call_names(mock_call)
     assert names == [ApiAction.INVASION_GET_INFO, ApiAction.SHOP_GET_ALL]
     assert names.count(ApiAction.SHOP_GET_ALL) == 1
+
+
+def test_switch_from_titan_to_hero_with_empty_fragments_uses_shop_kind(
+    mock_client, mock_sleep
+):
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    old_info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={"4050": 3, "4051": 3, "4054": 3},
+        active_chapter=111,
+    )
+    new_info = _hero_info(
+        [_boss_payload(2623, wins=0)],
+        fragments={},
+        active_chapter=CHAPTER_ID_HERO,
+    )
+    mock_call.side_effect = [
+        _res_from(old_info),
+        _res_from({"invasion": new_info}),
+        _res_from(new_info),
+        _res_from(HERO_SHOP_ALL),
+        _res_from(HERO_POWERS),
+    ]
+    engine = _FakeEngine()
+    result = run_invasion(
+        client,
+        chapter_id=CHAPTER_ID_HERO,
+        engine=engine,
+        stop_before_last=True,
+        battle_delay=0,
+    )
+    assert result.is_failure is False
+    assert result.stopped_before_last is True
+    assert result.battle_kind == "hero"
+    assert result.shop_id == 9967
+    assert engine.config_getter == "get_invasion"
+
+
+def test_dry_run_active_chapter_mismatch_returns_before_plan(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={"4050": 3, "4051": 3, "4054": 3},
+        active_chapter=111,
+    )
+    mock_call.side_effect = [_res_from(info)]
+    result = run_invasion(client, dry_run=True, chapter_id=CHAPTER_ID)
+    assert result.is_failure is False
+    assert result.chapter_id == CHAPTER_ID
+    assert result.last_error == f"dry-run: would set active chapter to {CHAPTER_ID}"
+    assert result.fragments == {}
+    assert result.team == ()
+    assert result.shop_id is None
+    assert _call_names(mock_call) == [ApiAction.INVASION_GET_INFO]
+    out = capsys.readouterr().out
+    assert f"would set active chapter to {CHAPTER_ID}" in out
+    assert "Dry-run: no Invasion operations executed." in out
+
+
+def test_farm_does_not_duplicate_interrupted_message(
+    monkeypatch, mock_client, capsys
+):
+    from hw_genie.commands import invasion
+
+    client, _mock_call = mock_client
+    monkeypatch.setattr(
+        invasion,
+        "fetch_invasion_info",
+        lambda c: _hero_info([_boss_payload(2623, wins=0)]),
+    )
+
+    def fake_run(client_arg, **kwargs):
+        print("⚠️  [Alice] Interrupted by user.", flush=True)
+        return invasion.InvasionResult(
+            chapter_id=CHAPTER_ID_HERO, interrupted=True
+        )
+
+    monkeypatch.setattr(invasion, "run_invasion", fake_run)
+    result = invasion.run_invasion_farm(
+        client, engine=_FakeEngine(), max_wins=1, account_alias="Alice"
+    )
+    assert result.interrupted is True
+    assert result.is_failure is False
+    out = capsys.readouterr().out
+    assert out.count("Interrupted by user.") == 1
