@@ -386,6 +386,44 @@ def test_dry_run_only_reads_state_inventory_and_shop(mock_client, mock_sleep, ca
     assert "[Alice]" in out
 
 
+def test_dry_run_headers_show_boss_id_and_default_lives(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import run_invasion, run_invasion_farm
+
+    client, mock_call = mock_client
+    fragments = {"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1}
+    info = _info([_boss_payload(2758, wins=0)], fragments=fragments)
+    info.pop("lives")
+    mock_call.side_effect = [
+        _res_from(info),
+        _res_from(TITAN_SHOP_ALL),
+        _res_from({"coin": {"1080": 42}}),
+        _res_from(TITAN_SHOP_ALL["2064"]),
+    ]
+    result = run_invasion(client, dry_run=True)
+    assert result.is_failure is False
+    out = capsys.readouterr().out
+    assert "boss=2758" in out
+    assert "lives=3" in out
+    assert "boss={" not in out
+    assert "lives=None" not in out
+
+    mock_call.reset_mock()
+    farm_info = _info(
+        [_boss_payload(2758, wins=0)], fragments=fragments, active_chapter=0
+    )
+    farm_info.pop("lives")
+    mock_call.side_effect = [_res_from(farm_info)]
+    farm = run_invasion_farm(client, dry_run=True, max_wins=1)
+    assert farm.is_failure is False
+    farm_out = capsys.readouterr().out
+    assert "boss=2758" in farm_out
+    assert "lives=3" in farm_out
+    assert "boss={" not in farm_out
+    assert "lives=None" not in farm_out
+
+
 def test_full_run_rolls_emblem_selects_shop_ends_battles(mock_client, mock_sleep, capsys):
     from hw_genie.commands.invasion import run_invasion
 
@@ -1586,6 +1624,58 @@ def test_run_invasion_farm_aborts_after_zero_win_cycles(monkeypatch, mock_client
     assert "no boss wins" in (result.error or "")
     assert result.cycles == 3
     assert _call_names(mock_call).count(ApiAction.INVASION_SET_ACTIVE_CHAPTER) == 2
+    assert "no boss wins" in capsys.readouterr().out
+
+
+def test_farm_speed_limit_partial_wins_resets_zero_win_streak(
+    monkeypatch, mock_client, capsys
+):
+    from hw_genie.commands import invasion
+
+    client, mock_call = mock_client
+    monkeypatch.setattr(
+        invasion,
+        "fetch_invasion_info",
+        lambda c: _hero_info([_boss_payload(2624, wins=0)]),
+    )
+    zero_cycle = dict(
+        chapter_id=CHAPTER_ID_HERO,
+        lives_exhausted=True,
+        error="lost boss 2624 and no lives left",
+    )
+    cycle_results = [
+        invasion.InvasionResult(**zero_cycle),
+        invasion.InvasionResult(**zero_cycle),
+        invasion.InvasionResult(
+            chapter_id=CHAPTER_ID_HERO,
+            speed_limited=True,
+            bosses_won=1,
+            last_error="invasion speed limit reached",
+            failed=1,
+        ),
+        invasion.InvasionResult(**zero_cycle),
+        invasion.InvasionResult(**zero_cycle),
+        invasion.InvasionResult(**zero_cycle),
+    ]
+    seen: list[dict] = []
+
+    def fake_run(client_arg, **kwargs):
+        seen.append(kwargs)
+        return cycle_results.pop(0)
+
+    monkeypatch.setattr(invasion, "run_invasion", fake_run)
+    mock_call.side_effect = lambda payload, **kwargs: _res_from({"invasion": {}})
+    result = invasion.run_invasion_farm(
+        client,
+        engine=_FakeEngine(),
+        max_wins=5,
+        speed_limit_wait=0,
+    )
+    assert len(seen) == 6
+    assert result.bosses_won == 1
+    assert result.cycles == 5
+    assert result.is_failure is True
+    assert "no boss wins in 3 consecutive farm cycles" in (result.error or "")
     assert "no boss wins" in capsys.readouterr().out
 
 
@@ -2932,6 +3022,8 @@ def test_missing_lives_defaults_to_three_after_loss_and_warning_emoji(
     assert result.lives_exhausted is False
     assert result.boss_stalled is True
     out = capsys.readouterr().out
+    assert "Boss 1: id=2630 level=80 lives=3 kind=titan" in out
+    assert "lives=None" not in out
     assert "⚠️" in out
     assert "🏆 " not in out
 
@@ -4922,6 +5014,34 @@ def test_farm_dry_run_completed_chapter_reentry_note_not_already_complete(
     assert summarize_invasion([("Alice", (result, None))], dry_run=True) == 0
     summary_out = capsys.readouterr().out
     assert "would re-enter chapter" in summary_out
+    assert "already complete" not in summary_out
+
+
+def test_farm_dry_run_completed_chapter_with_zero_lives_note_is_lives_exhausted(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import run_invasion_farm
+    from hw_genie.runner import summarize_invasion
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=1)],
+        fragments={"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1},
+        lives=0,
+    )
+    mock_call.side_effect = [_res_from(info)]
+    result = run_invasion_farm(client, dry_run=True, max_wins=1)
+    assert result.is_failure is False
+    assert result.dry_run_reentry is True
+    assert result.already_complete is True
+    assert result.lives_exhausted is True
+    assert result.last_error == f"dry-run: would re-enter chapter {CHAPTER_ID}"
+    out = capsys.readouterr().out
+    assert "would re-enter chapter" in out
+    assert summarize_invasion([("Alice", (result, None))], dry_run=True) == 0
+    summary_out = capsys.readouterr().out
+    assert "lives exhausted" in summary_out
+    assert "would re-enter chapter" not in summary_out
     assert "already complete" not in summary_out
 
 

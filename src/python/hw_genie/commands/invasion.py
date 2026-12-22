@@ -480,7 +480,10 @@ def resolve_invasion_shop(
     """``shopGetAll`` から Invasion フラグメントを売るショップ ID を探す。
 
     イベントごとに shopId が変わるため、在庫に ``invasionFragment*`` が
-    現れるショップを動的に選ぶ。
+    現れるショップを動的に選ぶ。イベント種別が確定している場合は同じ種別の
+    ショップを優先し、未確定でも Hero / Titan の known kind ショップを
+    Pet / Skill 専用ショップより優先する（Pet / Skill のみの場合はその
+    ショップを選ぶ）。
     """
     try:
         response = fetch_shops(
@@ -750,6 +753,15 @@ def next_available_boss(info: dict[str, Any]) -> dict[str, Any] | None:
             return payload
         return None
     return None
+
+
+def _next_boss_id(info: dict[str, Any]) -> int | None:
+    """表示用に次の挑戦可能ボスの ID を返す（不在・不正なら None）。"""
+    boss = next_available_boss(info)
+    if boss is None:
+        return None
+    boss_id = safe_int(boss.get("id"), 0)
+    return boss_id if boss_id > 0 else None
 
 
 def _all_bosses_defeated(info: dict[str, Any]) -> bool:
@@ -1617,8 +1629,8 @@ def _run_invasion_impl(
                 )
         print(
             f"{Emojis.INFO}{prefix}Chapter: active={active_chapter} target={resolved_chapter} "
-            f"kind={kind or '-'} | lives={info.get('lives')} | "
-            f"boss={next_available_boss(info) or '-'}",
+            f"kind={kind or '-'} | lives={_lives(info)} | "
+            f"boss={_next_boss_id(info) or '-'}",
             flush=True,
         )
         if kind is None:
@@ -1824,7 +1836,7 @@ def _run_invasion_impl(
             return result
         print(
             f"\n{Emojis.STEP}{prefix}Boss {iteration}: id={boss_id} "
-            f"level={boss.get('level')} lives={info.get('lives')} kind={kind}",
+            f"level={boss.get('level')} lives={_lives(info)} kind={kind}",
             flush=True,
         )
         if _cancel_requested():
@@ -2233,8 +2245,8 @@ def _run_invasion_farm_impl(
         kind = detect_invasion_kind(info)
         print(
             f"{Emojis.INFO}{prefix}Chapter: active={active_chapter} target={resolved_chapter} "
-            f"kind={kind or '-'} | lives={info.get('lives')} | "
-            f"boss={next_available_boss(info) or '-'}",
+            f"kind={kind or '-'} | lives={_lives(info)} | "
+            f"boss={_next_boss_id(info) or '-'}",
             flush=True,
         )
         print(
@@ -2369,6 +2381,8 @@ def _run_invasion_farm_impl(
             # speed_limited は残り勝利数未満の結果だけを表す。
             _merge_farm_cycle(result, cycle)
             total_wins = result.bosses_won
+            if cycle.bosses_won > 0:
+                consecutive_zero = 0
             speed_limit_retries_used += 1
             if speed_limit_retries_used > MAX_FARM_SPEED_LIMIT_RETRIES:
                 result.error = cycle.last_error or "invasion speed limit persisted"

@@ -2366,6 +2366,13 @@ def summarize_invasion(
             res.dry_run
             and res.max_wins is not None
             and res.dry_run_reentry
+            and res.lives_exhausted
+        ):
+            note_base = "lives exhausted"
+        elif (
+            res.dry_run
+            and res.max_wins is not None
+            and res.dry_run_reentry
             and res.last_error
         ):
             note_base = res.last_error

@@ -163,7 +163,10 @@ HW-Genie は `--chapter-id` の明示指定を求めて失敗します。
 
 `shopGetAll` の応答は `shopId` をキーにした辞書で、各ショップの `slots` に
 `invasionFragment*` の報酬が含まれます。HW-Genie はここから Invasion ショップを
-動的に選びます（同じ報酬種別のショップを優先。例: Titan `2064`、Hero `9967`）。
+動的に選びます（例: Titan `2064`、Hero `9967`）。イベント種別が確定している場合は
+同じ種別のショップを優先し、未確定の場合も Hero / Titan の既知種別ショップを
+Pet / Skill 専用ショップより優先します（Pet / Skill のみのショップは他に無い
+場合のみ選びます）。
 
 ```json
 {"calls": [{"name": "shopGetAll", "args": {}, "ident": "body"}]}
