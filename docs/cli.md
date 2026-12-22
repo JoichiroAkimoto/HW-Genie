@@ -615,8 +615,9 @@ fragments in the detected stall shop, and battle bosses through the game-engine 
 repeats chapter clears by re-entering after chapter completion, lives exhausted, 3 consecutive
 losses to the same boss, insufficient units, or --stop-before-last/--surrender-before-last until the
 remaining event quest wins are reached (or --max-wins N). It stops immediately when the win quest is
-already complete and falls back to 59 wins only when questGetAll progress is unavailable. --dry-run
-only shows state, shop, and team plans without changing anything.
+already complete and falls back to 59 wins only when quest progress cannot be determined
+(invasion_getInfo / questGetAll read or parse failure, unknown event id, etc.). --dry-run only shows
+state, shop, and team plans without changing anything.
 
 options:
   -h, --help            show this help message and exit
@@ -636,10 +637,11 @@ execution control:
                         Stop before the last boss and send invasion_resetChapter to surrender
   --farm                Repeat chapter clears by re-entering after completion/lives-out/3
                         consecutive boss losses/insufficient units/stop or surrender until remaining
-                        event quest wins (or --max-wins; fallback 59 only if quest progress is
-                        unavailable)
+                        event quest wins (or --max-wins; fallback 59 only if quest progress cannot
+                        be determined from invasion_getInfo/questGetAll)
   --max-wins MAX_WINS   Additional wins to stop --farm at (default: remaining event quest wins;
-                        fallback 59 only when quest progress is unavailable; requires --farm)
+                        fallback 59 only when quest progress cannot be determined from
+                        invasion_getInfo/questGetAll; requires --farm)
   --battle-delay BATTLE_DELAY
                         Seconds to wait before each invasion_bossEnd (default: 30; for server speed
                         checks)
@@ -2498,8 +2500,8 @@ repeats chapter clears per account by re-entering after chapter completion, live
 consecutive losses to the same boss, insufficient units, or
 --stop-before-last/--surrender-before-last until the remaining event quest wins are reached (or
 --max-wins N). It stops immediately when the win quest is already complete and falls back to 59 wins
-only when questGetAll progress is unavailable. --dry-run only shows state/shop/team plans without
-changing anything.
+only when quest progress cannot be determined (invasion_getInfo / questGetAll read or parse failure,
+unknown event id, etc.). --dry-run only shows state/shop/team plans without changing anything.
 
 positional arguments:
   accounts              Optional account aliases to limit the run (default: all)
@@ -2522,10 +2524,11 @@ execution control:
                         Stop before the last boss and send invasion_resetChapter to surrender
   --farm                Repeat chapter clears by re-entering after completion/lives-out/3
                         consecutive boss losses/insufficient units/stop or surrender until remaining
-                        event quest wins (or --max-wins; fallback 59 only if quest progress is
-                        unavailable)
+                        event quest wins (or --max-wins; fallback 59 only if quest progress cannot
+                        be determined from invasion_getInfo/questGetAll)
   --max-wins MAX_WINS   Additional wins to stop --farm at (default: remaining event quest wins;
-                        fallback 59 only when quest progress is unavailable; requires --farm)
+                        fallback 59 only when quest progress cannot be determined from
+                        invasion_getInfo/questGetAll; requires --farm)
   --battle-delay BATTLE_DELAY
                         Seconds to wait before each invasion_bossEnd (default: 30; for server speed
                         checks)

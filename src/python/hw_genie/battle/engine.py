@@ -1,4 +1,4 @@
-"""Titan battle engine.
+"""ToE / Invasion battle simulation engine.
 
 Pluggable interface so we can swap implementations:
 * :class:`PythonBattleEngine` — pure-Python power-based estimator. Cheap but

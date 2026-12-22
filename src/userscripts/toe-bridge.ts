@@ -571,9 +571,11 @@ function pickGame(): { BattlePresets?: unknown; BattleInstantPlay?: unknown } | 
  * ``__properties__`` map (minified -> original). These helpers resolve the
  * current minified key, ported verbatim from HerowarsHelper's working
  * ``BattleCalc`` (ordinals DataStorage key 25 / BattleInstantPlay signal 10
- * are hints; resolution falls back to scanning by signal shape when the pinned
- * ordinal drifts). Resolution failures carry the failing key or ordinal and
- * are caught/logged by ``computeBattle``. Exported for unit tests.
+ * are hints). When the pinned ordinal drifts, DataStorage key 25 falls back to
+ * scanning BattleConfigStorage instances / getter functions, while the
+ * BattleInstantPlay signal falls back to scanning by signal shape. Resolution
+ * failures carry the failing key or ordinal and are caught/logged by
+ * ``computeBattle``. Exported for unit tests.
  */
 export function getF(classF: unknown, nameF: string): string {
   const props = (classF as { prototype?: { __properties__?: Record<string, string> } })?.prototype?.__properties__ ?? {};

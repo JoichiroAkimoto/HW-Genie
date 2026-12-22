@@ -1327,15 +1327,19 @@ def test_js_bridge_post_job_sends_config_getter(monkeypatch):
 
 def test_cmd_invasion_forwards_stop_and_chapter_options(monkeypatch):
     import hw_genie.main as main_mod
-    from hw_genie.commands.invasion import InvasionResult
+    from hw_genie.commands.invasion import (
+        DEFAULT_BATTLE_DELAY_SECONDS,
+        InvasionResult,
+    )
 
     captured: dict = {}
+    build_calls: list = []
     monkeypatch.setattr(main_mod, "resolve_account", lambda account: "Alice")
     monkeypatch.setattr(main_mod, "_ensure_session", lambda args, account=None: {})
     monkeypatch.setattr(main_mod, "HWClient", lambda headers: MagicMock())
     monkeypatch.setattr(
         "hw_genie.commands.invasion.build_invasion_engine",
-        lambda *a, **k: None,
+        lambda *a, **k: build_calls.append((a, k)) or None,
     )
 
     def fake_run(client, **kwargs):
@@ -1354,13 +1358,16 @@ def test_cmd_invasion_forwards_stop_and_chapter_options(monkeypatch):
             "auth_server_url": "http://127.0.0.1:8765",
             "stop_before_last": True,
             "surrender_before_last": False,
+            "battle_delay": None,
         },
     )()
     main_mod.cmd_invasion(args)
+    assert build_calls == []
     assert captured["dry_run"] is True
     assert captured["chapter_id"] is None
     assert captured["stop_before_last"] is True
     assert captured["surrender_before_last"] is False
+    assert captured["battle_delay"] == DEFAULT_BATTLE_DELAY_SECONDS
 
 
 def test_playwright_battle_js_resolves_config_storage_despite_ordinal_drift():
@@ -1650,12 +1657,13 @@ def test_cmd_invasion_farm_forwards_to_farm_runner(monkeypatch):
     from hw_genie.commands.invasion import InvasionResult
 
     captured: dict = {}
+    build_calls: list = []
     monkeypatch.setattr(main_mod, "resolve_account", lambda account: "Alice")
     monkeypatch.setattr(main_mod, "_ensure_session", lambda args, account=None: {})
     monkeypatch.setattr(main_mod, "HWClient", lambda headers: MagicMock())
     monkeypatch.setattr(
         "hw_genie.commands.invasion.build_invasion_engine",
-        lambda *a, **k: None,
+        lambda *a, **k: build_calls.append((a, k)) or None,
     )
 
     def fake_farm(client, **kwargs):
@@ -1676,12 +1684,15 @@ def test_cmd_invasion_farm_forwards_to_farm_runner(monkeypatch):
             "surrender_before_last": False,
             "farm": True,
             "max_wins": 3,
+            "battle_delay": 7.5,
         },
     )()
     main_mod.cmd_invasion(args)
+    assert build_calls == []
     assert captured["dry_run"] is True
     assert captured["chapter_id"] is None
     assert captured["max_wins"] == 3
+    assert captured["battle_delay"] == 7.5
 
 
 def test_event_with_id_is_active_even_before_chapter_entry(
@@ -5499,3 +5510,193 @@ def test_dry_run_already_complete_unknown_kind_is_success(
     assert result.battle_kind is None
     out = capsys.readouterr().out
     assert "Chapter is already complete." in out
+
+
+def test_cmd_invasion_non_dry_builds_engine_and_forwards_options(monkeypatch):
+    import hw_genie.main as main_mod
+    from hw_genie.commands.invasion import InvasionResult
+
+    client_obj = MagicMock()
+    captured: dict = {}
+    monkeypatch.setattr(main_mod, "resolve_account", lambda account: "Alice")
+    monkeypatch.setattr(
+        main_mod, "_ensure_session", lambda args, account=None: {"x-auth-token": "t"}
+    )
+    monkeypatch.setattr(main_mod, "HWClient", lambda headers: client_obj)
+
+    def fake_build(headers, **kwargs):
+        captured["build"] = (headers, kwargs)
+        return "ENGINE"
+
+    monkeypatch.setattr("hw_genie.commands.invasion.build_invasion_engine", fake_build)
+
+    def fake_run(client, **kwargs):
+        captured["run"] = (client, kwargs)
+        return InvasionResult(chapter_id=CHAPTER_ID)
+
+    monkeypatch.setattr("hw_genie.commands.invasion.run_invasion", fake_run)
+    args = type(
+        "A",
+        (),
+        {
+            "account": "Alice",
+            "dry_run": False,
+            "chapter_id": CHAPTER_ID,
+            "engine": "playwright",
+            "auth_server_url": "http://127.0.0.1:9999",
+            "stop_before_last": True,
+            "surrender_before_last": True,
+            "battle_delay": 12.5,
+        },
+    )()
+    main_mod.cmd_invasion(args)
+    assert captured["build"] == (
+        {"x-auth-token": "t"},
+        {
+            "engine_mode": "playwright",
+            "auth_server_url": "http://127.0.0.1:9999",
+            "account_alias": "Alice",
+            "client": client_obj,
+        },
+    )
+    run_client, kwargs = captured["run"]
+    assert run_client is client_obj
+    assert kwargs == {
+        "dry_run": False,
+        "chapter_id": CHAPTER_ID,
+        "engine": "ENGINE",
+        "account_alias": "Alice",
+        "stop_before_last": True,
+        "surrender_before_last": True,
+        "battle_delay": 12.5,
+    }
+
+
+def test_poll_refreshed_auth_token_cancel_during_final_refresh(
+    monkeypatch, mock_client, mock_sleep
+):
+    from hw_genie import runner
+    from hw_genie.commands.invasion import (
+        InvasionInterruptedError,
+        _send,
+    )
+    from hw_genie.core.client import HWAuthError
+
+    client, mock_call = mock_client
+    client.update_headers({"x-auth-token": "old"})
+    monkeypatch.setattr(runner, "_AUTH_REFRESH_POLLS", 1)
+    monkeypatch.setattr(runner, "_AUTH_REFRESH_WAIT", 0)
+    refresh_calls = {"n": 0}
+
+    def refresh():
+        refresh_calls["n"] += 1
+        if refresh_calls["n"] >= 2:
+            runner.request_cancel()
+        return {"x-auth-token": "old"}
+
+    client._invasion_refresh_auth = refresh
+    mock_call.side_effect = [HWAuthError("expired")]
+    try:
+        with pytest.raises(InvasionInterruptedError):
+            _send(client, ApiAction.INVASION_GET_INFO)
+    finally:
+        runner.reset_cancel()
+    assert mock_call.call_count == 1
+
+
+def test_refresh_headers_best_effort_reraises_interrupted():
+    from hw_genie.commands.invasion import (
+        InvasionInterruptedError,
+        _refresh_headers_best_effort,
+    )
+
+    def refresh():
+        raise InvasionInterruptedError("interrupted by user")
+
+    with pytest.raises(InvasionInterruptedError):
+        _refresh_headers_best_effort(refresh, context="auth retry")
+
+
+def test_farm_defensive_unexpected_cycle_result_fails_visibly(
+    monkeypatch, mock_client, capsys
+):
+    from hw_genie.commands import invasion
+
+    client, mock_call = mock_client
+    monkeypatch.setattr(
+        invasion,
+        "fetch_invasion_info",
+        lambda c: _hero_info([_boss_payload(2623, wins=0)]),
+    )
+    monkeypatch.setattr(
+        invasion,
+        "run_invasion",
+        lambda c, **k: invasion.InvasionResult(chapter_id=CHAPTER_ID_HERO),
+    )
+    mock_call.side_effect = lambda payload, **kwargs: _res_from({"invasion": {}})
+    result = invasion.run_invasion_farm(
+        client, engine=_FakeEngine(), max_wins=1, account_alias="Alice"
+    )
+    assert result.is_failure is True
+    assert result.error == "farm cycle stopped unexpectedly"
+    assert "farm cycle stopped unexpectedly" in capsys.readouterr().out
+
+
+def test_resolve_farm_target_malformed_info_falls_back_and_logs(
+    mock_client, mock_sleep, caplog
+):
+    import logging
+
+    from hw_genie.commands.invasion import resolve_farm_target
+
+    client, mock_call = mock_client
+    mock_call.side_effect = [_res_from({"actions": "not-a-list"})]
+    with caplog.at_level(logging.WARNING, logger="hw_genie.commands.invasion"):
+        assert resolve_farm_target(client, None) == (59, None, "fallback")
+    assert "Invasion target detection failed while reading event info" in caplog.text
+    assert "invalid 'actions'" in caplog.text
+
+
+def test_resolve_farm_target_malformed_quest_falls_back_and_logs(
+    mock_client, mock_sleep, caplog
+):
+    import logging
+
+    from hw_genie.commands.invasion import resolve_farm_target
+
+    client, mock_call = mock_client
+    info = _hero_info([_boss_payload(2623, wins=0)])
+    mock_call.side_effect = [_res_from(info), _res_from(["not-a-dict"])]
+    with caplog.at_level(logging.WARNING, logger="hw_genie.commands.invasion"):
+        assert resolve_farm_target(client, None) == (59, None, "fallback")
+    assert "Invasion target detection failed while reading quests" in caplog.text
+    assert "invalid quest entry" in caplog.text
+
+
+def test_send_logs_poll_refresh_exception_and_falls_back(
+    monkeypatch, mock_client, mock_sleep, caplog
+):
+    import logging
+
+    from hw_genie import runner
+    from hw_genie.commands.invasion import _send
+    from hw_genie.core.client import HWAuthError
+
+    client, mock_call = mock_client
+    client.update_headers({"x-auth-token": "old"})
+    monkeypatch.setattr(runner, "_AUTH_REFRESH_POLLS", 1)
+    monkeypatch.setattr(runner, "_AUTH_REFRESH_WAIT", 0)
+    refresh_calls = {"n": 0}
+
+    def refresh():
+        refresh_calls["n"] += 1
+        if refresh_calls["n"] >= 2:
+            raise RuntimeError("poll refresh boom")
+        return {"x-auth-token": "old"}
+
+    client._invasion_refresh_auth = refresh
+    mock_call.side_effect = [HWAuthError("expired")]
+    with caplog.at_level(logging.WARNING, logger="hw_genie.commands.invasion"):
+        with pytest.raises(HWAuthError, match="expired"):
+            _send(client, ApiAction.INVASION_GET_INFO)
+    assert "Invasion auth refresh failed during auth retry: poll refresh boom" in caplog.text

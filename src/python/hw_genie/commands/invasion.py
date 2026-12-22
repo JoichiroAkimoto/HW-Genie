@@ -59,7 +59,8 @@ SHOP_MIN_SLOT_COST = 12
 MAX_REFRESHES_PER_BATTLE = 3
 #: ボス数×連敗上限の反復数に加えるマージン（暴走防止）。
 BATTLE_ITERATION_MARGIN = 6
-#: --farm の既定目標勝利数（イベントクエストの最大勝利数。questGetAll に目標値が無い場合のフォールバック）。
+#: --farm の既定目標勝利数（invasion_getInfo / questGetAll の取得・パース失敗、
+#: イベント ID 不明などでクエスト進捗を判定できない場合のフォールバック）。
 DEFAULT_FARM_MAX_WINS = 59
 #: --farm で章を再エントリーする最大周回数（無限ループ防止）。
 MAX_FARM_CYCLES = 500
@@ -235,6 +236,8 @@ def _refresh_headers_best_effort(refresh: Any, *, context: str) -> dict[str, str
     """認証リフレッシュ callback を呼び、失敗時は None を返す。"""
     try:
         candidate = refresh()
+    except InvasionInterruptedError:
+        raise
     except Exception as exc:  # noqa: BLE001 - refresh is best-effort and must not abort the RPC
         logger.warning("Invasion auth refresh failed during %s: %s", context, exc)
         return None
@@ -267,6 +270,8 @@ def _poll_refreshed_auth_token(
     for attempt in range(1, polls + 1):
         _interruptible_sleep(wait)
         candidate = _refresh_headers_best_effort(refresh, context="auth retry")
+        if _cancel_requested():
+            raise InvasionInterruptedError("interrupted by user")
         if candidate is None:
             current = getattr(client, "headers", None)
             candidate = current if isinstance(current, dict) else None
@@ -276,12 +281,16 @@ def _poll_refreshed_auth_token(
             else None
         )
         if token and token != previous_token:
+            if _cancel_requested():
+                raise InvasionInterruptedError("interrupted by user")
             logger.warning(
                 "Invasion refreshed x-auth-token detected after %d/%d poll(s); retrying RPC",
                 attempt,
                 polls,
             )
             return token
+    if _cancel_requested():
+        raise InvasionInterruptedError("interrupted by user")
     logger.warning(
         "Invasion auth refresh could not confirm a refreshed x-auth-token after "
         "%d poll(s); giving up auth retry",
@@ -623,8 +632,9 @@ def resolve_farm_target(
     明示 ``--max-wins`` があればそれを優先する。未指定ならイベント勝利数
     クエストの進捗を読み、必要勝利数 ``DEFAULT_FARM_MAX_WINS`` までの残り回数を
     目標にする。``questGetAll`` が成功してイベント系クエストが 0 件の場合は
-    クエスト完了（残り 0）として扱い、RPC 失敗・パース失敗・判定不能の場合のみ
-    ``DEFAULT_FARM_MAX_WINS`` にフォールバックする。
+    クエスト完了（残り 0）として扱い、``invasion_getInfo`` / ``questGetAll`` の
+    取得・パース失敗やイベント ID 不明などでクエスト進捗を判定できない場合のみ
+    ``DEFAULT_FARM_MAX_WINS`` にフォールバックする（イベント未開催はエラー）。
     """
     if max_wins is not None:
         return int(max_wins), None, "option"
@@ -2376,6 +2386,8 @@ def _run_invasion_farm_impl(
             or cycle.stopped_before_last
             or cycle.surrendered
         ):
+            # Defensive guard: run_invasion's normal return states are all
+            # covered above; a bare/unexpected result stops farming visibly.
             result.error = (
                 cycle.error
                 or cycle.last_error

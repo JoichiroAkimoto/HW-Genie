@@ -724,7 +724,8 @@ def invasion_routine(
     until the remaining event quest wins (from ``questGetAll`` progress) or the
     ``--max-wins`` target are reached. It stops immediately when the win quest
     is already complete; the configured fallback target applies only when
-    quest progress cannot be read or parsed.
+    quest progress cannot be determined (``invasion_getInfo`` / ``questGetAll``
+    read or parse failure, unknown event id, etc.).
 
     Returns:
         The ``InvasionResult`` returned by ``run_invasion`` or
