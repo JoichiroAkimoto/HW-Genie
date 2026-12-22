@@ -2807,9 +2807,10 @@ def cmd_multi(args: argparse.Namespace) -> None:
         # cancel with zero real failures stays a clean complete. Real
         # failures are derived from the structured (res, err) outcome via a
         # single _build_run_log_summary call (entries with ok=False are
-        # exactly the real failures: toe interrupts already map to ok=True
-        # there); no error-text substring matching is used, and non-toe
-        # InterruptedError stays a real failure via the mode gate.
+        # exactly the real failures: toe/invasion cooperative cancels already
+        # map to ok=True there); no error-text substring matching is used,
+        # and InterruptedError in other modes stays a real failure via the
+        # mode gate.
         try:
             account_logs, _ = _build_run_log_summary(mode, results)
         except Exception:  # pragma: no cover - defensive

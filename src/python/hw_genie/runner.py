@@ -2365,8 +2365,8 @@ def summarize_invasion(
         elif (
             res.dry_run
             and res.max_wins is not None
+            and res.dry_run_reentry
             and res.last_error
-            and res.last_error.startswith("dry-run: would re-enter")
         ):
             note_base = res.last_error
         elif res.already_complete:

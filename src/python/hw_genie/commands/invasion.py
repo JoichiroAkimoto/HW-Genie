@@ -157,6 +157,7 @@ class InvasionResult:
 
     chapter_id: int
     dry_run: bool = False
+    dry_run_reentry: bool = False
     battle_kind: str | None = None
     shop_id: int | None = None
     bosses_won: int = 0
@@ -491,7 +492,7 @@ def resolve_invasion_shop(
         raise InvasionReadError(str(exc)) from exc
     best_id: int | None = None
     best_kind: str | None = None
-    best_score: tuple[int, int] | None = None
+    best_score: tuple[bool, bool, int] | None = None
     for raw_id, shop in response.items():
         if not isinstance(shop, dict):
             continue
@@ -517,8 +518,8 @@ def resolve_invasion_shop(
             shop_id = int(raw_id)
         except (TypeError, ValueError):
             continue
-        match_bonus = 1 if expected_kind is not None and kind == expected_kind else 0
-        score = (match_bonus, count)
+        matches_expected = expected_kind is not None and kind == expected_kind
+        score = (matches_expected, kind is not None, count)
         if best_score is None or score > best_score:
             best_id = shop_id
             best_kind = kind
@@ -1578,31 +1579,10 @@ def _run_invasion_impl(
         return result
     result.chapter_id = resolved_chapter
     active_chapter = safe_int(info.get("activeChapterId"), 0)
-    if dry_run and active_chapter != resolved_chapter:
-        result.last_error = f"dry-run: would set active chapter to {resolved_chapter}"
-        print(
-            f"{Emojis.INFO}{prefix}Dry-run: would set active chapter to {resolved_chapter}.",
-            flush=True,
-        )
-        print(f"{Emojis.INFO}{prefix}Dry-run: no Invasion operations executed.", flush=True)
-        return result
-    kind = detect_invasion_kind(info)
-    shop_hint: int | None = None
-    if dry_run and kind is None:
-        try:
-            shop_hint, kind = resolve_invasion_shop(client)
-        except InvasionReadError as exc:
-            print(f"{Emojis.WARNING}{prefix}Could not detect Invasion shop yet: {exc}", flush=True)
-
     already_complete = _chapter_already_complete(info, resolved_chapter)
     if dry_run:
-        print(
-            f"{Emojis.INFO}{prefix}Chapter: active={active_chapter} target={resolved_chapter} "
-            f"kind={kind or '-'} | lives={info.get('lives')} | "
-            f"boss={next_available_boss(info) or '-'}",
-            flush=True,
-        )
         if already_complete:
+            kind = detect_invasion_kind(info)
             result.already_complete = True
             result.chapter_completed = True
             result.battle_kind = kind
@@ -1617,6 +1597,30 @@ def _run_invasion_impl(
             print(f"{Emojis.WARNING}{prefix}No lives left; cannot continue.", flush=True)
             print(f"{Emojis.INFO}{prefix}Dry-run: no Invasion operations executed.", flush=True)
             return result
+        if active_chapter != resolved_chapter:
+            result.last_error = f"dry-run: would set active chapter to {resolved_chapter}"
+            print(
+                f"{Emojis.INFO}{prefix}Dry-run: would set active chapter to {resolved_chapter}.",
+                flush=True,
+            )
+            print(f"{Emojis.INFO}{prefix}Dry-run: no Invasion operations executed.", flush=True)
+            return result
+        kind = detect_invasion_kind(info)
+        shop_hint: int | None = None
+        if kind is None:
+            try:
+                shop_hint, kind = resolve_invasion_shop(client)
+            except InvasionReadError as exc:
+                print(
+                    f"{Emojis.WARNING}{prefix}Could not detect Invasion shop yet: {exc}",
+                    flush=True,
+                )
+        print(
+            f"{Emojis.INFO}{prefix}Chapter: active={active_chapter} target={resolved_chapter} "
+            f"kind={kind or '-'} | lives={info.get('lives')} | "
+            f"boss={next_available_boss(info) or '-'}",
+            flush=True,
+        )
         if kind is None:
             result.error = "could not detect Invasion battle kind (hero/titan)"
             print(f"{Emojis.ERROR}{prefix}Error: {result.error}", flush=True)
@@ -1679,6 +1683,7 @@ def _run_invasion_impl(
         print(f"{Emojis.INFO}{prefix}Dry-run: no Invasion operations executed.", flush=True)
         return result
 
+    kind = detect_invasion_kind(info)
     if already_complete:
         result.already_complete = True
         result.chapter_completed = True
@@ -2239,6 +2244,7 @@ def _run_invasion_farm_impl(
             flush=True,
         )
         if active_chapter != resolved_chapter or already_complete or lives <= 0:
+            result.dry_run_reentry = True
             result.already_complete = already_complete
             if already_complete:
                 result.chapter_completed = True

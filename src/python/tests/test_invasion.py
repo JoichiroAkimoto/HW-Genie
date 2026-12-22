@@ -4404,6 +4404,7 @@ def test_dry_run_early_return_flags_and_summary_notes(
     mock_call.side_effect = [_res_from(reenter_info)]
     reenter = run_invasion_farm(client, dry_run=True, max_wins=1)
     assert reenter.is_failure is False
+    assert reenter.dry_run_reentry is True
     assert reenter.battle_kind == "hero"
     assert reenter.fragments == {10: 3, 41: 3}
     assert reenter.last_error == "dry-run: would re-enter chapter 3121000024"
@@ -4418,6 +4419,8 @@ def test_dry_run_early_return_flags_and_summary_notes(
     mock_call.side_effect = [_res_from(dead_hero)]
     dead_farm = run_invasion_farm(client, dry_run=True, max_wins=1)
     assert dead_farm.lives_exhausted is True
+    assert dead_farm.dry_run_reentry is True
+    assert dead_farm.last_error is None
     assert dead_farm.battle_kind == "hero"
     assert dead_farm.fragments == {10: 3, 41: 3}
     assert summarize_invasion([("Dave", (dead_farm, None))], dry_run=True) == 0
@@ -4847,6 +4850,7 @@ def test_farm_dry_run_reentry_plan_exits_zero_with_unknown_kind(
     mock_call.side_effect = [_res_from(info)]
     result = run_invasion_farm(client, dry_run=True, max_wins=1)
     assert result.is_failure is False
+    assert result.dry_run_reentry is True
     assert result.lives_exhausted is True
     assert result.battle_kind is None
     out = capsys.readouterr().out
@@ -5145,6 +5149,43 @@ def test_engine_interrupted_error_returns_partial_result_without_boss_end(
     assert result.items_bought == 1
     assert _call_names(mock_call).count(ApiAction.INVASION_BOSS_END) == 1
     assert "Interrupted by user" in capsys.readouterr().out
+
+
+def test_resolve_invasion_shop_prefers_known_kind_over_multi_slot_pet_shop(
+    mock_client, mock_sleep
+):
+    from hw_genie.commands.invasion import resolve_invasion_shop
+
+    client, mock_call = mock_client
+    pet_shop = {
+        "1234": {
+            "id": 1234,
+            "slots": {
+                "1": {"reward": {"invasionFragmentPet": {"7": 1}}},
+                "2": {"reward": {"invasionFragmentPetRand": [1, 1]}},
+                "3": {"reward": {"invasionFragmentSkillRand": [1, 1]}},
+                "4": {"reward": {"invasionFragmentSkillRand": [1, 1]}},
+            },
+        },
+        "9967": {
+            "id": 9967,
+            "slots": {
+                "1": {"reward": {"invasionFragmentHero": {"4": 1, "46": 1}}},
+            },
+        },
+    }
+    titan_mixed = {
+        "1234": pet_shop["1234"],
+        "2064": {
+            "id": 2064,
+            "slots": {
+                "1": {"reward": {"invasionFragmentTitan": {"4050": 1}}},
+            },
+        },
+    }
+    mock_call.side_effect = [_res_from(pet_shop), _res_from(titan_mixed)]
+    assert resolve_invasion_shop(client) == (9967, "hero")
+    assert resolve_invasion_shop(client) == (2064, "titan")
 
 
 def test_resolve_invasion_shop_detects_pet_and_skill_reward_keys(
@@ -5622,12 +5663,13 @@ def test_dry_run_already_complete_unknown_kind_is_success(
         lives=3,
         active_chapter=CHAPTER_ID,
     )
-    mock_call.side_effect = [_res_from(info), _res_from({"9999": {"id": 9999, "slots": {}}})]
+    mock_call.side_effect = [_res_from(info)]
     result = run_invasion(client, dry_run=True, account_alias="Alice")
     assert result.is_failure is False
     assert result.already_complete is True
     assert result.chapter_completed is True
     assert result.battle_kind is None
+    assert _call_names(mock_call) == [ApiAction.INVASION_GET_INFO]
     out = capsys.readouterr().out
     assert "Chapter is already complete." in out
 
@@ -6116,20 +6158,46 @@ def test_dry_run_active_chapter_mismatch_with_zero_lives(
     )
     mock_call.side_effect = [_res_from(info)]
     result = run_invasion(client, dry_run=True, chapter_id=CHAPTER_ID)
-    assert result.is_failure is False
-    assert result.error is None
-    assert result.last_error == f"dry-run: would set active chapter to {CHAPTER_ID}"
+    assert result.is_failure is True
+    assert result.error == "no lives left"
+    assert result.last_error is None
+    assert result.lives_exhausted is True
     assert result.fragments == {}
     assert result.team == ()
     assert result.shop_id is None
     assert _call_names(mock_call) == [ApiAction.INVASION_GET_INFO]
     out = capsys.readouterr().out
-    assert f"would set active chapter to {CHAPTER_ID}" in out
-    assert "Dry-run: no Invasion operations executed." in out
-    assert "no lives left" not in out
+    assert "No lives left" in out
+    assert "would set active chapter" not in out
+    assert "Chapter: active=" not in out
     assert "kind=titan" not in out
-    assert "lives=0" not in out
     assert "boss=2758" not in out
+
+
+def test_dry_run_completed_closed_chapter_skips_chapter_mismatch_and_shop(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    info = _info([], fragments={}, lives=3, active_chapter=0)
+    info["finishedChapters"] = [CHAPTER_ID]
+    mock_call.side_effect = [_res_from(info)]
+    result = run_invasion(client, dry_run=True, chapter_id=CHAPTER_ID)
+    assert result.is_failure is False
+    assert result.error is None
+    assert result.last_error is None
+    assert result.already_complete is True
+    assert result.chapter_completed is True
+    assert result.battle_kind is None
+    assert result.fragments == {}
+    assert _call_names(mock_call) == [ApiAction.INVASION_GET_INFO]
+    out = capsys.readouterr().out
+    assert "Chapter is already complete." in out
+    assert "would set active chapter" not in out
+    assert "Chapter: active=" not in out
+    assert "kind=" not in out
+    assert "boss=" not in out
 
 
 def test_dry_run_active_chapter_mismatch_with_unknown_kind_and_shop_failure(

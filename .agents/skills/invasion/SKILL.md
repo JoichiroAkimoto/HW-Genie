@@ -94,9 +94,12 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
 - **`--dry-run`**: `invasion_getInfo` / `shopGetAll` / `inventoryGet` / `shopGet`
   （Hero では `heroGetAll` も、`--farm` の目標取得時は `questGetAll` も）の
   読み取りのみ。章切り替え・エンブレム・購入・更新・ボス開始/終了・リセットは
-  送りません。`activeChapterId` が対象チャプターと異なる場合は、旧チャプターの
-  状態を対象章の計画として扱わず「would set active chapter」を表示して早期終了
-  します。
+  送りません。単体実行では非 dry-run と同じ優先順位で 1) 完了済み
+  （`already_complete`）を種別不明・`shopGetAll` 不要で完了済み表示、2) ライフ 0 を
+  「no lives left」で失敗、3) `activeChapterId` が対象チャプターと異なる場合を
+  「would set active chapter」で早期終了、の順に判定し、同一章・ライフあり・
+  未完了の場合のみ種別判定・`shopGetAll`・ヘッダーとショップ/チーム計画を表示
+  します。旧チャプターの状態を対象章の計画として扱いません。
 - **バトルエンジン**: 既定は `--engine hybrid`（auth-server の `/toe/*` キュー経由で
   Dev userscript が計算）。`--engine playwright` も選択できますが、ゲームページの
   読み込みには別途 Playwright 環境が必要です。`hybrid` の実行には auth-server と
@@ -158,15 +161,16 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
   み。dry-run は計画表示として exit 0）、イベント未開催は exit 1（`multi` では該当
   アカウントを失敗として集計）。`--dry-run` でもライフ 0・イベント未開催・チャプター
   ID 解決失敗・種別判定不能・`shopGetAll` 失敗・`inventoryGet` 失敗・`heroGetAll`
-  失敗は exit 1 です。ただし単体 `invasion --dry-run` で `activeChapterId` が対象
-  チャプターと異なる場合は、「would set active chapter」の早期終了がライフ 0・
-  種別判定不能・`shopGetAll` 失敗・完了済み表示より優先され、旧チャプターの状態を
-  表示せず exit 0 です。`--farm --dry-run` で章の再エントリー予定を表示する早期終了
-  （ライフ 0・別チャプター・完了済みを含む）も計画表示として exit 0 です（単体
-  `invasion --dry-run` のライフ 0・種別判定不能は、章不一致の早期終了に該当しない
-  場合 exit 1）。また完了済み（`already_complete`）の表示を優先するため、章不一致
-  でない完了済みの単体 `invasion --dry-run` は種別判定不能および `shopGetAll` 失敗
-  でも警告のみで exit 0 です。認証エラーは `HWAuthError` として上位で処理されます。
+  失敗は exit 1 です。単体 `invasion --dry-run` は非 dry-run と同じ順で判定し、
+  1) 完了済み（`already_complete`）は種別不明・`shopGetAll` 不要で完了済み表示し
+  exit 0（`invasion_getInfo` のみ）、2) ライフ 0 は章不一致より前に「no lives left」
+  で exit 1、3) `activeChapterId` が対象チャプターと異なる場合は「would set active
+  chapter」で早期終了し、旧チャプターの状態を表示せず exit 0、4) 同一章・ライフ
+  あり・未完了の場合のみ種別判定・`shopGetAll`・ヘッダー/計画表示を行います
+  （種別判定不能・`shopGetAll` 失敗・`inventoryGet` 失敗・`heroGetAll` 失敗は
+  exit 1）。`--farm --dry-run` で章の再エントリー予定を表示する早期終了（ライフ 0・
+  別チャプター・完了済みを含む）は計画表示として exit 0 です（ライフ 0 の Note は
+  `lives exhausted` のまま）。認証エラーは `HWAuthError` として上位で処理されます。
   例外として、`shopGet` 失敗と `shopRefresh` 失敗は警告のみで戦闘へ継続し、`shopBuy`
   の `NotEnough` は残コイン 0 で購入終了して戦闘へ継続します（いずれも失敗にしません。
   dry-run の `shopGet` 失敗も同じく警告継続です）。
