@@ -17,8 +17,9 @@
 4. ``invasion_getInfo`` で次のボスを確認し、全ボス撃破まで繰り返す。
 
 ``--dry-run`` は読み取り RPC（``invasion_getInfo`` / ``shopGetAll`` /
-``inventoryGet`` / ``shopGet``、Hero イベントでは ``heroGetAll`` も）だけを
-送り、状態を変更しない。認証エラー（``HWAuthError``）は握りつぶさず再送出する。
+``inventoryGet`` / ``shopGet``、Hero イベントでは ``heroGetAll`` も、farm の
+目標取得時は ``questGetAll`` も）だけを送り、状態を変更しない。認証エラー
+（``HWAuthError``）は握りつぶさず再送出する。
 """
 
 from __future__ import annotations
@@ -203,11 +204,11 @@ def attach_auth_refresher(client: HWClient, account_alias: str | None) -> None:
     if not account_alias:
         return
 
-    def _refresh() -> None:
+    def _refresh() -> dict[str, str] | None:
         try:
             fresh = load_session_headers(account_alias, fresh=True)
         except Exception:  # noqa: BLE001 - auth retry is best-effort here
-            return
+            return None
         if fresh:
             client.update_headers(fresh)
             listeners = getattr(client, "_invasion_engine_header_listeners", None)
@@ -217,6 +218,7 @@ def attach_auth_refresher(client: HWClient, account_alias: str | None) -> None:
                         listener(fresh)
                     except Exception:  # noqa: BLE001 - engine refresh is best-effort
                         pass
+        return fresh
 
     setattr(client, "_invasion_refresh_auth", _refresh)
 
@@ -238,7 +240,39 @@ def _send(
     except HWAuthError:
         if not callable(refresh):
             raise
-        refresh()
+        prev_headers = getattr(client, "headers", None)
+        prev_token = (
+            get_header(prev_headers, "x-auth-token")
+            if isinstance(prev_headers, dict)
+            else None
+        )
+        try:
+            from hw_genie.runner import (
+                _AUTH_REFRESH_POLLS,
+                _AUTH_REFRESH_WAIT,
+            )
+        except Exception:  # pragma: no cover - defensive
+            _AUTH_REFRESH_POLLS, _AUTH_REFRESH_WAIT = 30, 2.0
+        refreshed: dict[str, str] | None = None
+        for _ in range(_AUTH_REFRESH_POLLS):
+            time.sleep(_AUTH_REFRESH_WAIT)
+            candidate = refresh()
+            if isinstance(candidate, dict):
+                refreshed = candidate
+            else:
+                current = getattr(client, "headers", None)
+                refreshed = current if isinstance(current, dict) else None
+            if (
+                refreshed is not None
+                and get_header(refreshed, "x-auth-token") != prev_token
+                and get_header(refreshed, "x-auth-token")
+            ):
+                break
+        if (
+            refreshed is None
+            or get_header(refreshed, "x-auth-token") == prev_token
+        ):
+            raise
         res = client.call(payload, max_retries=max_retries)
     client.sleep()
     return res
@@ -532,10 +566,10 @@ def resolve_farm_target(
     """--farm の目標勝利数・クエスト progress・決定根拠を返す。
 
     明示 ``--max-wins`` があればそれを優先する。未指定ならイベント勝利数
-    クエストの進捗を読み、必要勝利数（既定 59）までの残り回数を目標にする。
-    ``questGetAll`` が成功してイベント系クエストが 0 件の場合はクエスト完了
-    （残り 0）として扱い、RPC 失敗・パース失敗・判定不能の場合のみ 59 に
-    フォールバックする。
+    クエストの進捗を読み、必要勝利数 ``DEFAULT_FARM_MAX_WINS`` までの残り回数を
+    目標にする。``questGetAll`` が成功してイベント系クエストが 0 件の場合は
+    クエスト完了（残り 0）として扱い、RPC 失敗・パース失敗・判定不能の場合のみ
+    ``DEFAULT_FARM_MAX_WINS`` にフォールバックする。
     """
     if max_wins is not None:
         return int(max_wins), None, "option"
@@ -714,7 +748,11 @@ def _reward_specific_increments(
     key = "invasionFragmentHero" if kind == "hero" else "invasionFragmentTitan"
     specific = reward.get(key)
     if isinstance(specific, dict):
-        return _parse_int_id_map(specific)
+        return {
+            unit_id: amount
+            for unit_id, amount in _parse_int_id_map(specific).items()
+            if amount > 0
+        }
     return None
 
 
@@ -723,7 +761,10 @@ def _reward_is_random_unit(slot: dict[str, Any], kind: str) -> bool:
     if not isinstance(reward, dict):
         return False
     key = "invasionFragmentHeroRand" if kind == "hero" else "invasionFragmentTitanRand"
-    return key in reward
+    value = reward.get(key)
+    if isinstance(value, list) and value:
+        return safe_int(value[0], 0) > 0
+    return False
 
 
 def _needs_more_shopping(
@@ -928,8 +969,7 @@ def run_shop_phase(
     effective_shop_id = shop_id
     if _needs_more_shopping(levels, target_ids, kind, hero_powers):
         try:
-            shop_response = fetch_shop(client, effective_shop_id)
-            slots = _parse_slots(shop_response)
+            slots = _parse_slots(fetch_shop(client, effective_shop_id))
         except InvasionReadError as exc:
             print(f"{Emojis.WARNING}{prefix}Failed to fetch invasion shop: {exc}", flush=True)
             return fetch_invasion_info(client)
@@ -1010,20 +1050,27 @@ def run_shop_phase(
                         {"shopId": effective_shop_id},
                         max_retries=0,
                     )
-                    refreshed_slots = _parse_slots(refreshed)
                 except InvasionReadError as exc:
                     print(
                         f"{Emojis.WARNING}{prefix}shopRefresh failed: {exc}",
                         flush=True,
                     )
                     break
-                shop_response = refreshed
-                slots = refreshed_slots
+                # The server already consumed the refresh cost; account for it
+                # before validating the returned slots.
                 refreshes += 1
                 coin -= SHOP_REFRESH_COST
                 result.refreshes += 1
                 result.coins_spent += SHOP_REFRESH_COST
                 result.coin_balance = coin
+                try:
+                    slots = _parse_slots(refreshed)
+                except InvasionReadError as exc:
+                    print(
+                        f"{Emojis.WARNING}{prefix}shopRefresh failed: {exc}",
+                        flush=True,
+                    )
+                    break
                 continue
             break
     return fetch_invasion_info(client)
@@ -1175,6 +1222,7 @@ def _end_boss_battle(
     近づける。サーバーが速度検知（``NotAvailable`` + ``abnormal speed``）を返した
     場合は ``speed_limit_wait`` 秒待って同じ結果を再送する。
     """
+    speed_limit_retries = max(0, int(speed_limit_retries))
     progress = getattr(est, "progress", None)
     if not _progress_has_heroes(progress):
         diag = getattr(est, "diag", None)
@@ -1223,8 +1271,6 @@ def _end_boss_battle(
         if server_version is not None:
             detail = f"{detail} (serverVersion {server_version})"
         raise InvasionReadError(f"invasion_bossEnd failed ({detail})")
-    if res is None or not getattr(res, "is_success", False):
-        raise InvasionReadError("invasion_bossEnd failed (no response)")
     response = _response_from_detail(res.detail, "invasion_bossEnd")
     result_emoji = (
         Emojis.VICTORY if bool(getattr(est, "win", False)) else Emojis.WARNING
@@ -1730,13 +1776,6 @@ def _run_invasion_impl(
             print(f"{Emojis.ERROR}{prefix}{exc}", flush=True)
             return result
         _merge_battle_reward(result, end_response.get("reward"))
-        try:
-            info = fetch_invasion_info(client)
-        except InvasionReadError as exc:
-            result.last_error = str(exc)
-            result.failed += 1
-            print(f"{Emojis.ERROR}{prefix}Error: {exc}", flush=True)
-            return result
         if bool(getattr(est, "win", False)):
             result.bosses_won += 1
             loss_streak = 0
@@ -1745,6 +1784,14 @@ def _run_invasion_impl(
                 f"(wins this run: {result.bosses_won}).",
                 flush=True,
             )
+        try:
+            info = fetch_invasion_info(client)
+        except InvasionReadError as exc:
+            result.last_error = str(exc)
+            result.failed += 1
+            print(f"{Emojis.ERROR}{prefix}Error: {exc}", flush=True)
+            return result
+        if bool(getattr(est, "win", False)):
             if max_wins is not None and result.bosses_won >= max_wins:
                 result.reached_max_wins = True
                 if _chapter_already_complete(info, resolved_chapter):
@@ -2226,12 +2273,13 @@ def run_invasion_farm(
 ) -> InvasionResult:
     """章を再エントリーしながら目標勝利数まで Invasion を周回する。
 
-    章完了・ライフ切れ・同じボスへの3連敗・編成不能・最終ボス手前停止/
-    サレンダーで 1 周回を終了し、まだ勝利数が足りなければ
+    章完了・ライフ切れ・同じボスへの ``MAX_LOSSES_PER_BOSS`` 連敗・編成不能・
+    最終ボス手前停止/サレンダーで 1 周回を終了し、まだ勝利数が足りなければ
     ``invasion_setActiveChapter`` で章を再エントリーして進行をリセット＆
     ライフを回復し、次の周回へ進む。目標勝利数は ``questGetAll`` の
     クエスト残り勝利数（明示 ``max_wins`` 優先）で、クエスト完了時は即終了、
-    進捗を取得・パースできない場合のみ 59 勝にフォールバックする。
+    進捗を取得・パースできない場合のみ ``DEFAULT_FARM_MAX_WINS`` 勝に
+    フォールバックする。
     """
     prefix = f"[{account_alias}] " if account_alias else ""
     result = InvasionResult(chapter_id=chapter_id or 0, dry_run=dry_run)

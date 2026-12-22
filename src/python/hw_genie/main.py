@@ -2435,6 +2435,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         )
         # dry-run は read-only の計画表示のため逐次実行
         max_parallel = 1 if dry_run else args.parallel
+        routine.retry_on_auth = True  # type: ignore[attr-defined]
     elif mode == "power-tournament":
         _top = int(getattr(args, "top", POWER_TOURNAMENT_DEFAULT_TOP))
         if not 1 <= _top <= POWER_TOURNAMENT_MAX_TOP:

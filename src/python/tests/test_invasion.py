@@ -1763,23 +1763,36 @@ def test_speed_limit_not_available_waits_and_retries(mock_client, mock_sleep):
     assert _call_names(mock_call).count(ApiAction.INVASION_BOSS_END) == 2
 
 
-def test_send_refreshes_auth_on_expired_session():
-    from hw_genie.commands.invasion import _send
+def test_send_refreshes_auth_on_expired_session(
+    mock_client, mock_sleep, monkeypatch
+):
+    from hw_genie import runner
+    from hw_genie.commands.invasion import _send, attach_auth_refresher
     from hw_genie.core.client import HWAuthError
 
-    client = MagicMock()
+    client, mock_call = mock_client
+    client.update_headers({"x-auth-token": "old"})
+    tokens = iter(
+        [
+            {"x-auth-token": "old"},
+            {"x-auth-token": "old"},
+            {"x-auth-token": "new"},
+        ]
+    )
+
+    def fake_load(alias, fresh=False):
+        return next(tokens)
+
+    monkeypatch.setattr("hw_genie.commands.invasion.load_session_headers", fake_load)
+    attach_auth_refresher(client, "Alice")
     ok = _res_from({"ok": True})
-    client.call.side_effect = [HWAuthError("expired"), ok]
-    refreshed = {"count": 0}
-
-    def refresh():
-        refreshed["count"] += 1
-
-    client._invasion_refresh_auth = refresh
+    mock_call.side_effect = [HWAuthError("expired"), ok]
     result = _send(client, ApiAction.INVASION_GET_INFO)
     assert result is ok
-    assert refreshed["count"] == 2
-    assert client.call.call_count == 2
+    assert mock_call.call_count == 2
+    assert client.headers["x-auth-token"] == "new"
+    sleeps = [c.args[0] for c in mock_sleep.call_args_list if c.args]
+    assert sleeps.count(runner._AUTH_REFRESH_WAIT) >= 2
 
 
 def test_hero_shop_allows_upgrades_below_five_heroes():
@@ -2688,22 +2701,26 @@ def test_attach_auth_refresher_reloads_fresh_session(monkeypatch):
     client.update_headers.assert_called_once_with({"x-auth-token": "fresh"})
 
 
-def test_send_propagates_second_auth_error():
-    from hw_genie.commands.invasion import _send
+def test_send_propagates_second_auth_error(
+    mock_client, mock_sleep, monkeypatch
+):
+    from hw_genie.commands.invasion import _send, attach_auth_refresher
     from hw_genie.core.client import HWAuthError
 
-    client = MagicMock()
-    client.call.side_effect = [HWAuthError("expired"), HWAuthError("still expired")]
-    refreshed = {"count": 0}
+    client, mock_call = mock_client
+    client.update_headers({"x-auth-token": "old"})
+    tokens = iter([{"x-auth-token": "old"}, {"x-auth-token": "new"}])
 
-    def refresh():
-        refreshed["count"] += 1
+    def fake_load(alias, fresh=False):
+        return next(tokens)
 
-    client._invasion_refresh_auth = refresh
+    monkeypatch.setattr("hw_genie.commands.invasion.load_session_headers", fake_load)
+    attach_auth_refresher(client, "Alice")
+    mock_call.side_effect = [HWAuthError("expired"), HWAuthError("still expired")]
     with pytest.raises(HWAuthError, match="still expired"):
         _send(client, ApiAction.INVASION_GET_INFO)
-    assert client.call.call_count == 2
-    assert refreshed["count"] == 2
+    assert mock_call.call_count == 2
+    assert client.headers["x-auth-token"] == "new"
 
 
 def test_farm_speed_limit_retry_budget_and_delay_backoff(
@@ -3168,22 +3185,24 @@ def test_state_changing_helpers_use_zero_retries(mock_client, mock_sleep):
 
 
 def test_resolve_invasion_shop_refreshes_auth_retries_and_sleeps(
-    mock_client, mock_sleep
+    mock_client, mock_sleep, monkeypatch
 ):
-    from hw_genie.commands.invasion import resolve_invasion_shop
+    from hw_genie.commands.invasion import attach_auth_refresher, resolve_invasion_shop
     from hw_genie.core.client import HWAuthError
 
     client, mock_call = mock_client
-    refreshed = {"count": 0}
+    client.update_headers({"x-auth-token": "old"})
+    tokens = iter([{"x-auth-token": "old"}, {"x-auth-token": "new"}])
 
-    def refresh():
-        refreshed["count"] += 1
+    def fake_load(alias, fresh=False):
+        return next(tokens)
 
-    client._invasion_refresh_auth = refresh
+    monkeypatch.setattr("hw_genie.commands.invasion.load_session_headers", fake_load)
+    attach_auth_refresher(client, "Alice")
     mock_call.side_effect = [HWAuthError("expired"), _res_from(TITAN_SHOP_ALL)]
     assert resolve_invasion_shop(client) == (2064, "titan")
     assert mock_call.call_count == 2
-    assert refreshed["count"] == 2
+    assert client.headers["x-auth-token"] == "new"
     assert mock_sleep.call_count >= 1
 
 
@@ -4068,7 +4087,9 @@ def test_shop_phase_shop_refresh_invalid_shape_warns_and_stops_refreshing(
     returned = run_shop_phase(client, info, result, "", shop_id=2064)
     assert returned is updated
     assert result.failed == 0
-    assert result.refreshes == 0
+    assert result.refreshes == 1
+    assert result.coins_spent == 3
+    assert result.coin_balance == 37
     assert _call_names(mock_call) == [
         ApiAction.INVENTORY_GET,
         ApiAction.SHOP_GET,
@@ -4194,3 +4215,157 @@ def test_summarize_invasion_already_complete_and_unavailable(capsys):
     out = capsys.readouterr().out
     assert "Bob (invasion result unavailable)" in out
     assert "❌ 1 failed." in out
+
+
+def test_boss_win_is_preserved_when_post_boss_info_fetch_fails(
+    mock_client, mock_sleep
+):
+    from hw_genie.commands.invasion import run_invasion
+
+    client, mock_call = mock_client
+    info = _info(
+        [_boss_payload(2758, wins=0)],
+        fragments={"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1},
+    )
+    mock_call.side_effect = [
+        _res_from(info),
+        _res_from(TITAN_SHOP_ALL),
+        _res_from({"emblemIds": []}),
+        _res_from({"coin": {"1080": 0}}),
+        _res_from({"id": 2064, "slots": {}}),
+        _res_from(info),
+        _res_from(_battle(2758)),
+        _res_from({"replay": {}, "reward": {"coin": {"1080": 36}}}),
+        _err_res("InternalError"),
+    ]
+    result = run_invasion(
+        client, chapter_id=CHAPTER_ID, engine=_FakeEngine(), battle_delay=0
+    )
+    assert result.is_failure is True
+    assert result.bosses_won == 1
+    assert result.failed == 1
+    assert "invasion_getInfo failed" in (result.last_error or "")
+
+
+def test_titan_shop_ignores_non_positive_and_empty_random_rewards():
+    from hw_genie.commands.invasion import TARGET_TITAN_IDS, _desired_slot_key
+
+    levels = {4050: 3, 4051: 3, 4054: 3, 4010: 1, 4014: 1}
+    base_slot = {
+        "id": 1,
+        "bought": False,
+        "cost": {"coin": {"1080": 12}},
+    }
+    zero_slot = {
+        **base_slot,
+        "reward": {"invasionFragmentTitan": {"4050": 0}},
+    }
+    negative_slot = {
+        **base_slot,
+        "reward": {"invasionFragmentTitan": {"4050": -1}},
+    }
+    empty_random_slot = {
+        **base_slot,
+        "reward": {"invasionFragmentTitanRand": []},
+    }
+    zero_random_slot = {
+        **base_slot,
+        "reward": {"invasionFragmentTitanRand": [0, 1]},
+    }
+    positive_random_slot = {
+        **base_slot,
+        "reward": {"invasionFragmentTitanRand": [1, 1]},
+    }
+    assert _desired_slot_key(1, zero_slot, levels, TARGET_TITAN_IDS) is None
+    assert _desired_slot_key(1, negative_slot, levels, TARGET_TITAN_IDS) is None
+    assert _desired_slot_key(1, empty_random_slot, levels, TARGET_TITAN_IDS) is None
+    assert _desired_slot_key(1, zero_random_slot, levels, TARGET_TITAN_IDS) is None
+    assert (
+        _desired_slot_key(1, positive_random_slot, levels, TARGET_TITAN_IDS)
+        is not None
+    )
+
+
+def test_end_boss_battle_clamps_negative_speed_limit_retries(mock_client, mock_sleep):
+    from hw_genie.battle.engine import BattleEstimate
+    from hw_genie.commands.invasion import _end_boss_battle
+
+    client, mock_call = mock_client
+    mock_call.side_effect = [_res_from({"replay": {}, "reward": {}})]
+    est = BattleEstimate(
+        win=True,
+        stars=3,
+        progress=[{"attackers": {"heroes": {"0": {"hp": 1, "isDead": False}}}}],
+        server_version=308,
+    )
+    response = _end_boss_battle(
+        client,
+        2630,
+        est,
+        "",
+        battle_delay=0,
+        speed_limit_wait=0,
+        speed_limit_retries=-5,
+    )
+    assert response["reward"] == {}
+    assert mock_call.call_count == 1
+
+
+def test_multi_invasion_non_dry_forwards_farm_options_and_retry_on_auth(
+    monkeypatch,
+):
+    import hw_genie.main as main_mod
+    import hw_genie.runner as runner_mod
+
+    monkeypatch.setattr(
+        main_mod,
+        "_preflight_multi_accounts",
+        lambda accounts: (list(dict.fromkeys(accounts or [])), {}),
+    )
+    captured: dict = {}
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        captured["routine"] = routine
+        captured["max_parallel"] = max_parallel
+        captured["cooperative_wait"] = cooperative_wait
+        return {acc: (None, None) for acc in accounts or []}
+
+    monkeypatch.setattr(main_mod, "run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.runner.summarize_invasion", lambda items, dry_run=False: 0)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", lambda **k: None)
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "invasion",
+            "accounts": ["Alice"],
+            "parallel": 4,
+            "debug": False,
+            "dry_run": False,
+            "chapter_id": CHAPTER_ID,
+            "engine": "playwright",
+            "auth_server_url": "http://127.0.0.1:9999",
+            "stop_before_last": True,
+            "surrender_before_last": True,
+            "farm": True,
+            "max_wins": 7,
+            "battle_delay": 12.5,
+        },
+    )()
+    main_mod.cmd_multi(args)
+    assert captured["max_parallel"] == 4
+    assert captured["cooperative_wait"] is True
+    assert captured["routine"].func is runner_mod.invasion_routine
+    assert getattr(captured["routine"], "retry_on_auth") is True
+    assert runner_mod.invasion_routine.retry_on_auth is True
+    assert captured["routine"].keywords == {
+        "dry_run": False,
+        "chapter_id": CHAPTER_ID,
+        "engine": "playwright",
+        "auth_server_url": "http://127.0.0.1:9999",
+        "stop_before_last": True,
+        "surrender_before_last": True,
+        "farm": True,
+        "max_wins": 7,
+        "battle_delay": 12.5,
+    }

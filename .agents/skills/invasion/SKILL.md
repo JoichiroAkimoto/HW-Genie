@@ -86,8 +86,9 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
   を返します。`id` が残っていれば開催中と判定し、`--farm` や章切り替えで
   `invasion_setActiveChapter` を送って開始します。
 - **`--dry-run`**: `invasion_getInfo` / `shopGetAll` / `inventoryGet` / `shopGet`
-  （Hero では `heroGetAll` も）の読み取りのみ。章切り替え・エンブレム・購入・更新・
-  ボス開始/終了・リセットは送りません。
+  （Hero では `heroGetAll` も、`--farm` の目標取得時は `questGetAll` も）の
+  読み取りのみ。章切り替え・エンブレム・購入・更新・ボス開始/終了・リセットは
+  送りません。
 - **バトルエンジン**: 既定は `--engine hybrid`（auth-server の `/toe/*` キュー経由で
   Dev userscript が計算）。`--engine playwright` も選択できますが、ゲームページの
   読み込みには別途 Playwright 環境が必要です。`hybrid` の実行には auth-server と
