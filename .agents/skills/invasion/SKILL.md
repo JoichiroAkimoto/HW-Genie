@@ -188,9 +188,9 @@ Invasion の対象チャプターを開始状態からクリアまで 1 セッ�
   ありません）。
 
 ## 制限事項
-- ボス戦はゲームエンジンによる正確な `progress` が必要です。通常版 userscript は
+- ボス戦はゲームエンジンによる正確な `progress` が必要です。**Invasion 自動化と Dev userscript は開発中・実験的**です。通常版 userscript は
   auth capture のみで bridge（trap / `/toe/next` polling / エンジン計算）を実行しないため、
-  `--engine hybrid` の実戦には Dev 版が必須です。現行の `configGetter` 対応 Dev userscript
+  `--engine hybrid` の実戦には Dev 版が必須です。Dev 版は HW Goodwin / HWH など他ユーザースクリプトと干渉し、それらの機能を壊すリスクがあるため、Invasion 実行時のみ有効化し、終了後は無効化して通常版に戻してください。現行の `configGetter` 対応 Dev userscript
   （1.0.40 以降）でゲーム更新により設定 getter / ordinal の解決に失敗した場合、bridge は
   計算不能として空 progress のダミー結果を返し、CLI は `invasion_bossEnd` を送らず
   空 progress（`empty progress`）として失敗します。一方、古い Dev 版が誤った config getter
