@@ -1,12 +1,13 @@
-"""Titan battle engine.
+"""ToE / Invasion battle simulation engine.
 
 Pluggable interface so we can swap implementations:
 * :class:`PythonBattleEngine` — pure-Python power-based estimator. Cheap but
   the server rejects its ``progress/result`` as ``Invalid battle`` because it
   re-simulates with its own engine. Use it for tier planning / dry-run only.
 * :class:`JsBridgeBattleEngine` — delegates the simulation to the running
-  userscript via the auth server job queue. Needs a browser tab open with
-  ``hw-genie-toe-bridge.user.js`` loaded.
+  userscript via the auth server job queue. Needs a browser tab open with the
+  Dev userscript ``hw-genie-auth-capture-dev.user.js`` (source
+  ``src/userscripts/toe-bridge.ts``) loaded.
 * :func:`get_default_engine` returns a strategy based on ``mode`` so callers
   can flip between estimate-only and live bridges without code changes.
 """
@@ -16,7 +17,7 @@ import logging
 import math
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, cast
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,14 @@ DEFAULT_WATCH_MIN_GAP = 15
 # importing the arena command stack. ``commands.arena`` re-exports it.
 DEFAULT_CANDIDATE_RETRIES = 10
 
+# Default local auth-server URL shared by the ToE/Invasion bridge CLI paths.
+DEFAULT_AUTH_SERVER_URL = "http://127.0.0.1:8765"
+
+# Invasion stall ``BattleConfigStorage`` getters. Shared by the engine's
+# battle-type detection and ``commands.invasion`` so they cannot drift apart.
+INVASION_TITAN_CONFIG_GETTER = "get_invasionTitan"
+INVASION_HERO_CONFIG_GETTER = "get_invasion"
+
 
 @dataclass
 class BattleEstimate:
@@ -45,10 +54,13 @@ class BattleEstimate:
     # Calc-failure reason reported by the userscript on dummy results
     # (ordinal drift, config lookup failure, ...). Display/diagnosis only.
     diag: str | None = None
+    # Server/battle version reported by the game engine result, when present.
+    # Invasion's ``invasion_bossEnd`` accepts the same shape the client sends.
+    server_version: int | None = None
 
 
 class BattleEngine(Protocol):
-    """Simulate a titan arena battle and return the server-valid progress."""
+    """Simulate a ToE or Invasion battle and return the server-valid progress."""
 
     def calc(self, battle: dict[str, Any]) -> BattleEstimate:  # pragma: no cover - protocol
         ...
@@ -154,12 +166,16 @@ class JsBridgeBattleEngine:
     """
 
     def __init__(self, auth_server_url: str, user_id: str, poll_interval: float = 0.1, timeout: float = 30.0,
-                 heartbeat_interval: float = 10.0):
+                 heartbeat_interval: float = 10.0, config_getter: str | None = None):
         self.auth_server_url = auth_server_url.rstrip("/")
         self.user_id = user_id
         self.poll_interval = poll_interval
         self.timeout = timeout
         self.heartbeat_interval = heartbeat_interval
+        # Optional explicit BattleConfigStorage getter for the job payload.
+        # Invasion hero/titan events share the ``invasion_boss_<id>`` type but
+        # need different getters (get_invasion / get_invasionTitan).
+        self.config_getter = config_getter
         self.timings: list[BridgeTiming] = []
 
     # -- job plumbing ----------------------------------------------------
@@ -171,7 +187,10 @@ class JsBridgeBattleEngine:
         import urllib.request
 
         posted_at = time.time()
-        job_body = json.dumps({"account": self.user_id, "battle": battle}).encode("utf-8")
+        job_payload: dict[str, Any] = {"account": self.user_id, "battle": battle}
+        if self.config_getter:
+            job_payload["configGetter"] = self.config_getter
+        job_body = json.dumps(job_payload).encode("utf-8")
         req = urllib.request.Request(
             f"{self.auth_server_url}/toe/job",
             data=job_body,
@@ -398,10 +417,16 @@ def _estimate_from_playwright_result(result: Any) -> BattleEstimate:
     inner = result.get("result")
     if not isinstance(inner, dict):
         inner = {}
+    raw_version = inner.get("serverVersion")
+    server_version = None
+    if raw_version is not None and not isinstance(raw_version, bool):
+        parsed_version = _safe_int(raw_version)
+        server_version = parsed_version if parsed_version > 0 else None
     return BattleEstimate(
         win=_coerce_win(inner.get("win")),
         stars=_safe_int(inner.get("stars", 0)),
         progress=_coerce_progress(result.get("progress")),
+        server_version=server_version,
     )
 
 
@@ -409,10 +434,12 @@ def battle_estimate_from_bridge_result(envelope: dict[str, Any]) -> BattleEstima
     """Unwrap a userscript-submitted bridge result into a :class:`BattleEstimate`.
 
     The userscript posts ``{"progress": [...], "result": {"win": bool,
-    "stars": int}}`` and the auth server stores that object verbatim as the
-    job ``result``. Unwrap the inner ``result`` for win/stars and take
-    ``progress`` from the envelope top level. A flat ``{"win", "stars",
-    "progress"}`` dict is also accepted for backwards compatibility.
+    "stars": int, "serverVersion"?: int}}`` and the auth server stores that
+    object verbatim as the job ``result``. Unwrap the inner ``result`` for
+    win/stars (and optional positive ``serverVersion``, exposed as
+    :attr:`BattleEstimate.server_version`) and take ``progress`` from the
+    envelope top level. A flat ``{"win", "stars", "progress"}`` dict with the
+    same fields is also accepted.
     """
     if not isinstance(envelope, dict):
         raise BridgeError("invalid oracle response: expected object")
@@ -426,11 +453,17 @@ def battle_estimate_from_bridge_result(envelope: dict[str, Any]) -> BattleEstima
     diag = None
     if raw_diag is not None:
         diag = " ".join(str(raw_diag).split())[:300] or None
+    raw_version = inner.get("serverVersion")
+    server_version = None
+    if raw_version is not None and not isinstance(raw_version, bool):
+        parsed_version = _safe_int(raw_version)
+        server_version = parsed_version if parsed_version > 0 else None
     return BattleEstimate(
         win=_coerce_win(inner.get("win")),
         stars=_safe_int(inner.get("stars")),
         progress=_coerce_progress(progress),
         diag=diag,
+        server_version=server_version,
     )
 
 
@@ -537,7 +570,22 @@ PLAYWRIGHT_BATTLE_JS = """(arg) => {
                         const game = window.Game;
                         if (!game || !game.BattlePresets || !game.BattleInstantPlay || !game.DataStorage) return null;
                         const ds = game.DataStorage;
-                        const config = ds[getFn(ds, 25)][getF(game.BattleConfigStorage, configGetter)]();
+                        const prop = getF(game.BattleConfigStorage, configGetter);
+                        const keys = Object.keys(ds);
+                        let store = null;
+                        try {
+                            store = ds[getFn(ds, 25)];
+                        } catch (e) {
+                            store = null;
+                        }
+                        if (!store || typeof store[prop] !== 'function') {
+                            store = keys.map(k => ds[k]).find(v => v && typeof v === 'object' && v.__class__ === game.BattleConfigStorage && typeof v[prop] === 'function')
+                                || keys.map(k => ds[k]).find(v => v && typeof v === 'object' && typeof v[prop] === 'function');
+                        }
+                        if (!store || typeof store[prop] !== 'function') {
+                            throw new Error("BattleConfigStorage getter " + configGetter + " not found in DataStorage");
+                        }
+                        const config = store[prop]();
                         const presets = new game.BattlePresets(false, false, true, config, false);
                         const instant = new game.BattleInstantPlay(battle, presets);
                         const isSignal = (v) => !!v && typeof v.add === 'function' && (typeof v.dispatch === 'function' || typeof v.subscribe === 'function');
@@ -610,9 +658,11 @@ def config_getter_for(battle_type: str | None) -> str:
     """Map a battle type to its ``BattleConfigStorage`` getter.
 
     Arena / Grand Arena / regular PvP use ``get_pvp``; manual PvP and Combat
-    Training use ``get_pvpManual``; Titan Arena uses ``get_titanClanPvp`` (the
-    getter the game client itself uses; the server rejects
-    ``get_titanPvpManual`` progress as ``Invalid battle``).
+    Training use ``get_pvpManual``; Titan Arena uses ``get_titanClanPvp``;
+    Invasion ``invasion`` (Hero) uses ``get_invasion`` and other ``invasion*``
+    values (Titan) use ``get_invasionTitan``. Live battle payload callers use
+    ``config_getter_for_battle`` / ``job.configGetter`` to select via
+    ``effects.battleConfig``.
 
     An unrecognised or missing type raises ``ValueError`` when the caller has
     no explicit getter: silently falling back to the ToE getter would let
@@ -620,6 +670,10 @@ def config_getter_for(battle_type: str | None) -> str:
     ToE callers pin the getter explicitly (``get_default_engine``).
     """
     value = normalize_battle_type(battle_type)
+    if value == "invasion":
+        return INVASION_HERO_CONFIG_GETTER
+    if value.startswith("invasion"):
+        return INVASION_TITAN_CONFIG_GETTER
     if "titan" in value:
         return "get_titanClanPvp"
     if value in ("pvp_manual", "challenge"):
@@ -629,6 +683,23 @@ def config_getter_for(battle_type: str | None) -> str:
     raise ValueError(
         f"unknown battle type {battle_type!r}; pass an explicit config getter"
     )
+
+
+def config_getter_for_battle(battle: dict[str, Any]) -> str:
+    """Map a live battle payload to its ``BattleConfigStorage`` getter.
+
+    Invasion battles carry ``effects.battleConfig`` (``invasion_titan`` for
+    titan stalls, ``invasion`` for hero stalls). Prefer that over the generic
+    ``type`` string because all invasion bosses share ``invasion_boss_<id>``.
+    """
+    effects = battle.get("effects")
+    if isinstance(effects, dict):
+        battle_config = effects.get("battleConfig")
+        if battle_config == "invasion_titan":
+            return INVASION_TITAN_CONFIG_GETTER
+        if battle_config == "invasion":
+            return INVASION_HERO_CONFIG_GETTER
+    return config_getter_for(battle.get("type"))
 
 
 def _browser_headers(headers: dict[str, str] | None) -> dict[str, str] | None:
@@ -727,6 +798,10 @@ class PlaywrightBattleEngine:
         self.game_url = game_url
         self.config_getter = config_getter
 
+    def update_headers(self, headers: dict[str, str]) -> None:
+        """Refresh the stored session headers for subsequent battles."""
+        self.headers = dict(headers)
+
     def calc(self, battle: dict[str, Any]) -> BattleEstimate:  # pragma: no cover - browser
         try:
             from playwright.sync_api import sync_playwright  # type: ignore
@@ -738,7 +813,7 @@ class PlaywrightBattleEngine:
         import json
 
         try:
-            playwright: _SyncPlaywrightLike = sync_playwright()
+            playwright = cast(_SyncPlaywrightLike, sync_playwright())
             with playwright as p:
                 browser = p.chromium.launch(headless=self.headless)
                 try:
@@ -758,26 +833,24 @@ class PlaywrightBattleEngine:
                     # computeBattle (ported from HerowarsHelper's BattleCalc): Haxe
                     # signal subscription, NOT DOM addEventListener.
                     # NOTE: Haxe minified ordinals below (DataStorage key 25,
-                    # BattleInstantPlay signal 10) are brittle across game builds.
-                    # The signal moved from 9 to 10 with the 2026-11-20 game update
-                    # (HerowarsHelper 2.476+ uses 10); the snippet also falls back to
-                    # scanning for the signal shape when the pinned ordinal drifts.
-                    # The battle config is get_titanClanPvp, matching the game's
-                    # TitanArenaBattleThread: the 2026-11-26 update (serverVersion
-                    # 302) rejects get_titanPvpManual progress as ``Invalid battle``.
+                    # BattleInstantPlay signal 10) are brittle across game builds;
+                    # the snippet falls back to scanning for the signal shape when
+                    # the pinned ordinal drifts.
+                    # The BattleConfigStorage getter is selected from configGetter or
+                    # effects.battleConfig (ToE: get_titanClanPvp; Invasion titan/hero
+                    # stalls: get_invasionTitan / get_invasion).
                     # Presets use isReplay=false (the client's instant/skip path):
                     # isReplay=true enables the effects.ultReseed session, whose
                     # battleSeed_next proof an offline sim cannot produce.
-                    # They were ported from HerowarsHelper's working BattleCalc;
-                    # re-validate against that source when resolution throws
-                    # (the page.evaluate error below carries the failing key).
+                    # Re-validate against HerowarsHelper's BattleCalc when resolution
+                    # throws (the page.evaluate error below carries the failing key).
                     js_battle = json.dumps(battle)
                     result_json = page.evaluate(
                         PLAYWRIGHT_BATTLE_JS,
                         {
                             "battle": js_battle,
                             "configGetter": self.config_getter
-                            or config_getter_for(battle.get("type")),
+                            or config_getter_for_battle(battle),
                         },
                     )
                     if not result_json:
@@ -849,7 +922,7 @@ class PersistentPlaywrightBattleEngine:
                 "playwright not installed; run `pip install playwright && playwright install chromium`"
             ) from exc
         try:
-            self._playwright = sync_playwright().start()
+            self._playwright = cast(_PlaywrightLike, sync_playwright().start())
             self._browser = self._playwright.chromium.launch(headless=self.headless)
             self._context = self._browser.new_context(
                 extra_http_headers=_browser_headers(self.headers)
@@ -882,7 +955,7 @@ class PersistentPlaywrightBattleEngine:
                 {
                     "battle": json.dumps(battle),
                     "configGetter": self.config_getter
-                    or config_getter_for(battle.get("type")),
+                    or config_getter_for_battle(battle),
                 },
             )
         except Exception as exc:
@@ -967,7 +1040,7 @@ class PersistentPlaywrightBattleEngine:
 def get_default_engine(
     mode: str = "estimate",
     *,
-    auth_server_url: str = "http://127.0.0.1:8765",
+    auth_server_url: str = DEFAULT_AUTH_SERVER_URL,
     user_id: str = "",
     headers: dict[str, str] | None = None,
 ) -> BattleEngine:

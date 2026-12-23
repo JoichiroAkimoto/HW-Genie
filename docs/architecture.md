@@ -43,8 +43,8 @@ flowchart LR
 
 | モジュール | 責務 | 主な依存先 |
 | :--- | :--- | :--- |
-| [main.py][main] | CLI ツリーの定義（`_build_parser`）、共通オプションの正規化、`init_db()`、`args.func` へのディスパッチ、単一アカウント向けハンドラ、`multi`（`cmd_multi`）のモード分岐と `run_logs` 記録 | `commands/*`, `runner.py`, `core/*` |
-| [runner.py][runner] | `multi` の実行基盤。アカウントごとの routine をスレッドプールで並列実行し、要約表・キャンセル・認証再取得を担う | `commands/*`, `core/client.py`, `core/session_manager.py`, `core/battle_log.py` |
+| [main.py][main] | CLI ツリーの定義（`_build_parser`）、共通オプションの正規化、`init_db()`、`args.func` へのディスパッチ、単一アカウント向けハンドラ、`multi`（`cmd_multi`）のモード分岐と `run_logs` 記録 | `commands/*`, `runner.py`, `battle/engine.py`, `core/*` |
+| [runner.py][runner] | `multi` の実行基盤。アカウントごとの routine をスレッドプールで並列実行し、要約表・キャンセル・認証再取得を担う | `commands/*`, `battle/engine.py`, `core/client.py`, `core/session_manager.py`, `core/battle_log.py` |
 | [commands/*][commands] | 機能単位の実装。`HWClient` を受け取り、RPC の組み立てと表示を行う。CLI と `multi` の双方から呼ばれる | `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, 機能別の `core/*`（`shop` / `inventory` / `consumables` / `hwa_log` / `utils`）, `core/database.py`（一部） |
 | [core/client.py][client] | `HWClient.call`（payload の前処理・リトライ・署名付き送信）、`sleep()`（レート制限）、`ResponseStatus` / `Emojis` / `HWAuthError`、アカウント解決 | `core/signing.py`, `core/session_manager.py` |
 | [core/signing.py][signing] | 送信するバイト列に対するリクエスト署名の計算 | なし |
@@ -59,8 +59,8 @@ flowchart LR
 | [core/consumables.py][consumables] | consumable の libId → `(名前, メソッド)` 定義レジストリ | なし |
 | [core/utils.py][utils] | 表示幅・色・タイムゾーンなどの表示ユーティリティ | なし |
 | [core/reload_schedule.py][reload_schedule] | Userscript に返すリロード時刻の計算 | なし |
-| [battle/engine.py][battle_engine] | 戦闘の推定・シミュレーション（ToE の live 対戦用ブリッジ / Playwright エンジンを含む） | `runner.py`（キャンセル判定のみ遅延 import） |
-| [commands/auth_server.py][auth_server] + [`src/userscripts/`][userscripts] | ブラウザ側で認証ヘッダーを捕捉して DB に渡す経路と、ToE のジョブキュー | `core/auth.py`, `core/database.py`, `core/reload_schedule.py` |
+| [battle/engine.py][battle_engine] | 戦闘の推定・シミュレーション（ToE の live 対戦用ブリッジ / Invasion の progress 計算 / Playwright エンジンを含む） | `runner.py`（`is_cancelled` の遅延 import により engine ↔ runner は相互依存）。`main.py` / `runner.py` から定数・エンジン取得の import は engine への一方向 |
+| [commands/auth_server.py][auth_server] + [`src/userscripts/`][userscripts] | ブラウザ側で認証ヘッダーを捕捉して DB に渡す経路と、ToE / Invasion のジョブキュー | `core/auth.py`, `core/database.py`, `core/reload_schedule.py` |
 
 ## 実行フロー
 
@@ -81,7 +81,7 @@ flowchart LR
 
 1. `runner.run_all_accounts` がアカウントごとの routine をスレッドプールに投入する（並列度は `--parallel`）。
 2. routine は `commands/*` を呼び、成功・失敗をアカウント単位で隔離する。
-3. 最後に要約表を描画する。中断は共有キャンセルイベントで伝播し、`cooperative_wait` が有効な routine（ToE / asgard-raid / arena-watch）だけが実行中の試行を待って停止する。それ以外は `InterruptedError("interrupted by user")` として記録する（要約では `⏸ Interrupted`）。
+3. 最後に要約表を描画する。中断は共有キャンセルイベントで伝播し、`cooperative_wait` が有効な routine（ToE / asgard-raid / arena-watch / invasion）だけが実行中の試行を待って停止する。invasion は `battle_delay` の待機中・`hybrid` の calc ポーリング中・calc 完了後（`invasion_bossEnd` 送信前）・次の状態変更 RPC を送る前などの協調キャンセル検知点で、未送信の状態変更 RPC を残したまま `InvasionResult(interrupted=True)` を返し、partial result（wins / buys / cycles）を保持したまま要約の `⏸ Interrupted` 扱い（失敗にしない）と `run_logs` の `interrupted` フラグに反映する。それ以外は `InterruptedError("interrupted by user")` として記録する（要約では `⏸ Interrupted`）。
 
 ## データの置き場所
 

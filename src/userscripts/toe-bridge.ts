@@ -1,5 +1,5 @@
-// ToE bridge: lets the Python CLI ask the running game to compute a titan
-// battle via the auth server's ``/toe/*`` job queue. The script runs entirely
+// ToE / Invasion bridge: lets the Python CLI ask the running game to compute a
+// ToE or Invasion battle via the auth server's ``/toe/*`` job queue. The script runs entirely
 // in the browser (Tampermonkey / Greasemonkey / Violentmonkey) using
 // ``fetch``, so it does not need the XHR interceptor.
 //
@@ -7,7 +7,7 @@
 //   1. Python CLI posts a battle to /toe/job (auth server stores it).
 //   2. This script polls /toe/next?account=<player>; if it gets a job it
 //      calls into the in-page ``Game.BattlePresets / BattleInstantPlay`` to
-//      run a real titan battle, producing a server-valid progress/result.
+//      run a real battle (ToE / Invasion), producing a server-valid progress/result.
 //   3. Result is POSTed back to /toe/job/<id>/result and Python picks it up.
 
 const AUTH_SERVER_URL = "http://localhost:8765";
@@ -36,13 +36,14 @@ export const AUTH_USER_ID_STORAGE_KEY = "hwgenie-x-auth-user-id";
 export const TOE_DIAG_KEY = "hwgenie-toe-diag";
 
 // Build variant sentinel. Normal builds ship with the NORMAL value and never
-// execute any ToE code (Goodwin separation, see #134); `build.sh --dev`
-// rewrites it to the DEV value so DEV builds run the full ToE bridge.
+// execute any ToE / Invasion bridge code (Goodwin separation, see #134);
+// `build.sh --dev` rewrites it to the DEV value so DEV builds run the full
+// ToE / Invasion bridge.
 const TOE_VARIANT: string = "__TOE_VARIANT_NORMAL__";
 const TOE_VARIANT_DEV: string = "__TOE_VARIANT_DEV__";
 
 /**
- * Whether this build runs the ToE bridge (traps + polling).
+ * Whether this build runs the ToE / Invasion bridge (traps + polling / sim).
  *
  * Normal builds: false (auth capture only). DEV builds: true via the
  * build-time sentinel rewrite. Tests flip it with
@@ -65,6 +66,8 @@ interface ToeJob {
   action?: string;
   rivalId?: string;
   titans?: number[];
+  /** Optional explicit BattleConfigStorage getter (e.g. get_invasion). */
+  configGetter?: string;
 }
 
 interface BattleProgressHero {
@@ -82,7 +85,7 @@ interface BattleProgress {
 
 interface BattleResultPayload {
   progress: BattleProgress[];
-  result: { win: boolean; stars: number };
+  result: { win: boolean; stars: number; serverVersion?: number };
   /** Calc-failure reason carried on dummy submissions (diagnostics only). */
   error?: string;
 }
@@ -569,11 +572,11 @@ function pickGame(): { BattlePresets?: unknown; BattleInstantPlay?: unknown } | 
  * ``__properties__`` map (minified -> original). These helpers resolve the
  * current minified key, ported verbatim from HerowarsHelper's working
  * ``BattleCalc`` (ordinals DataStorage key 25 / BattleInstantPlay signal 10
- * pinned to that source; re-validate there when a game update breaks
- * resolution — every throw below is diag-logged with the failing key).
- * The signal moved from 9 to 10 with the 2026-11-20 game update
- * (HerowarsHelper 2.476 made the same change).
- * Exported for unit tests.
+ * are hints). When the pinned ordinal drifts, DataStorage key 25 falls back to
+ * scanning BattleConfigStorage instances / getter functions, while the
+ * BattleInstantPlay signal falls back to scanning by signal shape. Resolution
+ * failures carry the failing key or ordinal and are caught/logged by
+ * ``computeBattle``. Exported for unit tests.
  */
 export function getF(classF: unknown, nameF: string): string {
   const props = (classF as { prototype?: { __properties__?: Record<string, string> } })?.prototype?.__properties__ ?? {};
@@ -585,11 +588,19 @@ export function getF(classF: unknown, nameF: string): string {
 }
 
 export function getFn(classF: unknown, nF: number): string {
-  return Object.keys(classF as object)[nF];
+  const key = Object.keys(classF as object)[nF];
+  if (key === undefined) {
+    throw new Error(`Ordinal ${nF} out of range in Haxe class keys`);
+  }
+  return key;
 }
 
 export function getProtoFn(classF: unknown, nF: number): string {
-  return Object.keys((classF as { prototype?: object })?.prototype ?? {})[nF];
+  const key = Object.keys((classF as { prototype?: object })?.prototype ?? {})[nF];
+  if (key === undefined) {
+    throw new Error(`Ordinal ${nF} out of range in Haxe prototype keys`);
+  }
+  return key;
 }
 
 /**
@@ -616,7 +627,12 @@ export function resolveSignalKey(
     typeof (v as { add?: unknown }).add === "function" &&
     (typeof (v as { dispatch?: unknown }).dispatch === "function" ||
       typeof (v as { subscribe?: unknown }).subscribe === "function");
-  const preferred = getProtoFn(classF, preferredIndex);
+  let preferred: string | null = null;
+  try {
+    preferred = getProtoFn(classF, preferredIndex);
+  } catch {
+    preferred = null;
+  }
   if (preferred && isSignal(instance[preferred])) {
     return { key: preferred, index: preferredIndex };
   }
@@ -638,13 +654,15 @@ export function resolveSignalKey(
 }
 
 /**
- * Battle ``type`` -> ``BattleConfigStorage`` getter. This bridge only runs ToE.
+ * Battle ``type`` / ``effects`` -> ``BattleConfigStorage`` getter. This bridge
+ * computes ToE and Invasion battles.
  *
- * The game's own ``TitanArenaBattleThread`` builds its presets with
- * ``get_titanClanPvp`` (``BattleThreadFactory`` maps ``titan_arena`` to
- * ``I.qj.f7a()``). The 2026-11-26 update (serverVersion 302) started
- * rejecting ``get_titanPvpManual`` progress as ``Invalid battle``, so the
- * offline sim must use the same config as the client.
+ * An explicit ``job.configGetter`` takes precedence; otherwise
+ * ``effects.battleConfig`` selects the Invasion stall getter
+ * (``invasion_titan`` -> ``get_invasionTitan``,
+ * ``invasion`` -> ``get_invasion``) and ToE maps to ``get_titanClanPvp``
+ * (matching the client's ``TitanArenaBattleThread``). Offline sim must use the
+ * same config as the client so the server accepts the submitted progress.
  */
 // Same aliases as Python's ``BATTLE_TYPE_ALIASES`` in ``battle.engine``.
 // A Map (not an object literal) so a type like ``constructor`` or
@@ -654,13 +672,30 @@ const BATTLE_TYPE_ALIASES = new Map<string, string>([
   ["ga", "grand"],
 ]);
 
-export function battleConfigFor(battleType: unknown): string {
+export function battleConfigFor(
+  battleType: unknown,
+  battleEffects?: unknown,
+): string {
   // Mirror Python's config_getter_for: trim, lowercase and expand aliases
   // before matching so an API value like " Arena " or "toe" maps the same in
   // both paths.
   const raw =
     typeof battleType === "string" ? battleType.trim().toLowerCase() : "";
   const value = BATTLE_TYPE_ALIASES.get(raw) ?? raw;
+  // Invasion boss payloads carry the stall type in effects.battleConfig and
+  // take precedence over the generic type string (mirrors Python's
+  // config_getter_for_battle).
+  let battleConfig: unknown = undefined;
+  if (battleEffects && typeof battleEffects === "object") {
+    battleConfig = (battleEffects as { battleConfig?: unknown }).battleConfig;
+  }
+  if (battleConfig === "invasion_titan") return "get_invasionTitan";
+  if (battleConfig === "invasion") return "get_invasion";
+  if (value.startsWith("invasion")) {
+    // Titan stalls use get_invasionTitan (game's InvasionActionDescBoss);
+    // hero stalls use get_invasion.
+    return value === "invasion" ? "get_invasion" : "get_invasionTitan";
+  }
   if (value.includes("titan")) return "get_titanClanPvp";
   if (value === "pvp_manual" || value === "challenge") return "get_pvpManual";
   if (
@@ -671,8 +706,9 @@ export function battleConfigFor(battleType: unknown): string {
   ) {
     return "get_pvp";
   }
-  // This bridge is ToE-only: an unknown type must not silently use the arena
-  // config, because its result is submitted to EndBattle.
+  // This bridge computes ToE/Invasion battles: an unknown type must not
+  // silently use the arena config, because its result is submitted to
+  // EndBattle / invasion_bossEnd.
   return "get_titanPvpManual";
 }
 
@@ -749,13 +785,16 @@ export async function submitResult(
 let lastComputeError: string | null = null;
 
 /**
- * Compute a titan battle using the in-page game engine.
+ * Compute a ToE / Invasion battle using the in-page game engine.
  *
  * Returns ``null`` when the game bundle is not loaded, ``DataStorage`` is
  * unavailable, or the calc fails / times out. ``tick`` submits a fast loss
  * only after such a genuine calc failure on an engine frame.
  */
-async function computeBattle(battle: unknown): Promise<BattleResultPayload | null> {
+async function computeBattle(
+  battle: unknown,
+  configGetterOverride?: unknown,
+): Promise<BattleResultPayload | null> {
   lastComputeError = null;
   const game = pickGame() as unknown as Record<string, unknown> | null;
   // Same callable gate as the frame gate: a cohabitant may have replaced
@@ -767,31 +806,85 @@ async function computeBattle(battle: unknown): Promise<BattleResultPayload | nul
   }
   try {
     // Ported from HerowarsHelper's working BattleCalc (ordinals pinned, see
-    // getF/getFn/getProtoFn docs): presets take the ToE battle config
-    // (get_titanClanPvp, matching the game's TitanArenaBattleThread) and the
-    // client's isReplay flag; the instant play reports via a Haxe signal
+    // getF/getFn/getProtoFn docs): presets take the config resolved from
+    // job.configGetter / effects.battleConfig / battle type (ToE:
+    // get_titanClanPvp; Invasion stalls: get_invasionTitan / get_invasion) and
+    // the client's isReplay flag; the instant play reports via a Haxe signal
     // (NOT DOM addEventListener), and results come from MultiBattleResult
     // getters.
-    const b = battle as { progress?: unknown; type?: unknown };
+    const b = battle as { progress?: unknown; type?: unknown; effects?: unknown };
     const dataStorage = game["DataStorage"] as Record<string, unknown>;
     log("computeBattle: resolving config");
-    let configStorageKey: string;
     let configGetter: string;
     try {
-      configStorageKey = getFn(dataStorage, 25);
-      configGetter = getF(game["BattleConfigStorage"], battleConfigFor(b.type));
+      configGetter = getF(
+        game["BattleConfigStorage"],
+        typeof configGetterOverride === "string" && configGetterOverride
+          ? configGetterOverride
+          : battleConfigFor(b.type, b.effects),
+      );
     } catch (e) {
-      // Ordinal drift after a game update lands here — the key names above
-      // identify which resolver broke, so compare with HerowarsHelper.
-      lastComputeError = `engine ordinal resolution failed: ${String(e)}`;
-      log("computeBattle: engine ordinal resolution failed:", e);
+      // A missing/renamed config getter (or a broken property mapping) lands
+      // here — the key names above identify which resolver broke, so compare
+      // with HerowarsHelper.
+      lastComputeError = `engine config getter resolution failed: ${String(e)}`;
+      log("computeBattle: engine config getter resolution failed:", e);
       return null;
     }
-    const dataStores = dataStorage as unknown as Record<string, Record<string, () => unknown>>;
+    let configStorageKey: string | null = null;
+    try {
+      configStorageKey = getFn(dataStorage, 25);
+    } catch {
+      configStorageKey = null;
+    }
+    const dataStores = dataStorage as unknown as Record<string, unknown>;
     log(`computeBattle: config key=${String(configStorageKey)} getter=${configGetter}`);
     let config: unknown;
     try {
-      config = dataStores[configStorageKey][configGetter]();
+      // Ordinal 25 is only a hint: Haxe static field order drifts between
+      // game builds. Verify the pinned store exposes the getter, then fall
+      // back to the BattleConfigStorage instance by its Haxe __class__ link.
+      let configStore = configStorageKey !== null
+        ? (dataStores[configStorageKey] as Record<string, unknown> | undefined)
+        : undefined;
+      if (!configStore || typeof configStore[configGetter] !== "function") {
+        const keys = Object.keys(dataStorage);
+        for (const key of keys) {
+          const candidate = dataStores[key];
+          if (
+            candidate &&
+            typeof candidate === "object" &&
+            (candidate as Record<string, unknown>).__class__ ===
+              game["BattleConfigStorage"] &&
+            typeof (candidate as Record<string, unknown>)[configGetter] ===
+              "function"
+          ) {
+            configStore = candidate as Record<string, unknown>;
+            break;
+          }
+        }
+      }
+      if (!configStore || typeof configStore[configGetter] !== "function") {
+        for (const key of Object.keys(dataStorage)) {
+          const candidate = dataStores[key];
+          if (
+            candidate &&
+            typeof candidate === "object" &&
+            typeof (candidate as Record<string, unknown>)[configGetter] ===
+              "function"
+          ) {
+            configStore = candidate as Record<string, unknown>;
+            break;
+          }
+        }
+      }
+      const configFn = configStore?.[configGetter];
+      if (typeof configFn !== "function") {
+        throw new Error(
+          `BattleConfigStorage getter ${configGetter} not found in DataStorage`,
+        );
+      }
+      config = (configFn as () => unknown).call(configStore);
     } catch (e) {
       lastComputeError = `config lookup failed: ${String(e)}`;
       log("computeBattle: config lookup failed:", e);
@@ -803,7 +896,7 @@ async function computeBattle(battle: unknown): Promise<BattleResultPayload | nul
     // TitanArenaRaid). isReplay=true would make BattleInstantPlay build the
     // BattleReseedSession from effects.ultReseed; an offline sim has no
     // battleSeed_next seeds/proof, so the server rejects that progress as
-    // ``Invalid battle`` (2026-11-26, serverVersion 302).
+    // ``Invalid battle``.
     // showBothTeams only affects rendering, so the battle thread's true is
     // irrelevant here; the instant path uses false.
     const presets = new (
@@ -857,6 +950,7 @@ async function computeBattle(battle: unknown): Promise<BattleResultPayload | nul
             const res = getters[getF(game["MultiBattleResult"], "get_result")]() as {
               win: boolean;
               stars: number;
+              serverVersion?: number;
             };
             result = { progress: progress ?? [], result: res ?? { win: false, stars: 0 } };
             resolve(result);
@@ -1275,9 +1369,9 @@ export function toeDataReady(): boolean {
 /**
  * Drive a real ToE battle through the game's own client.
  *
- * The live path is required after the 2026-11-26 update: offline instant
- * simulations cannot produce the ``battleSeed_next`` proof the server now
- * validates. ``PlayerTitanArenaData.cmc`` (``bmc`` as fallback) runs the real
+ * The live path is required because offline instant simulations cannot
+ * produce the ``battleSeed_next`` proof the server validates.
+ * ``PlayerTitanArenaData.cmc`` (``bmc`` as fallback) runs the real
  * battle thread and the client submits ``titanArenaEndBattle`` with a valid
  * proof by itself. Tier transitions are a separate ``reload`` job handled by
  * ``tick``.
@@ -1526,7 +1620,7 @@ export async function tick(
       }
       continue;
     }
-    const computed = await computeBattle(job.battle);
+    const computed = await computeBattle(job.battle, job.configGetter);
     if (!computed) {
       // The engine exists but this battle failed to compute (calc error or
       // timeout). Submit a fast loss so Python proceeds instead of waiting

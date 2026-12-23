@@ -8,6 +8,8 @@ import argparse
 
 import pytest
 
+from hw_genie.battle.engine import DEFAULT_AUTH_SERVER_URL
+
 from hw_genie.main import (
     _MULTI_MODES,
     _build_parser,
@@ -222,6 +224,7 @@ MULTI_MODES = [
     "toe",
     "seers-game",
     "fats-wish",
+    "invasion",
     "power-tournament",
     "gift-up",
     "gift-reset",
@@ -252,7 +255,7 @@ def test_multi_mode_defaults(parser):
     assert toe.progress == "line"
     assert toe.rounds == 1
     assert toe.max_attempts is None
-    assert toe.auth_server_url == "http://127.0.0.1:8765"
+    assert toe.auth_server_url == DEFAULT_AUTH_SERVER_URL
     assert toe.no_bank_best_loss is False
     assert toe.end_on_loss is False
     assert toe.no_end_on_loss is False
@@ -273,6 +276,43 @@ def test_multi_mode_defaults(parser):
     assert seers.dry_run is False
     fats = _parse(parser, ["multi", "fats-wish"])
     assert fats.dry_run is False
+    invasion = _parse(parser, ["multi", "invasion"])
+    assert invasion.dry_run is False
+    assert invasion.chapter_id is None
+    assert invasion.engine == "hybrid"
+    assert invasion.auth_server_url == DEFAULT_AUTH_SERVER_URL
+    assert invasion.stop_before_last is False
+    assert invasion.surrender_before_last is False
+    assert invasion.farm is False
+    assert invasion.max_wins is None
+    assert invasion.battle_delay is None
+    invasion_stop = _parse(
+        parser,
+        [
+            "multi",
+            "invasion",
+            "--chapter-id",
+            "3121000024",
+            "--stop-before-last",
+            "--surrender-before-last",
+        ],
+    )
+    assert invasion_stop.chapter_id == 3121000024
+    assert invasion_stop.stop_before_last is True
+    assert invasion_stop.surrender_before_last is True
+    invasion_farm = _parse(
+        parser, ["multi", "invasion", "--farm", "--max-wins", "53"]
+    )
+    assert invasion_farm.farm is True
+    assert invasion_farm.max_wins == 53
+    assert invasion_farm.battle_delay is None
+    invasion_delay = _parse(
+        parser, ["multi", "invasion", "--battle-delay", "12.5"]
+    )
+    assert invasion_delay.battle_delay == 12.5
+    single_farm = _parse(parser, ["invasion", "--farm", "--max-wins", "12"])
+    assert single_farm.farm is True
+    assert single_farm.max_wins == 12
     watch = _parse(parser, ["multi", "arena-watch"])
     assert watch.interval == 60
     assert watch.team is None
@@ -790,7 +830,7 @@ def test_epilog_examples_parse(parser):
             tokens = shlex.split(_strip_trailing_comment(stripped))
             assert tokens and tokens[0] == "hw-genie"
             examples.append((sub.prog, tokens[1:]))
-    assert len(examples) == 97
+    assert len(examples) == 101
     failures = []
     for prog, argv in examples:
         try:
@@ -1444,3 +1484,74 @@ def test_zsh_completion_skips_option_values_for_path(parser, tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "status" in result.stdout.splitlines()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["invasion", "--battle-delay", "-1"],
+        ["invasion", "--battle-delay", "nan"],
+        ["invasion", "--battle-delay", "inf"],
+        ["invasion", "--battle-delay", "abc"],
+        ["multi", "invasion", "--battle-delay", "-1"],
+        ["multi", "invasion", "--battle-delay", "nan"],
+        ["multi", "invasion", "--battle-delay", "inf"],
+        ["multi", "invasion", "--battle-delay", "abc"],
+    ],
+)
+def test_invasion_battle_delay_rejects_invalid_values(parser, argv):
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(argv)
+    assert exc.value.code == 2
+
+
+def test_multi_invasion_max_wins_requires_farm(parser, capsys):
+    from hw_genie import main
+
+    args = parser.parse_args(["multi", "invasion", "Alice", "--max-wins", "5"])
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+    assert exc.value.code == 2
+    assert "--max-wins requires --farm" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["-1", "nan", "inf"])
+def test_invasion_battle_delay_error_mentions_finite_non_negative(
+    parser, value, capsys
+):
+    with pytest.raises(SystemExit):
+        parser.parse_args(["invasion", "--battle-delay", value])
+    assert "finite non-negative" in capsys.readouterr().err
+
+
+def test_single_invasion_defaults_and_option_values(parser):
+    single = _parse(parser, ["invasion"])
+    assert single.dry_run is False
+    assert single.chapter_id is None
+    assert single.stop_before_last is False
+    assert single.surrender_before_last is False
+    assert single.farm is False
+    assert single.max_wins is None
+    assert single.battle_delay is None
+    assert single.engine == "hybrid"
+    assert single.auth_server_url == DEFAULT_AUTH_SERVER_URL
+
+    opts = _parse(
+        parser,
+        [
+            "invasion",
+            "--chapter-id",
+            "3121000024",
+            "--stop-before-last",
+            "--surrender-before-last",
+            "--engine",
+            "playwright",
+            "--auth-server-url",
+            "http://127.0.0.1:9999",
+        ],
+    )
+    assert opts.chapter_id == 3121000024
+    assert opts.stop_before_last is True
+    assert opts.surrender_before_last is True
+    assert opts.engine == "playwright"
+    assert opts.auth_server_url == "http://127.0.0.1:9999"

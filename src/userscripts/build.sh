@@ -13,7 +13,7 @@ INJECT_UPDATE_URL=""
 BUN_MINIFY=""
 
 # エントリ定義: "source:basename:expected-run-at"
-# 単一スクリプト構成。@run-at は document-start で ToE トラップを
+# 単一スクリプト構成。@run-at は document-start で ToE / Invasion トラップを
 # バンドル実行前に仕掛け、XHR フック等は DOMContentLoaded まで遅延させて
 # HW Goodwin と共存する（詳細は index.ts）。
 ENTRIES=(
@@ -66,7 +66,7 @@ done
 # --minify は bun の定数畳み込みが番兵リテラルを消去し sentinel gate が検証
 # 不能になるため、引数解析直後に明示拒否する（副作用の前に fail-fast）。
 if [[ -n "$BUN_MINIFY" ]]; then
-  echo "ERROR: --minify is incompatible with the ToE sentinel gate (bun folds the sentinel literal away, so the NORMAL/DEV rewrite cannot be verified)" >&2
+  echo "ERROR: --minify is incompatible with the ToE / Invasion sentinel gate (bun folds the sentinel literal away, so the NORMAL/DEV rewrite cannot be verified)" >&2
   exit 1
 fi
 if [[ "$VARIANT" == "dev" ]] && [[ -n "$INJECT_DOWNLOAD_URL" || -n "$INJECT_UPDATE_URL" ]]; then
@@ -136,7 +136,7 @@ build_entry() {
   # modules) in a single IIFE so no declarations leak onto the page's global
   # scope — important because other userscripts share the page (e.g. HW
   # Goodwin) and the userscript runs with @grant none.
-  # --minify は ToE sentinel gate と非互換のため引数解析時点で拒否される
+  # --minify は ToE / Invasion sentinel gate と非互換のため引数解析時点で拒否される
   # （上記 fail-fast）。$BUN_MINIFY は常に空のはずだが、構造検証コメントと
   # して残す: IIFE 構造検証はどちらの形式でも通る設計だった。
   bun build "$SCRIPT_DIR/$entry" --outfile "$DIST_DIR/bundle.tmp.js" --format=iife --target=browser $BUN_MINIFY
@@ -146,7 +146,7 @@ build_entry() {
     echo "$metadata"
     if [[ -n "$dev_name" ]]; then
       # 開発版バナー: Tampermonkey のプレビューや先頭行で開発版と分かるようにする。
-      echo "// ⚠️ DEV BUILD — ToE自動化の都度ON/OFFする開発版。常用時はOFFにすること。"
+      echo "// ⚠️ DEV BUILD — ToE / Invasion自動化の都度ON/OFFする開発版。常用時はOFFにすること。"
     fi
     echo ""
     cat "$DIST_DIR/bundle.tmp.js"
@@ -159,7 +159,7 @@ build_entry() {
     else
       sed -i "s|\[HW-Genie/ToE\]|[HW-Genie/ToE Dev]|g" "$output"
     fi
-    # DEV 版のみ ToE ブリッジを有効化する（通常版は認証キャプチャ専用）。
+    # DEV 版のみ ToE / Invasion ブリッジを有効化する（通常版は認証キャプチャ専用）。
     # Goodwin 干渉の分離 (#134)。非 minify ビルドでは番兵文字列はリテラルとして残る。
     if [[ "$OSTYPE" == "darwin"* ]]; then
       sed -i '' "s|__TOE_VARIANT_NORMAL__|__TOE_VARIANT_DEV__|g" "$output"

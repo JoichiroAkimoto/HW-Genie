@@ -262,7 +262,9 @@ class ApiAction(str, Enum):
     INVENTORY_GET = "inventoryGet"
     INVENTORY_EXCHANGE_STONES = "inventoryExchangeStones"
     SHOP_GET_ALL = "shopGetAll"
+    SHOP_GET = "shopGet"
     SHOP_BUY = "shopBuy"
+    SHOP_REFRESH = "shopRefresh"
     USER_GET_INFO = "userGetInfo"
     CLAN_GET_INFO = "clanGetInfo"
     CLAN_INVITES_SEARCH = "clanInvites_search"
@@ -301,6 +303,13 @@ class ApiAction(str, Enum):
     WHEEL_OF_FORTUNE_SPIN = "wheelOfFortune_spin"
     WHEEL_OF_FORTUNE_START_SUPER_GAME = "wheelOfFortune_startSuperGame"
     WHEEL_OF_FORTUNE_CHOOSE_SUPER_GAME = "wheelOfFortune_chooseSuperGame"
+    INVASION_GET_INFO = "invasion_getInfo"
+    INVASION_SET_ACTIVE_CHAPTER = "invasion_setActiveChapter"
+    INVASION_ROLL_EMBLEMS = "invasion_rollEmblems"
+    INVASION_SELECT_EMBLEM = "invasion_selectEmblem"
+    INVASION_BOSS_START = "invasion_bossStart"
+    INVASION_BOSS_END = "invasion_bossEnd"
+    INVASION_RESET_CHAPTER = "invasion_resetChapter"
 
 
 class ErrorName(str, Enum):

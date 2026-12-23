@@ -37,6 +37,7 @@ positional arguments:
     asgard-raid         Asgard Guild Raid boss battles (register 5 teams per boss and run them)
     seers-game          Play Seer's Game until coins run out
     fats-wish           Spin all Wish Coins and play all Treasure of Fate games
+    invasion            Clear Invasion chapter 1 (emblems, stall shop, boss battles)
     power-tournament    Show the Power Tournament group top and claim available rewards
     arena               Arena operations (status/top/plan/auto/target-watch/find-
                         enemies/snapshot/team/attack)
@@ -599,6 +600,64 @@ common options:
 examples:
   hw-genie fats-wish -a Alice --dry-run
   hw-genie fats-wish -a Alice
+```
+
+## `hw-genie invasion`
+
+```text
+usage: hw-genie invasion [-h] [--dry-run] [--chapter-id CHAPTER_ID] [--stop-before-last]
+                         [--surrender-before-last] [--farm] [--max-wins MAX_WINS]
+                         [--battle-delay BATTLE_DELAY] [--engine {hybrid,playwright}]
+                         [--auth-server-url AUTH_SERVER_URL] [--account ACCOUNT] [--debug] [--quiet]
+
+Clear an Invasion chapter from start to finish: auto-detect Titan/Hero, select emblems, buy
+fragments in the detected stall shop, and battle bosses through the game-engine bridge. --farm
+repeats chapter clears by re-entering after chapter completion, lives exhausted, 3 consecutive
+losses to the same boss, insufficient units, or --stop-before-last/--surrender-before-last until the
+remaining event quest wins are reached (or --max-wins N, which explicitly adds N wins without
+reading quest progress). When --max-wins is omitted it stops immediately if the win quest is already
+complete and falls back to 59 wins only when quest progress cannot be determined (invasion_getInfo /
+questGetAll read or parse failure, unknown event id, etc.). --dry-run only shows state, shop, and
+team plans without changing anything.
+
+options:
+  -h, --help            show this help message and exit
+  --chapter-id CHAPTER_ID
+                        Invasion chapter id (default: auto-detect from active chapter / event id)
+  --engine {hybrid,playwright}
+                        Battle simulation engine for invasion_bossEnd progress (default: hybrid via
+                        auth-server + Dev userscript)
+  --auth-server-url AUTH_SERVER_URL
+                        Auth server URL for the hybrid battle bridge (default:
+                        http://127.0.0.1:8765)
+
+execution control:
+  --dry-run             Show state/shop plan without switching chapters, buying, or battling
+  --stop-before-last    Stop before fighting the last boss
+  --surrender-before-last
+                        Stop before the last boss and send invasion_resetChapter to surrender
+  --farm                Repeat chapter clears by re-entering after completion/lives-out/3
+                        consecutive boss losses/insufficient units/stop or surrender until remaining
+                        event quest wins (or --max-wins; fallback 59 only if quest progress cannot
+                        be determined from invasion_getInfo/questGetAll)
+  --max-wins MAX_WINS   Additional wins to stop --farm at (default: remaining event quest wins;
+                        fallback 59 only when quest progress cannot be determined from
+                        invasion_getInfo/questGetAll; requires --farm)
+  --battle-delay BATTLE_DELAY
+                        Seconds to wait before each invasion_bossEnd (default: 30; for server speed
+                        checks)
+
+common options:
+  --account, -a ACCOUNT
+                        Account alias
+  --debug               Enable debug logging
+  --quiet               Suppress progress/step logs (result summaries and errors are still shown;
+                        step logs printed inside routines are not suppressed; has no effect when
+                        --debug is also given)
+
+examples:
+  hw-genie invasion -a Alice --dry-run
+  hw-genie invasion -a Alice
 ```
 
 ## `hw-genie power-tournament`
@@ -2075,6 +2134,7 @@ positional arguments:
     toe                 Titan Arena tier clear for each account
     seers-game          Play Seer's Game for each account until coins run out
     fats-wish           Spin all Wish Coins and play all Treasure of Fate games for each account
+    invasion            Clear Invasion chapter 1 for each account
     power-tournament    Power Tournament status and claimable rewards for each account
     gift-up             Max element gifts for each account (requires --yes)
     gift-reset          Drop low-power element gifts for each account (requires --yes)
@@ -2423,6 +2483,69 @@ common options:
 examples:
   hw-genie multi fats-wish --dry-run
   hw-genie multi fats-wish Alice
+```
+
+## `hw-genie multi invasion`
+
+```text
+usage: hw-genie multi invasion [-h] [--dry-run] [--chapter-id CHAPTER_ID] [--stop-before-last]
+                               [--surrender-before-last] [--farm] [--max-wins MAX_WINS]
+                               [--battle-delay BATTLE_DELAY] [--engine {hybrid,playwright}]
+                               [--auth-server-url AUTH_SERVER_URL] [--parallel PARALLEL] [--debug]
+                               [--quiet]
+                               [accounts ...]
+
+Clear an Invasion chapter for each selected account: auto-detect Titan/Hero, select emblems, buy
+fragments in the detected stall shop, and battle bosses through the game-engine bridge. --farm
+repeats chapter clears per account by re-entering after chapter completion, lives exhausted, 3
+consecutive losses to the same boss, insufficient units, or
+--stop-before-last/--surrender-before-last until the remaining event quest wins are reached (or
+--max-wins N, which explicitly adds N wins without reading quest progress). When --max-wins is
+omitted it stops immediately if the win quest is already complete and falls back to 59 wins only
+when quest progress cannot be determined (invasion_getInfo / questGetAll read or parse failure,
+unknown event id, etc.). --dry-run only shows state/shop/team plans without changing anything.
+
+positional arguments:
+  accounts              Optional account aliases to limit the run (default: all)
+
+options:
+  -h, --help            show this help message and exit
+  --chapter-id CHAPTER_ID
+                        Invasion chapter id (default: auto-detect from active chapter / event id)
+  --engine {hybrid,playwright}
+                        Battle simulation engine for invasion_bossEnd progress (default: hybrid via
+                        auth-server + Dev userscript)
+  --auth-server-url AUTH_SERVER_URL
+                        Auth server URL for the hybrid battle bridge (default:
+                        http://127.0.0.1:8765)
+
+execution control:
+  --dry-run             Show state/shop plan without switching chapters, buying, or battling
+  --stop-before-last    Stop before fighting the last boss
+  --surrender-before-last
+                        Stop before the last boss and send invasion_resetChapter to surrender
+  --farm                Repeat chapter clears by re-entering after completion/lives-out/3
+                        consecutive boss losses/insufficient units/stop or surrender until remaining
+                        event quest wins (or --max-wins; fallback 59 only if quest progress cannot
+                        be determined from invasion_getInfo/questGetAll)
+  --max-wins MAX_WINS   Additional wins to stop --farm at (default: remaining event quest wins;
+                        fallback 59 only when quest progress cannot be determined from
+                        invasion_getInfo/questGetAll; requires --farm)
+  --battle-delay BATTLE_DELAY
+                        Seconds to wait before each invasion_bossEnd (default: 30; for server speed
+                        checks)
+
+common options:
+  --parallel, -p PARALLEL
+                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)
+  --debug               Enable debug logging
+  --quiet               Suppress progress/step logs (result summaries and errors are still shown;
+                        step logs printed inside routines are not suppressed; has no effect when
+                        --debug is also given)
+
+examples:
+  hw-genie multi invasion --dry-run
+  hw-genie multi invasion Alice
 ```
 
 ## `hw-genie multi power-tournament`

@@ -122,6 +122,9 @@ def test_config_getter_for_battle_types():
     assert config_getter_for("toe") == "get_titanClanPvp"
     assert config_getter_for("pvp_manual") == "get_pvpManual"
     assert config_getter_for("challenge") == "get_pvpManual"
+    assert config_getter_for("invasion") == "get_invasion"
+    assert config_getter_for("invasion_titan") == "get_invasionTitan"
+    assert config_getter_for("invasion_boss_2758") == "get_invasionTitan"
 
 
 @pytest.mark.parametrize("battle_type", [None, "", "unknown"])
@@ -131,10 +134,29 @@ def test_config_getter_rejects_unknown_battle_type(battle_type):
 
 
 @pytest.mark.parametrize(
+    "battle_type", ["invasion", "invasion_titan", "invasion_boss_2758"]
+)
+def test_simulate_rejects_unsupported_auto_config_getter(battle_type):
+    with pytest.raises(BattleLogError, match="unsupported config getter"):
+        run_battle_simulate(
+            FakeClient(_detail(_replay(battle_type=battle_type))),
+            "Alice",
+            battle_type=battle_type,
+            config_getter=None,
+            oracle=FakeOracle(),
+        )
+
+
+@pytest.mark.parametrize(
     ("battle_type", "config_getter", "match"),
     [
         ("titan_arena", "get_pvp", "requires get_titanClanPvp"),
         ("arena", "get_bogus", "must be one of"),
+        ("invasion", "get_invasionTitan", "must be one of"),
+        ("invasion_titan", "get_invasion", "must be one of"),
+        ("arena", "get_invasion", "must be one of"),
+        ("titan_arena", "get_invasionTitan", "must be one of"),
+        ("invasion", "get_invasion", "must be one of"),
     ],
 )
 def test_simulate_rejects_mismatched_or_unknown_config_getter(

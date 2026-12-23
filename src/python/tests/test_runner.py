@@ -2821,6 +2821,51 @@ def test_cmd_multi_sigint_first_cooperative_second_forces(monkeypatch):
 
 
 @pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_sigint_second_press_forces_sig_dfl(monkeypatch):
+    """2nd Ctrl+C always restores SIG_DFL (not a captured custom handler) and exits 130."""
+    import signal
+
+    from hw_genie import main, runner
+
+    runner.reset_cancel()
+    try:
+        installed: list = []
+        restores: list = []
+
+        def custom_handler(signum, frame):
+            return None
+
+        def fake_signal(sig, handler):
+            if callable(handler):
+                installed.append(handler)
+            else:
+                restores.append(handler)
+            return None
+
+        monkeypatch.setattr(signal, "getsignal", lambda sig: custom_handler)
+        monkeypatch.setattr(signal, "signal", fake_signal)
+        monkeypatch.setattr("hw_genie.main.run_all_accounts", lambda *a, **k: {})
+        monkeypatch.setattr("hw_genie.core.run_log.record_run_log", lambda **k: None)
+
+        args = type(
+            "A",
+            (),
+            {"mode": "daily", "accounts": ["a"], "parallel": 1, "debug": False},
+        )()
+        main.cmd_multi(args)
+        handler = installed[0]
+        with pytest.raises(KeyboardInterrupt):
+            handler(signal.SIGINT, None)
+        with pytest.raises(SystemExit) as exc:
+            handler(signal.SIGINT, None)
+        assert exc.value.code == 130
+        assert restores and restores[0] is signal.SIG_DFL
+        assert restores[-1] is signal.SIG_DFL
+    finally:
+        runner.reset_cancel()
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
 def test_cmd_multi_finally_restores_dfl_when_no_orig(monkeypatch):
     """Non-main-thread / no-signal edge: never leave the custom handler installed."""
     import signal

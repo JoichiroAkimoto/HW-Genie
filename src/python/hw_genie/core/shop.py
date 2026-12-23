@@ -1,14 +1,16 @@
 """shopGetAll の取得・在庫（slots）パースの共通ヘルパー。
 
-``quests.py``（デイリー自動実行時の shopBuy reward/cost 動的解決）と
-``hero_shopping.py``（デフォルト購入対象の抽出）はどちらも同じ契約
-（``detail["response"][<shop_id>]["slots"]``）で shopGetAll を扱っていたため、
+``quests.py``（デイリー自動実行時の shopBuy reward/cost 動的解決）、
+``hero_shopping.py``（デフォルト購入対象の抽出）、``commands/invasion.py``
+（Invasion ショップ検出。``fetch_shops(call=...)`` で認証リフレッシュ・
+リトライ・sleep 付きの送信を注入）は同じ契約
+（``detail["response"][<shop_id>]["slots"]``）で shopGetAll を扱う。
 取得・パース・購入済み判定をここに一元化し、契約のドリフト（``.get("slots")``
 と ``.get("slots", {})`` の違い、bought フィルタの有無等）を防ぐ。
 """
 
 import logging
-from typing import Any
+from typing import Any, Callable
 
 from hw_genie.core.client import ApiAction, HWAuthError, HWClient
 
@@ -27,16 +29,31 @@ class ShopNotFoundError(ShopReadError):
     """在庫の取得自体は成功したが、指定 shop が在庫に存在しない。"""
 
 
-def fetch_shops(client: HWClient) -> dict[str, Any]:
+def fetch_shops(
+    client: HWClient,
+    *,
+    call: Callable[[HWClient], Any] | None = None,
+    passthrough_exceptions: tuple[type[BaseException], ...] = (),
+) -> dict[str, Any]:
     """shopGetAll を呼び、``{shop_id(str): shop}`` の辞書を返す。
+
+    ``call`` を渡すと RPC 送信をその callable に委譲する（呼び出し側で
+    認証リフレッシュ・リトライ・sleep などの前後処理を注入するため）。
+    ``passthrough_exceptions`` に一致する例外は汎用エラーに包まず再送出する。
 
     Raises:
         HWAuthError: 認証エラー（握りつぶさず再送出）
+        passthrough_exceptions: 指定された例外はそのまま再送出
         ShopReadError: 通信・API エラー、または予期しないレスポンス形式
     """
     try:
-        res = client.call({"calls": [{"name": ApiAction.SHOP_GET_ALL, "args": {}, "ident": "shopGetAll"}]})
+        if call is not None:
+            res = call(client)
+        else:
+            res = client.call({"calls": [{"name": ApiAction.SHOP_GET_ALL, "args": {}, "ident": "shopGetAll"}]})
     except HWAuthError:
+        raise
+    except passthrough_exceptions:
         raise
     except Exception as exc:  # noqa: BLE001
         raise ShopReadError(f"shopGetAll failed: {exc}") from exc
@@ -49,6 +66,12 @@ def fetch_shops(client: HWClient) -> dict[str, Any]:
     shops = detail.get("response")
     if not isinstance(shops, dict):
         raise ShopReadError("shopGetAll returned unexpected response (missing 'response' dict)")
+    if shops.get("error"):
+        reason = shops.get("reason")
+        description = shops.get("description")
+        parts = [str(part) for part in (reason, description) if part]
+        detail_text = ": ".join(parts) if parts else "error"
+        raise ShopReadError(f"shopGetAll failed ({detail_text})")
     return shops
 
 

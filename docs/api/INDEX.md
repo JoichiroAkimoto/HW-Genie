@@ -31,6 +31,7 @@ Hero WarsのAPIは、**「機能ごとに独立したメソッド (`xxxGetAll` �
 - [QUEST_API.md](./QUEST_API.html) (クエスト・ミッション・報酬)
 - [POWER_TOURNAMENT_API.md](./POWER_TOURNAMENT_API.html) (Power Tournament: 開催状態・グループランキング・報酬受取)
 - [FATS_WISH_API.md](./FATS_WISH_API.html) (Fats' Wish / Wheel of Fortune: Wish Coin spin・Treasure of Fate)
+- [INVASION_API.md](./INVASION_API.html) (Invasion: チャプター進行・エンブレム・ストールショップ・ボス戦)
 - [SHOP_API.md](./SHOP_API.html) (ショップ・資産関連)
 - [ADVENTURE_API.md](./ADVENTURE_API.html) (PVE・アドベンチャー)
 
@@ -110,6 +111,7 @@ Hero WarsのAPIは、**「機能ごとに独立したメソッド (`xxxGetAll` �
 *   **`eventPicker_getState` / `eventPicker_startGame` / `eventPicker_playRound` / `eventPicker_finishGame`**: Seer's Game の状態確認・開始・カード引き・終了（詳細は QUEST_API.md の `eventPicker_getState` 節）。
 *   **`powerTournament_getState` / `powerTournament_getGroupInfo` / `powerTournament_dailyFarm`**: Power Tournament（Hero / Titan）の開催状態・グループランキング・報酬受取（詳細は [POWER_TOURNAMENT_API.md](./POWER_TOURNAMENT_API.html)）。
 *   **`wheelOfFortune_getState` / `wheelOfFortune_getSuperPrizes` / `wheelOfFortune_spin` / `wheelOfFortune_startSuperGame` / `wheelOfFortune_chooseSuperGame`**: Fats' Wish（Wheel of Fortune）の状態確認・Wish Coin spin・Treasure of Fate（詳細は [FATS_WISH_API.md](./FATS_WISH_API.html)）。
+*   **`invasion_getInfo` / `invasion_setActiveChapter` / `invasion_rollEmblems` / `invasion_selectEmblem` / `invasion_bossStart` / `invasion_bossEnd` / `invasion_resetChapter`**: Invasion のチャプター進行・エンブレム選択・ボス戦・章サレンダー（詳細は [INVASION_API.md](./INVASION_API.html)）。
 *   **`newYear_getInfo`**: （季節イベント）新年イベント等の特定イベント情報。
 *   **`gacha_getInfo`**: 英雄の宝箱（ガチャ）の状態。
 *   **`rewardedVideo_boxyGetInfo`**: 広告視聴ボーナス（Boxy）の状態。

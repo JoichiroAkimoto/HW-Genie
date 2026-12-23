@@ -1,4 +1,5 @@
 import argparse
+import math
 import difflib
 import getpass
 import logging
@@ -14,6 +15,9 @@ from functools import partial
 from collections.abc import Callable, Iterable
 from types import FrameType
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, overload
+from hw_genie.battle.engine import (
+    DEFAULT_AUTH_SERVER_URL as _DEFAULT_AUTH_SERVER_URL,
+)
 from hw_genie.core.client import (
     HWClient,
     PlayerStatus,
@@ -113,6 +117,21 @@ def _non_negative_int(value: str) -> int:
         ) from exc
     if n < 0:
         raise argparse.ArgumentTypeError(f"must be non-negative: {value!r}")
+    return n
+
+
+def _non_negative_float(value: str) -> float:
+    """argparse type: a finite float >= 0."""
+    try:
+        n = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid non-negative float value: {value!r}"
+        ) from exc
+    if not math.isfinite(n) or n < 0:
+        raise argparse.ArgumentTypeError(
+            f"must be a finite non-negative number: {value!r}"
+        )
     return n
 
 
@@ -775,6 +794,83 @@ def cmd_fats_wish(args: argparse.Namespace) -> None:
         raise HWCliError(f"Fats' Wish failed: {result.failed} operation(s) failed")
 
 
+def cmd_invasion(args: argparse.Namespace) -> None:
+    """Invasion のチャプターを自動で 1 セット実行する"""
+    from hw_genie.commands.invasion import (
+        DEFAULT_BATTLE_DELAY_SECONDS,
+        attach_auth_refresher,
+        build_invasion_engine,
+        run_invasion,
+        run_invasion_farm,
+    )
+
+    farm = bool(getattr(args, "farm", False))
+    max_wins = getattr(args, "max_wins", None)
+    if max_wins is not None and not farm:
+        print("Error: --max-wins requires --farm", file=sys.stderr)
+        sys.exit(2)
+    battle_delay_arg = getattr(args, "battle_delay", None)
+    battle_delay = (
+        DEFAULT_BATTLE_DELAY_SECONDS
+        if battle_delay_arg is None
+        else float(battle_delay_arg)
+    )
+    account = resolve_account(args.account)
+    headers = _ensure_session(args, account)
+    client = HWClient(headers)
+    attach_auth_refresher(client, account)
+    dry_run = bool(args.dry_run)
+    chapter_id = getattr(args, "chapter_id", None)
+    engine = None
+    if not dry_run:
+        engine = build_invasion_engine(
+            dict(headers or {}),
+            engine_mode=getattr(args, "engine", "hybrid") or "hybrid",
+            auth_server_url=getattr(
+                args, "auth_server_url", _DEFAULT_AUTH_SERVER_URL
+            ),
+            account_alias=account,
+            client=client,
+        )
+    stop_before_last = bool(getattr(args, "stop_before_last", False))
+    surrender_before_last = bool(getattr(args, "surrender_before_last", False))
+    if farm:
+        result = run_invasion_farm(
+            client,
+            dry_run=dry_run,
+            chapter_id=chapter_id,
+            engine=engine,
+            account_alias=account,
+            stop_before_last=stop_before_last,
+            surrender_before_last=surrender_before_last,
+            max_wins=max_wins,
+            battle_delay=battle_delay,
+        )
+    else:
+        result = run_invasion(
+            client,
+            dry_run=dry_run,
+            chapter_id=chapter_id,
+            engine=engine,
+            account_alias=account,
+            stop_before_last=stop_before_last,
+            surrender_before_last=surrender_before_last,
+            battle_delay=battle_delay,
+        )
+    if result.interrupted:
+        print(
+            f"{Emojis.WARNING}Invasion interrupted: "
+            f"wins={result.bosses_won}, buys={result.items_bought}, "
+            f"cycles={result.cycles} (no further state changes).",
+            flush=True,
+        )
+    if result.is_failure:
+        reason = result.error or result.last_error
+        if reason:
+            raise HWCliError(f"Invasion failed: {reason}")
+        raise HWCliError(f"Invasion failed: {result.failed} operation(s) failed")
+
+
 def cmd_power_tournament(args: argparse.Namespace) -> None:
     """Power Tournament の状態・グループ上位・受取可能報酬を表示/受取する。"""
     from hw_genie.commands.power_tournament import (
@@ -1188,7 +1284,7 @@ def cmd_toe_attack(args: argparse.Namespace) -> None:
                 user_id = ""
         engine = get_default_engine(
             mode=engine_mode,
-            auth_server_url=getattr(args, "auth_server_url", "http://127.0.0.1:8765"),
+            auth_server_url=getattr(args, "auth_server_url", _DEFAULT_AUTH_SERVER_URL),
             user_id=user_id,
         )
     rival = getattr(args, "rival", None)
@@ -1230,7 +1326,7 @@ def cmd_toe_run(args: argparse.Namespace) -> None:
         try:
             summary = run_live_tier(
                 client,
-                auth_server_url=getattr(args, "auth_server_url", "http://127.0.0.1:8765"),
+                auth_server_url=getattr(args, "auth_server_url", _DEFAULT_AUTH_SERVER_URL),
                 user_id=user_id,
                 titans=titans,
                 threshold=args.threshold,
@@ -1259,7 +1355,7 @@ def cmd_toe_run(args: argparse.Namespace) -> None:
                 user_id = ""
         engine = get_default_engine(
             mode=mode,
-            auth_server_url=getattr(args, "auth_server_url", "http://127.0.0.1:8765"),
+            auth_server_url=getattr(args, "auth_server_url", _DEFAULT_AUTH_SERVER_URL),
             user_id=user_id,
         )
     else:
@@ -1999,22 +2095,25 @@ def _is_interrupted_account(mode: str, result: object | None, err: BaseException
     """True when the account's outcome was shaped by a cooperative user cancel.
 
     This is the run-log ``interrupted`` *flag* (per-entry marker), not the
-    ``summarize_toe`` display *bucket*: the flag is set for any
-    interrupt-shaped outcome (interrupt exception in toe mode, or a tier
-    summary with ``interrupted=True``), even when real errors ride along
-    (flag=True + ok=False). The summarize bucket instead shows
-    ``interrupted=True`` summaries *with* real errors as failed. A
-    non-toe ``InterruptedError`` (e.g. Ctrl+C during a daily run) is a real
-    failure there, so the exception branch is mode-gated to ``"toe"`` and
-    never leaks toe semantics into other modes.
+    ``summarize_toe`` / ``summarize_invasion`` display *bucket*: the flag is
+    set for any interrupt-shaped outcome (interrupt exception in toe/invasion
+    mode, a tier summary with ``interrupted=True``, or an ``InvasionResult``
+    with ``interrupted=True``), even when real errors ride along (flag=True +
+    ok=False). The summarize buckets instead show interrupted results *with*
+    real errors as failed. A non-cooperative ``InterruptedError`` (e.g. Ctrl+C
+    during a daily run) is a real failure there, so the exception branch is
+    mode-gated to ``"toe"`` / ``"invasion"`` and never leaks those semantics
+    into other modes.
     """
-    if mode == "toe" and _is_toe_interrupt_exc(err):
+    if mode in ("toe", "invasion") and _is_toe_interrupt_exc(err):
         return True
     if (
         mode == "toe"
         and isinstance(result, dict)
         and bool(result.get("interrupted"))
     ):
+        return True
+    if mode == "invasion" and bool(getattr(result, "interrupted", False)):
         return True
     return False
 
@@ -2152,6 +2251,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         full_routine,
         gift_reset_routine,
         gift_up_routine,
+        invasion_routine,
         is_cancelled,
         list_account_aliases,
         power_tournament_routine,
@@ -2168,6 +2268,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         summarize_consumable,
         summarize_fats_wish,
         summarize_gift,
+        summarize_invasion,
         summarize_power_tournament,
         summarize_quests,
         summarize_seers_game,
@@ -2200,6 +2301,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         "consumable",
         "seers-game",
         "fats-wish",
+        "invasion",
         "gift-up",
         "gift-reset",
         "skill-up",
@@ -2210,7 +2312,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
     ) and dry_run:
         print(
             "Error: --dry-run is only supported with the 'quests', 'consumable', 'seers-game', "
-            "'fats-wish', 'gift-up', 'gift-reset', 'skill-up', 'challenge', 'asgard-raid', "
+            "'fats-wish', 'invasion', 'gift-up', 'gift-reset', 'skill-up', 'challenge', 'asgard-raid', "
             "'power-tournament' and 'arena-watch' modes "
             "(daily/full/asgard-shop/toe/battle routines always execute their operations).",
             file=sys.stderr,
@@ -2293,6 +2395,11 @@ def cmd_multi(args: argparse.Namespace) -> None:
             print("Error: --max-power must be 0 or more", file=sys.stderr)
             sys.exit(2)
 
+    if mode == "invasion":
+        if getattr(args, "max_wins", None) is not None and not getattr(args, "farm", False):
+            print("Error: --max-wins requires --farm", file=sys.stderr)
+            sys.exit(2)
+
     if mode == "quests":
         routine = quests_routine(dry_run=dry_run)
         # dry-run は計画表示のため逐次実行（出力がアカウント順に並び、確認しやすい）
@@ -2315,6 +2422,24 @@ def cmd_multi(args: argparse.Namespace) -> None:
         max_parallel = 1 if dry_run else args.parallel
     elif mode == "fats-wish":
         routine = partial(fats_wish_routine, dry_run=dry_run)
+        # dry-run は read-only の計画表示のため逐次実行
+        max_parallel = 1 if dry_run else args.parallel
+    elif mode == "invasion":
+        _chapter = getattr(args, "chapter_id", None)
+        routine = partial(
+            invasion_routine,
+            dry_run=dry_run,
+            chapter_id=int(_chapter) if _chapter else None,
+            engine=getattr(args, "engine", "hybrid") or "hybrid",
+            auth_server_url=getattr(
+                args, "auth_server_url", _DEFAULT_AUTH_SERVER_URL
+            ),
+            stop_before_last=bool(getattr(args, "stop_before_last", False)),
+            surrender_before_last=bool(getattr(args, "surrender_before_last", False)),
+            farm=bool(getattr(args, "farm", False)),
+            max_wins=getattr(args, "max_wins", None),
+            battle_delay=getattr(args, "battle_delay", None),
+        )
         # dry-run は read-only の計画表示のため逐次実行
         max_parallel = 1 if dry_run else args.parallel
     elif mode == "power-tournament":
@@ -2386,7 +2511,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
             engine=getattr(args, "engine", "hybrid") or "hybrid",
             seeds_per_team=int(getattr(args, "seeds", 10) or 10),
             threshold=int(getattr(args, "threshold", 250) or 250),
-            auth_server_url=getattr(args, "auth_server_url", "http://127.0.0.1:8765") or "http://127.0.0.1:8765",
+            auth_server_url=getattr(args, "auth_server_url", _DEFAULT_AUTH_SERVER_URL) or _DEFAULT_AUTH_SERVER_URL,
             max_total_attempts=int(_max_attempts) if _max_attempts is not None else None,
             end_on_loss=_resolve_toe_end_on_loss(args),
             bank_best_loss=_resolve_toe_bank_best_loss(args),
@@ -2448,9 +2573,9 @@ def cmd_multi(args: argparse.Namespace) -> None:
             _toe_engine = "hybrid"
         if _toe_engine in ("hybrid", "live") and ready_accounts:
             try:
-                _toe_url = getattr(args, "auth_server_url", "http://127.0.0.1:8765") or "http://127.0.0.1:8765"
+                _toe_url = getattr(args, "auth_server_url", _DEFAULT_AUTH_SERVER_URL) or _DEFAULT_AUTH_SERVER_URL
             except Exception:
-                _toe_url = "http://127.0.0.1:8765"
+                _toe_url = _DEFAULT_AUTH_SERVER_URL
             _probe_bridge: Callable[[str], None] | None
             try:
                 from hw_genie.runner import _warn_if_bridge_unreachable as _probe_bridge
@@ -2477,7 +2602,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         _orig_sigint = signal.getsignal(signal.SIGINT)
     except Exception:  # pragma: no cover - defensive
         _orig_sigint = None
-    _sig_state: dict = {"count": 0}
+    _sig_state: dict = {"count": 0, "forced": False}
 
     def _sigint_handler(signum: int, frame: FrameType | None) -> None:  # pragma: no cover - signal path
         if _sig_state["count"] == 0:
@@ -2494,15 +2619,15 @@ def cmd_multi(args: argparse.Namespace) -> None:
             except Exception:
                 pass
             raise KeyboardInterrupt
-        # 2nd press: restore the original handler, then force an immediate
-        # abort. SystemExit(130) is not caught by the cooperative
-        # `except KeyboardInterrupt` paths (runner / tier loops), so it
-        # bypasses partial-result gathering instead of re-entering it.
+        # 2nd press: restore SIG_DFL and force an immediate abort. SIG_DFL
+        # ensures any further Ctrl+C during interpreter shutdown terminates
+        # via the OS signal instead of raising KeyboardInterrupt inside the
+        # ThreadPoolExecutor atexit join ("Exception ignored on threading
+        # shutdown"). SystemExit(130) bypasses cooperative partial-result
+        # gathering.
+        _sig_state["forced"] = True
         try:
-            if _orig_sigint is not None:
-                signal.signal(signal.SIGINT, _orig_sigint)
-            else:
-                signal.signal(signal.SIGINT, signal.SIG_DFL)
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
         except Exception:
             pass
         try:
@@ -2535,7 +2660,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
                         routine,
                         accounts=ready_accounts,
                         max_parallel=max_parallel,
-                        cooperative_wait=(mode in ("toe", "asgard-raid", "arena-watch")),
+                        cooperative_wait=(mode in ("toe", "asgard-raid", "arena-watch", "invasion")),
                     )
                     results.update(worker_results)
                 # Preserve the original (registration/request) account order.
@@ -2605,6 +2730,8 @@ def cmd_multi(args: argparse.Namespace) -> None:
                     failed = summarize_seers_game(results.items(), dry_run=dry_run)
                 elif mode == "fats-wish":
                     failed = summarize_fats_wish(results.items(), dry_run=dry_run)
+                elif mode == "invasion":
+                    failed = summarize_invasion(results.items(), dry_run=dry_run)
                 elif mode == "power-tournament":
                     failed = summarize_power_tournament(
                         results.items(), dry_run=dry_run
@@ -2665,7 +2792,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
             raise
     finally:
         try:
-            if _orig_sigint is None:
+            if _sig_state.get("forced") or _orig_sigint is None:
                 signal.signal(signal.SIGINT, signal.SIG_DFL)
             else:
                 signal.signal(signal.SIGINT, _orig_sigint)
@@ -2680,9 +2807,10 @@ def cmd_multi(args: argparse.Namespace) -> None:
         # cancel with zero real failures stays a clean complete. Real
         # failures are derived from the structured (res, err) outcome via a
         # single _build_run_log_summary call (entries with ok=False are
-        # exactly the real failures: toe interrupts already map to ok=True
-        # there); no error-text substring matching is used, and non-toe
-        # InterruptedError stays a real failure via the mode gate.
+        # exactly the real failures: toe/invasion cooperative cancels already
+        # map to ok=True there); no error-text substring matching is used,
+        # and InterruptedError in other modes stays a real failure via the
+        # mode gate.
         try:
             account_logs, _ = _build_run_log_summary(mode, results)
         except Exception:  # pragma: no cover - defensive
@@ -2772,14 +2900,13 @@ def _run_log_account_failure(
     heroes, hero skill errors / failed RPCs and unavailable statuses all count
     as failures, matching the ``failed`` counter returned by ``summarize``.
     For Fats' Wish, ``error`` or the ``failed`` count mark failure while a
-    ``NotEnough`` clean stop is ok. A
-    cooperative user cancel counts as COMPLETE (ok) for ``toe``:
-    ``InterruptedError`` entries and ``interrupted=True`` tier summaries without
-    real bridge/API errors map to None. Exceptions are reported by their first
-    message line.
+    ``NotEnough`` clean stop is ok. A cooperative user cancel counts as
+    COMPLETE (ok) for ``toe`` and ``invasion``: ``InterruptedError`` entries
+    and interrupted summaries/results without real bridge/API errors map to
+    None. Exceptions are reported by their first message line.
     """
     if err is not None:
-        if mode == "toe" and _is_toe_interrupt_exc(err):
+        if mode in ("toe", "invasion") and _is_toe_interrupt_exc(err):
             return None
         message = str(err).strip().splitlines()
         return message[0] if message else type(err).__name__
@@ -2856,6 +2983,20 @@ def _run_log_account_failure(
                 return f"{result.failed} operation(s) failed"
             return None
         return "fats-wish result unavailable"
+    if mode == "invasion":
+        from hw_genie.commands.invasion import InvasionResult
+
+        if isinstance(result, InvasionResult):
+            if result.interrupted and not result.error and not result.failed:
+                return None
+            if result.error:
+                return result.error
+            if result.failed:
+                if result.last_error:
+                    return f"invasion failed: {result.last_error}"
+                return f"{result.failed} operation(s) failed"
+            return None
+        return "invasion result unavailable"
     if mode == "power-tournament":
         from hw_genie.commands.power_tournament import PowerTournamentResult
 
@@ -3278,6 +3419,7 @@ _MULTI_MODES = (
     "toe",
     "seers-game",
     "fats-wish",
+    "invasion",
     "power-tournament",
     "gift-up",
     "gift-reset",
@@ -3824,7 +3966,7 @@ def _add_toe_tier_options(parser: argparse.ArgumentParser, *, engine_default: st
     )
     parser.add_argument(
         "--auth-server-url",
-        default="http://127.0.0.1:8765",
+        default=_DEFAULT_AUTH_SERVER_URL,
         help="auth server base URL for the JS bridge (used with --engine hybrid or live)",
     )
     parser.add_argument(
@@ -3894,6 +4036,12 @@ def _build_parser() -> argparse.ArgumentParser:
     ``parse_args``. ``parse_known_args`` applies none of them, but it
     does record argv so error usage names the deepest parser.
     """
+    from hw_genie.commands.invasion import (
+        DEFAULT_BATTLE_DELAY_SECONDS as _INV_DEFAULT_BATTLE_DELAY,
+        DEFAULT_FARM_MAX_WINS as _INV_DEFAULT_FARM_MAX_WINS,
+        MAX_LOSSES_PER_BOSS as _INV_MAX_LOSSES_PER_BOSS,
+    )
+
     parser = _ArgumentParser(
         prog="hw-genie",
         description="Hero Wars Genie CLI",
@@ -4216,6 +4364,66 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_common_options(p_fats)
     p_fats.set_defaults(func=cmd_fats_wish)
+
+    # Invasion: clear chapter 1 via emblems, stall shop and battles
+    p_inv = _subparser(
+        subparsers,
+        "invasion",
+        help="Clear Invasion chapter 1 (emblems, stall shop, boss battles)",
+        description=f"Clear an Invasion chapter from start to finish: auto-detect Titan/Hero, select emblems, buy fragments in the detected stall shop, and battle bosses through the game-engine bridge.\n--farm repeats chapter clears by re-entering after chapter completion, lives exhausted, {_INV_MAX_LOSSES_PER_BOSS} consecutive losses to the same boss, insufficient units, or --stop-before-last/--surrender-before-last until the remaining event quest wins are reached (or --max-wins N, which explicitly adds N wins without reading quest progress). When --max-wins is omitted it stops immediately if the win quest is already complete and falls back to {_INV_DEFAULT_FARM_MAX_WINS} wins only when quest progress cannot be determined (invasion_getInfo / questGetAll read or parse failure, unknown event id, etc.).\n--dry-run only shows state, shop, and team plans without changing anything.",
+        epilog='examples:\n  hw-genie invasion -a Alice --dry-run\n  hw-genie invasion -a Alice',
+    )
+    _execution_group(p_inv).add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show state/shop plan without switching chapters, buying, or battling",
+    )
+    p_inv.add_argument(
+        "--chapter-id",
+        type=_positive_int,
+        default=None,
+        help="Invasion chapter id (default: auto-detect from active chapter / event id)",
+    )
+    _execution_group(p_inv).add_argument(
+        "--stop-before-last",
+        action="store_true",
+        help="Stop before fighting the last boss",
+    )
+    _execution_group(p_inv).add_argument(
+        "--surrender-before-last",
+        action="store_true",
+        help="Stop before the last boss and send invasion_resetChapter to surrender",
+    )
+    _execution_group(p_inv).add_argument(
+        "--farm",
+        action="store_true",
+        help=f"Repeat chapter clears by re-entering after completion/lives-out/{_INV_MAX_LOSSES_PER_BOSS} consecutive boss losses/insufficient units/stop or surrender until remaining event quest wins (or --max-wins; fallback {_INV_DEFAULT_FARM_MAX_WINS} only if quest progress cannot be determined from invasion_getInfo/questGetAll)",
+    )
+    _execution_group(p_inv).add_argument(
+        "--max-wins",
+        type=_positive_int,
+        default=None,
+        help=f"Additional wins to stop --farm at (default: remaining event quest wins; fallback {_INV_DEFAULT_FARM_MAX_WINS} only when quest progress cannot be determined from invasion_getInfo/questGetAll; requires --farm)",
+    )
+    _execution_group(p_inv).add_argument(
+        "--battle-delay",
+        type=_non_negative_float,
+        default=None,
+        help=f"Seconds to wait before each invasion_bossEnd (default: {_INV_DEFAULT_BATTLE_DELAY:g}; for server speed checks)",
+    )
+    p_inv.add_argument(
+        "--engine",
+        choices=("hybrid", "playwright"),
+        default="hybrid",
+        help="Battle simulation engine for invasion_bossEnd progress (default: hybrid via auth-server + Dev userscript)",
+    )
+    p_inv.add_argument(
+        "--auth-server-url",
+        default=_DEFAULT_AUTH_SERVER_URL,
+        help=f"Auth server URL for the hybrid battle bridge (default: {_DEFAULT_AUTH_SERVER_URL})",
+    )
+    _add_common_options(p_inv)
+    p_inv.set_defaults(func=cmd_invasion)
 
     # Power Tournament (Hero / Titan): group top + claimable rewards
     p_pt = _subparser(
@@ -5264,7 +5472,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_toe_attack.add_argument(
         "--auth-server-url",
-        default="http://127.0.0.1:8765",
+        default=_DEFAULT_AUTH_SERVER_URL,
         help="auth server base URL for the JS bridge (used with --engine hybrid)",
     )
     _output_group(p_toe_attack).add_argument(
@@ -5638,6 +5846,65 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_multi_common(p_multi_fats_wish)
     p_multi_fats_wish.set_defaults(func=cmd_multi)
+
+    p_multi_invasion = _subparser(
+        multi_sub,
+        "invasion",
+        help="Clear Invasion chapter 1 for each account",
+        description=f"Clear an Invasion chapter for each selected account: auto-detect Titan/Hero, select emblems, buy fragments in the detected stall shop, and battle bosses through the game-engine bridge.\n--farm repeats chapter clears per account by re-entering after chapter completion, lives exhausted, {_INV_MAX_LOSSES_PER_BOSS} consecutive losses to the same boss, insufficient units, or --stop-before-last/--surrender-before-last until the remaining event quest wins are reached (or --max-wins N, which explicitly adds N wins without reading quest progress). When --max-wins is omitted it stops immediately if the win quest is already complete and falls back to {_INV_DEFAULT_FARM_MAX_WINS} wins only when quest progress cannot be determined (invasion_getInfo / questGetAll read or parse failure, unknown event id, etc.).\n--dry-run only shows state/shop/team plans without changing anything.",
+        epilog="examples:\n  hw-genie multi invasion --dry-run\n  hw-genie multi invasion Alice",
+    )
+    _execution_group(p_multi_invasion).add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show state/shop plan without switching chapters, buying, or battling",
+    )
+    p_multi_invasion.add_argument(
+        "--chapter-id",
+        type=_positive_int,
+        default=None,
+        help="Invasion chapter id (default: auto-detect from active chapter / event id)",
+    )
+    _execution_group(p_multi_invasion).add_argument(
+        "--stop-before-last",
+        action="store_true",
+        help="Stop before fighting the last boss",
+    )
+    _execution_group(p_multi_invasion).add_argument(
+        "--surrender-before-last",
+        action="store_true",
+        help="Stop before the last boss and send invasion_resetChapter to surrender",
+    )
+    _execution_group(p_multi_invasion).add_argument(
+        "--farm",
+        action="store_true",
+        help=f"Repeat chapter clears by re-entering after completion/lives-out/{_INV_MAX_LOSSES_PER_BOSS} consecutive boss losses/insufficient units/stop or surrender until remaining event quest wins (or --max-wins; fallback {_INV_DEFAULT_FARM_MAX_WINS} only if quest progress cannot be determined from invasion_getInfo/questGetAll)",
+    )
+    _execution_group(p_multi_invasion).add_argument(
+        "--max-wins",
+        type=_positive_int,
+        default=None,
+        help=f"Additional wins to stop --farm at (default: remaining event quest wins; fallback {_INV_DEFAULT_FARM_MAX_WINS} only when quest progress cannot be determined from invasion_getInfo/questGetAll; requires --farm)",
+    )
+    _execution_group(p_multi_invasion).add_argument(
+        "--battle-delay",
+        type=_non_negative_float,
+        default=None,
+        help=f"Seconds to wait before each invasion_bossEnd (default: {_INV_DEFAULT_BATTLE_DELAY:g}; for server speed checks)",
+    )
+    p_multi_invasion.add_argument(
+        "--engine",
+        choices=("hybrid", "playwright"),
+        default="hybrid",
+        help="Battle simulation engine for invasion_bossEnd progress (default: hybrid via auth-server + Dev userscript)",
+    )
+    p_multi_invasion.add_argument(
+        "--auth-server-url",
+        default=_DEFAULT_AUTH_SERVER_URL,
+        help=f"Auth server URL for the hybrid battle bridge (default: {_DEFAULT_AUTH_SERVER_URL})",
+    )
+    _add_multi_common(p_multi_invasion)
+    p_multi_invasion.set_defaults(func=cmd_multi)
 
     p_multi_power_tournament = _subparser(
         multi_sub,

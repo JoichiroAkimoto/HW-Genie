@@ -41,6 +41,7 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 - **Asgard Shop / Raid**: Realm Traveler ショップのバフ＋ゴールドバフ自動購入（Osh / Maestro 週を自動判定）と、ボス戦の登録最大 5 チーム自動実行＋週次・撃破・ダメージ報酬の自動受取。攻撃系は `--dry-run` / `--yes` の規約に注意してください。[asgard-shop](.agents/skills/asgard-shop/SKILL.md) / [asgard-raid](.agents/skills/asgard-raid/SKILL.md)
 - **Seer's Game**: 開始→カード4択×4→終了を Seer's Coin 枯渇まで自動周回（1ゲーム 25 コイン、毎日1回無料 JST 11:00 リセット。`--dry-run` / `--pick` / `--max-games` 対応）。[seers-game](.agents/skills/seers-game/SKILL.md)
 - **Fats' Wish**: Wish Coin をすべて spin（10 個ずつ、残りは 1 個ずつ）し、Vault of Fate をすべて Treasure of Fate（Amira's game）で消費。進行中の選択があれば再開し、`continued` が続く限り `blackBox` を選びます（`--dry-run` 対応）。[fats-wish](.agents/skills/fats-wish/SKILL.md)
+- **Invasion**: チャプター1 を Titan / Hero イベント自動判定でエンブレム選択・動的検出したストールショップでのフラグメント購入・ボス戦まで自動で1セット実行。Hero は高 power 英雄を優先編成し、ボス戦はゲームエンジン（Dev userscript ブリッジ）で server-valid な `progress` を計算。`--farm` で章完了・ライフ切れ・同じボスへの3連敗・編成不能・最終ボス手前停止/サレンダー後に章を再エントリーして、イベント勝利数クエストの残り勝利数まで周回可能（`--max-wins N` は `--farm` 必須でクエスト進捗を読まずに N 勝追加、省略時はクエスト完了なら残り0で即終了、quest progress を判定できない場合のみ59勝）。`--battle-delay`（既定30秒）でサーバーの速度検知を回避し、`multi invasion` と最終ボス手前の停止/サレンダーにも対応（`--dry-run` / `--chapter-id` / `--stop-before-last` / `--surrender-before-last` / `--max-wins` / `--engine`）。[invasion](.agents/skills/invasion/SKILL.md)
 - **Power Tournament**: Hero / Titan を自動判定し、グループ上位 N 名（既定3）と受取可能な報酬を表示・受取（`--dry-run` / `--top N`）。[power-tournament](.agents/skills/power-tournament/SKILL.md)
 - **Element Gift**: 未 MAX を power 降順に 1 体ずつ MAX（レベル 30 = 65,150 コイン）まで上げ続ける `gift up` と、低 power ヒーローのギフトを drop してコインを全額回収する `gift reset`。[element-gift](.agents/skills/element-gift/SKILL.md)
 - **Hero Skill Up**: 残りのスキルポイント（`userGetInfo` の `refillable` id=2、自然回復上限 20。20 超の報告値もそのまま消費）を未 MAX スキルへ自動配分する `skill status` / `skill up`（ポイント購入は行わず、`heroUpgradeSkill` のみ送信）。実行後は状態を再読し、実測のスキル変化を RPC 成功回数と照合して報告する。`multi skill-up` は全アカウント一括（書き込みは **`--yes` 必須**）。[hero-skill](.agents/skills/hero-skill/SKILL.md)
@@ -93,8 +94,8 @@ uv run hw-genie auth-server
 ```
 
 - Podman 環境で `docker` コマンドがない場合は `docker compose` を `podman compose` に読み替えてください（Podman Compose プロバイダーが必要です）。
-- ポート変更（ホスト直接起動）: 既定は 8765 です。`--port`（例: `uv run hw-genie auth-server --port 9000`）または `.env` の `HW_GENIE_AUTH_PORT` で変更できます（`.env` に値がある場合はシェル環境変数より `.env` が優先されるため、`.env` を編集するか `--port` を指定します）。認証サーバーを使う ToE コマンド（`toe attack` / `toe run` / `multi toe`）は `--auth-server-url http://127.0.0.1:<port>` を指定してください。
-- ポート変更時の連携: 自動キャプチャ（および ToE ブリッジ）を使う場合は、`src/userscripts/index.ts` の `AUTH_SERVER_URL` を変更し、Bun で Userscript を再ビルド・再インストールしてください（Docker Compose でも同様）。Docker Compose は 8765 固定のため、変更する場合は `docker-compose.yml` の `ports` / `HW_GENIE_AUTH_PORT` を変更して `docker compose up -d --force-recreate auth-server` を実行します。ホスト直接実行時のバインド先は `HW_GENIE_AUTH_HOST`（既定 `127.0.0.1`）です。
+- ポート変更（ホスト直接起動）: 既定は 8765 です。`--port`（例: `uv run hw-genie auth-server --port 9000`）または `.env` の `HW_GENIE_AUTH_PORT` で変更できます（`.env` に値がある場合はシェル環境変数より `.env` が優先されるため、`.env` を編集するか `--port` を指定します）。認証サーバーを使う ToE / Invasion コマンド（`toe attack` / `toe run` / `multi toe` / `invasion` / `multi invasion`）は `--auth-server-url http://127.0.0.1:<port>` を指定してください。
+- ポート変更時の連携: 自動キャプチャ（および ToE / Invasion ブリッジ）を使う場合は、`src/userscripts/index.ts` の `AUTH_SERVER_URL` を変更し、Bun で Userscript を再ビルド・再インストールしてください（Docker Compose でも同様）。Docker Compose は 8765 固定のため、変更する場合は `docker-compose.yml` の `ports` / `HW_GENIE_AUTH_PORT` を変更して `docker compose up -d --force-recreate auth-server` を実行します。ホスト直接実行時のバインド先は `HW_GENIE_AUTH_HOST`（既定 `127.0.0.1`）です。
 - 管理画面: ホスト直接起動時は `http://127.0.0.1:<port>/ui`（既定ポートなら `http://127.0.0.1:8765/ui`）で、アカウント一覧・実行履歴を閲覧できます（読み取り専用）。Docker 公開ポート経由はポート値に関係なく 403 になるため、ホスト直接起動時に利用してください。
 
 ### 3. Userscript をインストールして認証情報をキャプチャ
@@ -110,7 +111,7 @@ uv run hw-genie auth --list
 
 - 認証が反映されない場合は、ログイン済みの Hero Wars タブを再読み込みしてください。userscript がダウンロードされた場合は、Tampermonkey / Violentmonkey のダッシュボードへドラッグ＆ドロップするか、ユーティリティ等からファイルを読み込んでインストールします。
 - 手動で登録する場合は `uv run hw-genie auth --curl '...'` を使います（[認証方法](#認証方法)）。
-- Userscript の開発ビルドには Bun が必要です（[開発環境](#開発環境) 参照）。`cd src/userscripts && bun install && bash build.sh`、ToE 自動化用の Dev 版は `bash build.sh --dev` で生成した `dist/hw-genie-auth-capture-dev.user.js` を使います。詳細は [src/userscripts/README.md](src/userscripts/README.md) を参照してください。通常利用はリリース版を使ってください。
+- Userscript の開発ビルドには Bun が必要です（[開発環境](#開発環境) 参照）。`cd src/userscripts && bun install && bash build.sh`、ToE / Invasion 自動化用の Dev 版は `bash build.sh --dev` で生成した `dist/hw-genie-auth-capture-dev.user.js` を使います（Invasion の `--engine hybrid` 実戦には `configGetter` 対応の 1.0.40 以降が必要です）。詳細は [src/userscripts/README.md](src/userscripts/README.md) を参照してください。通常利用はリリース版を使ってください。
 
 ### 4. 動作確認と最初の実行
 
@@ -131,10 +132,14 @@ uv run hw-genie multi daily --parallel 4
 uv run hw-genie multi daily Alice --parallel 2
 uv run hw-genie multi full Alice --iterations 5
 
+# --yes 不要の実操作（Invasion は確認なしで実行）
+uv run hw-genie multi invasion --farm --max-wins 59
+
 # dry-run（実ゲーム操作なし。multi は終了時に run_logs を書き込みます）
 uv run hw-genie multi quests --dry-run  # 初回は既定設定を DB に初期化
 uv run hw-genie multi asgard-raid --dry-run
 uv run hw-genie multi seers-game --dry-run
+uv run hw-genie multi invasion --dry-run
 uv run hw-genie multi power-tournament --dry-run
 uv run hw-genie multi consumable --dry-run
 uv run hw-genie multi challenge --dry-run
@@ -277,9 +282,9 @@ bin/hwsa
 ```
 
 - `hwda` サービスは `hw-genie multi daily`（全アカウントのデイリールーチン）、`hwsa` は `multi full`（ヒーローレイド + ショップ + デイリー）です。サービスの command に既にモードが含まれるため、都度実行で渡すのはアカウント名と `--parallel` のみです（モードの重複指定なし）。
-- その他の単機能モード: `multi quests`（デイリークエスト自動完了のみ。daily / full は実行後に各アカウントの `quest_defaults.enabled` クエストと `guild_glyph_defaults.enabled` のグリフ強化を自動実行します）、`multi asgard-shop`（Osh / Maestro 週を自動判定）、`multi asgard-raid`（登録済みチームを slot 順に実行し週次ランキング報酬を受取。攻撃回数を消費するため **`--yes` 必須**）、`multi arena-watch`（保存済み候補を監視し out-of-band のときだけ攻撃。既定 dry-run、`--execute` 時は **`--yes` 必須**）、`multi seers-game`、`multi fats-wish`、`multi power-tournament`、`multi consumable`、`multi battle`、`multi toe`、`multi challenge`（各アカウントから実メッセージを送るため **`--yes` 必須**）、`multi gift-up` / `multi gift-reset` / `multi skill-up`（書き込みは **`--yes` 必須**）。各モードのオプション・exit 条件は該当スキル（[quest-status](.agents/skills/quest-status/SKILL.md)、[asgard-shop](.agents/skills/asgard-shop/SKILL.md)、[asgard-raid](.agents/skills/asgard-raid/SKILL.md)、[arena](.agents/skills/arena/SKILL.md)、[seers-game](.agents/skills/seers-game/SKILL.md)、[fats-wish](.agents/skills/fats-wish/SKILL.md)、[power-tournament](.agents/skills/power-tournament/SKILL.md)、[consumable](.agents/skills/consumable/SKILL.md)、[titan-arena](.agents/skills/titan-arena/SKILL.md)、[challenge](.agents/skills/challenge/SKILL.md)、[element-gift](.agents/skills/element-gift/SKILL.md)、[hero-skill](.agents/skills/hero-skill/SKILL.md)）を参照してください。
-- `multi <mode> --dry-run`: 対応は `quests` / `consumable` / `seers-game` / `fats-wish` / `power-tournament` / `gift-up` / `gift-reset` / `skill-up` / `challenge` / `asgard-raid` / `arena-watch` のみ。`daily` / `full` / `asgard-shop` / `toe` / `battle` では exit 2。
-- 呼び出し形式: `hw-genie multi <mode> [accounts...] [mode-options] [--parallel N] [--debug]`（例: `hw-genie multi toe --engine live --parallel 1 Alice`、`hw-genie multi daily Alice --iterations 5`）。`<mode>` は必須で16モードのいずれか、モード固有オプションはモードより後ろに置きます。`--parallel` / `--debug` はモードの前後どちらに置いても構いません（正規形はモード後）。ロングオプションは完全な綴りで記述します（省略形は受け付けません）。モード省略（裸の `multi`）、モード固有オプションの前置、および他のモードのオプションは起動前にエラー（exit 2）になります。
+- その他の単機能モード: `multi quests`（デイリークエスト自動完了のみ。daily / full は実行後に各アカウントの `quest_defaults.enabled` クエストと `guild_glyph_defaults.enabled` のグリフ強化を自動実行します）、`multi asgard-shop`（Osh / Maestro 週を自動判定）、`multi asgard-raid`（登録済みチームを slot 順に実行し週次ランキング報酬を受取。攻撃回数を消費するため **`--yes` 必須**）、`multi arena-watch`（保存済み候補を監視し out-of-band のときだけ攻撃。既定 dry-run、`--execute` 時は **`--yes` 必須**）、`multi seers-game`、`multi fats-wish`、`multi invasion`、`multi power-tournament`、`multi consumable`、`multi battle`、`multi toe`、`multi challenge`（各アカウントから実メッセージを送るため **`--yes` 必須**）、`multi gift-up` / `multi gift-reset` / `multi skill-up`（書き込みは **`--yes` 必須**）。各モードのオプション・exit 条件は該当スキル（[quest-status](.agents/skills/quest-status/SKILL.md)、[asgard-shop](.agents/skills/asgard-shop/SKILL.md)、[asgard-raid](.agents/skills/asgard-raid/SKILL.md)、[arena](.agents/skills/arena/SKILL.md)、[seers-game](.agents/skills/seers-game/SKILL.md)、[fats-wish](.agents/skills/fats-wish/SKILL.md)、[invasion](.agents/skills/invasion/SKILL.md)、[power-tournament](.agents/skills/power-tournament/SKILL.md)、[consumable](.agents/skills/consumable/SKILL.md)、[titan-arena](.agents/skills/titan-arena/SKILL.md)、[challenge](.agents/skills/challenge/SKILL.md)、[element-gift](.agents/skills/element-gift/SKILL.md)、[hero-skill](.agents/skills/hero-skill/SKILL.md)）を参照してください。
+- `multi <mode> --dry-run`: 対応は `quests` / `consumable` / `seers-game` / `fats-wish` / `invasion` / `power-tournament` / `gift-up` / `gift-reset` / `skill-up` / `challenge` / `asgard-raid` / `arena-watch` のみ。`daily` / `full` / `asgard-shop` / `toe` / `battle` では exit 2。
+- 呼び出し形式: `hw-genie multi <mode> [accounts...] [mode-options] [--parallel N] [--debug]`（例: `hw-genie multi toe --engine live --parallel 1 Alice`、`hw-genie multi daily Alice --iterations 5`）。`<mode>` は必須で17モードのいずれか、モード固有オプションはモードより後ろに置きます。`--parallel` / `--debug` はモードの前後どちらに置いても構いません（正規形はモード後）。ロングオプションは完全な綴りで記述します（省略形は受け付けません）。モード省略（裸の `multi`）、モード固有オプションの前置、および他のモードのオプションは起動前にエラー（exit 2）になります。
 - `--quiet`: 進捗・ステップログを抑止します（結果サマリーとエラーは表示します。`--debug` を同時指定した場合は quiet は無効になります）。同時実行数は環境変数 `HW_MAX_PARALLEL` で制限できます（0 / 未設定 = アカウント数 = 事実上無制限）。
 - `--json` 対応（単体コマンドのみ。`multi` 配下は対応しません）: `auth --list` / `--list-names`、`log ls` / `log show`、`db-check`、`arena status` / `arena top`、`quests`、`chat`、`power-tournament`、`gift status`、`skill status`、`inventory`。失敗アカウントがある場合はサマリー後に再実行コマンドを表示します。
 
@@ -367,7 +372,7 @@ uv run hw-genie auth --list --fresh  # 最新ステータスを取得して DB �
 3. Hero Wars を開くと自動的に認証情報がキャプチャされ、セッションが更新されます。
 4. `uv run hw-genie auth --list` で取得済みアカウントを確認できます。手順の詳細は[クイックスタート](#クイックスタート)も参照してください。
 
-**ポート変更**: 既定は 8765 です。ホスト直接起動時は `--port` または `.env` の `HW_GENIE_AUTH_PORT` で変更し、Docker Compose は `docker-compose.yml` の `ports` / `HW_GENIE_AUTH_PORT` を変更してコンテナを再作成し、Userscript は `src/userscripts/index.ts` の `AUTH_SERVER_URL` を変更して再ビルド・再インストールします。認証サーバーを使う ToE コマンド（`toe attack` / `toe run` / `multi toe`）は `--auth-server-url` を指定します。詳細は[クイックスタート](#クイックスタート)の手順2を参照してください。管理画面はホスト直接起動時のみ利用できます。
+**ポート変更**: 既定は 8765 です。ホスト直接起動時は `--port` または `.env` の `HW_GENIE_AUTH_PORT` で変更し、Docker Compose は `docker-compose.yml` の `ports` / `HW_GENIE_AUTH_PORT` を変更してコンテナを再作成し、Userscript は `src/userscripts/index.ts` の `AUTH_SERVER_URL` を変更して再ビルド・再インストールします。認証サーバーを使う ToE / Invasion コマンド（`toe attack` / `toe run` / `multi toe` / `invasion` / `multi invasion`）は `--auth-server-url` を指定します。詳細は[クイックスタート](#クイックスタート)の手順2を参照してください。管理画面はホスト直接起動時のみ利用できます。
 
 **起動方法の使い分け**: 認証サーバーはホスト直接実行（`uv run hw-genie auth-server`）と Docker 実行（`docker compose up -d auth-server`）のどちらでも起動できます。キャプチャ機能に違いはありません。ホスト直接実行はローカルでの一時利用・開発時に、Docker 実行は常駐・長時間運用に向きます。`TURSO_SYNC_URL` を設定した構成（ホスト側で `TURSO_READ_REMOTE=true` を有効にしていない場合）では、コンテナの auth-server は `TURSO_READ_REMOTE=true` の隔離レプリカ（`<stem>.remote.db`、既定 `data/hw_genie.remote.db`）を使い、ホスト CLI のレプリカ（`data/hw_genie.db`）との WAL 競合を構造的に回避できます。リモート URL 形式の `DATABASE_URL` 構成ではホスト CLI とコンテナが同じ `data/hw_genie.remote.db` を共有するため、同時に書き込む場合は注意してください。Turso 未設定の既定 SQLite 構成ではホスト CLI と同じ `./data/hw_genie.db` を使うため、同時に書き込む場合は注意してください。
 
