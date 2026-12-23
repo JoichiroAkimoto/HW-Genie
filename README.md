@@ -23,7 +23,7 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 - [主な機能](#主な機能)
 - [クイックスタート](#クイックスタート)
   - [一括実行（multi）の例](#一括実行multiの例)
-  - [開発中・検証中の機能（Arena / Battle / ToE）](#開発中検証中の機能arena--battle--toe)
+  - [開発中・検証中の機能（Arena / Battle / ToE / Invasion）](#開発中検証中の機能arena--battle--toe--invasion)
   - [認証方法](#認証方法)
   - [AI エージェント連携](#ai-エージェント連携)
 - [開発環境](#開発環境)
@@ -41,14 +41,14 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 - **Asgard Shop / Raid**: Realm Traveler ショップのバフ＋ゴールドバフ自動購入（Osh / Maestro 週を自動判定）と、ボス戦の登録最大 5 チーム自動実行＋週次・撃破・ダメージ報酬の自動受取。攻撃系は `--dry-run` / `--yes` の規約に注意してください。[asgard-shop](.agents/skills/asgard-shop/SKILL.md) / [asgard-raid](.agents/skills/asgard-raid/SKILL.md)
 - **Seer's Game**: 開始→カード4択×4→終了を Seer's Coin 枯渇まで自動周回（1ゲーム 25 コイン、毎日1回無料 JST 11:00 リセット。`--dry-run` / `--pick` / `--max-games` 対応）。[seers-game](.agents/skills/seers-game/SKILL.md)
 - **Fats' Wish**: Wish Coin をすべて spin（10 個ずつ、残りは 1 個ずつ）し、Vault of Fate をすべて Treasure of Fate（Amira's game）で消費。進行中の選択があれば再開し、`continued` が続く限り `blackBox` を選びます（`--dry-run` 対応）。[fats-wish](.agents/skills/fats-wish/SKILL.md)
-- **Invasion**: チャプター1 を Titan / Hero イベント自動判定でエンブレム選択・動的検出したストールショップでのフラグメント購入・ボス戦まで自動で1セット実行。Hero は高 power 英雄を優先編成し、ボス戦はゲームエンジン（Dev userscript ブリッジ）で server-valid な `progress` を計算。`--farm` で章完了・ライフ切れ・同じボスへの3連敗・編成不能・最終ボス手前停止/サレンダー後に章を再エントリーして、イベント勝利数クエストの残り勝利数まで周回可能（`--max-wins N` は `--farm` 必須でクエスト進捗を読まずに N 勝追加、省略時はクエスト完了なら残り0で即終了、quest progress を判定できない場合のみ59勝）。`--battle-delay`（既定30秒）でサーバーの速度検知を回避し、`multi invasion` と最終ボス手前の停止/サレンダーにも対応（`--dry-run` / `--chapter-id` / `--stop-before-last` / `--surrender-before-last` / `--max-wins` / `--engine`）。[invasion](.agents/skills/invasion/SKILL.md)
+- **Invasion**（開発中・実験的）: チャプター1 を Titan / Hero イベント自動判定でエンブレム選択・動的検出したストールショップでのフラグメント購入・ボス戦まで自動で1セット実行。Hero は高 power 英雄を優先編成し、ボス戦はゲームエンジン（Dev userscript ブリッジ）で server-valid な `progress` を計算。`--farm` で章完了・ライフ切れ・同じボスへの3連敗・編成不能・最終ボス手前停止/サレンダー後に章を再エントリーして、イベント勝利数クエストの残り勝利数まで周回可能（`--max-wins N` は `--farm` 必須でクエスト進捗を読まずに N 勝追加、省略時はクエスト完了なら残り0で即終了、quest progress を判定できない場合のみ59勝）。`--battle-delay`（既定30秒）でサーバーの速度検知を回避し、`multi invasion` と最終ボス手前の停止/サレンダーにも対応（`--dry-run` / `--chapter-id` / `--stop-before-last` / `--surrender-before-last` / `--max-wins` / `--engine`）。**ボス戦の `--engine hybrid` は通常版 userscript では動作せず、Dev userscript（auth-server + 1.0.40 以降）が必要**です。Dev 版の干渉リスクは [Dev userscript（ToE / Invasion 用・開発中）](#dev-userscript) を参照してください。[invasion](.agents/skills/invasion/SKILL.md)
 - **Power Tournament**: Hero / Titan を自動判定し、グループ上位 N 名（既定3）と受取可能な報酬を表示・受取（`--dry-run` / `--top N`）。[power-tournament](.agents/skills/power-tournament/SKILL.md)
 - **Element Gift**: 未 MAX を power 降順に 1 体ずつ MAX（レベル 30 = 65,150 コイン）まで上げ続ける `gift up` と、低 power ヒーローのギフトを drop してコインを全額回収する `gift reset`。[element-gift](.agents/skills/element-gift/SKILL.md)
 - **Hero Skill Up**: 残りのスキルポイント（`userGetInfo` の `refillable` id=2、自然回復上限 20。20 超の報告値もそのまま消費）を未 MAX スキルへ自動配分する `skill status` / `skill up`（ポイント購入は行わず、`heroUpgradeSkill` のみ送信）。実行後は状態を再読し、実測のスキル変化を RPC 成功回数と照合して報告する。`multi skill-up` は全アカウント一括（書き込みは **`--yes` 必須**）。[hero-skill](.agents/skills/hero-skill/SKILL.md)
 - **Consumable**: 所持 consumable の在庫確認（`hw-genie inventory`）と、登録済みアイテムの一括全消費（`consumable run`。1000 上限は分割、マトリョーシカ系は残りが無くなるまで自動反復、`--dry-run` 可）。[consumable](.agents/skills/consumable/SKILL.md)
 - **Guild Chat**: ギルドチャット、Area of Conquest（AoC）、個人チャット（PM）の履歴を表形式と要約で表示（`--type` / `--count` / `--raw` / `--json`）。[guild-chat](.agents/skills/guild-chat/SKILL.md) / [docs/api/CHAT_API.md](docs/api/CHAT_API.md)
 - **Challenge**: 個人チャットのフレンドリーチャレンジ送信・承諾・バトル（送信側・受信側のどちらでも可、`messageId` 自動特定、`multi challenge` 一括実行）。[challenge](.agents/skills/challenge/SKILL.md) / [docs/api/CHAT_API.md](docs/api/CHAT_API.md)
-- **Titan Arena (ToE)**（開発中・実験的）: 状態確認は API のみ。Raid 攻略（`--engine hybrid`）・個別戦（`--engine live`）は Dev userscript（auth-server + ToE ブリッジ）が必要です。v302 以降の個別戦/壁はゲームクライアントでの実戦が必要で、API 単独では攻略できません。[titan-arena](.agents/skills/titan-arena/SKILL.md) / [docs/api/GUILD_API.md#titan-arena-toe](docs/api/GUILD_API.md#titan-arena-toe)
+- **Titan Arena (ToE)**（開発中・実験的）: 状態確認は API のみ。Raid 攻略（`--engine hybrid`）・個別戦（`--engine live`）は Dev userscript（auth-server + ToE ブリッジ）が必要で、**通常版 userscript では動作しません**。v302 以降の個別戦/壁はゲームクライアントでの実戦が必要で、API 単独では攻略できません。Dev 版の干渉リスクは [Dev userscript（ToE / Invasion 用・開発中）](#dev-userscript) を参照してください。[titan-arena](.agents/skills/titan-arena/SKILL.md) / [docs/api/GUILD_API.md#titan-arena-toe](docs/api/GUILD_API.md#titan-arena-toe)
 - **Arena（開発中）**: 順位・チーム確認、上位プレイヤーへの攻撃、`plan` / `auto` / `target-watch`。実機検証の一部が未完了です。[arena](.agents/skills/arena/SKILL.md) / [docs/api/ARENA_API.md](docs/api/ARENA_API.md)
 - **Battle Log Corpus（開発中）**: 戦闘リプレイの取り込み・編成別の勝率集計・再シミュレーション（`battle import` / `battle stats` / `battle simulate`）。[arena スキル](.agents/skills/arena/SKILL.md) / [docs/api/ARENA_API.md](docs/api/ARENA_API.md)
 - **Multi Account**: 複数アカウントのレイド・ショッピング・デイリー等の各モードを単一プロセス内で並列実行（`hw-genie multi <mode>`）。コマンド例は[一括実行（multi）の例](#一括実行multiの例)、対応モードとオプションは[コンテナ内での全アカウント一括実行（並列）](#コンテナ内での全アカウント一括実行並列)を参照してください。
@@ -113,6 +113,23 @@ uv run hw-genie auth --list
 - 手動で登録する場合は `uv run hw-genie auth --curl '...'` を使います（[認証方法](#認証方法)）。
 - Userscript の開発ビルドには Bun が必要です（[開発環境](#開発環境) 参照）。`cd src/userscripts && bun install && bash build.sh`、ToE / Invasion 自動化用の Dev 版は `bash build.sh --dev` で生成した `dist/hw-genie-auth-capture-dev.user.js` を使います（Invasion の `--engine hybrid` 実戦には `configGetter` 対応の 1.0.40 以降が必要です）。詳細は [src/userscripts/README.md](src/userscripts/README.md) を参照してください。通常利用はリリース版を使ってください。
 
+<a id="dev-userscript"></a>
+
+#### Dev userscript（ToE / Invasion 用・開発中）
+
+ToE の実戦（`--engine hybrid` / `--engine live`）と Invasion のボス戦自動化（`--engine hybrid`）は、**通常版 userscript では動作しません**。これらを使う場合のみ、通常版とは別に配布される **Dev 版 userscript**（`hw-genie-auth-capture-dev.user.js`、`@version ...-dev`）をインストールしてください。通常版と Dev 版は名前空間が分かれており並行インストールできます。
+
+| ビルド | 用途 | ToE / Invasion ブリッジ |
+|---|---|---|
+| 通常版（`hw-genie-auth-capture.user.js`） | 認証キャプチャ・通常利用 | 実行しない |
+| Dev 版（`hw-genie-auth-capture-dev.user.js`） | ToE / Invasion 自動化の開発・検証用 | 実行する（開発中・実験的） |
+
+> **注意（開発中・干渉リスク）**: ToE / Invasion の自動化と Dev 版 userscript は**開発中・実験的**です。ゲーム更新等により予告なく動作しなくなる可能性があります。また Dev 版はゲームエンジン計算用のフック（`Object.prototype` へのトラップ設置や `/toe/*` polling 等）を有効化するため、**HW Goodwin / HWH など他のユーザースクリプトと干渉し、それらの機能を壊すリスクがあります**。Dev 版は ToE / Invasion を使うときだけ有効化し、使い終わったら無効化して通常版に戻してください。
+
+- Dev 版は [Releases](https://github.com/JoichiroAkimoto/HW-Genie/releases) の Pre-release から入手できます（ビルド方法は [src/userscripts/README.md](src/userscripts/README.md)）。
+- Invasion の `--engine hybrid` には `configGetter` 対応の Dev 版 1.0.40 以降が必要です。Invasion は `--engine playwright` も選択できますが、別途 Playwright 環境が必要です。
+- `--dry-run` や状態取得など API のみで完結する操作は通常版でも動作します。
+
 ### 4. 動作確認と最初の実行
 
 ```bash
@@ -158,9 +175,9 @@ uv run hw-genie multi challenge --yes
 # 書き込みを伴うモードは、--dry-run に対応していれば先に付けて確認してください。
 ```
 
-### 開発中・検証中の機能（Arena / Battle / ToE）
+### 開発中・検証中の機能（Arena / Battle / ToE / Invasion）
 
-Arena・戦闘ログコーパス・Titan Arena（ToE）は実装済みですが、ゲーム側の仕様・実機 DOM・戦闘計算の検証が一部未完了のため**開発中**です。以下は代表的なコマンド例で、最新の制約・オプションは各スキルと API ドキュメントを参照してください。
+Arena・戦闘ログコーパス・Titan Arena（ToE）・Invasion は実装済みですが、ゲーム側の仕様・実機 DOM・戦闘計算の検証が一部未完了のため**開発中**です。特に ToE / Invasion の実戦は Dev userscript が必要で、通常版 userscript では動作しません。Dev 版の干渉リスクは [Dev userscript（ToE / Invasion 用・開発中）](#dev-userscript) を参照してください。以下は代表的なコマンド例で、最新の制約・オプションは各スキルと API ドキュメントを参照してください。
 
 <details>
 <summary>Arena（確認・チーム・攻撃 / auto / target-watch）</summary>
@@ -210,7 +227,22 @@ uv run hw-genie toe run -a Alice --engine live    # 要 Dev userscript・前面�
 ```
 
 - v302 以降の個別戦・壁はゲームクライアントでの実戦（`--engine live`）が必要で、API 単独では攻略できません。`multi toe` は `--dry-run` 非対応です。
+- `--engine hybrid` / `--engine live` は Dev userscript が必要で、通常版では動作しません。Dev 版は HW Goodwin / HWH など他スクリプトと干渉するリスクがあるため、ToE 実行時のみ有効化してください。
 - 詳細: [titan-arena スキル](.agents/skills/titan-arena/SKILL.md) / [docs/api/GUILD_API.md#titan-arena-toe](docs/api/GUILD_API.md#titan-arena-toe)
+
+</details>
+
+<details>
+<summary>Invasion（開発中・実験的）</summary>
+
+```bash
+uv run hw-genie invasion -a Alice --dry-run
+uv run hw-genie invasion -a Alice --farm
+uv run hw-genie multi invasion --dry-run
+```
+
+- ボス戦の `--engine hybrid` は Dev userscript（1.0.40 以降）+ auth-server が必要で、通常版 userscript では動作しません。Dev 版は HW Goodwin / HWH など他スクリプトと干渉するリスクがあるため、Invasion 実行時のみ有効化してください。
+- 詳細: [invasion スキル](.agents/skills/invasion/SKILL.md) / [docs/api/INVASION_API.md](docs/api/INVASION_API.md)
 
 </details>
 

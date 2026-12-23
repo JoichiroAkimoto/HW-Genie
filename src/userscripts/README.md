@@ -204,13 +204,18 @@ python3 .github/scripts/render_brand_assets.py --check
 
 ### DEV版ビルド（ToE / Invasion 自動化時のみONにする開発版）
 
-HW Goodwin 等との干渉を避けるため、ToE / Invasion 自動化を行うときだけDEV版を
-有効化し、終わったら無効化して通常版に戻す運用を推奨します。
+**DEV 版は ToE / Invasion 自動化のための開発中・実験的なビルドです。** ToE / Invasion
+の bridge 機能は通常版では実行されず、DEV 版でのみ有効になります。HW Goodwin / HWH
+など他のユーザースクリプトとの干渉を避けるため、ToE / Invasion 自動化を行うときだけ
+DEV 版を有効化し、終わったら無効化して通常版に戻す運用を推奨します。DEV 版はゲーム
+エンジン計算用のフック（`Object.prototype` へのトラップ設置や `/toe/*` polling 等）を
+有効化するため、**HW Goodwin / HWH 等の他ユーザースクリプトと干渉し、それらの機能を
+壊すリスクがあります**。またゲーム更新等により予告なく動作しなくなる可能性があります。
 
 **通常版では ToE / Invasion の bridge 機能は実行されません**（#134）。通常版の
 バンドルは ToE / Invasion 用のトラップ設置もポーリングも一切行わず、認証
 キャプチャ専用です（コード自体はバンドルに残ります）。ToE / Invasion の実行に
-必要なエンジントラップ（`Object.prototype` への設置）は Goodwin の自動攻略と
+必要なエンジントラップ（`Object.prototype` への設置）は Goodwin 等の自動攻略と
 干渉するため、DEV 版でのみ有効化されます（ビルド時番兵 `TOE_VARIANT`
 （`__TOE_VARIANT_NORMAL__`/`__TOE_VARIANT_DEV__`）。`TOE_ENABLED` は派生フラグ。
 通常版ビルドに DEV 番兵が混入していないことは `build.sh` が検証します）。
@@ -402,7 +407,7 @@ bun test tests/
   場合は最後のキャッシュを使い、キャッシュもなければ 11:00 再起動のみになります。
 - 時刻リロードは、ページロード後に跨いだ境界を1回だけ catch-up します。
   ページロード前に過ぎた境界は、ページロード自体で最新化済みとして扱います。
-- 実機確認（HW Goodwin 併用時）:
+- 実機確認（HW Goodwin 併用時。以下は検証項目であり、他スクリプトとの完全な互換性を保証するものではありません）:
   1. HW-Genie のみ有効 → 認証成功ログが出る
   2. HW Goodwin のみ有効 → Goodwin の UI が表示される
   3. 両方有効 → 双方が機能する（Goodwin の UI 表示 + HW-Genie の認証送信）
