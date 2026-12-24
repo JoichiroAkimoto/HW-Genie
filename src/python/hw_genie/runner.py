@@ -12,6 +12,7 @@ for good concurrency and keeps each account's work isolated behind its own
 ``try/except`` so one account's failure cannot abort the others.
 """
 
+import functools
 import logging
 import re
 import sys
@@ -310,7 +311,10 @@ class _AccountPrefixStream:
                 return len(data)
             complete, _, remainder = buf.rpartition("\n")
             state["buf"] = remainder
-            text = "".join(f"[{account}] {line}\n" for line in complete.split("\n"))
+            text = "".join(
+                f"[{account}] {line}\n" if line else "\n"
+                for line in complete.split("\n")
+            )
             self._target.write(text)
             return len(data)
 
@@ -530,8 +534,11 @@ def run_all_accounts(
             hybrid engine, asgard-raid, arena-watch, and Invasion's emblem /
             shop / boss loop, which returns an ``InvasionResult`` with
             ``interrupted=True`` and partial wins/buys/cycles); other routines
-            would block until they finish. Ignored for pending futures, which
-            stay ``Interrupted``.
+            would block until they finish. Prefix-output routines (daily/full)
+            are always awaited on interrupt even when this is False so the
+            stdout prefix proxy stays installed until in-flight workers finish;
+            their completed results are absorbed rather than replaced with
+            ``InterruptedError``. Pending futures stay ``Interrupted``.
 
     Returns:
         Mapping of ``account -> (result, error)``. Entries with an error are the
@@ -580,7 +587,11 @@ def run_all_accounts(
             # Invasion boss loop), returns its partial summary/result after the
             # current attempt. Waiting keeps that progress (wins/total, buys/cycles)
             # instead of a dashes-only row; pending and non-cooperative routines
-            # stay Interrupted. A 2nd Ctrl+C raises SystemExit here and force-aborts.
+            # stay Interrupted. Prefix-output routines are always waited for so
+            # the stdout prefix proxy stays installed until workers finish, and
+            # their completed results are absorbed normally. A 2nd Ctrl+C raises
+            # SystemExit here and force-aborts.
+            wait_for_workers = cooperative_wait or prefix_enabled
             waiting_printed = False
             for fut, acc in futures.items():
                 if acc in results:
@@ -593,7 +604,7 @@ def run_all_accounts(
                 if fut.done():
                     _record_future_result(fut, acc, results, pool)
                     continue
-                if not cooperative_wait:
+                if not wait_for_workers:
                     results.setdefault(
                         acc, (None, InterruptedError("interrupted by user"))
                     )
@@ -1003,15 +1014,34 @@ def full_routine(
     )
 
 
-_PREFIX_OUTPUT_ROUTINES: frozenset[Callable[..., object]] = frozenset(
-    {daily_routine, full_routine}
-)
+def _mark_prefix_output(routine: Callable[..., object]) -> None:
+    """Mark ``routine`` so ``run_all_accounts`` prefixes its worker output."""
+    setattr(routine, "prefix_output", True)
+
+
+_mark_prefix_output(daily_routine)
+_mark_prefix_output(full_routine)
 
 
 def _prefix_output_enabled(routine: Callable[..., object]) -> bool:
-    """True when ``routine`` (or its ``partial`` target) prefixes worker output."""
-    func = getattr(routine, "func", routine)
-    return func in _PREFIX_OUTPUT_ROUTINES
+    """True when ``routine`` or a wrapped/partial target requests prefixes."""
+    seen: set[int] = set()
+    current: Any = routine
+    while True:
+        if getattr(current, "prefix_output", False):
+            return True
+        marker = id(current)
+        if marker in seen:
+            return False
+        seen.add(marker)
+        if isinstance(current, functools.partial):
+            current = current.func
+            continue
+        wrapped = getattr(current, "__wrapped__", None)
+        if wrapped is not None:
+            current = wrapped
+            continue
+        return False
 
 
 def battle_import_routine(

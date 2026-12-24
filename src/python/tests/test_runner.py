@@ -2702,11 +2702,82 @@ def test_run_all_accounts_waits_for_real_running_worker(monkeypatch):
         runner.reset_cancel()
 
 
-def test_run_all_accounts_prefix_keyboard_interrupt_waits_for_workers(monkeypatch):
-    """Prefix-enabled routines wait for in-flight workers before restoring stdout."""
+def test_run_all_accounts_prefix_keyboard_interrupt_waits_and_records(
+    monkeypatch, capsys
+):
+    """Prefix-enabled routines wait, announce, and absorb completed results."""
     from hw_genie import runner
 
     runner.reset_cancel()
+    try:
+        shutdown_calls: list[tuple[bool, bool]] = []
+
+        class _FakeFuture:
+            def __init__(self):
+                self.waited = False
+
+            def done(self):
+                return self.waited
+
+            def cancelled(self):
+                return False
+
+            def cancel(self):
+                return False
+
+            def result(self):
+                self.waited = True
+                return ("a", "done-a", None)
+
+        futures: list[_FakeFuture] = []
+
+        class _FakePool:
+            def submit(self, fn, acc, routine):
+                fut = _FakeFuture()
+                futures.append(fut)
+                return fut
+
+            def shutdown(self, wait=True, cancel_futures=False):
+                shutdown_calls.append((wait, cancel_futures))
+
+        monkeypatch.setattr(
+            runner, "ThreadPoolExecutor", lambda max_workers=None: _FakePool()
+        )
+        monkeypatch.setattr(
+            runner,
+            "as_completed",
+            lambda futures: (_ for _ in ()).throw(KeyboardInterrupt()),
+        )
+
+        results = runner.run_all_accounts(
+            runner.daily_routine, accounts=["a"], max_parallel=1
+        )
+        assert results["a"] == ("done-a", None)
+        assert futures[0].waited is True
+        assert shutdown_calls == [(True, True)]
+        assert "waiting for running account(s) to stop" in capsys.readouterr().out
+
+        # Non-prefix, non-cooperative routines stay non-blocking.
+        shutdown_calls.clear()
+        results = runner.run_all_accounts(
+            lambda c, a: None, accounts=["a"], max_parallel=1
+        )
+        assert results["a"][0] is None
+        assert isinstance(results["a"][1], InterruptedError)
+        assert futures[1].waited is False
+        assert shutdown_calls == [(False, True)]
+    finally:
+        runner.reset_cancel()
+
+
+def test_run_all_accounts_prefix_keyboard_interrupt_systemexit_propagates(monkeypatch):
+    """2nd Ctrl+C during prefix worker wait propagates SystemExit and restores stdout."""
+    import sys
+
+    from hw_genie import runner
+
+    runner.reset_cancel()
+    original_stdout = sys.stdout
     try:
         shutdown_calls: list[tuple[bool, bool]] = []
 
@@ -2721,7 +2792,7 @@ def test_run_all_accounts_prefix_keyboard_interrupt_waits_for_workers(monkeypatc
                 return False
 
             def result(self):
-                raise AssertionError("must not wait via result")
+                raise SystemExit(130)
 
         class _FakePool:
             def submit(self, fn, acc, routine):
@@ -2739,64 +2810,12 @@ def test_run_all_accounts_prefix_keyboard_interrupt_waits_for_workers(monkeypatc
             lambda futures: (_ for _ in ()).throw(KeyboardInterrupt()),
         )
 
-        results = runner.run_all_accounts(
-            runner.daily_routine, accounts=["a"], max_parallel=1
-        )
-        assert shutdown_calls == [(True, True)]
-        assert isinstance(results["a"][1], InterruptedError)
-
-        shutdown_calls.clear()
-        runner.run_all_accounts(
-            lambda c, a: None, accounts=["a"], max_parallel=1
-        )
-        assert shutdown_calls == [(False, True)]
-    finally:
-        runner.reset_cancel()
-
-
-def test_run_all_accounts_prefix_keyboard_interrupt_systemexit_propagates(monkeypatch):
-    """2nd Ctrl+C during prefix worker wait propagates SystemExit and restores stdout."""
-    import sys
-
-    from hw_genie import runner
-
-    runner.reset_cancel()
-    original_stdout = sys.stdout
-    try:
-        class _FakeFuture:
-            def done(self):
-                return False
-
-            def cancelled(self):
-                return False
-
-            def cancel(self):
-                return False
-
-            def result(self):
-                raise AssertionError("must not wait via result")
-
-        class _FakePool:
-            def submit(self, fn, acc, routine):
-                return _FakeFuture()
-
-            def shutdown(self, wait=True, cancel_futures=False):
-                raise SystemExit(130)
-
-        monkeypatch.setattr(
-            runner, "ThreadPoolExecutor", lambda max_workers=None: _FakePool()
-        )
-        monkeypatch.setattr(
-            runner,
-            "as_completed",
-            lambda futures: (_ for _ in ()).throw(KeyboardInterrupt()),
-        )
-
         with pytest.raises(SystemExit) as exc:
             runner.run_all_accounts(
                 runner.daily_routine, accounts=["a"], max_parallel=1
             )
         assert exc.value.code == 130
+        assert (False, True) in shutdown_calls
         assert sys.stdout is original_stdout
     finally:
         runner.reset_cancel()
@@ -4064,6 +4083,23 @@ def test_account_prefix_stream_prefixes_worker_lines():
     assert target.getvalue() == "main line\n[Alice] hello world\n[Alice] next\n"
 
 
+def test_account_prefix_stream_emits_bare_newline_for_blank_lines():
+    """Leading/embedded blank lines are not prefixed with a trailing space."""
+    import io
+    from hw_genie.core.utils import reset_log_account, set_log_account
+    from hw_genie.runner import _AccountPrefixStream
+
+    target = io.StringIO()
+    proxy = _AccountPrefixStream(target)
+    token = set_log_account("Alice")
+    try:
+        proxy.write("\nfirst\n\nsecond\n")
+    finally:
+        reset_log_account(token)
+
+    assert target.getvalue() == "\n[Alice] first\n\n[Alice] second\n"
+
+
 def test_account_prefix_stream_writelines_forwards_each_line():
     """writelines goes through write so prefixes/buffering/locking apply."""
     import io
@@ -4120,8 +4156,47 @@ def test_prefix_output_enabled_for_daily_full_and_partials():
         )
         is True
     )
+    assert (
+        runner._prefix_output_enabled(
+            partial(
+                partial(runner.daily_routine, item_max_iterations=1),
+                item_max_iterations=2,
+            )
+        )
+        is True
+    )
     assert runner._prefix_output_enabled(runner.quests_routine()) is False
     assert runner._prefix_output_enabled(lambda client, account: None) is False
+
+
+def test_prefix_output_enabled_unwraps_wrapped_routines():
+    """functools.wraps wrapper chains reach the marked routine via __wrapped__."""
+    import functools
+
+    from hw_genie import runner
+
+    @functools.wraps(runner.daily_routine)
+    def wrapped(*args, **kwargs):
+        return runner.daily_routine(*args, **kwargs)
+
+    assert runner._prefix_output_enabled(wrapped) is True
+
+    # Drop the copied marker so the helper must traverse __wrapped__.
+    plain = functools.wraps(runner.full_routine)(lambda *args, **kwargs: None)
+    del plain.prefix_output
+    assert runner._prefix_output_enabled(plain) is True
+
+
+def test_prefix_output_enabled_handles_non_hashable_callable():
+    from hw_genie import runner
+
+    class _UnhashableCallable:
+        __hash__ = None
+
+        def __call__(self, client, account):
+            return None
+
+    assert runner._prefix_output_enabled(_UnhashableCallable()) is False
 
 
 def test_run_all_accounts_prefixes_worker_output(monkeypatch, capsys):
