@@ -2,7 +2,7 @@
 # Mock `uv run hw-genie ...` shim used only for VHS demo recording.
 # Replays canned CLI output so the GIF never touches the real API or DB.
 # Bash 3.2+ required (macOS default bash). Not POSIX sh compatible (uses bashisms).
-# NOTE: Shop/quest output is mocked and may diverge from real CLI if upstream changes.
+# NOTE: Shop output is mocked, and auth/daily output is replayed canned text; each may diverge from real CLI if upstream changes.
 #
 # Usage (from repo root):
 #   vhs scripts/demo/demo.tape

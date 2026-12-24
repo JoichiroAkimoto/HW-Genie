@@ -12,7 +12,8 @@ x-db-env: &db-env
   TURSO_AUTH_TOKEN: ${TURSO_AUTH_TOKEN:-}
   TURSO_SYNC_INTERVAL: ${TURSO_SYNC_INTERVAL:-}
 
-# Shared environment/mounts for the bulk one-shot services (daily/full/cli).
+# Shared environment for the bulk one-shot services (daily/full/cli).
+# Mounts, build, and profiles live in x-bulk-runner.
 # Compose interpolates only the variables listed here: add new ones to this
 # map to forward them from .env.
 x-bulk-environment: &bulk-environment
@@ -30,6 +31,7 @@ x-bulk-environment: &bulk-environment
   HWGENIE_USER_UNIX: ${USER:-}
   HWGENIE_MACHINE: ${COMPUTERNAME:-}
   HWGENIE_MACHINE_UNIX: ${HOSTNAME:-}
+  HWGENIE_HOST: ${HWGENIE_HOST:-}
 
 x-bulk-runner: &bulk-runner
   build: .
