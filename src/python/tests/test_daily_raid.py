@@ -99,3 +99,98 @@ def test_daily_raid_passes_item_max_iterations(mock_hero_raid, mock_item_raid, m
     _, kwargs = mock_item_raid.call_args
     assert kwargs["max_iterations"] == 5
 
+
+
+def test_daily_raid_single_status_fetch_exchange_last(monkeypatch, mock_client, mock_sleep):
+    """daily fetches status once and exchanges after shop (compact-safe flags)."""
+    from hw_genie.commands import daily_raid as mod
+
+    client, _ = mock_client
+    events = []
+
+    from hw_genie.core.client import PlayerStatus
+
+    status = PlayerStatus(name="TestUser", level=130, gold=1000, gems=100, energy=100, arena_rank=1, grand_rank=1)
+    client.exchange_stones = MagicMock(
+        side_effect=lambda: (events.append("exchange"), MagicMock(exchange_info=None))[1]
+    )
+    client.fetch_player_status = MagicMock(
+        side_effect=lambda: (events.append("status"), status)[1]
+    )
+    monkeypatch.setattr(mod, "resolve_account", lambda alias=None: "daily_user")
+    monkeypatch.setattr(
+        mod,
+        "run_hero_raid",
+        lambda *a, **k: (events.append("hero"), ([MagicMock(status=ResponseStatus.SUCCESS)], 0, None))[1],
+    )
+    monkeypatch.setattr(
+        mod,
+        "run_item_raid",
+        lambda *a, **k: events.append("item"),
+    )
+    monkeypatch.setattr(
+        mod,
+        "run_hero_shopping",
+        lambda *a, **k: (events.append("shop"), ([], None))[1],
+    )
+
+    payload = {"mission_id": 176, "calls": []}
+    run_daily_raid(client, item_payload=payload, verbose=False)
+
+    assert events == ["hero", "item", "shop", "exchange", "status"]
+    assert client.exchange_stones.call_count == 1
+    assert client.fetch_player_status.call_count == 1
+
+
+def test_daily_raid_forwards_hero_shop_options(monkeypatch, mock_client, mock_sleep):
+    """full-style options (mission list, recovery, hero shops) reach each step."""
+    from hw_genie.commands import daily_raid as mod
+    from hw_genie.commands.hero_shopping import TARGET_SHOP_IDS
+
+    client, _ = mock_client
+    client.exchange_stones = MagicMock(return_value=MagicMock(exchange_info=None))
+    client.fetch_player_status = MagicMock(return_value=MagicMock())
+    captured = {}
+
+    def fake_hero(client, mission_ids, **kwargs):
+        captured["hero"] = (list(mission_ids), kwargs)
+        return ([], 0, None)
+
+    def fake_item(client, payload, **kwargs):
+        captured["item"] = kwargs
+
+    def fake_shop(client, **kwargs):
+        captured["shop"] = kwargs
+        return ([], None)
+
+    monkeypatch.setattr(mod, "resolve_account", lambda alias=None: "daily_user")
+    monkeypatch.setattr(mod, "run_hero_raid", fake_hero)
+    monkeypatch.setattr(mod, "run_item_raid", fake_item)
+    monkeypatch.setattr(mod, "run_hero_shopping", fake_shop)
+
+    run_daily_raid(
+        client,
+        item_payload={"mission_id": 176, "calls": []},
+        hero_mission_ids=[1, 5],
+        hero_allow_recovery=True,
+        hero_shop_ids=TARGET_SHOP_IDS,
+        exchange=False,
+        status_check=False,
+        verbose=False,
+    )
+
+    assert captured["hero"] == (
+        [1, 5],
+        {"times": 3, "allow_recovery": True, "status_check": False, "exchange": False, "verbose": False},
+    )
+    assert captured["item"]["status_check"] is False
+    assert captured["item"]["verbose"] is False
+    assert captured["shop"] == {
+        "buy_soul_shop_items": True,
+        "hero_shop_ids": TARGET_SHOP_IDS,
+        "buy_pet_potions": True,
+        "buy_town_shop_items": True,
+        "verbose": False,
+    }
+    client.exchange_stones.assert_not_called()
+    client.fetch_player_status.assert_not_called()

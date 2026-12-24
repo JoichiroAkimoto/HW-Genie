@@ -25,25 +25,25 @@ def test_daily_raid_soul_shop_purchase(mock_client, mock_sleep):
     res_h1.detail = {"response": {"reward": {}}}
     mock_responses.append(res_h1)
 
-    # 2. inventoryExchangeStones
-    res_h_ex = MagicMock()
-    res_h_ex.is_success = True
-    res_h_ex.status = ResponseStatus.SUCCESS
-    res_h_ex.detail = {"response": {"cost": {"fragmentHero": {}}}}
-    res_h_ex.exchange_info = MagicMock(stones=0)
-    mock_responses.append(res_h_ex)
-
     # --- Phase 3: Soul Shop ---
     # shopGetAll
     res_shop_all = MagicMock()
     res_shop_all.is_success = True
     res_shop_all.detail = {"response": {"8": {"slots": {"1": {"reward": {"item": {"1": 1}}, "bought": 0, "cost": {}}}}}}
     mock_responses.append(res_shop_all)
-    
+
     # shopBuy
     res_buy = MagicMock()
     res_buy.is_success = True
     mock_responses.append(res_buy)
+
+    # inventoryExchangeStones (last)
+    res_h_ex = MagicMock()
+    res_h_ex.is_success = True
+    res_h_ex.status = ResponseStatus.SUCCESS
+    res_h_ex.detail = {"response": {"cost": {"fragmentHero": {}}}}
+    res_h_ex.exchange_info = MagicMock(stones=0)
+    mock_responses.append(res_h_ex)
 
     mock_call.side_effect = mock_responses
     run_daily_raid(client)
@@ -53,7 +53,7 @@ def test_daily_raid_soul_shop_purchase(mock_client, mock_sleep):
     mock_call.assert_has_calls([
         call({'calls': [{'name': ApiAction.MISSION_GET_ALL, 'args': {}, 'ident': 'body'}]}),
         call({'calls': [{'name': ApiAction.MISSION_RAID, 'args': {'id': 1, 'times': 3}, 'context': {'actionTs': 0}, 'ident': 'body'}]}),
-        call({'calls': [{'name': ApiAction.INVENTORY_EXCHANGE_STONES, 'args': {}, 'ident': 'exchange_stones'}]}),
         call({'calls': [{'name': ApiAction.SHOP_GET_ALL, 'args': {}, 'ident': 'shopGetAll'}]}),
-        call({'calls': [{'name': ApiAction.SHOP_BUY, 'args': {'shopId': 8, 'slot': 1, 'cost': {}, 'reward': {'item': {'1': 1}}}, 'ident': 'buy_8_1'}]})
+        call({'calls': [{'name': ApiAction.SHOP_BUY, 'args': {'shopId': 8, 'slot': 1, 'cost': {}, 'reward': {'item': {'1': 1}}}, 'ident': 'buy_8_1'}]}),
+        call({'calls': [{'name': ApiAction.INVENTORY_EXCHANGE_STONES, 'args': {}, 'ident': 'exchange_stones'}]}),
     ])

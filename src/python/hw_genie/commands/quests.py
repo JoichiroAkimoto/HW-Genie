@@ -1184,6 +1184,8 @@ def run_quest_execute(
     account_alias: str | None = None,
     dry_run: bool = False,
     confirm: bool = False,
+    *,
+    verbose: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[int]]:
     """未完了デイリー（state!=3 かつ QUEST_OPERATIONS 登録）を順に実行する。
 
@@ -1214,6 +1216,7 @@ def run_quest_execute(
       ``_run_guild_glyph_phase``）。
     - 失敗した項目は ``{account, quest_id, quest_name, step, error}`` として
       返り値と標準出力の両方に報告される。
+    - ``verbose=False`` では進捗行を抑止し、1 行の集計と失敗詳細だけを出力する。
 
     Returns:
         ``(succeeded, failed, skipped)`` — 成功/失敗の各報告リストと、無効
@@ -1376,21 +1379,24 @@ def run_quest_execute(
                         print(f"    - {_rpc_display(st['rpc'])} {st['args']}")
         # グリフ活動（ギルド活動ポイント）は quest_defaults とは独立した設定で、
         # 対象クエストの有無に関係なく毎回判定する（フラグ確認は読み取りのみ）。
-        _run_guild_glyph_phase(client, account, dry_run=True, confirm=confirm, succeeded=succeeded, failures=failures)
-        print_skipped_quests(account, skipped)
+        _run_guild_glyph_phase(
+            client, account, dry_run=True, confirm=confirm, succeeded=succeeded, failures=failures, verbose=verbose
+        )
+        print_skipped_quests(account, skipped, verbose=verbose)
         return [], failures, skipped
 
 # 受領フェーズ（操作不要）
-    _claim_quests(client, claimable + guild_claimable, account, succeeded, failures)
+    _claim_quests(client, claimable + guild_claimable, account, succeeded, failures, verbose=verbose)
 
     # 実行フェーズ
     recipe_executed_in_daily = False
     for q, steps, _shop_buy_skipped in targets:
-        print(f"\n🔹 Executing {q.id} {q.name} ...")
+        if verbose:
+            print(f"\n🔹 Executing {q.id} {q.name} ...")
         all_steps_ok = True
         claim_attempted = False
         for st in steps:
-            resp = _run_quest_step(client, q, st, account, confirm, account_defaults, failures)
+            resp = _run_quest_step(client, q, st, account, confirm, account_defaults, failures, verbose=verbose)
             if resp is None:
                 all_steps_ok = False
                 break
@@ -1398,17 +1404,21 @@ def run_quest_execute(
             # レスポンスに含まれる quests 配列から対象クエストの状態を確認
             if _quest_reached_claimable(resp, q.id) and not claim_attempted:
                 if _is_claim_excluded(q):
-                    print(f"   ℹ️  {q.id} {q.name} completed but reward is manual-keep ({format_reward(q.reward)}); skipping auto-claim.")
+                    if verbose:
+                        print(f"   ℹ️  {q.id} {q.name} completed but reward is manual-keep ({format_reward(q.reward)}); skipping auto-claim.")
                     claim_attempted = True
                     if q.id != GUILD_QUEST_RECIPE_ID:
                         break
-                    print("   ℹ️  Recipe quest reward skipped (manual-keep); continuing remaining recipe steps (Sparks grinding)...")
+                    if verbose:
+                        print("   ℹ️  Recipe quest reward skipped (manual-keep); continuing remaining recipe steps (Sparks grinding)...")
                     continue
-                print(f"   ✅ {q.id} {q.name} completed (step: {_rpc_display(st['rpc'])}). Claiming reward...")
+                if verbose:
+                    print(f"   ✅ {q.id} {q.name} completed (step: {_rpc_display(st['rpc'])}). Claiming reward...")
                 claim_res = client.quest_farm(q.id)
                 if claim_res.status == ResponseStatus.SUCCESS:
                     succeeded.append({"account": account, "quest_id": q.id, "quest_name": q.name})
-                    print(f"   🎁 Reward claimed for {q.id} {q.name}")
+                    if verbose:
+                        print(f"   🎁 Reward claimed for {q.id} {q.name}")
                 else:
                     failures.append({"account": account, "quest_id": q.id, "quest_name": q.name, "step": "questFarm", "error": claim_res.error_name or "-"})
                     print(f"❌ [{account}] {q.id} {q.name} reward claim failed: {claim_res.error_name}")
@@ -1423,10 +1433,11 @@ def run_quest_execute(
                 # 「今日は実行済み扱い」になる従来動作を防ぐ）。
                 if q.id != GUILD_QUEST_RECIPE_ID:
                     break
-                print("   ℹ️  Recipe quest claim handled; continuing remaining recipe steps (Sparks grinding)...")
+                if verbose:
+                    print("   ℹ️  Recipe quest claim handled; continuing remaining recipe steps (Sparks grinding)...")
             # 全ステップ成功したが、このレスポンス群には対象クエストが含まれなかった
         else:
-            if not claim_attempted:
+            if not claim_attempted and verbose:
                 print(f"ℹ️  [{account}] {q.id} {q.name}: steps executed but claim not detected (check questGetAll).")
 
         # デイリー 10023（heroTitanGift レシピと同一）を成功させた場合は、
@@ -1455,16 +1466,23 @@ def run_quest_execute(
         confirm=confirm,
         succeeded=succeeded,
         failures=failures,
+        verbose=verbose,
     )
 
     # ギルド活動（グリフ強化で 700 アクティビティポイント）フェーズ:
     # guild_glyph_defaults.enabled=true かつ clanGetInfo の
     # activityForRuneAvailable=true のときだけ heroEnchantRune を実行する。
     _run_guild_glyph_phase(
-        client, account, dry_run=False, confirm=confirm, succeeded=succeeded, failures=failures
+        client, account, dry_run=False, confirm=confirm, succeeded=succeeded, failures=failures, verbose=verbose
     )
 
-    print_skipped_quests(account, skipped)
+    if not verbose:
+        print(
+            f"Quests: {len(succeeded)} succeeded, {len(failures)} failed, "
+            f"{len(skipped)} skipped",
+            flush=True,
+        )
+    print_skipped_quests(account, skipped, verbose=verbose)
     print_quest_failures(account, failures)
     return succeeded, failures, skipped
 
@@ -1475,6 +1493,8 @@ def _claim_quests(
     account: str,
     succeeded: list[dict[str, Any]],
     failures: list[dict[str, Any]],
+    *,
+    verbose: bool = True,
 ) -> None:
     """操作不要な claimable クエストをまとめて questFarm で受領する。
 
@@ -1486,13 +1506,16 @@ def _claim_quests(
     """
     for q in quests:
         if _is_claim_excluded(q):
-            print(f"   ℹ️  Skipping claim for {q.id} {q.name} (manual-keep: {format_reward(q.reward)})")
+            if verbose:
+                print(f"   ℹ️  Skipping claim for {q.id} {q.name} (manual-keep: {format_reward(q.reward)})")
             continue
-        print(f"\n🔹 {q.id} {q.name}: already claimable. Claiming reward...")
+        if verbose:
+            print(f"\n🔹 {q.id} {q.name}: already claimable. Claiming reward...")
         claim_res = client.quest_farm(q.id)
         if claim_res.status == ResponseStatus.SUCCESS:
             succeeded.append({"account": account, "quest_id": q.id, "quest_name": q.name})
-            print(f"   🎁 Reward claimed for {q.id} {q.name}")
+            if verbose:
+                print(f"   🎁 Reward claimed for {q.id} {q.name}")
         else:
             failures.append({"account": account, "quest_id": q.id, "quest_name": q.name, "step": "questFarm", "error": claim_res.error_name or "-"})
             print(f"❌ [{account}] {q.id} {q.name} reward claim failed: {claim_res.error_name}")
@@ -1510,6 +1533,8 @@ def _run_guild_quest_phase(
     confirm: bool,
     succeeded: list[dict[str, Any]],
     failures: list[dict[str, Any]],
+    *,
+    verbose: bool = True,
 ) -> None:
     """ギルドクエスト（Sparks of Power）フェーズを実行する。
 
@@ -1533,16 +1558,19 @@ def _run_guild_quest_phase(
         return
     guild_ids = ", ".join(str(q.id) for q in guild_active)
     if recipe_executed_in_daily:
-        print(f"\nℹ️  [{account}] Guild quests ({guild_ids}): recipe already executed via daily quest 10023 in this run; skipping duplicate recipe.")
+        if verbose:
+            print(f"\nℹ️  [{account}] Guild quests ({guild_ids}): recipe already executed via daily quest 10023 in this run; skipping duplicate recipe.")
         return
     if guild_recipe_done_today:
         last_ts = guild_defaults.get("last_recipe_at")
         at_label = format_create_time(int(last_ts)) if last_ts is not None else "today"
-        print(f"\nℹ️  [{account}] Guild quests ({guild_ids}): recipe already run today ({at_label}); skipping recipe.")
+        if verbose:
+            print(f"\nℹ️  [{account}] Guild quests ({guild_ids}): recipe already run today ({at_label}); skipping recipe.")
         return
 
     steps = _guild_recipe_steps(account_defaults, guild_defaults)
-    print(f"\n🔹 Guild quests ({guild_ids}): running recipe to gain Sparks of Power (today's run) ...")
+    if verbose:
+        print(f"\n🔹 Guild quests ({guild_ids}): running recipe to gain Sparks of Power (today's run) ...")
 
     recipe_ok = True
     for st in steps:
@@ -1578,7 +1606,8 @@ def _run_guild_quest_phase(
     if not recipe_ok:
         return
     _store_guild_recipe_run_today(account, int(time.time()))
-    print("   ✅ Recipe executed. Re-fetching quests to claim reached stages...")
+    if verbose:
+        print("   ✅ Recipe executed. Re-fetching quests to claim reached stages...")
     res2 = client.quest_get_all()
     if res2.status != ResponseStatus.SUCCESS:
         error = res2.error_name or "-"
@@ -1588,9 +1617,9 @@ def _run_guild_quest_phase(
     raw2 = res2.detail.get("response") if isinstance(res2.detail, dict) else None
     refreshed = parse_quests(raw2) if isinstance(raw2, list) else []
     reached = [q for q in refreshed if is_guild_quest(q.id) and q.is_claimable]
-    if not reached:
+    if not reached and verbose:
         print("   ℹ️  No guild quest reached claimable state yet.")
-    _claim_quests(client, reached, account, succeeded, failures)
+    _claim_quests(client, reached, account, succeeded, failures, verbose=verbose)
 
 
 def _guild_glyph_failure(account: str, step: str, error: str) -> dict[str, Any]:
@@ -1669,6 +1698,8 @@ def _run_guild_glyph_phase(
     confirm: bool,
     succeeded: list[dict[str, Any]],
     failures: list[dict[str, Any]],
+    *,
+    verbose: bool = True,
 ) -> None:
     """ギルド活動の「グリフ強化で 700 アクティビティポイント獲得」を 1 日 1 回実行する。
 
@@ -1719,7 +1750,8 @@ def _run_guild_glyph_phase(
         print(f"❌ [{account}] {GUILD_GLYPH_LABEL}: {error}; skipping.")
         return
     if not available:
-        print(f"\nℹ️  [{account}] {GUILD_GLYPH_LABEL}: already earned today (activityForRuneAvailable=false); skipping.")
+        if verbose:
+            print(f"\nℹ️  [{account}] {GUILD_GLYPH_LABEL}: already earned today (activityForRuneAvailable=false); skipping.")
         return
 
     # フラグが true でも、同一リセットサイクル内に既に成功していれば再実行しない
@@ -1728,7 +1760,8 @@ def _run_guild_glyph_phase(
     last_run = _to_int(defaults.get("last_run_at"))
     if boundary is not None and last_run is not None and last_run >= boundary:
         at_label = format_create_time(last_run)
-        print(f"\nℹ️  [{account}] {GUILD_GLYPH_LABEL}: already ran this cycle ({at_label}); skipping.")
+        if verbose:
+            print(f"\nℹ️  [{account}] {GUILD_GLYPH_LABEL}: already ran this cycle ({at_label}); skipping.")
         return
 
     args, glyph_error = _guild_glyph_args(defaults)
@@ -1739,7 +1772,8 @@ def _run_guild_glyph_phase(
 
     rpc_name = _rpc_display(ApiAction.HERO_ENCHANT_RUNE)
     if dry_run:
-        print(f"\n🔹 {GUILD_GLYPH_LABEL}: run {rpc_name} {args}{note_suffix} (not earned yet today)")
+        if verbose:
+            print(f"\n🔹 {GUILD_GLYPH_LABEL}: run {rpc_name} {args}{note_suffix} (not earned yet today)")
         return
 
     if not confirm:
@@ -1754,22 +1788,24 @@ def _run_guild_glyph_phase(
             failures.append(_guild_glyph_failure(account, rpc_name, "skipped by user"))
             return
 
-    print(f"\n🔹 [{account}] {GUILD_GLYPH_LABEL}: running {rpc_name} {args}{note_suffix} ...")
+    if verbose:
+        print(f"\n🔹 [{account}] {GUILD_GLYPH_LABEL}: running {rpc_name} {args}{note_suffix} ...")
     resp = client.quest_operation(ApiAction.HERO_ENCHANT_RUNE, args)
     if resp.status == ResponseStatus.SUCCESS:
         succeeded.append({"account": account, "quest_id": None, "quest_name": GUILD_GLYPH_LABEL})
         # 成功時のみサイクル内の実行記録を残す（失敗時は次回リトライできる）。
         set_guild_glyph_defaults(account, "last_run_at", int(time.time()))
-        print(f"   ✅ [{account}] {GUILD_GLYPH_LABEL} done (heroId={args['heroId']} tier={args['tier']}); +700 guild activity points.")
+        if verbose:
+            print(f"   ✅ [{account}] {GUILD_GLYPH_LABEL} done (heroId={args['heroId']} tier={args['tier']}); +700 guild activity points.")
         return
     error = resp.error_name or "-"
     failures.append(_guild_glyph_failure(account, rpc_name, error))
     print(f"❌ [{account}] {GUILD_GLYPH_LABEL} failed at {rpc_name}: {error}")
 
 
-def print_skipped_quests(account: str, skipped: list[int]) -> None:
+def print_skipped_quests(account: str, skipped: list[int], *, verbose: bool = True) -> None:
     """enabled=false（quest_defaults / quest_guild_defaults）のため対象外としたクエストを 1 行にまとめる。"""
-    if skipped:
+    if skipped and verbose:
         ids = ", ".join(str(q) for q in skipped)
         print(f"ℹ️  [{account}] Skipped (not enabled in quest_defaults / quest_guild_defaults): {ids}")
 
@@ -1782,6 +1818,8 @@ def _run_quest_step(
     confirm: bool,
     account_defaults: dict[int, dict[str, Any]],
     failures: list[dict[str, Any]],
+    *,
+    verbose: bool = True,
 ) -> HWResponse | None:
     """1 ステップを実行し、結果を failures に記録する。
 
@@ -1829,15 +1867,17 @@ def _run_quest_step(
             print(f"❌ [{account}] {q.id} {q.name} failed at {_rpc_display(st['rpc'])}: {exc}")
             return None
         if resp.status == ResponseStatus.SUCCESS:
-            if is_fallback:
+            if is_fallback and verbose:
                 print(f"   ⚡️ [{account}] {q.id} {q.name} recovered with fallback args {args}")
             return resp
         last_error = resp.error_name or "-"
         if is_fallback:
-            print(f"   ℹ️  [{account}] {q.id} {q.name} fallback {args} failed ({last_error}); trying next candidate...")
+            if verbose:
+                print(f"   ℹ️  [{account}] {q.id} {q.name} fallback {args} failed ({last_error}); trying next candidate...")
             continue
         if last_error in FALLBACK_ERROR_NAMES and len(args_list) > 1:
-            print(f"   💡 [{account}] {q.id} {q.name} {last_error}; retrying with fallback candidates...")
+            if verbose:
+                print(f"   💡 [{account}] {q.id} {q.name} {last_error}; retrying with fallback candidates...")
             continue
         break
     failures.append({"account": account, "quest_id": q.id, "quest_name": q.name, "step": _rpc_display(st["rpc"]), "error": last_error or "-"})

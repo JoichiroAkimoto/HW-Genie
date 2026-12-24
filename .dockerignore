@@ -19,7 +19,6 @@ node_modules/
 dist/
 tasks/
 data/
-bin/
 *.md
 *.log
 *.db

@@ -233,7 +233,7 @@ def test_supports_color_disabled_by_no_color(monkeypatch):
 
 
 def test_supports_color_forced_by_force_color(monkeypatch):
-    """FORCE_COLOR は非 TTY ストリームでも色を有効化する（hwda/hwsa 用の opt-in）。"""
+    """FORCE_COLOR は非 TTY ストリームでも色を有効化する（パイプ出力用の opt-in）。"""
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.setenv("FORCE_COLOR", "1")
     assert supports_color(_FakeStream(False))

@@ -81,3 +81,27 @@ def test_item_raid_stops_on_limit_reached(mock_client, mock_sleep):
 
     # 検証: 2 回で止まる
     assert mock_call.call_count == 2
+
+
+def test_item_raid_compact_skips_status_and_iteration_lines(mock_client, mock_sleep, capsys):
+    """Compact mode prints one summary line and skips the status fetch."""
+    client, mock_call = mock_client
+    res_success = MagicMock()
+    res_success.is_success = True
+    res_limit = MagicMock()
+    res_limit.is_success = False
+    res_limit.error_name = "limitReached"
+    mock_call.side_effect = [res_success, res_limit]
+
+    with patch("hw_genie.commands.item_raid.resolve_account", return_value="TestUser"):
+        run_item_raid(
+            client,
+            {"calls": []},
+            status_check=False,
+            verbose=False,
+        )
+
+    client.fetch_player_status.assert_not_called()
+    out = capsys.readouterr().out
+    assert "Iteration" not in out
+    assert "Item Raid: 1 successful raid(s) (stopped: limitReached)" in out

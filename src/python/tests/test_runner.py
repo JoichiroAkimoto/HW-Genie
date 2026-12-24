@@ -262,6 +262,7 @@ def test_cmd_multi_dispatch_daily(monkeypatch):
     assert exc.value.code == 1
     assert captured["accounts"] == ["a", "b"]
     assert captured["max_parallel"] == 2
+    assert getattr(captured["routine"], "prefix_output", False) is True
 
 
 @pytest.mark.usefixtures("bypass_multi_preflight")
@@ -469,13 +470,14 @@ def test_daily_routine_runs_quest_completion(monkeypatch):
 
     calls = {}
     fake_client = type("C", (), {})()
+    fake_client.exchange_stones = lambda: type("R", (), {"exchange_info": None})()
     fake_client.fetch_player_status = lambda: "status_ok"
 
-    def fake_daily(client, item_payload=None, account_alias=None, item_max_iterations=9999):
+    def fake_daily(client, **kwargs):
         return "ok"
 
-    def fake_quests(client, account_alias=None, dry_run=False, confirm=False):
-        calls["quests"] = (account_alias, dry_run, confirm)
+    def fake_quests(client, account_alias=None, dry_run=False, confirm=False, verbose=True):
+        calls["quests"] = (account_alias, dry_run, confirm, verbose)
         # quest failures are reported by the command, not raised
         return ([], [{"account": account_alias, "quest_id": 1, "quest_name": "q", "step": "x", "error": "boom"}], [])
 
@@ -487,7 +489,7 @@ def test_daily_routine_runs_quest_completion(monkeypatch):
     )
 
     assert runner.daily_routine(fake_client, "acc") == "status_ok"
-    assert calls["quests"] == ("acc", False, True)
+    assert calls["quests"] == ("acc", False, True, False)
 
 
 def test_summarize_quests_counts_failures(capsys):
@@ -890,43 +892,68 @@ def test_daily_routine_invokes_run_daily_raid(monkeypatch):
     from hw_genie import runner
 
     calls = {}
-    fake_client = type("C", (), {})()
-    fake_client.fetch_player_status = lambda: "status_ok"
+    events = []
 
-    def fake_daily(client, item_payload=None, account_alias=None, item_max_iterations=9999):
+    class FakeClient:
+        def exchange_stones(self):
+            events.append("exchange")
+            return type("R", (), {"exchange_info": None})()
+
+        def fetch_player_status(self):
+            events.append("status")
+            return "status_ok"
+
+    fake_client = FakeClient()
+
+    def fake_daily(client, item_payload=None, account_alias=None, item_max_iterations=9999, **kwargs):
         calls["client"] = client
         calls["account"] = account_alias
         calls["item_payload"] = item_payload
+        calls["kwargs"] = kwargs
+        events.append("daily")
         return "ok"
 
+    def fake_quests(*args, **kwargs):
+        events.append("quests")
+        return ([], [])
+
     monkeypatch.setattr("hw_genie.commands.daily_raid.run_daily_raid", fake_daily)
-    monkeypatch.setattr(
-        "hw_genie.commands.quests.run_quest_execute",
-        lambda *a, **k: ([], []),
-    )
+    monkeypatch.setattr("hw_genie.commands.quests.run_quest_execute", fake_quests)
     monkeypatch.setattr(
         "hw_genie.core.session_manager.SessionManager.build_item_raid_payload",
         lambda account="default": {"mission_id": 123, "calls": [{"args": {"id": 123}}]},
     )
-    # daily_routine now returns the fetched PlayerStatus for the summary table
-    # and builds an item-raid payload from the stored mission id so item raid
-    # actually runs (regression: passing None skipped item raid entirely).
+    # daily_routine returns the fetched PlayerStatus for the summary table,
+    # runs quests, then exchanges stones once and fetches status once.
     assert runner.daily_routine(fake_client, "acc") == "status_ok"
     assert calls["client"] is fake_client
     assert calls["account"] == "acc"
-    assert calls["item_payload"] is not None
     assert calls["item_payload"]["mission_id"] == 123
     assert calls["item_payload"]["calls"][0]["args"]["id"] == 123
+    assert calls["kwargs"] == {
+        "hero_mission_ids": None,
+        "hero_allow_recovery": False,
+        "hero_shop_ids": None,
+        "exchange": False,
+        "status_check": False,
+        "verbose": False,
+    }
+    assert events == ["daily", "quests", "exchange", "status"]
 
 
 def test_daily_routine_threads_item_max_iterations(monkeypatch):
     from hw_genie import runner
 
-    fake_client = type("C", (), {})()
-    fake_client.fetch_player_status = lambda: "status_ok"
+    class FakeClient:
+        def exchange_stones(self):
+            return type("R", (), {"exchange_info": None})()
+
+        def fetch_player_status(self):
+            return "status_ok"
+
     captured = {}
 
-    def fake_daily(client, item_payload=None, account_alias=None, item_max_iterations=9999):
+    def fake_daily(client, item_payload=None, account_alias=None, item_max_iterations=9999, **kwargs):
         captured["item_max_iterations"] = item_max_iterations
         return "ok"
 
@@ -939,29 +966,27 @@ def test_daily_routine_threads_item_max_iterations(monkeypatch):
         lambda account="default": {"mission_id": 123, "calls": [{"args": {"id": 123}}]},
     )
 
-    runner.daily_routine(fake_client, "acc", item_max_iterations=7)
+    runner.daily_routine(FakeClient(), "acc", item_max_iterations=7)
     assert captured["item_max_iterations"] == 7
 
 
 def test_full_routine_threads_item_max_iterations(monkeypatch):
     from hw_genie import runner
 
-    fake_client = MagicMock()
+    class FakeClient:
+        def exchange_stones(self):
+            return type("R", (), {"exchange_info": None})()
 
-    def fake_hero_raid(client, mission_ids, times=3, allow_recovery=True):
-        return ("hero_res", 0, None)
+        def fetch_player_status(self):
+            return "status_ok"
 
-    def fake_shop(client, buy_soul_shop_items=True, hero_shop_ids=None, buy_pet_potions=True, buy_town_shop_items=True):
-        captured["shop"] = (client, buy_soul_shop_items, hero_shop_ids, buy_town_shop_items)
+    calls = {}
 
-    captured = {}
-
-    def fake_daily(client, item_payload=None, account_alias=None, item_max_iterations=9999):
-        captured["item_max_iterations"] = item_max_iterations
+    def fake_daily(client, item_payload=None, account_alias=None, item_max_iterations=9999, **kwargs):
+        calls["item_max_iterations"] = item_max_iterations
+        calls["kwargs"] = kwargs
         return "ok"
 
-    monkeypatch.setattr("hw_genie.commands.hero_raid.run_hero_raid", fake_hero_raid)
-    monkeypatch.setattr("hw_genie.commands.hero_shopping.run_hero_shopping", fake_shop)
     monkeypatch.setattr("hw_genie.commands.daily_raid.run_daily_raid", fake_daily)
     monkeypatch.setattr(
         "hw_genie.commands.quests.run_quest_execute", lambda *a, **k: ([], [])
@@ -970,20 +995,28 @@ def test_full_routine_threads_item_max_iterations(monkeypatch):
         "hw_genie.commands.hero_shopping.TARGET_SHOP_IDS", ["SHOP1"]
     )
 
-    runner.full_routine(fake_client, "acc", item_max_iterations=3)
-    assert captured["item_max_iterations"] == 3
-    # full 直下の Town 買いは有効で渡ること
-    assert captured["shop"][3] is True
+    runner.full_routine(FakeClient(), "acc", item_max_iterations=3)
+    assert calls["item_max_iterations"] == 3
+    assert calls["kwargs"]["hero_allow_recovery"] is True
+    assert calls["kwargs"]["hero_shop_ids"] == ["SHOP1"]
+    assert calls["kwargs"]["exchange"] is False
+    assert calls["kwargs"]["status_check"] is False
+    assert calls["kwargs"]["verbose"] is False
 
 
 def test_daily_routine_skips_item_raid_without_mission_id(monkeypatch):
     from hw_genie import runner
 
     calls = {}
-    fake_client = type("C", (), {})()
-    fake_client.fetch_player_status = lambda: "status_ok"
 
-    def fake_daily(client, item_payload=None, account_alias=None, item_max_iterations=9999):
+    class FakeClient:
+        def exchange_stones(self):
+            return type("R", (), {"exchange_info": None})()
+
+        def fetch_player_status(self):
+            return "status_ok"
+
+    def fake_daily(client, item_payload=None, account_alias=None, item_max_iterations=9999, **kwargs):
         calls["item_payload"] = item_payload
         return "ok"
 
@@ -996,7 +1029,7 @@ def test_daily_routine_skips_item_raid_without_mission_id(monkeypatch):
         "hw_genie.core.session_manager.SessionManager.build_item_raid_payload",
         lambda account="default": None,
     )
-    runner.daily_routine(fake_client, "acc")
+    runner.daily_routine(FakeClient(), "acc")
     # No stored mission id -> item raid is skipped (None), not a broken payload.
     assert calls["item_payload"] is None
 
@@ -1020,80 +1053,72 @@ def test_build_item_raid_payload_shape(monkeypatch):
     assert SessionManager.build_item_raid_payload("acc") is None
 
 
-def test_full_routine_invokes_subroutines(monkeypatch):
+def test_full_routine_single_hero_raid_shop_and_exchange(monkeypatch):
+    """full runs one hero raid, one merged shop, one exchange after quests, one status fetch."""
     from hw_genie import runner
+    from hw_genie.commands.hero_raid import DEFAULT_HERO_MISSION_IDS
+    from hw_genie.commands.hero_shopping import PET_POTION_SLOT_ID  # noqa: F401 - import check
+    from hw_genie.commands.hero_shopping import TARGET_SHOP_IDS
 
-    fake_client = MagicMock()
-    captured = {}
+    events = []
 
-    def fake_hero_raid(client, mission_ids, times=3, allow_recovery=True):
-        captured["hero"] = (client, mission_ids, times, allow_recovery)
-        return ("hero_res", 0, None)
+    class FakeClient:
+        def exchange_stones(self):
+            events.append("exchange")
+            return type("R", (), {"exchange_info": None})()
 
-    def fake_shop(client, buy_soul_shop_items=True, hero_shop_ids=None, buy_pet_potions=True, buy_town_shop_items=True):
-        captured["shop"] = (client, hero_shop_ids, buy_town_shop_items)
+        def fetch_player_status(self):
+            events.append("status")
+            return "status_ok"
 
-    monkeypatch.setattr("hw_genie.commands.hero_raid.run_hero_raid", fake_hero_raid)
-    monkeypatch.setattr("hw_genie.commands.hero_shopping.run_hero_shopping", fake_shop)
-    monkeypatch.setattr("hw_genie.commands.daily_raid.run_daily_raid", lambda *a, **k: "daily_ok")
+        def sleep(self):
+            pass
+
+    fake_client = FakeClient()
+
+    def fake_hero_raid(client, mission_ids, times=3, allow_recovery=True, **kwargs):
+        events.append("hero")
+        assert list(mission_ids) == list(DEFAULT_HERO_MISSION_IDS)
+        assert times == 3
+        assert allow_recovery is True
+        assert kwargs == {
+            "status_check": False,
+            "exchange": False,
+            "verbose": False,
+        }
+        return ([], 0, None)
+
+    def fake_item_raid(client, payload, **kwargs):
+        events.append("item")
+        assert kwargs == {"account": "acc", "max_iterations": 9999, "status_check": False, "verbose": False}
+
+    def fake_shop(client, **kwargs):
+        events.append("shop")
+        assert kwargs == {
+            "buy_soul_shop_items": True,
+            "hero_shop_ids": TARGET_SHOP_IDS,
+            "buy_pet_potions": True,
+            "buy_town_shop_items": True,
+            "verbose": False,
+        }
+        return ([], None)
+
+    def fake_quests(client, **kwargs):
+        events.append("quests")
+        assert kwargs == {"account_alias": "acc", "dry_run": False, "confirm": True, "verbose": False}
+        return ([], [])
+
+    monkeypatch.setattr("hw_genie.commands.daily_raid.run_hero_raid", fake_hero_raid)
+    monkeypatch.setattr("hw_genie.commands.daily_raid.run_item_raid", fake_item_raid)
+    monkeypatch.setattr("hw_genie.commands.daily_raid.run_hero_shopping", fake_shop)
+    monkeypatch.setattr("hw_genie.commands.quests.run_quest_execute", fake_quests)
     monkeypatch.setattr(
-        "hw_genie.commands.quests.run_quest_execute",
-        lambda *a, **k: ([], []),
-    )
-    # TARGET_SHOP_IDS is imported inside full_routine at call time from the
-    # hero_shopping module, so patch the attribute there.
-    monkeypatch.setattr(
-        "hw_genie.commands.hero_shopping.TARGET_SHOP_IDS", ["SHOP1"]
-    )
-
-    runner.full_routine(fake_client, "acc")
-
-    assert captured["hero"] == (fake_client, None, 3, True)
-    assert captured["shop"][0] is fake_client
-    assert captured["shop"][1] == ["SHOP1"]
-    # full 直下の Town 買いは有効で渡ること
-    assert captured["shop"][2] is True
-    fake_client.exchange_stones.assert_called_once()
-
-
-def test_full_routine_runs_hero_raid_twice(monkeypatch):
-    """`full` mode mirrors legacy bin/hwsa: hero raid (raid hero) THEN daily
-    (which hero-raids again with the fixed mission list). Document intent."""
-    from hw_genie import runner
-    from hw_genie.commands import hero_raid as hero_raid_mod
-    from hw_genie.commands.daily_raid import HERO_MISSION_IDS
-
-    fake_client = MagicMock()
-    hero_calls = []
-    daily_called = {"v": False}
-
-    def fake_hero_raid(client, mission_ids, times=3, allow_recovery=True):
-        hero_calls.append((mission_ids, allow_recovery))
-        return ("hero_res", 0, None)
-
-    def spy_daily_raid(client, item_payload=None, account_alias=None, item_max_iterations=9999):
-        # Faithfully mirror run_daily_raid: it calls run_hero_raid with the
-        # fixed HERO_MISSION_IDS and allow_recovery=False. By invoking the
-        # (patched) hero_raid module reference we exercise the real contract.
-        hero_raid_mod.run_hero_raid(client, HERO_MISSION_IDS, times=3, allow_recovery=False)
-        daily_called["v"] = True
-
-    monkeypatch.setattr("hw_genie.commands.hero_raid.run_hero_raid", fake_hero_raid)
-    monkeypatch.setattr("hw_genie.commands.hero_shopping.run_hero_shopping", lambda *a, **k: None)
-    monkeypatch.setattr("hw_genie.commands.daily_raid.run_daily_raid", spy_daily_raid)
-    monkeypatch.setattr(
-        "hw_genie.commands.quests.run_quest_execute",
-        lambda *a, **k: ([], []),
+        "hw_genie.core.session_manager.SessionManager.build_item_raid_payload",
+        lambda account="default": {"mission_id": 123, "calls": [{"args": {"id": 123}}]},
     )
 
-    runner.full_routine(fake_client, "acc")
-    # expect exactly two hero-raid invocations (raid hero + daily's hero raid)
-    assert len(hero_calls) == 2
-    assert daily_called["v"] is True
-    # first: all missions, recovery allowed; second: fixed HERO_MISSION_IDS, no recovery
-    assert hero_calls[0][1] is True
-    assert hero_calls[1][1] is False
-    assert hero_calls[1][0] == HERO_MISSION_IDS
+    assert runner.full_routine(fake_client, "acc") == "status_ok"
+    assert events == ["hero", "item", "shop", "quests", "exchange", "status"]
 
 
 @pytest.mark.usefixtures("bypass_multi_preflight")
@@ -3916,3 +3941,46 @@ def test_render_table_styler_receives_per_physical_line():
     assert (0, "second") in seen
     assert (0, "first\nsecond") not in seen
     assert (1, "value") in seen
+
+
+def test_account_prefix_stream_prefixes_worker_lines():
+    """Worker output is prefixed once per completed line; main-thread output is untouched."""
+    import io
+    from hw_genie.core.utils import reset_log_account, set_log_account
+    from hw_genie.runner import _AccountPrefixStream
+
+    target = io.StringIO()
+    proxy = _AccountPrefixStream(target)
+    proxy.write("main line\n")
+
+    token = set_log_account("Alice")
+    try:
+        proxy.write("hello")
+        proxy.write(" world\nnext")
+        proxy.flush_account("Alice")
+    finally:
+        reset_log_account(token)
+
+    assert target.getvalue() == "main line\n[Alice] hello world\n[Alice] next"
+
+
+def test_run_all_accounts_prefixes_worker_output(monkeypatch, capsys):
+    """Routines marked prefix_output get [account] prefixes in run_all_accounts."""
+    import hw_genie.runner as runner
+
+    monkeypatch.setattr(
+        "hw_genie.runner.load_session_headers",
+        lambda acc: {"x-auth-token": acc},
+    )
+    monkeypatch.setattr("hw_genie.runner.HWClient", lambda h: MagicMock())
+
+    def routine(client, account):
+        print(f"line from {account}")
+        return "ok"
+
+    routine.prefix_output = True
+    results = runner.run_all_accounts(routine, accounts=["alpha", "beta"], max_parallel=1)
+    assert results["alpha"][0] == "ok"
+    out = capsys.readouterr().out
+    assert "[alpha] line from alpha" in out
+    assert "[beta] line from beta" in out

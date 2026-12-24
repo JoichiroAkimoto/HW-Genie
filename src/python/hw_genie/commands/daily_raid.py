@@ -1,8 +1,13 @@
+from collections.abc import Sequence
 from typing import Any
 
-from hw_genie.core.client import Emojis, ExchangeInfo, HWClient, resolve_account
-from hw_genie.commands.hero_raid import MissionResult, run_hero_raid
-from hw_genie.commands.hero_shopping import ShopResult, run_hero_shopping
+from hw_genie.core.client import Emojis, ExchangeInfo, HWClient, ResponseStatus, resolve_account
+from hw_genie.commands.hero_raid import (
+    MissionResult,
+    exchange_soul_stones,
+    run_hero_raid,
+)
+from hw_genie.commands.hero_shopping import ShopId, ShopResult, run_hero_shopping
 from hw_genie.commands.item_raid import run_item_raid
 from hw_genie.core.utils import print_player_status
 from hw_genie.core.session_manager import SessionManager
@@ -16,7 +21,23 @@ def run_daily_raid(
     item_payload: dict[str, Any] | None = None,
     account_alias: str | None = None,
     item_max_iterations: int = 9999,
+    *,
+    hero_mission_ids: Sequence[int] | None = None,
+    hero_allow_recovery: bool = False,
+    hero_shop_ids: list[ShopId] | None = None,
+    exchange: bool = True,
+    status_check: bool = True,
+    verbose: bool = True,
 ) -> tuple[tuple[list[MissionResult], int, ExchangeInfo | None], tuple[list[ShopResult] | None, None]]:
+    """Run hero raid, item raid, merged shop, then exchange and status check.
+
+    Defaults match the single-account ``daily`` command: the fixed daily hero
+    missions with no stamina recovery, daily-only shops, one exchange at the
+    end and one final status fetch/print. ``full`` passes the default hero
+    mission list, recovery enabled and ``TARGET_SHOP_IDS`` for the merged shop,
+    while multi callers disable ``exchange``/``status_check`` to run them once
+    after quests and at the end of the pipeline.
+    """
     if isinstance(client_or_headers, dict):
         from hw_genie.core.client import HWClient
 
@@ -26,16 +47,30 @@ def run_daily_raid(
     # --account 未指定時は自動解決（単一なら自動選択、複数ならエラー）
     account = resolve_account(account_alias)
 
-    print(f"\n{Emojis.START}Starting Daily Routine...", flush=True)
+    if verbose:
+        print(f"\n{Emojis.START}Starting Daily Routine...", flush=True)
+    else:
+        print(f"{Emojis.START}Starting Daily Routine...", flush=True)
 
     # 1. Hero Raids (デイリーでは自動回復を無効にする)
-    hero_res, recovery_count, ex_info = run_hero_raid(client, HERO_MISSION_IDS, times=3, allow_recovery=False)
+    mission_ids = list(HERO_MISSION_IDS) if hero_mission_ids is None else list(hero_mission_ids)
+    hero_res, recovery_count, _ = run_hero_raid(
+        client,
+        mission_ids,
+        times=3,
+        allow_recovery=hero_allow_recovery,
+        status_check=False,
+        exchange=False,
+        verbose=verbose,
+    )
 
     # ステータスチェック (認証エラーは例外で止まるのでスタミナのみチェック)
-    from hw_genie.core.client import ResponseStatus
-
     if any(r.status == ResponseStatus.STAMINA_ERROR for r in hero_res):
         print(f"{Emojis.WARNING}Stamina empty in Phase 1. Stopping Daily Routine.", flush=True)
+        ex_info = exchange_soul_stones(client, verbose=verbose) if exchange else None
+        if status_check:
+            status = client.fetch_player_status()
+            print_player_status(status)
         return (hero_res, recovery_count, ex_info), (None, None)
 
     # 2. Item Raid
@@ -47,20 +82,27 @@ def run_daily_raid(
                 if call.get("name") == "missionRaid":
                     mission_id = call["args"].get("id")
                     break
-        
+
         # DBから補完
         if not mission_id:
             mission_id = SessionManager.get_last_mission_id(account=account)
-        
+
         if not mission_id:
-            print(f"\n{Emojis.INFO}No item raid mission ID configured. Skipping Item Raid.", flush=True)
+            if verbose:
+                print(f"\n{Emojis.INFO}No item raid mission ID configured. Skipping Item Raid.", flush=True)
         else:
             # 明示的に mission_id をセット
             item_payload["mission_id"] = mission_id
-            print(f"\n{Emojis.STEP}Executing Item Raids (Stamina Limit)...", flush=True)
+            if verbose:
+                print(f"\n{Emojis.STEP}Executing Item Raids (Stamina Limit)...", flush=True)
             client.sleep()
             run_item_raid(
-                client, item_payload, account=account, max_iterations=item_max_iterations
+                client,
+                item_payload,
+                account=account,
+                max_iterations=item_max_iterations,
+                status_check=False,
+                verbose=verbose,
             )
 
     # 3. Soul Shop Items (Non-Hero) + Town Shop (slots 2,4,5,6) + Pet Potion
@@ -68,14 +110,18 @@ def run_daily_raid(
     shop_res, shop_ex_info = run_hero_shopping(
         client,
         buy_soul_shop_items=True,
-        hero_shop_ids=None,
+        hero_shop_ids=hero_shop_ids,
         buy_pet_potions=True,
         buy_town_shop_items=True,
+        verbose=verbose,
     )
 
-    # Status
-    status = client.fetch_player_status()
-    print_player_status(status)
+    ex_info = exchange_soul_stones(client, verbose=verbose) if exchange else None
 
-    print(f"\n{Emojis.FINISH}Daily Routine Completed.", flush=True)
+    if status_check:
+        status = client.fetch_player_status()
+        print_player_status(status)
+
+    if verbose:
+        print(f"\n{Emojis.FINISH}Daily Routine Completed.", flush=True)
     return (hero_res, recovery_count, ex_info), (shop_res, shop_ex_info)

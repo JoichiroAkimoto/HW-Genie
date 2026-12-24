@@ -2035,7 +2035,7 @@ def cmd_db_check(args: argparse.Namespace) -> None:
     """全アカウントの account_configs に壊れた JSON が無いか検査する。
 
     ``get_data`` は壊れた行を（警告付きで）スキップして読み取りを続行する
-    ため、破損があっても hwda / auth / quests 等は落ちない。その代わり、
+    ため、破損があっても multi / auth / quests 等は落ちない。その代わり、
     どこが破損しているかを確認する手段として本コマンドを提供する。
     壊れた行が 1 つでも見つかれば exit code 1 を返す。
     """
@@ -2553,6 +2553,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
             full_routine if mode == "full" else daily_routine,
             item_max_iterations=getattr(args, "iterations", 9999),
         )
+        routine.prefix_output = True  # type: ignore[attr-defined]
         max_parallel = args.parallel
 
     # Preflight (network-free): drop accounts without stored sessions before

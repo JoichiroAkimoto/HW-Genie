@@ -86,6 +86,8 @@ def run_hero_shopping(
     hero_shop_ids: list[ShopId] | None = None,
     buy_pet_potions: bool = False,
     buy_town_shop_items: bool = True,
+    *,
+    verbose: bool = True,
 ) -> tuple[list[ShopResult], None]:
     """
     ヒーローソウルおよび特定アイテムをショップで購入する。
@@ -97,6 +99,7 @@ def run_hero_shopping(
         buy_pet_potions: ペットソウルショップでペットポーションを購入するかどうか。
         buy_town_shop_items: タウンショップの固定スロット（2,4,5,6）を購入するかどうか。
             デフォルト True（ゴールド消費あり）。
+        verbose: 購入ごとの進捗表示を出すか。False では集計行と失敗だけを表示する。
     """
     # TODO: 購入対象の on/off を CLI フラグ化する場合はここの引数を公開する（現状は呼出側の固定値）。
     if isinstance(client_or_headers, dict):
@@ -106,7 +109,8 @@ def run_hero_shopping(
     else:
         client = client_or_headers
 
-    print(f"\n{Emojis.STEP}--- Fetching current shop status ---", flush=True)
+    if verbose:
+        print(f"\n{Emojis.STEP}--- Fetching current shop status ---", flush=True)
     results: list[ShopResult] = []
 
     # 全ショップ情報を取得（shopGetAll の取得・パースは共通ヘルパーに一元化）
@@ -117,7 +121,8 @@ def run_hero_shopping(
         print(f"{Emojis.ERROR}Error: Failed to fetch shop data. {exc}", flush=True)
         return [ShopResult(action="Fetch Shop Status", status=ResponseStatus.ERROR, error=error)], None
 
-    print(f"\n{Emojis.STEP}--- Purchasing Target Items ---", flush=True)
+    if verbose:
+        print(f"\n{Emojis.STEP}--- Purchasing Target Items ---", flush=True)
 
     buy_queue: list[BuyItem] = []
     # 調査対象とするショップを特定
@@ -203,16 +208,21 @@ def run_hero_shopping(
                 )
 
     if not buy_queue:
-        print(f"{Emojis.INFO}No items to purchase at this time.", flush=True)
+        if verbose:
+            print(f"{Emojis.INFO}No items to purchase at this time.", flush=True)
+        else:
+            print(f"{Emojis.INFO}Shopping: nothing to buy", flush=True)
     else:
         total_souls_bought = 0
         skipped_shops_due_to_funds = set()
         for i, item in enumerate(buy_queue):
             if item.shopId in skipped_shops_due_to_funds:
-                print(f"[{i + 1}/{len(buy_queue)}] {Emojis.WARNING}Skipping {item.label} (Insufficient funds).", flush=True)
+                if verbose:
+                    print(f"[{i + 1}/{len(buy_queue)}] {Emojis.WARNING}Skipping {item.label} (Insufficient funds).", flush=True)
                 continue
 
-            print(f"[{i + 1}/{len(buy_queue)}] Purchasing {item.label}...", flush=True)
+            if verbose:
+                print(f"[{i + 1}/{len(buy_queue)}] Purchasing {item.label}...", flush=True)
 
             buy_call = {
                 "name": ApiAction.SHOP_BUY,
@@ -223,7 +233,8 @@ def run_hero_shopping(
             res = client.call({"calls": [buy_call]})
 
             if res.is_success:
-                print(f"  Result: {Emojis.SUCCESS}Success", flush=True)
+                if verbose:
+                    print(f"  Result: {Emojis.SUCCESS}Success", flush=True)
                 results.append(ShopResult(action=item.label, status=ResponseStatus.SUCCESS))
                 # ヒーローソウルの個数を集計
                 for item_type, item_data in item.reward.items():
@@ -235,15 +246,28 @@ def run_hero_shopping(
                             total_souls_bought += int(item_data)
             else:
                 error_name = res.error_name or "unknown"
-                print(f"  Result: {Emojis.ERROR}Failed ({error_name})", flush=True)
+                if verbose:
+                    print(f"  Result: {Emojis.ERROR}Failed ({error_name})", flush=True)
+                else:
+                    print(f"{Emojis.ERROR}Shopping failed: {item.label} ({error_name})", flush=True)
                 results.append(ShopResult(action=item.label, status=ResponseStatus.ERROR, error=error_name))
                 if error_name == ErrorName.NOT_ENOUGH:
-                    print(f"  -> {Emojis.WARNING}Insufficient funds for {item.shopName}. Skipping rest of this shop.", flush=True)
+                    if verbose:
+                        print(f"  -> {Emojis.WARNING}Insufficient funds for {item.shopName}. Skipping rest of this shop.", flush=True)
                     skipped_shops_due_to_funds.add(item.shopId)
 
             client.sleep()
-        
-        print(f"\n{Emojis.FINISH}--- Shopping Results Summary ---", flush=True)
-        print(f"  {Emojis.SUCCESS}Total Hero Souls Purchased: {total_souls_bought}", flush=True)
+
+        if verbose:
+            print(f"\n{Emojis.FINISH}--- Shopping Results Summary ---", flush=True)
+            print(f"  {Emojis.SUCCESS}Total Hero Souls Purchased: {total_souls_bought}", flush=True)
+        else:
+            bought = sum(1 for r in results if r.status == ResponseStatus.SUCCESS)
+            failed = sum(1 for r in results if r.status != ResponseStatus.SUCCESS)
+            print(
+                f"{Emojis.FINISH}Shopping: {bought} bought, {failed} failed "
+                f"({total_souls_bought} hero soul(s))",
+                flush=True,
+            )
 
     return results, None  # exchange_info は上位で処理

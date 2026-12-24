@@ -2486,3 +2486,23 @@ def test_fmt_value_none_shows_null():
     assert _fmt_value(None) == "null"
     assert _fmt_value(True) == "true"
     assert _fmt_value(61) == "61"
+
+
+def test_quest_execute_compact_verbose_false_prints_summary_and_failures_only(capsys):
+    """verbose=False collapses progress lines to one summary while keeping failures."""
+    client = _make_client([_claimable_guild(20000082), _claimable_guild(20000083)])
+    client.quest_farm = MagicMock(
+        side_effect=[_ok_response({}), _error_response("NotEnough")]
+    )
+
+    succeeded, failed, _ = run_quest_execute(
+        client, account_alias="Alex", confirm=True, verbose=False
+    )
+    out = capsys.readouterr().out
+
+    assert len(succeeded) == 1
+    assert len(failed) == 1
+    assert "Quests: 1 succeeded, 1 failed, 0 skipped" in out
+    assert "already claimable" not in out
+    assert "Reward claimed" not in out
+    assert "reward claim failed" in out

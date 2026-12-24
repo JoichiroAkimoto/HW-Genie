@@ -311,3 +311,35 @@ def test_hero_raid_mission_status_ignores_malformed_entries(mock_client, mock_sl
     results, _recovery, _ex = run_hero_raid(client, [1, 5], times=3)
 
     assert [r.status for r in results] == ["skipped", "success"]
+
+
+def test_hero_raid_compact_skips_status_exchange_and_progress(mock_client, mock_sleep, capsys):
+    """Compact mode suppresses per-mission lines, extra status fetch and exchange."""
+    client, mock_call = mock_client
+
+    res_all = MagicMock()
+    res_all.is_success = True
+    res_all.detail = {"response": [{"id": 1, "triesSpent": 3}]}
+    res_success = MagicMock()
+    res_success.is_success = True
+    res_success.detail = dummy.MISSION_RAID_SUCCESS["results"][0]["result"]
+    mock_call.side_effect = [res_all, res_success]
+
+    results, recovery_count, ex_info = run_hero_raid(
+        client,
+        [1, 5],
+        times=3,
+        status_check=False,
+        exchange=False,
+        verbose=False,
+    )
+
+    assert [r.status for r in results] == ["skipped", "success"]
+    assert recovery_count == 0
+    assert ex_info is None
+    assert mock_call.call_count == 2
+    client.fetch_player_status.assert_not_called()
+    out = capsys.readouterr().out
+    assert "Hero Raid: 1 success, 0 limit, 1 skipped, 0 failed" in out
+    assert "Skipping Mission ID" not in out
+    assert "Executing Raid" not in out

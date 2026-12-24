@@ -49,7 +49,7 @@ class AccountData(TypedDict, total=False):
 
 # Process-wide lock serialising every operation that writes into the shared
 # local Turso Sync replica WAL. When running all accounts inside one process
-# (``hw-genie multi`` / bin/hwda / the parallel ``auth --list --fresh``
+# (``hw-genie multi`` / the parallel ``auth --list --fresh``
 # refreshes), multiple threads may try to pull/push or write the SAME local
 # file concurrently. SQLite WAL permits only a single writer, so without
 # serialisation concurrent writers can raise ``wal_insert_begin failed`` /
@@ -159,7 +159,7 @@ class SessionRepository:
                     # SQLAlchemy の JSON カラムはフェッチ時にデシリアライズされ、
                     # 1 行でも壊れた JSON があると `.all()` 全体が失敗する。
                     # 生 SQL で取得して行ごとに個別パースし、壊れた行は警告して
-                    # スキップする（hwda / auth / quests 等すべての読み取り経路
+                    # スキップする（multi / auth / quests 等すべての読み取り経路
                     # が単一の壊れた行で落ちるのを防ぐ）。
                     if raw_value is None:
                         continue
@@ -258,7 +258,7 @@ class SessionRepository:
 
         ``id`` is the rowid alias of the accounts table, so ordering by it is
         deterministic regardless of physical layout or replica rebuilds. All
-        consumers (``auth --list``, ``multi``, hwda/hwsa) rely on this order.
+        consumers (``auth --list``, ``multi``) rely on this order.
         """
 
         def _read() -> list[str]:
