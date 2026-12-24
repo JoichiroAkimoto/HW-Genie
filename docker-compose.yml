@@ -91,6 +91,11 @@ services:
   # `multi full` command. For any other subcommand use the generic `cli`
   # service and override its command with `hw-genie <args...>`.
   # HW_MAX_PARALLEL caps concurrency (0/unset = unbounded).
+  #
+  # cli inherits `profiles: ["bulk"]` from x-bulk-runner, so running
+  # `docker compose --profile bulk up` without a service name also starts cli,
+  # which prints `hw-genie --help` and exits immediately. Use
+  # `docker compose run --rm cli hw-genie <args...>` or name services explicitly.
   cli:
     <<: *bulk-runner
     environment:
