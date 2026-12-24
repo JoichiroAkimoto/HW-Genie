@@ -1189,7 +1189,8 @@ def run_quest_execute(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[int]]:
     """未完了デイリー（state!=3 かつ QUEST_OPERATIONS 登録）を順に実行する。
 
-    - ``dry_run=True`` の場合は操作は実行せず、実行予定の一覧を表示する。
+    - ``dry_run=True`` の場合は操作は実行せず、実行予定の一覧を表示する
+      （計画表示は ``verbose`` に関わらず常に出力する）。
       計画表示のため実在庫参照（shopGetAll の読み取りのみ）を行う場合が
       ある。操作（書き込み）は一切行わない。
     - ``confirm=False`` の場合（既定）、各ステップ実行前に y/n で確認する。
@@ -1216,7 +1217,8 @@ def run_quest_execute(
       ``_run_guild_glyph_phase``）。
     - 失敗した項目は ``{account, quest_id, quest_name, step, error}`` として
       返り値と標準出力の両方に報告される。
-    - ``verbose=False`` では進捗行を抑止し、1 行の集計と失敗詳細だけを出力する。
+    - 通常実行で ``verbose=False`` の場合は進捗行を抑止し、1 行の集計と
+      失敗詳細だけを出力する（``dry_run=True`` の計画表示は常に出力する）。
 
     Returns:
         ``(succeeded, failed, skipped)`` — 成功/失敗の各報告リストと、無効
@@ -1382,7 +1384,8 @@ def run_quest_execute(
         _run_guild_glyph_phase(
             client, account, dry_run=True, confirm=confirm, succeeded=succeeded, failures=failures, verbose=verbose
         )
-        print_skipped_quests(account, skipped, verbose=verbose)
+        # Dry-run plan output always prints, regardless of verbose.
+        print_skipped_quests(account, skipped, verbose=True)
         return [], failures, skipped
 
 # 受領フェーズ（操作不要）
@@ -1715,7 +1718,8 @@ def _run_guild_glyph_phase(
       記録は成功時のみ）。
     - フラグが取得できない（API エラー・項目欠損）場合は実行せず失敗報告する
       （判定不能のままグリフ素材を消費しない）。
-    - ``dry_run=True`` では計画表示のみで、操作（書き込み）は行わない。
+    - ``dry_run=True`` では計画表示のみで、操作（書き込み）は行わない
+      （計画表示は ``verbose`` に関わらず常に出力する）。
       フラグ確認のための ``clanGetInfo``（読み取り）は行う。
     - 成功は ``succeeded``、失敗は ``failures`` に quest_id=None で積む
       （``print_quest_failures`` / multi のサマリで他クエストと同じ扱いになる）。
@@ -1750,7 +1754,7 @@ def _run_guild_glyph_phase(
         print(f"❌ [{account}] {GUILD_GLYPH_LABEL}: {error}; skipping.")
         return
     if not available:
-        if verbose:
+        if dry_run or verbose:
             print(f"\nℹ️  [{account}] {GUILD_GLYPH_LABEL}: already earned today (activityForRuneAvailable=false); skipping.")
         return
 
@@ -1760,7 +1764,7 @@ def _run_guild_glyph_phase(
     last_run = _to_int(defaults.get("last_run_at"))
     if boundary is not None and last_run is not None and last_run >= boundary:
         at_label = format_create_time(last_run)
-        if verbose:
+        if dry_run or verbose:
             print(f"\nℹ️  [{account}] {GUILD_GLYPH_LABEL}: already ran this cycle ({at_label}); skipping.")
         return
 
@@ -1772,8 +1776,7 @@ def _run_guild_glyph_phase(
 
     rpc_name = _rpc_display(ApiAction.HERO_ENCHANT_RUNE)
     if dry_run:
-        if verbose:
-            print(f"\n🔹 {GUILD_GLYPH_LABEL}: run {rpc_name} {args}{note_suffix} (not earned yet today)")
+        print(f"\n🔹 {GUILD_GLYPH_LABEL}: run {rpc_name} {args}{note_suffix} (not earned yet today)")
         return
 
     if not confirm:

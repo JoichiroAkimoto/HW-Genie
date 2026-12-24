@@ -574,6 +574,43 @@ def test_dry_run_disabled_does_not_call_clan_get_info(capsys):
     assert "disabled" in capsys.readouterr().out
 
 
+def test_dry_run_verbose_false_still_prints_plan(capsys):
+    """Dry-run always prints its plan, even with verbose=False."""
+    _enable(note="Martha Magic Defense +10")
+    client = _make_client(flag=True)
+
+    run_quest_execute(
+        client,
+        account_alias="Alex",
+        dry_run=True,
+        confirm=False,
+        verbose=False,
+    )
+
+    client.quest_operation.assert_not_called()
+    out = capsys.readouterr().out
+    assert "[dry-run] Quest execution plan" in out
+    assert "heroEnchantRune" in out
+    assert "Martha Magic Defense +10" in out
+
+
+def test_dry_run_verbose_false_still_prints_disabled_glyph(capsys):
+    """Disabled glyph status is part of the dry-run plan even when verbose=False."""
+    client = _make_client(flag=True)
+
+    run_quest_execute(
+        client,
+        account_alias="Alex",
+        dry_run=True,
+        confirm=False,
+        verbose=False,
+    )
+
+    client.clan_get_info.assert_not_called()
+    out = capsys.readouterr().out
+    assert "disabled (guild_glyph_defaults.enabled=false)" in out
+
+
 # --- 確認プロンプト ---
 
 

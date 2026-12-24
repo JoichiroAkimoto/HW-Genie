@@ -2553,7 +2553,6 @@ def cmd_multi(args: argparse.Namespace) -> None:
             full_routine if mode == "full" else daily_routine,
             item_max_iterations=getattr(args, "iterations", 9999),
         )
-        routine.prefix_output = True  # type: ignore[attr-defined]
         max_parallel = args.parallel
 
     # Preflight (network-free): drop accounts without stored sessions before

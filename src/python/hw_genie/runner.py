@@ -46,6 +46,7 @@ from hw_genie.core.utils import (
 )
 
 if TYPE_CHECKING:
+    from hw_genie.commands.hero_shopping import ShopId
     from hw_genie.core.battle_log import ImportStats
 
 # Auth-expiry recovery for opt-in long-running routines (ToE live / Invasion):
@@ -287,7 +288,7 @@ class _AccountPrefixStream:
 
     def __init__(self, target: Any) -> None:
         self._target = target
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._local = threading.local()
 
     def _state(self) -> dict[str, str]:
@@ -298,32 +299,38 @@ class _AccountPrefixStream:
         return state
 
     def write(self, data: str) -> int:
-        account = get_log_account()
-        if not account:
-            return self._target.write(data)
-        state = self._state()
-        buf = state["buf"] + data
-        if "\n" not in buf:
-            state["buf"] = buf
-            return len(data)
-        complete, _, remainder = buf.rpartition("\n")
-        state["buf"] = remainder
-        text = "".join(f"[{account}] {line}\n" for line in complete.split("\n"))
         with self._lock:
+            account = get_log_account()
+            if not account:
+                return self._target.write(data)
+            state = self._state()
+            buf = state["buf"] + data
+            if "\n" not in buf:
+                state["buf"] = buf
+                return len(data)
+            complete, _, remainder = buf.rpartition("\n")
+            state["buf"] = remainder
+            text = "".join(f"[{account}] {line}\n" for line in complete.split("\n"))
             self._target.write(text)
-        return len(data)
+            return len(data)
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        for line in lines:
+            self.write(line)
 
     def flush_account(self, account: str) -> None:
         """Emit any buffered partial line for the current thread."""
-        state = self._state()
-        if not state["buf"]:
-            return
         with self._lock:
-            self._target.write(f"[{account}] {state['buf']}")
-        state["buf"] = ""
+            state = self._state()
+            if not state["buf"]:
+                return
+            buffered = state["buf"]
+            state["buf"] = ""
+            self._target.write(f"[{account}] {buffered}\n")
 
     def flush(self) -> None:
-        self._target.flush()
+        with self._lock:
+            self._target.flush()
 
     def isatty(self) -> bool:
         try:
@@ -361,10 +368,12 @@ def _run_for_account_entry(
     try:
         return run_for_account(account, routine)
     finally:
-        flush_account = getattr(sys.stdout, "flush_account", None)
-        if callable(flush_account):
-            flush_account(account)
-        reset_log_account(token)
+        try:
+            flush_account = getattr(sys.stdout, "flush_account", None)
+            if callable(flush_account):
+                flush_account(account)
+        finally:
+            reset_log_account(token)
 
 
 def run_for_account(
@@ -545,10 +554,9 @@ def run_all_accounts(
     )
 
     results: dict[str, tuple[object | None, BaseException | None]] = {}
+    prefix_enabled = _prefix_output_enabled(routine)
     prefix_context = (
-        _account_prefixed_stdout()
-        if getattr(routine, "prefix_output", False)
-        else nullcontext()
+        _account_prefixed_stdout() if prefix_enabled else nullcontext()
     )
     with prefix_context:
         pool = ThreadPoolExecutor(max_workers=workers)
@@ -600,9 +608,14 @@ def run_all_accounts(
                     waiting_printed = True
                 _record_future_result(fut, acc, results, pool)
             try:
-                pool.shutdown(wait=False, cancel_futures=True)
+                if prefix_enabled:
+                    # Keep the prefix stream installed until in-flight workers
+                    # finish so residual output keeps its account prefix.
+                    pool.shutdown(wait=True, cancel_futures=True)
+                else:
+                    pool.shutdown(wait=False, cancel_futures=True)
             except TypeError:  # pragma: no cover - Python < 3.9
-                pool.shutdown(wait=False)
+                pool.shutdown(wait=prefix_enabled)
             return {acc: results.get(acc, (None, InterruptedError("interrupted by user"))) for acc in accounts}
         else:
             pool.shutdown(wait=True)
@@ -621,7 +634,7 @@ def _run_daily_pipeline(
     *,
     hero_mission_ids: Sequence[int] | None = None,
     hero_allow_recovery: bool = False,
-    hero_shop_ids: list[Any] | None = None,
+    hero_shop_ids: "list[ShopId] | None" = None,
 ) -> object:
     """Run daily steps in compact multi-account mode and return final status.
 
@@ -988,6 +1001,17 @@ def full_routine(
         hero_allow_recovery=True,
         hero_shop_ids=TARGET_SHOP_IDS,
     )
+
+
+_PREFIX_OUTPUT_ROUTINES: frozenset[Callable[..., object]] = frozenset(
+    {daily_routine, full_routine}
+)
+
+
+def _prefix_output_enabled(routine: Callable[..., object]) -> bool:
+    """True when ``routine`` (or its ``partial`` target) prefixes worker output."""
+    func = getattr(routine, "func", routine)
+    return func in _PREFIX_OUTPUT_ROUTINES
 
 
 def battle_import_routine(

@@ -248,7 +248,10 @@ def run_hero_raid(
     success_ids = [r.id for r in results if r.status == ResponseStatus.SUCCESS]
     limit_ids = [r.id for r in results if r.status == ResponseStatus.LIMIT_REACHED]
     skipped_ids = [r.id for r in results if r.status == ResponseStatus.SKIPPED]
-    error_ids = [r.id for r in results if r.status not in [ResponseStatus.SUCCESS, ResponseStatus.LIMIT_REACHED, ResponseStatus.SKIPPED]]
+    failed_results = [r for r in results if r.status not in [
+        ResponseStatus.SUCCESS, ResponseStatus.LIMIT_REACHED, ResponseStatus.SKIPPED
+    ]]
+    error_ids = [r.id for r in failed_results]
 
     if verbose:
         print(f"\n{Emojis.FINISH}--- Hero Raid Results Summary ---", flush=True)
@@ -264,16 +267,13 @@ def run_hero_raid(
         print(
             f"{Emojis.FINISH}Hero Raid: {len(success_ids)} success, "
             f"{len(limit_ids)} limit, {len(skipped_ids)} skipped, "
-            f"{len(error_ids)} failed{recovery_note}",
+            f"{len(failed_results)} failed{recovery_note}",
             flush=True,
         )
-        if error_ids:
-            failed = [r for r in results if r.status not in [
-                ResponseStatus.SUCCESS, ResponseStatus.LIMIT_REACHED, ResponseStatus.SKIPPED
-            ]]
+        if failed_results:
             details = ", ".join(
                 f"{r.id} ({r.name or getattr(r.status, 'value', r.status)})"
-                for r in failed
+                for r in failed_results
             )
             print(f"{Emojis.ERROR}Hero Raid failures: {details}", flush=True)
 

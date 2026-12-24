@@ -237,7 +237,7 @@ def test_summarize_heading_width_matches_table(capsys, monkeypatch):
 
 @pytest.mark.usefixtures("bypass_multi_preflight")
 def test_cmd_multi_dispatch_daily(monkeypatch):
-    from hw_genie import main
+    from hw_genie import main, runner
 
     captured = {}
 
@@ -262,7 +262,7 @@ def test_cmd_multi_dispatch_daily(monkeypatch):
     assert exc.value.code == 1
     assert captured["accounts"] == ["a", "b"]
     assert captured["max_parallel"] == 2
-    assert getattr(captured["routine"], "prefix_output", False) is True
+    assert captured["routine"].func is runner.daily_routine
 
 
 @pytest.mark.usefixtures("bypass_multi_preflight")
@@ -2702,6 +2702,106 @@ def test_run_all_accounts_waits_for_real_running_worker(monkeypatch):
         runner.reset_cancel()
 
 
+def test_run_all_accounts_prefix_keyboard_interrupt_waits_for_workers(monkeypatch):
+    """Prefix-enabled routines wait for in-flight workers before restoring stdout."""
+    from hw_genie import runner
+
+    runner.reset_cancel()
+    try:
+        shutdown_calls: list[tuple[bool, bool]] = []
+
+        class _FakeFuture:
+            def done(self):
+                return False
+
+            def cancelled(self):
+                return False
+
+            def cancel(self):
+                return False
+
+            def result(self):
+                raise AssertionError("must not wait via result")
+
+        class _FakePool:
+            def submit(self, fn, acc, routine):
+                return _FakeFuture()
+
+            def shutdown(self, wait=True, cancel_futures=False):
+                shutdown_calls.append((wait, cancel_futures))
+
+        monkeypatch.setattr(
+            runner, "ThreadPoolExecutor", lambda max_workers=None: _FakePool()
+        )
+        monkeypatch.setattr(
+            runner,
+            "as_completed",
+            lambda futures: (_ for _ in ()).throw(KeyboardInterrupt()),
+        )
+
+        results = runner.run_all_accounts(
+            runner.daily_routine, accounts=["a"], max_parallel=1
+        )
+        assert shutdown_calls == [(True, True)]
+        assert isinstance(results["a"][1], InterruptedError)
+
+        shutdown_calls.clear()
+        runner.run_all_accounts(
+            lambda c, a: None, accounts=["a"], max_parallel=1
+        )
+        assert shutdown_calls == [(False, True)]
+    finally:
+        runner.reset_cancel()
+
+
+def test_run_all_accounts_prefix_keyboard_interrupt_systemexit_propagates(monkeypatch):
+    """2nd Ctrl+C during prefix worker wait propagates SystemExit and restores stdout."""
+    import sys
+
+    from hw_genie import runner
+
+    runner.reset_cancel()
+    original_stdout = sys.stdout
+    try:
+        class _FakeFuture:
+            def done(self):
+                return False
+
+            def cancelled(self):
+                return False
+
+            def cancel(self):
+                return False
+
+            def result(self):
+                raise AssertionError("must not wait via result")
+
+        class _FakePool:
+            def submit(self, fn, acc, routine):
+                return _FakeFuture()
+
+            def shutdown(self, wait=True, cancel_futures=False):
+                raise SystemExit(130)
+
+        monkeypatch.setattr(
+            runner, "ThreadPoolExecutor", lambda max_workers=None: _FakePool()
+        )
+        monkeypatch.setattr(
+            runner,
+            "as_completed",
+            lambda futures: (_ for _ in ()).throw(KeyboardInterrupt()),
+        )
+
+        with pytest.raises(SystemExit) as exc:
+            runner.run_all_accounts(
+                runner.daily_routine, accounts=["a"], max_parallel=1
+            )
+        assert exc.value.code == 130
+        assert sys.stdout is original_stdout
+    finally:
+        runner.reset_cancel()
+
+
 def test_run_all_accounts_no_cooperative_wait_by_default(monkeypatch):
     """Non-toe modes do not block on running workers after Ctrl+C."""
     from hw_genie import runner
@@ -3961,26 +4061,115 @@ def test_account_prefix_stream_prefixes_worker_lines():
     finally:
         reset_log_account(token)
 
-    assert target.getvalue() == "main line\n[Alice] hello world\n[Alice] next"
+    assert target.getvalue() == "main line\n[Alice] hello world\n[Alice] next\n"
+
+
+def test_account_prefix_stream_writelines_forwards_each_line():
+    """writelines goes through write so prefixes/buffering/locking apply."""
+    import io
+    from hw_genie.core.utils import reset_log_account, set_log_account
+    from hw_genie.runner import _AccountPrefixStream
+
+    target = io.StringIO()
+    proxy = _AccountPrefixStream(target)
+    token = set_log_account("Alice")
+    try:
+        proxy.writelines(["first\n", "sec", "ond\n"])
+    finally:
+        reset_log_account(token)
+
+    assert target.getvalue() == "[Alice] first\n[Alice] second\n"
+
+
+def test_run_for_account_entry_resets_account_when_flush_fails(monkeypatch):
+    """flush_account failure must not skip reset_log_account."""
+    from hw_genie import runner
+    from hw_genie.core.utils import get_log_account
+
+    class _FailingStream:
+        def flush_account(self, account):
+            raise BrokenPipeError("closed")
+
+    monkeypatch.setattr(runner.sys, "stdout", _FailingStream())
+    monkeypatch.setattr(
+        runner, "run_for_account", lambda account, routine: (account, "ok", None)
+    )
+
+    with pytest.raises(BrokenPipeError):
+        runner._run_for_account_entry("alpha", lambda c, a: None)
+    assert get_log_account() is None
+
+
+def test_prefix_output_enabled_for_daily_full_and_partials():
+    """Only daily/full routines (and their partials) enable account prefixes."""
+    from functools import partial
+
+    from hw_genie import runner
+
+    assert runner._prefix_output_enabled(runner.daily_routine) is True
+    assert runner._prefix_output_enabled(runner.full_routine) is True
+    assert (
+        runner._prefix_output_enabled(
+            partial(runner.daily_routine, item_max_iterations=1)
+        )
+        is True
+    )
+    assert (
+        runner._prefix_output_enabled(
+            partial(runner.full_routine, item_max_iterations=1)
+        )
+        is True
+    )
+    assert runner._prefix_output_enabled(runner.quests_routine()) is False
+    assert runner._prefix_output_enabled(lambda client, account: None) is False
 
 
 def test_run_all_accounts_prefixes_worker_output(monkeypatch, capsys):
-    """Routines marked prefix_output get [account] prefixes in run_all_accounts."""
+    """daily_routine/full_routine workers get [account] prefixes in run_all_accounts."""
+    from functools import partial
+
     import hw_genie.runner as runner
 
     monkeypatch.setattr(
-        "hw_genie.runner.load_session_headers",
-        lambda acc: {"x-auth-token": acc},
+        "hw_genie.runner.run_for_account",
+        lambda account, routine: (
+            print(f"line from {account}") or (account, "ok", None)
+        ),
     )
-    monkeypatch.setattr("hw_genie.runner.HWClient", lambda h: MagicMock())
 
-    def routine(client, account):
-        print(f"line from {account}")
-        return "ok"
-
-    routine.prefix_output = True
-    results = runner.run_all_accounts(routine, accounts=["alpha", "beta"], max_parallel=1)
+    results = runner.run_all_accounts(
+        runner.daily_routine, accounts=["alpha", "beta"], max_parallel=1
+    )
     assert results["alpha"][0] == "ok"
+    assert results["beta"][0] == "ok"
     out = capsys.readouterr().out
     assert "[alpha] line from alpha" in out
     assert "[beta] line from beta" in out
+
+    partial_results = runner.run_all_accounts(
+        partial(runner.full_routine, item_max_iterations=3),
+        accounts=["alpha"],
+        max_parallel=1,
+    )
+    assert partial_results["alpha"][0] == "ok"
+    assert "[alpha] line from alpha" in capsys.readouterr().out
+
+
+def test_run_all_accounts_non_prefix_routine_output_untouched(monkeypatch, capsys):
+    """Routines other than daily/full do not get account prefixes."""
+    import hw_genie.runner as runner
+
+    monkeypatch.setattr(
+        "hw_genie.runner.run_for_account",
+        lambda account, routine: (
+            print(f"line from {account}") or (account, "ok", None)
+        ),
+    )
+
+    results = runner.run_all_accounts(
+        lambda client, account: None, accounts=["alpha"], max_parallel=1
+    )
+    assert results["alpha"][0] == "ok"
+    out = capsys.readouterr().out
+    assert "line from alpha" in out
+    assert "[alpha] line from alpha" not in out

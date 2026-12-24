@@ -1,4 +1,4 @@
-.PHONY: sync test test-cov lint format docker-build smoke-container clean clean-logs
+.PHONY: sync test test-cov lint format docker-build smoke-container clean
 
 test:
 	uv run --locked pytest src/python/tests/ .github/scripts/tests/ -n auto --dist load
@@ -28,6 +28,3 @@ smoke-container:
 clean:
 	rm -rf .ruff_cache/ .pytest_cache/
 	find . -not -path './.venv/*' -not -path './node_modules/*' -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
-
-clean-logs:
-	rm -rf data/logs/

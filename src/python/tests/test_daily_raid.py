@@ -101,6 +101,40 @@ def test_daily_raid_passes_item_max_iterations(mock_hero_raid, mock_item_raid, m
 
 
 
+def test_daily_raid_compact_prints_item_raid_skip_without_mission_id(
+    monkeypatch, mock_client, mock_sleep, capsys
+):
+    """Compact mode still reports the skipped item raid step."""
+    from hw_genie.commands import daily_raid as mod
+
+    client, _ = mock_client
+    monkeypatch.setattr(mod, "resolve_account", lambda alias=None: "daily_user")
+    monkeypatch.setattr(mod, "run_hero_raid", lambda *a, **k: ([], 0, None))
+    monkeypatch.setattr(mod, "run_hero_shopping", lambda *a, **k: ([], None))
+    monkeypatch.setattr(mod, "exchange_soul_stones", lambda *a, **k: None)
+    monkeypatch.setattr(
+        mod.SessionManager,
+        "get_last_mission_id",
+        staticmethod(lambda account="default": None),
+    )
+    monkeypatch.setattr(
+        mod,
+        "run_item_raid",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not run")),
+    )
+
+    for payload in (None, {"mission_id": None, "calls": []}):
+        run_daily_raid(
+            client,
+            item_payload=payload,
+            exchange=False,
+            status_check=False,
+            verbose=False,
+        )
+        out = capsys.readouterr().out
+        assert "Item Raid: skipped (no mission ID)" in out
+
+
 def test_daily_raid_single_status_fetch_exchange_last(monkeypatch, mock_client, mock_sleep):
     """daily fetches status once and exchanges after shop (compact-safe flags)."""
     from hw_genie.commands import daily_raid as mod

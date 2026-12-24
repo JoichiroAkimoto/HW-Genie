@@ -74,6 +74,7 @@ def run_daily_raid(
         return (hero_res, recovery_count, ex_info), (None, None)
 
     # 2. Item Raid
+    mission_id = None
     if item_payload is not None:
         # Mission ID の抽出 (top-level or calls)
         mission_id = item_payload.get("mission_id")
@@ -87,23 +88,26 @@ def run_daily_raid(
         if not mission_id:
             mission_id = SessionManager.get_last_mission_id(account=account)
 
-        if not mission_id:
-            if verbose:
-                print(f"\n{Emojis.INFO}No item raid mission ID configured. Skipping Item Raid.", flush=True)
+    if not mission_id:
+        if verbose:
+            print(f"\n{Emojis.INFO}No item raid mission ID configured. Skipping Item Raid.", flush=True)
         else:
-            # 明示的に mission_id をセット
-            item_payload["mission_id"] = mission_id
-            if verbose:
-                print(f"\n{Emojis.STEP}Executing Item Raids (Stamina Limit)...", flush=True)
-            client.sleep()
-            run_item_raid(
-                client,
-                item_payload,
-                account=account,
-                max_iterations=item_max_iterations,
-                status_check=False,
-                verbose=verbose,
-            )
+            print(f"{Emojis.INFO}Item Raid: skipped (no mission ID)", flush=True)
+    else:
+        assert item_payload is not None
+        # 明示的に mission_id をセット
+        item_payload["mission_id"] = mission_id
+        if verbose:
+            print(f"\n{Emojis.STEP}Executing Item Raids (Stamina Limit)...", flush=True)
+        client.sleep()
+        run_item_raid(
+            client,
+            item_payload,
+            account=account,
+            max_iterations=item_max_iterations,
+            status_check=False,
+            verbose=verbose,
+        )
 
     # 3. Soul Shop Items (Non-Hero) + Town Shop (slots 2,4,5,6) + Pet Potion
     client.sleep()
