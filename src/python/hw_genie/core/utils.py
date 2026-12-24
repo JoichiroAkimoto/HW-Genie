@@ -339,6 +339,38 @@ def _drop_trailing_empty_lines(lines: list[str]) -> None:
         lines.pop()
 
 
+def truncate_display(text: str, width: int, *, ellipsis: str = "…") -> str:
+    """Truncate ``text`` to at most ``width`` display columns.
+
+    All whitespace is collapsed to single spaces so callers can put the
+    result in a single-line table cell. When shortened, appends ``ellipsis``
+    after the longest prefix that leaves room for it; if ``ellipsis`` itself
+    is wider than ``width``, returns only a prefix of ``ellipsis`` that fits
+    in ``width`` columns (possibly empty). The result never exceeds ``width``
+    display columns.
+    """
+    if width <= 0:
+        return ""
+    single = " ".join(text.split())
+    if display_width(single) <= width:
+        return single
+    ellipsis_width = display_width(ellipsis)
+    if ellipsis_width > width:
+        return _prefix_within_width(ellipsis, width)
+    return _prefix_within_width(single, width - ellipsis_width) + ellipsis
+
+
+def _prefix_within_width(text: str, width: int) -> str:
+    """Longest prefix of ``text`` that fits in ``width`` display columns."""
+    acc = 0
+    for index, ch in enumerate(text):
+        char_width = _char_width(ch)
+        if acc + char_width > width:
+            return text[:index]
+        acc += char_width
+    return text
+
+
 def _cut(text: str, width: int) -> tuple[str, str]:
     """Split ``text`` at ``width`` display columns; always advances by 1 char."""
     if not text:

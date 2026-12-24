@@ -30,6 +30,7 @@ from hw_genie.commands.hero_skill import (
     unmaxed_skills,
 )
 from hw_genie.core.client import ApiAction, HWAuthError, ResponseStatus
+from hw_genie.core.utils import display_width
 
 
 _DUMMY_NORMAL_SKILL_IDS = (7001, 7002, 7003, 7004)
@@ -664,6 +665,8 @@ def test_run_skill_up_nothing_to_run_is_not_failure(mock_client, capsys):
     assert result.upgrades == 0
     assert result.points_after == 11
     assert result.gold_spent == 0
+    assert result.deficit_before == 0
+    assert result.deficit_after == result.deficit_before
     assert mock_call.call_count == 1
     assert "Nothing to run: no unmaxed skill" in capsys.readouterr().out
 
@@ -678,6 +681,8 @@ def test_run_skill_up_zero_points_does_not_write_or_confirm(mock_client, capsys)
     assert not result.is_failure
     assert result.upgrades == 0
     assert result.gold_spent == 0
+    assert result.deficit_before == 129
+    assert result.deficit_after == result.deficit_before
     assert mock_call.call_count == 1
     assert "Nothing to run: no skill points" in capsys.readouterr().out
 
@@ -696,6 +701,8 @@ def test_run_skill_up_without_confirm_does_not_write(mock_client, capsys):
     assert result.gold_before == 1000
     assert result.gold_after == 1000
     assert result.gold_spent == 0
+    assert result.deficit_before == 1
+    assert result.deficit_after == result.deficit_before
     assert _write_calls(mock_call) == []
     assert "Cancelled by user" in capsys.readouterr().out
 
@@ -898,6 +905,8 @@ def test_run_skill_up_final_read_failure_reports_unknown_points(
     assert result.points_after is None
     assert result.gold_after is None
     assert result.gold_spent is None
+    assert result.deficit_before == 1
+    assert result.deficit_after is None
     assert not result.is_failure
     out = capsys.readouterr().out
     assert "final state read failed" in out
@@ -1133,6 +1142,9 @@ def test_run_skill_up_ignores_locked_tier_and_ascension_skills(mock_client, mock
     result = run_skill_up(client, account_alias="Alice", confirm=True)
 
     assert result.upgrades == 1
+    # Locked tiers 12/13 count toward deficit; ascension skill 8500 is excluded.
+    assert result.deficit_before == 1 + 1 + 129 + 129
+    assert result.deficit_after == 1 + 129 + 129
     writes = _write_calls(mock_call)
     assert writes[0][0]["calls"][0]["args"] == {"heroId": 1, "skill": 1}
 
@@ -1214,8 +1226,29 @@ def test_summarize_skill_counts_failures_and_prints_columns(capsys):
     from hw_genie.runner import summarize_skill
 
     results = {
-        "Alice": (SkillRunResult(upgrades=3, targets=2, heroes=2, points_before=5, points_after=2, gold_spent=1234), None),
-        "Bob": (SkillRunResult(points_before=11, points_after=11, error="state read failed"), None),
+        "Alice": (
+            SkillRunResult(
+                upgrades=3,
+                targets=2,
+                heroes=2,
+                deficit_before=120,
+                deficit_after=117,
+                points_before=5,
+                points_after=2,
+                gold_spent=1234,
+            ),
+            None,
+        ),
+        "Bob": (
+            SkillRunResult(
+                deficit_before=50,
+                deficit_after=50,
+                points_before=11,
+                points_after=11,
+                error="state read failed",
+            ),
+            None,
+        ),
         "Carol": (None, HWAuthError("expired")),
     }
 
@@ -1224,27 +1257,47 @@ def test_summarize_skill_counts_failures_and_prints_columns(capsys):
     out = capsys.readouterr().out
     assert failed == 2
     assert "Multi skill-up summary" in out
+    header = next(line for line in out.splitlines() if "Account" in line and "|" in line)
+    headers = [cell.strip() for cell in header.split("|")]
+    assert headers == [
+        "Account",
+        "✅ Done",
+        "🧩 Deficit",
+        "🔮 Points",
+        "💰 Gold",
+        "❌ Failed",
+        "ℹ️ Note",
+    ]
+    assert "🎯 Skills" not in out and "👤 Heroes" not in out
     row = next(line for line in out.splitlines() if line.startswith("Alice"))
     cells = [cell.strip() for cell in row.split("|")]
     assert cells[1] == "3"
-    assert cells[2] == "2"
-    assert cells[3] == "2"
-    assert cells[4] == "5 -> 2"
-    assert cells[6] == "0"
-    assert cells[7] == "-"
+    assert cells[2] == "120 -> 117"
+    assert cells[3] == "5/20 -> 2/20"
+    assert cells[5] == "0"
+    assert cells[6] == "-"
     assert "Bob" in out and "Carol" in out
 
 
 def test_summarize_skill_dry_run_shows_plan_and_dash_gold(capsys):
     from hw_genie.runner import summarize_skill
 
-    planned = SkillRunResult(upgrades=5, targets=1, heroes=1, points_before=11, points_after=6)
+    planned = SkillRunResult(
+        upgrades=5,
+        targets=1,
+        heroes=1,
+        deficit_before=40,
+        deficit_after=35,
+        points_before=11,
+        points_after=6,
+    )
     assert summarize_skill([("Alice", (planned, None))], dry_run=True) == 0
     out = capsys.readouterr().out
     row = next(line for line in out.splitlines() if line.startswith("Alice"))
     cells = [cell.strip() for cell in row.split("|")]
-    assert cells[4] == "11 -> 6"
-    assert cells[5] == "-"
+    assert cells[2] == "40 -> 35"
+    assert cells[3] == "11/20 -> 6/20"
+    assert cells[4] == "-"
     assert "planned" in out
 
 
@@ -1266,10 +1319,11 @@ def test_summarize_skill_state_read_failure_shows_unknown_points(capsys):
     out = capsys.readouterr().out
     row = next(line for line in out.splitlines() if line.startswith("Alice"))
     cells = [cell.strip() for cell in row.split("|")]
-    assert cells[4] == "? -> ?"
-    assert cells[5] == "?"
-    assert cells[6] == "0"
-    assert cells[7] == "state read failed"
+    assert cells[2] == "? -> ?"
+    assert cells[3] == "? -> ?"
+    assert cells[4] == "?"
+    assert cells[5] == "0"
+    assert cells[6] == "state read failed"
     assert "❌ Failed (1): Alice" in out
     assert "❌ 1 failed" in out
 
@@ -1278,6 +1332,8 @@ def test_summarize_skill_cancelled_shows_unchanged_points_and_zero_gold(capsys):
     from hw_genie.runner import summarize_skill
 
     result = SkillRunResult(
+        deficit_before=12,
+        deficit_after=12,
         points_before=7,
         points_after=7,
         gold_before=100,
@@ -1290,10 +1346,11 @@ def test_summarize_skill_cancelled_shows_unchanged_points_and_zero_gold(capsys):
     out = capsys.readouterr().out
     row = next(line for line in out.splitlines() if line.startswith("Alice"))
     cells = [cell.strip() for cell in row.split("|")]
-    assert cells[4] == "7 -> 7"
+    assert cells[2] == "12 -> 12"
+    assert cells[3] == "7/20 -> 7/20"
+    assert cells[4] == "0"
     assert cells[5] == "0"
-    assert cells[6] == "0"
-    assert cells[7] == "skipped by user"
+    assert cells[6] == "skipped by user"
 
 
 def test_summarize_skill_final_read_failure_shows_before_unknown_after_and_gold(
@@ -1305,6 +1362,8 @@ def test_summarize_skill_final_read_failure_shows_before_unknown_after_and_gold(
         upgrades=1,
         targets=1,
         heroes=1,
+        deficit_before=5,
+        deficit_after=None,
         points_before=5,
         points_after=None,
         gold_spent=None,
@@ -1314,10 +1373,232 @@ def test_summarize_skill_final_read_failure_shows_before_unknown_after_and_gold(
     out = capsys.readouterr().out
     row = next(line for line in out.splitlines() if line.startswith("Alice"))
     cells = [cell.strip() for cell in row.split("|")]
-    assert cells[4] == "5 -> ?"
-    assert cells[5] == "?"
-    assert cells[6] == "0"
-    assert cells[7] == "-"
+    assert cells[2] == "5 -> ?"
+    assert cells[3] == "5/20 -> ?"
+    assert cells[4] == "?"
+    assert cells[5] == "0"
+    assert cells[6] == "-"
+
+
+def test_summarize_skill_truncates_long_note_and_prints_full_text(capsys):
+    from hw_genie.runner import _SKILL_NOTE_MAX_WIDTH, summarize_skill
+
+    long_note = "state read failed: heroGetAll hero 1 skills is not an object (detail)"
+    result = SkillRunResult(error=long_note)
+    assert summarize_skill([("Alice", (result, None))]) == 1
+    out = capsys.readouterr().out
+    row = next(line for line in out.splitlines() if line.startswith("Alice"))
+    cells = [cell.strip() for cell in row.split("|")]
+    assert cells[6].endswith("…")
+    assert display_width(cells[6]) <= _SKILL_NOTE_MAX_WIDTH
+    assert long_note not in row
+    assert f"ℹ️ Alice: {long_note}" in out
+
+
+def test_summarize_skill_truncates_wide_note_within_display_width(capsys):
+    from hw_genie.runner import _SKILL_NOTE_MAX_WIDTH, summarize_skill
+
+    long_note = "あ" * 40
+    result = SkillRunResult(error=long_note)
+    assert summarize_skill([("Alice", (result, None))]) == 1
+    out = capsys.readouterr().out
+    row = next(line for line in out.splitlines() if line.startswith("Alice"))
+    cells = [cell.strip() for cell in row.split("|")]
+    assert cells[6].endswith("…")
+    assert display_width(cells[6]) <= _SKILL_NOTE_MAX_WIDTH
+    assert long_note not in row
+    assert f"ℹ️ Alice: {long_note}" in out
+
+
+@pytest.mark.parametrize("length,truncated", [(32, False), (33, True)])
+def test_summarize_skill_note_boundary_at_max_width(length, truncated, capsys):
+    from hw_genie.runner import _SKILL_NOTE_MAX_WIDTH, summarize_skill
+
+    assert _SKILL_NOTE_MAX_WIDTH == 32
+    note = "n" * length
+    result = SkillRunResult(error=note)
+    assert summarize_skill([("Alice", (result, None))]) == 1
+    out = capsys.readouterr().out
+    row = next(line for line in out.splitlines() if line.startswith("Alice"))
+    cells = [cell.strip() for cell in row.split("|")]
+    assert display_width(cells[6]) <= _SKILL_NOTE_MAX_WIDTH
+    if truncated:
+        assert cells[6] == "n" * 30 + "…"
+        assert display_width(cells[6]) == _SKILL_NOTE_MAX_WIDTH
+        assert f"ℹ️ Alice: {note}" in out
+    else:
+        assert cells[6] == note
+        assert f"ℹ️ Alice: {note}" not in out
+
+
+def test_summarize_skill_colors_ok_partial_and_failed(monkeypatch, capsys):
+    from hw_genie.runner import summarize_skill
+
+    monkeypatch.setattr("hw_genie.core.utils.supports_color", lambda stream=None: True)
+    results = [
+        (
+            "Alice",
+            (
+                SkillRunResult(
+                    upgrades=2,
+                    targets=1,
+                    heroes=1,
+                    deficit_before=10,
+                    deficit_after=8,
+                    points_before=2,
+                    points_after=0,
+                    gold_spent=60,
+                ),
+                None,
+            ),
+        ),
+        (
+            "Bob",
+            (
+                SkillRunResult(
+                    upgrades=1,
+                    targets=1,
+                    heroes=1,
+                    deficit_before=5,
+                    deficit_after=4,
+                    points_before=2,
+                    points_after=1,
+                    gold_spent=30,
+                    failed=1,
+                    error="NotEnough",
+                ),
+                None,
+            ),
+        ),
+        (
+            "Carol",
+            (
+                SkillRunResult(
+                    deficit_before=3,
+                    deficit_after=3,
+                    points_before=0,
+                    points_after=0,
+                    error="state read failed",
+                ),
+                None,
+            ),
+        ),
+    ]
+
+    assert summarize_skill(results) == 2
+    out = capsys.readouterr().out
+    rows = {
+        name: next(line for line in out.splitlines() if name in line and "|" in line)
+        for name in ("Alice", "Bob", "Carol")
+    }
+    expected_codes = {"Alice": "32", "Bob": "33", "Carol": "31"}
+    for name, code in expected_codes.items():
+        cells = rows[name].split("|")
+        assert f"\033[1;{code}m" in cells[0]
+        assert f"\033[{code}m" in cells[1]
+        for other in ("31", "32", "33"):
+            if other == code:
+                continue
+            for cell in cells:
+                assert f"\033[{other}m" not in cell
+                assert f"\033[1;{other}m" not in cell
+        for cell in cells[2:]:
+            assert f"\033[{code}m" not in cell
+            assert f"\033[1;{code}m" not in cell
+
+
+def test_summarize_skill_formats_points_above_natural_cap(capsys):
+    from hw_genie.runner import summarize_skill
+
+    result = SkillRunResult(
+        upgrades=21,
+        targets=1,
+        heroes=1,
+        deficit_before=30,
+        deficit_after=9,
+        points_before=21,
+        points_after=0,
+        gold_spent=420,
+    )
+    assert summarize_skill([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    row = next(line for line in out.splitlines() if line.startswith("Alice"))
+    cells = [cell.strip() for cell in row.split("|")]
+    assert cells[3] == "21 (natural cap 20) -> 0/20"
+
+
+def test_total_deficit_excludes_ascension_skills():
+    snap = _snapshot(
+        heroes=[
+            _hero_state(
+                1,
+                color=7,
+                skills=[(8500, 1), (11, 130), (12, 130), (13, 130)],
+            )
+        ]
+    )
+    assert total_deficit(snap) == 0
+    assert total_deficit(snap, include_locked=True) == 0
+
+
+def test_total_deficit_can_include_locked_tiers():
+    snap = _snapshot(
+        heroes=[
+            _hero_state(
+                1,
+                color=2,
+                skills=[(10, 129), (11, 129), (12, 1), (13, 1)],
+            )
+        ]
+    )
+    assert total_deficit(snap) == 2
+    assert total_deficit(snap, include_locked=True) == 2 + 129 + 129
+
+
+def test_run_skill_up_reports_deficit_including_locked_tiers(
+    mock_client, mock_sleep
+):
+    client, mock_call = mock_client
+    heroes = _heroes_payload(
+        _hero(
+            1,
+            color=2,
+            skills={10: 129, 11: 129, 12: 1, 13: 1},
+        )
+    )
+    after = _heroes_payload(
+        _hero(
+            1,
+            color=2,
+            skills={10: 130, 11: 129, 12: 1, 13: 1},
+        )
+    )
+    mock_call.side_effect = [
+        _res(_state_detail(heroes, points=1, gold=0)),
+        _upgrade_ok(),
+        _res(_state_detail(after, points=0, gold=0)),
+    ]
+
+    result = run_skill_up(client, account_alias="Alice", confirm=True)
+
+    assert result.deficit_before == 2 + 129 + 129
+    assert result.deficit_after == 1 + 129 + 129
+    assert result.upgrades == 1
+
+
+def test_run_skill_up_dry_run_reports_planned_deficit(mock_client, capsys):
+    client, mock_call = mock_client
+    heroes = _heroes_payload(
+        _hero(1, color=2, skills={10: 127, 11: 129, 12: 1, 13: 1})
+    )
+    mock_call.return_value = _res(_state_detail(heroes, points=11, gold=1000))
+
+    result = run_skill_up(client, account_alias="Alice", dry_run=True)
+
+    # unlocked deficits: 3 + 1, locked: 129 + 129
+    assert result.deficit_before == 4 + 129 + 129
+    assert result.deficit_after == result.deficit_before - result.upgrades
+    assert result.upgrades == 4
 
 
 def test_run_log_account_failure_skill_branch():
