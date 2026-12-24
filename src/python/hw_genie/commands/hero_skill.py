@@ -103,6 +103,10 @@ class SkillRunResult:
     upgrades: int = 0
     targets: int = 0
     heroes: int = 0
+    #: 実行前の残り必要レベル合計（未解放スキルを含む）。読み取り失敗なら None。
+    deficit_before: int | None = None
+    #: 実行後（または dry-run の計画後）の残り必要レベル合計。不明なら None。
+    deficit_after: int | None = None
     #: 実行前の残りポイント。状態読み取りに失敗して不明なら None。
     points_before: int | None = None
     #: 実行後（または dry-run の計画後）の残りポイント。最終再読に失敗したら None。
@@ -295,14 +299,28 @@ def unmaxed_skills(snapshot: SkillSnapshot) -> list[tuple[HeroSkillState, SkillL
     candidates: list[tuple[HeroSkillState, SkillLevel]] = []
     for hero in snapshot.heroes:
         for skill in hero.skills:
+            if skill.skill_id >= ASCENSION_SKILL_ID_FLOOR:
+                continue
             if tier_unlocked(skill.tier, hero.color) and skill.deficit > 0:
                 candidates.append((hero, skill))
     candidates.sort(key=lambda pair: (pair[1].level, pair[0].hero_id, pair[1].tier))
     return candidates
 
 
-def total_deficit(snapshot: SkillSnapshot) -> int:
-    """未 MAX スキルをすべて MAX にするためのレベル合計。"""
+def total_deficit(snapshot: SkillSnapshot, *, include_locked: bool = False) -> int:
+    """未 MAX スキルをすべて MAX にするためのレベル合計。
+
+    既定では今すぐ振れる解放済みスキルだけを数える。``include_locked=True``
+    では未解放 tier も含め、現在レベルから上限（ヒーロー level）までの不足分を
+    合算する。アセンションスキル（8xxx）は対象外。
+    """
+    if include_locked:
+        return sum(
+            skill.deficit
+            for hero in snapshot.heroes
+            for skill in hero.skills
+            if skill.skill_id < ASCENSION_SKILL_ID_FLOOR
+        )
     return sum(skill.deficit for _hero, skill in unmaxed_skills(snapshot))
 
 
@@ -526,6 +544,8 @@ def run_skill_up(
 
     result.points_before = snapshot.points
     result.gold_before = snapshot.gold
+    initial_deficit = total_deficit(snapshot, include_locked=True)
+    result.deficit_before = initial_deficit
     candidates = unmaxed_skills(snapshot)
     actions = plan_up(snapshot, limit)
     planned = sum(action.levels for action in actions)
@@ -541,6 +561,7 @@ def run_skill_up(
         result.points_after = snapshot.points
         result.gold_after = snapshot.gold
         result.gold_spent = 0 if snapshot.gold is not None else None
+        result.deficit_after = initial_deficit
         return result
 
     print(
@@ -558,6 +579,7 @@ def run_skill_up(
         result.targets = len(actions)
         result.heroes = planned_heroes
         result.points_after = max(0, snapshot.points - planned)
+        result.deficit_after = initial_deficit - planned
         print(f"  {Emojis.INFO}dry-run: nothing executed.")
         return result
 
@@ -570,6 +592,7 @@ def run_skill_up(
         result.points_after = snapshot.points
         result.gold_after = snapshot.gold
         result.gold_spent = 0 if snapshot.gold is not None else None
+        result.deficit_after = initial_deficit
         return result
 
     confirmed_changes: dict[tuple[int, int], int] = {}
@@ -667,6 +690,7 @@ def run_skill_up(
     if final_snapshot is not None:
         result.points_after = final_snapshot.points
         result.gold_after = final_snapshot.gold
+        result.deficit_after = total_deficit(final_snapshot, include_locked=True)
         if snapshot.gold is not None and final_snapshot.gold is not None:
             result.gold_spent = max(0, snapshot.gold - final_snapshot.gold)
         measured_changes = _measured_level_changes(snapshot, final_snapshot)

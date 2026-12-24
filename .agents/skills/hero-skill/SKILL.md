@@ -84,24 +84,35 @@ API が 20 を超える残量を報告した場合も、非負の報告値とし
   消費対象にします。
 
 ## multi サマリー
-`multi skill-up` は `Account | ✅ Done | 🎯 Skills | 👤 Heroes | 🔮 Points | 💰 Gold | ❌ Failed | ℹ️ Note` の列の表を出力します。
+`multi skill-up` は `Account | ✅ Done | 🧩 Deficit | 🔮 Points | 💰 Gold | ❌ Failed | ℹ️ Note` の列の表を出力します。
 
 | 列 | 内容 |
 |---|---|
 | `Account` | アカウント別名 |
 | `✅ Done` | 上げたレベル数（dry-run は計画値） |
-| `🎯 Skills` | 対象スキル数（dry-run は計画値） |
-| `👤 Heroes` | 対象ヒーロー数（dry-run は計画値） |
-| `🔮 Points` | 実行前 -> 実行後（dry-run は実行前 -> 計画上の残り。不明なら `?`） |
+| `🧩 Deficit` | 未 MAX スキルをすべて MAX にするための残り必要レベル合計（未解放 tier も含む。アセンションスキルは含まない）を実行前 -> 実行後で表示（dry-run は実行前 -> 計画後。不明なら `?`） |
+| `🔮 Points` | 実行前 -> 実行後（dry-run は実行前 -> 計画上の残り）。`skill status` と同じ `N/20` 形式（20 超は `N (natural cap 20)`）、不明なら `?` |
 | `💰 Gold` | 実測消費ゴールド（不明なら `?`、dry-run は `-`） |
 | `❌ Failed` | 失敗した RPC 件数（`result.failed`） |
-| `ℹ️ Note` | 最後の失敗理由（`result.details` の最後、なければ `result.error`。なければ `-`） |
+| `ℹ️ Note` | 最後の失敗理由（`result.details` の最後、なければ `result.error`。なければ `-`）。32 表示桁で切り詰め、切り詰めた場合は表の下に全文を表示 |
 
-- dry-run: `✅ Done` / `🎯 Skills` / `👤 Heroes` は計画値、`🔮 Points` は実行前 ->
-  計画上の残り、`💰 Gold` は `-` です。
-- 本実行: `✅ Done` / `🎯 Skills` / `👤 Heroes` は最終再読の実測値（最終再読に失敗
-  した場合は RPC 成功ベース）、`🔮 Points` は実行前 -> 実行後（不明・最終再読失敗は
-  `?`）、`💰 Gold` は実測消費（不明は `?`）です。
+`🧩 Deficit` の未 MAX スキルは通常 4 スキル（tier 1〜4）で、未解放 tier も
+`ヒーロー level - 現在レベル` を不足分として数えます。そのため `skill status` の
+`total levels needed`（今すぐ振れる解放済みスキルのみ）より大きくなります。
+
+`Account` と `✅ Done` の列は状態で色分けします。
+
+| 状態 | 色 | 条件 |
+|---|---|---|
+| 成功 | 緑 | 失敗なし（`is_failure` が偽） |
+| 部分成功 | 黄 | 失敗はあるが 1 レベル以上上がった（`is_failure` かつ `upgrades > 0`） |
+| 失敗 | 赤 | 失敗し、レベルは上がっていない（`is_failure` かつ `upgrades == 0`） |
+
+- dry-run: `✅ Done` は計画値、`🧩 Deficit` は実行前 -> 計画後、`🔮 Points` は
+  実行前 -> 計画上の残り、`💰 Gold` は `-` です。
+- 本実行: `✅ Done` は最終再読の実測値（最終再読に失敗した場合は RPC 成功ベース）、
+  `🧩 Deficit` / `🔮 Points` は実行前 -> 実行後（不明・最終再読失敗は `?`）、
+  `💰 Gold` は実測消費（不明は `?`）です。
 - `❌ Failed` 列はそのアカウントの失敗 RPC 件数（`result.failed`）です。一方、表の下の
   失敗アカウント一覧・失敗件数は `result.error` / `result.failed` / 例外で判定した
   アカウント数です。状態読み取り失敗、キャンセル（`skipped by user`）、実測照合の不一致は

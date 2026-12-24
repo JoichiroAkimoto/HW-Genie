@@ -39,6 +39,7 @@ from hw_genie.core.utils import (
     reset_log_account,
     set_log_account,
     style,
+    truncate_display,
 )
 
 if TYPE_CHECKING:
@@ -1381,6 +1382,8 @@ def _render_table(
     headers: Sequence[str],
     rows: list[list[str]],
     cell_styler: Callable[[int, str, str, bool], str] | None = None,
+    *,
+    row_styler: Callable[[int, int, str, str, bool], str] | None = None,
 ) -> str:
     """Render a display-width-aligned table with zebra striping.
 
@@ -1389,7 +1392,9 @@ def _render_table(
     ``cell_styler(index, raw_line, padded_line, dim_row)``: ``raw_line`` is
     that line's text (not the full multi-line cell), ``padded_line`` is the
     line padded to the column width, and ``dim_row`` marks zebra-striped rows.
-    When ``cell_styler`` is ``None`` only zebra dimming is applied.
+    When ``row_styler`` is given it is used instead and additionally receives
+    ``row_index`` as its first argument. When both are ``None`` only zebra
+    dimming is applied.
     """
     if not rows:
         return ""
@@ -1408,7 +1413,9 @@ def _render_table(
             for i, lines in enumerate(cell_lines):
                 raw_line = lines[line_idx] if line_idx < len(lines) else ""
                 padded = _pad(raw_line, widths[i])
-                if cell_styler is None:
+                if row_styler is not None:
+                    padded = row_styler(row_idx, i, raw_line, padded, dim_row)
+                elif cell_styler is None:
                     padded = style(padded, dim=dim_row)
                 else:
                     padded = cell_styler(i, raw_line, padded, dim_row)
@@ -1627,25 +1634,44 @@ def summarize_gift(
 _SKILL_HEADERS = [
     "Account",
     "✅ Done",
-    "🎯 Skills",
-    "👤 Heroes",
+    "🧩 Deficit",
     "🔮 Points",
     "💰 Gold",
     "❌ Failed",
     "ℹ️ Note",
 ]
 
+#: Note 列の最大表示幅。超えた分は表下に全文を出す。
+_SKILL_NOTE_MAX_WIDTH = 32
 
-def _skill_cell_styler(i: int, cell: str, padded: str, dim: bool) -> str:
-    """Cell styling for the hero skill summary table."""
-    if i == 0:
-        return style(padded, bold=True, dim=dim)
-    return style(padded, dim=dim)
+_SKILL_STATUS_COLORS = {
+    "ok": "green",
+    "partial": "yellow",
+    "failed": "red",
+}
 
 
-def _render_skill_table(rows: list[list[str]]) -> str:
+def _skill_row_styler(
+    statuses: Sequence[str],
+) -> Callable[[int, int, str, str, bool], str]:
+    """Row-aware styling: Account and Done carry the row status color."""
+
+    def styler(row_idx: int, i: int, cell: str, padded: str, dim: bool) -> str:
+        color = _SKILL_STATUS_COLORS.get(statuses[row_idx])
+        if color is not None and i in (0, 1):
+            return style(padded, bold=(i == 0), fg=color, dim=False)
+        if i == 0:
+            return style(padded, bold=True, dim=dim)
+        return style(padded, dim=dim)
+
+    return styler
+
+
+def _render_skill_table(rows: list[list[str]], statuses: Sequence[str]) -> str:
     """Render the per-account hero skill summary table."""
-    return _render_table(_SKILL_HEADERS, rows, _skill_cell_styler)
+    return _render_table(
+        _SKILL_HEADERS, rows, row_styler=_skill_row_styler(statuses)
+    )
 
 
 def summarize_skill(
@@ -1654,24 +1680,43 @@ def summarize_skill(
 ) -> int:
     """Print a per-account hero skill summary table and return failed count.
 
-    ``Done`` / ``Skills`` / ``Heroes`` show measured results (the plan in
-    dry-run), ``Points`` shows ``before -> after`` (``?`` for an unknown side
-    such as a state-read or final re-read failure), and ``Gold`` shows measured
-    spend (``?`` if unknown, ``-`` in dry-run). Accounts whose routine raised,
-    whose result reports an error, or whose result has failed RPCs count as
-    failed.
+    ``Done`` shows the measured upgraded levels (the plan in dry-run),
+    ``Deficit`` shows remaining level deficits including locked tiers as
+    ``before -> after``, ``Points`` shows ``N/20`` points as ``before -> after``
+    (``?`` for an unknown side such as a state-read or final re-read failure),
+    and ``Gold`` shows measured spend (``?`` if unknown, ``-`` in dry-run).
+    Accounts whose routine raised, whose result reports an error, or whose
+    result has failed RPCs count as failed. ``Account`` and ``Done`` are
+    colored green (success), yellow (partial: some levels upgraded and the
+    account failed), or red (failed). ``Note`` is truncated to
+    :data:`_SKILL_NOTE_MAX_WIDTH` display columns; the full text is printed
+    under the table when truncated.
     """
-    from hw_genie.commands.hero_skill import SkillRunResult
+    from hw_genie.commands.hero_skill import SkillRunResult, format_skill_points
     from hw_genie.core.utils import format_number_with_suffix
 
     ok = 0
     failed: list[str] = []
     rows: list[list[str]] = []
+    statuses: list[str] = []
+    truncated_notes: list[tuple[str, str]] = []
     for account, (res, err) in results:
         if err is None and isinstance(res, SkillRunResult):
-            note = (res.details[-1] if res.details else res.error) or "-"
-            points_before = "?" if res.points_before is None else str(res.points_before)
-            points_after = "?" if res.points_after is None else str(res.points_after)
+            raw_note = (res.details[-1] if res.details else res.error) or "-"
+            full_note = " ".join(str(raw_note).split()) or "-"
+            note = truncate_display(full_note, _SKILL_NOTE_MAX_WIDTH)
+            if note != full_note:
+                truncated_notes.append((account, full_note))
+            deficit_before = (
+                "?" if res.deficit_before is None else str(res.deficit_before)
+            )
+            deficit_after = "?" if res.deficit_after is None else str(res.deficit_after)
+            points_before = (
+                "?" if res.points_before is None else format_skill_points(res.points_before)
+            )
+            points_after = (
+                "?" if res.points_after is None else format_skill_points(res.points_after)
+            )
             if dry_run:
                 gold_cell = "-"
             elif res.gold_spent is not None:
@@ -1682,8 +1727,7 @@ def summarize_skill(
                 [
                     account,
                     str(res.upgrades),
-                    str(res.targets),
-                    str(res.heroes),
+                    f"{deficit_before} -> {deficit_after}",
                     f"{points_before} -> {points_after}",
                     gold_cell,
                     str(res.failed),
@@ -1692,8 +1736,10 @@ def summarize_skill(
             )
             if res.is_failure:
                 failed.append(account)
+                statuses.append("partial" if res.upgrades > 0 else "failed")
             else:
                 ok += 1
+                statuses.append("ok")
         elif err is None:
             failed.append(f"{account} (skill result unavailable)")
         else:
@@ -1704,7 +1750,11 @@ def summarize_skill(
     print("\n" + "=" * width)
     print("📊 --- Multi skill-up summary ---")
     if rows:
-        print(_render_skill_table(rows))
+        print(_render_skill_table(rows, statuses))
+    if truncated_notes:
+        print("-" * width)
+        for account, full_note in truncated_notes:
+            print(f"ℹ️ {account}: {full_note}")
     if failed:
         print("-" * width)
         print(f"❌ Failed ({len(failed)}): {', '.join(failed)}")

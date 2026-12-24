@@ -14,6 +14,7 @@ from hw_genie.core.utils import (
     style,
     supports_color,
     terminal_columns,
+    truncate_display,
     wrap_display,
 )
 from hw_genie.core.client import PlayerStatus
@@ -128,6 +129,49 @@ def test_wrap_display_hard_breaks_long_tokens():
 def test_wrap_display_single_char_wider_than_width_does_not_loop():
     # 1 文字が列幅より広い（全角 + 幅1）ケースでも無限ループしない
     assert wrap_display("あ", 1) == ["あ"]
+
+
+def test_truncate_display_keeps_short_text():
+    assert truncate_display("abc", 10) == "abc"
+    assert truncate_display("a  b\nc", 10) == "a b c"
+    assert truncate_display("a\u3000b\tc\n d", 20) == "a b c d"
+
+
+def test_truncate_display_adds_ellipsis_within_display_width():
+    out = truncate_display("abcdefghij", 5)
+    assert out == "abc…"
+    assert display_width(out) == 5
+    wide = truncate_display("あいうえお", 7)
+    assert wide == "あい…"
+    assert display_width(wide) == 6
+    assert truncate_display("abc", 0) == ""
+
+
+def test_truncate_display_never_exceeds_width_for_wide_chars():
+    cases = [
+        ("abc", 1),
+        ("abc", 2),
+        ("あいう", 3),
+        ("あいう", 4),
+        ("あいうえお", 5),
+    ]
+    for text, width in cases:
+        out = truncate_display(text, width)
+        assert display_width(out) <= width
+    assert truncate_display("abc", 1) == ""
+    assert truncate_display("あいう", 3) == "…"
+    assert truncate_display("あいう", 4) == "あ…"
+
+
+def test_truncate_display_width_at_or_below_ellipsis_width():
+    # Default ellipsis "…" is 2 display columns under the CJK policy.
+    assert truncate_display("abcdefghij", 1) == ""
+    assert truncate_display("あいうえお", 1) == ""
+    assert truncate_display("abcdefghij", 2) == "…"
+    assert display_width(truncate_display("abcdefghij", 2)) <= 2
+    # Multi-column ellipsis is clipped so the result still fits.
+    assert truncate_display("abcdefghij", 2, ellipsis="...") == ".."
+    assert truncate_display("abcdefghij", 1, ellipsis="...") == "."
 
 
 def test_wrap_display_never_loses_content():
