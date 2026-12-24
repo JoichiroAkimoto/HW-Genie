@@ -281,7 +281,7 @@ uv sync --locked
 
 環境構築なしでコンテナを使用して認証サーバーや一括実行を起動できます。以下の `docker` コマンドは、`docker` コマンドがない Podman 環境では `docker` を `podman` に読み替えてください（例: `docker compose` → `podman compose`、`docker run` → `podman run`。Podman Compose プロバイダーが必要です）。
 
-> **イメージの取得**: Docker イメージは GitHub Actions でビルドされ GHCR（`ghcr.io/joichiroakimoto/hw-genie`）に公開されています（main → `latest`、バージョンタグ → `vX.Y.Z`）。ローカルに無い場合は自動 pull され、ローカルビルドは原則不要です（pull 失敗時のみフォールバックでローカルビルド。フォールバック後は `docker compose pull` を実行するまで最新化されません）。初回公開時は GHCR パッケージの可視性を public に変更してください（private のままだと匿名 pull が失敗します。一度 public にすれば、以後の push も public のままです）。最新イメージへ更新するには `docker compose pull` → `docker compose up -d` です（daily / full / cli の bulk プロファイルごと更新する場合は `--profile bulk` を付けます。例: `docker compose --profile bulk pull`）。
+> **イメージの取得**: Docker イメージは GitHub Actions でビルドされ GHCR（`ghcr.io/joichiroakimoto/hw-genie`）に公開されています（main → `latest`、バージョンタグ → `vX.Y.Z`）。ローカルに無い場合は自動 pull され、ローカルビルドは原則不要です（pull 失敗時のみフォールバックでローカルビルド。フォールバック後は `docker compose pull` を実行するまで最新化されません）。初回公開時は GHCR パッケージの可視性を public に変更してください（private のままだと匿名 pull が失敗します。一度 public にすれば、以後の push も public のままです）。最新イメージへ更新するには `docker compose pull` → `docker compose up -d` です（`daily` / `full` / `cli` も含めて bulk プロファイルごと更新する場合は `--profile bulk` を付けます。例: `docker compose --profile bulk pull && docker compose --profile bulk up -d`）。
 
 > **コンテナ実行時の権限**: コンテナは起動時に bind mount 先（`./data`）の所有者へ UID/GID を自動調整するため、Docker / Podman（rootless・rootful）で `userns_mode` や `--user` の追加設定は不要です。`data/` は `data/.gitignore` ごとリポジトリに含まれるため、clone 直後からそのまま使えます（削除した場合は `mkdir -p data`、root 所有になっている場合は `chown -R "$(id -u):$(id -g)" data`）。
 
