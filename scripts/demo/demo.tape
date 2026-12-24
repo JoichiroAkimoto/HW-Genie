@@ -13,7 +13,7 @@
 # Notes:
 #   - 実API/DBは叩かない（scripts/demo/mock_uv.sh がダミー出力を再生）。
 #   - フォントは Menlo を優先し無ければ JetBrains Mono / monospace にフォールバック。
-#   - Sleep 値は mock 内部の say 合計(~13s) + TypingSpeed を考慮して設定。
+#   - Sleep 値は mock 内部の say 合計(~12s) + TypingSpeed を考慮して設定。
 #   - --iterations 等の実行例は本GIFでは簡潔さのため daily の固定出力に絞っている。
 #   - 圧縮: vhs 生成後に `gifsicle -O3 --lossy=30 --colors 128` で約 30-40% 削減
 
@@ -39,7 +39,7 @@ Type 'MOCK_BIN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/hwg-vhs-XXXXXX") || { echo "mock
 Enter
 Type 'trap "rm -rf $MOCK_BIN_DIR" EXIT'
 Enter
-Type 'if command -v brew >/dev/null 2>&1 && [[ -f "$(brew --prefix 2>/dev/null)/share/zsh-autosuggestions/zsh-autosuggestions.zsh" ]]; then source "$(brew --prefix 2>/dev/null)/share/zsh-autosuggestions/zsh-autosuggestions.zsh"; elif [[ -f /opt/homebrew/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then source /opt/homebrew/share/zsh-autosuggestions/zsh-autosuggestions.zsh; elif [[ -f /usr/local/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then source /usr/local/share/zsh-autosuggestions/zsh-autosuggestions.zsh; fi'
+Type 'if command -v brew >/dev/null 2>&1 && [[ -f "$(brew --prefix 2>/dev/null)/share/zsh-autosuggestions/zsh-autosuggestions.zsh" ]]; then source "$(brew --prefix 2>/dev/null)/share/zsh-autosuggestions/zsh-autosuggestions.zsh"; elif [[ -f /opt/homebrew/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then source /opt/homebrew/share/zsh-autosuggestions/zsh-autosuggestions.zsh; elif [[ -f /usr/local/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then source /usr/local/share/zsh-autosuggestions/zsh-autosuggestions.zsh; elif [[ -f /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then source /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh; fi'
 Enter
 Type 'export PS1="%F{green}➜%f %F{cyan}~/dev/HW-Genie%f $ "'
 Enter
