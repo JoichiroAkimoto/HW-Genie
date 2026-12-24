@@ -1732,7 +1732,7 @@ def _start_background_sync(engine: Engine, interval: float | None) -> None:
     """Start a daemon thread that pushes/pulls a replica every sync interval.
 
     ``TURSO_SYNC_INTERVAL`` is only useful for long-lived processes (e.g. the
-    bulk runner containers); short-lived CLI commands rely on the on-connect
+    auth-server container); short-lived CLI commands rely on the on-connect
     pull. Automatic sync respects ``TURSO_SYNC_ON_CONNECT=false`` at start and
     before every tick. The thread holds only a weak reference to ``engine`` and
     is stopped when the engine is garbage-collected or ``_stop_background_sync``
