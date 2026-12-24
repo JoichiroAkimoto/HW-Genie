@@ -26,6 +26,8 @@ def run_item_raid(
     ``verbose=False`` suppresses per-iteration lines (one summary line plus
     failure details remain).
     """
+    if _is_cancelled():
+        return
     if isinstance(client_or_headers, dict):
         client = HWClient(client_or_headers)
         # プレイヤー名を取得してアカウント名として使用
@@ -67,9 +69,6 @@ def run_item_raid(
                 "ident": "body",
             }
         ]
-
-    if _is_cancelled():
-        return
 
     if verbose:
         print(

@@ -1235,6 +1235,8 @@ def run_quest_execute(
     if _is_cancelled():
         return [], [], []
     res = client.quest_get_all()
+    if _is_cancelled():
+        return [], [], []
     if res.status != ResponseStatus.SUCCESS:
         error = res.error_name or "-"
         print(f"❌ [{account}] Failed to fetch quests: {res.status.value} ({error})")
@@ -1273,6 +1275,8 @@ def run_quest_execute(
     guild_active: list[Quest] = []
     shop_cache = ShopInventory()
     for q in quests:
+        if _is_cancelled():
+            break
         if q.is_done:
             continue
         if is_guild_quest(q.id):
@@ -1313,6 +1317,8 @@ def run_quest_execute(
                 print(f"❌ [{account}] {q.id} {q.name} cannot execute (shopBuy): {msg}")
                 continue
         if any(st["rpc"] == ApiAction.SHOP_BUY for st in steps):
+            if _is_cancelled():
+                break
             steps, shop_problems = _resolve_shop_buy_reward(client, steps, shop_cache)
             if shop_problems:
                 for step, message in shop_problems:
@@ -1332,7 +1338,7 @@ def run_quest_execute(
     # ガード無効＝毎回実行。
     guild_recipe_done_today = False
     guild_boundary: int | None = None
-    if guild_active and guild_enabled:
+    if guild_active and guild_enabled and not _is_cancelled():
         try:
             player = client.fetch_player_status()
             guild_boundary = _guild_cycle_boundary(player)
@@ -1415,6 +1421,9 @@ def run_quest_execute(
                 break
             resp = _run_quest_step(client, q, st, account, confirm, account_defaults, failures, verbose=verbose)
             if resp is None:
+                all_steps_ok = False
+                break
+            if _is_cancelled():
                 all_steps_ok = False
                 break
 

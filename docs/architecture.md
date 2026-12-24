@@ -45,7 +45,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | [main.py][main] | CLI ツリーの定義（`_build_parser`）、共通オプションの正規化、`init_db()`、`args.func` へのディスパッチ、単一アカウント向けハンドラ、`multi`（`cmd_multi`）のモード分岐と `run_logs` 記録 | `commands/*`, `runner.py`, `battle/engine.py`, `core/*` |
 | [runner.py][runner] | `multi` の実行基盤。アカウントごとの routine をスレッドプールで並列実行し、要約表・キャンセル・認証再取得を担う | `commands/*`, `battle/engine.py`, `core/client.py`, `core/session_manager.py`, `core/battle_log.py` |
-| [commands/*][commands] | 機能単位の実装。`HWClient` を受け取り、RPC の組み立てと表示を行う。CLI と `multi` の双方から呼ばれる | `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, 機能別の `core/*`（`shop` / `inventory` / `consumables` / `hwa_log` / `utils`）, `core/database.py`（一部） |
+| [commands/*][commands] | 機能単位の実装。`HWClient` を受け取り、RPC の組み立てと表示を行う。CLI と `multi` の双方から呼ばれる | `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, 機能別の `core/*`（`shop` / `inventory` / `consumables` / `hwa_log` / `utils`）, `core/database.py`（一部）, `runner.py`（`is_cancelled` の遅延 import により commands ↔ runner は相互依存） |
 | [core/client.py][client] | `HWClient.call`（payload の前処理・リトライ・署名付き送信）、`sleep()`（レート制限）、`ResponseStatus` / `Emojis` / `HWAuthError`、アカウント解決 | `core/signing.py`, `core/session_manager.py` |
 | [core/signing.py][signing] | 送信するバイト列に対するリクエスト署名の計算 | なし |
 | [core/session_manager.py][session_manager] | アカウント単位のヘッダー・設定の保存と読み出し。署名ヘッダーの除去など境界の正規化 | `core/repository.py`, `core/signing.py` |
@@ -81,7 +81,7 @@ flowchart LR
 
 1. `runner.run_all_accounts` がアカウントごとの routine をスレッドプールに投入する（並列度は `--parallel`）。
 2. routine は `commands/*` を呼び、成功・失敗をアカウント単位で隔離する。
-3. 最後に要約表を描画する。中断は共有キャンセルイベントで伝播し、`cooperative_wait` が有効な routine（ToE / asgard-raid / arena-watch / invasion）だけが実行中の試行を待って停止する。invasion は `battle_delay` の待機中・`hybrid` の calc ポーリング中・calc 完了後（`invasion_bossEnd` 送信前）・次の状態変更 RPC を送る前などの協調キャンセル検知点で、未送信の状態変更 RPC を残したまま `InvasionResult(interrupted=True)` を返し、partial result（wins / buys / cycles）を保持したまま要約の `⏸ Interrupted` 扱い（失敗にしない）と `run_logs` の `interrupted` フラグに反映する。それ以外は `InterruptedError("interrupted by user")` として記録する（要約では `⏸ Interrupted`）。
+3. 最後に要約表を描画する。中断は共有キャンセルイベントで伝播する。`cooperative_wait` が有効な routine（ToE / asgard-raid / arena-watch / invasion）に加え、prefix 出力を有効にした `daily` / `full` も実行中のワーカーを待って完了結果を取り込む（`[account]` 接頭辞付き stdout をワーカー終了まで維持するため、`cooperative_wait` の指定に関わらず待つ）。`hero_raid` / `item_raid` / `hero_shopping` / `quests` / `daily_raid` は共有キャンセルイベント（`runner.is_cancelled()`）をステップ間で確認し、未送信の操作を残さないように協調停止する。invasion は `battle_delay` の待機中・`hybrid` の calc ポーリング中・calc 完了後（`invasion_bossEnd` 送信前）・次の状態変更 RPC を送る前などの協調キャンセル検知点で、未送信の状態変更 RPC を残したまま `InvasionResult(interrupted=True)` を返し、partial result（wins / buys / cycles）を保持したまま要約の `⏸ Interrupted` 扱い（失敗にしない）と `run_logs` の `interrupted` フラグに反映する。待機対象でない running ワーカーと pending の future は `InterruptedError("interrupted by user")` として記録する（要約では `⏸ Interrupted`）。
 
 ## データの置き場所
 

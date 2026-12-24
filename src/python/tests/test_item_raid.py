@@ -134,3 +134,35 @@ def test_item_raid_stops_on_cooperative_cancel(mock_client, mock_sleep, capsys):
 
     out = capsys.readouterr().out
     assert "Item Raid: 1 successful raid(s) (stopped: cancelled)" in out
+
+
+def test_item_raid_cancelled_before_start_skips_db_payload_and_api():
+    """A pre-cancelled call returns before account resolution, DB, payload mutation and API."""
+    from hw_genie import runner
+    from hw_genie.commands import item_raid as mod
+
+    client = MagicMock()
+    payload = {"mission_id": 176, "calls": []}
+    original = {"mission_id": 176, "calls": []}
+    runner.reset_cancel()
+    runner.request_cancel()
+    try:
+        with (
+            patch.object(mod.SessionManager, "set_last_mission_id") as set_last,
+            patch.object(mod.SessionManager, "get_last_mission_id") as get_last,
+            patch.object(mod, "resolve_account") as resolve_account,
+            patch.object(mod, "HWClient") as hw_client,
+        ):
+            mod.run_item_raid(client, payload)
+            mod.run_item_raid({"headers": {}}, payload)
+        set_last.assert_not_called()
+        get_last.assert_not_called()
+        resolve_account.assert_not_called()
+        hw_client.assert_not_called()
+    finally:
+        runner.reset_cancel()
+
+    assert payload == original
+    client.fetch_player_status.assert_not_called()
+    client.prepare_item_payload.assert_not_called()
+    client.call.assert_not_called()
