@@ -36,4 +36,4 @@ ls -lh docs/assets/hw-genie-demo.gif
 1. `uv run hw-genie auth --list` — 4 アカウント表（Arthur 436 / Morgana 178 / Elyndra 142 / Kaito 188。Arena 1位を含む黄色ハイライト、Energy over cap は赤、Updated は `2026-08-24 10:27:48` フル形式。Kaito は Arena 15 / GA 18 で色なし）
 2. ↓ 改行3回で間を空け → `uv run hw-genie daily --account Arthur` — Hero Raid 3件 Skipping + 4件実行 → Hero Raid Results Summary → Item Raid 2回 → Soul Shop Slot 2-6 購入 5件 → Shopping Results Summary → Exchanging Soul Stones → Account Status（Energy 42/190、単体 `daily` のためステータス表示は最後の1回のみ）→ 完了。単体 `daily` はクエストを実行しません（クエスト自動完了は `multi daily` / `multi full` 側で実行されます）。入力時は `zsh-autosuggestions` によるグレー ghost 補完が表示されます
 
-最後は `🏁 Daily Routine Completed.` から約 7 秒静止したあと、`uv run hw-genie multi full` を入力してグレーの ghost 補完を表示し、約 2.7 秒後に終了します（完了行から約 11.5 秒）。
+最後は `🏁 Daily Routine Completed.` から約 6.6 秒静止したあと、`uv run hw-genie multi full` を入力してグレーの ghost 補完を表示し、約 2.7 秒後に終了します（完了行から約 10.9 秒（約 11 秒））。
