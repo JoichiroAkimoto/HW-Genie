@@ -13,7 +13,7 @@
 # Notes:
 #   - 実API/DBは叩かない（scripts/demo/mock_uv.sh がダミー出力を再生）。
 #   - フォントは Menlo を優先し無ければ JetBrains Mono / monospace にフォールバック。
-#   - Sleep 値は mock 内部の say 合計(~11s) + TypingSpeed を考慮して設定。
+#   - Sleep 値は mock 内部の say 合計(~12s) + TypingSpeed を考慮して設定。
 #   - --iterations 等の実行例は本GIFでは簡潔さのため daily の固定出力に絞っている。
 #   - 圧縮: vhs 生成後に `gifsicle -O3 --lossy=30 --colors 128` で約 30-40% 削減
 
