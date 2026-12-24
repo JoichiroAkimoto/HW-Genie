@@ -34,6 +34,13 @@ from hw_genie.core.utils import format_timestamp_for_display
 
 logger = logging.getLogger(__name__)
 
+
+def _is_cancelled() -> bool:
+    from hw_genie.runner import is_cancelled
+
+    return bool(is_cancelled())
+
+
 # --- クエスト状態 ---
 # 1 = 進行中, 2 = 条件達成済み・報酬受取可能（questFarm で受領できる）,
 # 3 = 報酬受領済み（questGetAll には通常現れず、questFarm 応答の quests 配列で見られる）
@@ -1225,6 +1232,8 @@ def run_quest_execute(
         （quest_defaults で enabled=false）のため対象外としたクエスト ID 一覧。
     """
     account = resolve_account(account_alias)
+    if _is_cancelled():
+        return [], [], []
     res = client.quest_get_all()
     if res.status != ResponseStatus.SUCCESS:
         error = res.error_name or "-"
@@ -1394,11 +1403,16 @@ def run_quest_execute(
     # 実行フェーズ
     recipe_executed_in_daily = False
     for q, steps, _shop_buy_skipped in targets:
+        if _is_cancelled():
+            break
         if verbose:
             print(f"\n🔹 Executing {q.id} {q.name} ...")
         all_steps_ok = True
         claim_attempted = False
         for st in steps:
+            if _is_cancelled():
+                all_steps_ok = False
+                break
             resp = _run_quest_step(client, q, st, account, confirm, account_defaults, failures, verbose=verbose)
             if resp is None:
                 all_steps_ok = False
@@ -1447,7 +1461,7 @@ def run_quest_execute(
         # 「ギルドレシピ実行」を兼ねた扱いにしてギルドフェーズでの二重実行を
         # 防ぎつつ、今日の実行済み時刻（last_recipe_at）にも記録する
         # （Gift 資源の二重消費防止＝1 日 1 回の枠を消費）。
-        if q.id == GUILD_QUEST_RECIPE_ID and all_steps_ok:
+        if q.id == GUILD_QUEST_RECIPE_ID and all_steps_ok and not _is_cancelled():
             recipe_executed_in_daily = True
             _store_guild_recipe_run_today(account, int(time.time()))
 
@@ -1457,27 +1471,29 @@ def run_quest_execute(
     # （1 日 1 回ガード: nextDayTs から求めた今日のサイクル内で last_recipe_at
     #   が記録済みなら、次のリセットまでレシピはスキップする。claimable の
     #   ギルドクエストは上の受領フェーズで既に受領されている）
-    _run_guild_quest_phase(
-        client=client,
-        guild_active=guild_active,
-        guild_enabled=guild_enabled,
-        guild_recipe_done_today=guild_recipe_done_today,
-        recipe_executed_in_daily=recipe_executed_in_daily,
-        account=account,
-        account_defaults=account_defaults,
-        guild_defaults=guild_defaults,
-        confirm=confirm,
-        succeeded=succeeded,
-        failures=failures,
-        verbose=verbose,
-    )
+    if not _is_cancelled():
+        _run_guild_quest_phase(
+            client=client,
+            guild_active=guild_active,
+            guild_enabled=guild_enabled,
+            guild_recipe_done_today=guild_recipe_done_today,
+            recipe_executed_in_daily=recipe_executed_in_daily,
+            account=account,
+            account_defaults=account_defaults,
+            guild_defaults=guild_defaults,
+            confirm=confirm,
+            succeeded=succeeded,
+            failures=failures,
+            verbose=verbose,
+        )
 
     # ギルド活動（グリフ強化で 700 アクティビティポイント）フェーズ:
     # guild_glyph_defaults.enabled=true かつ clanGetInfo の
     # activityForRuneAvailable=true のときだけ heroEnchantRune を実行する。
-    _run_guild_glyph_phase(
-        client, account, dry_run=False, confirm=confirm, succeeded=succeeded, failures=failures, verbose=verbose
-    )
+    if not _is_cancelled():
+        _run_guild_glyph_phase(
+            client, account, dry_run=False, confirm=confirm, succeeded=succeeded, failures=failures, verbose=verbose
+        )
 
     if not verbose:
         print(
@@ -1508,6 +1524,8 @@ def _claim_quests(
     multi の exit code に影響させない意図）。
     """
     for q in quests:
+        if _is_cancelled():
+            break
         if _is_claim_excluded(q):
             if verbose:
                 print(f"   ℹ️  Skipping claim for {q.id} {q.name} (manual-keep: {format_reward(q.reward)})")
@@ -1577,6 +1595,9 @@ def _run_guild_quest_phase(
 
     recipe_ok = True
     for st in steps:
+        if _is_cancelled():
+            recipe_ok = False
+            break
         if not confirm:
             try:
                 answer = input(f"   ⚠️  Run {_rpc_display(st['rpc'])} {st['args']}? [y/N] ")
@@ -1607,6 +1628,8 @@ def _run_guild_quest_phase(
             break
 
     if not recipe_ok:
+        return
+    if _is_cancelled():
         return
     _store_guild_recipe_run_today(account, int(time.time()))
     if verbose:
@@ -1724,6 +1747,8 @@ def _run_guild_glyph_phase(
     - 成功は ``succeeded``、失敗は ``failures`` に quest_id=None で積む
       （``print_quest_failures`` / multi のサマリで他クエストと同じ扱いになる）。
     """
+    if _is_cancelled():
+        return
     defaults = ensure_guild_glyph_defaults(account)
     note = defaults.get("note")
     note_suffix = f" (note: {note})" if note else ""
@@ -1791,6 +1816,8 @@ def _run_guild_glyph_phase(
             failures.append(_guild_glyph_failure(account, rpc_name, "skipped by user"))
             return
 
+    if _is_cancelled():
+        return
     if verbose:
         print(f"\n🔹 [{account}] {GUILD_GLYPH_LABEL}: running {rpc_name} {args}{note_suffix} ...")
     resp = client.quest_operation(ApiAction.HERO_ENCHANT_RUNE, args)
@@ -1843,6 +1870,8 @@ def _run_quest_step(
     args_list = [st["args"]] + [{**st["args"], **cand} for cand in candidates]
     last_error: str | None = None
     for idx, args in enumerate(args_list):
+        if _is_cancelled():
+            return None
         is_fallback = idx > 0
         if not confirm:
             label = f" (fallback {idx})" if is_fallback else ""

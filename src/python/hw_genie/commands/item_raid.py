@@ -5,6 +5,12 @@ from hw_genie.core.utils import print_player_status
 from hw_genie.core.session_manager import SessionManager
 
 
+def _is_cancelled() -> bool:
+    from hw_genie.runner import is_cancelled
+
+    return bool(is_cancelled())
+
+
 def run_item_raid(
     client_or_headers: HWClient | dict[str, str],
     payload_template: dict[str, Any],
@@ -62,6 +68,9 @@ def run_item_raid(
             }
         ]
 
+    if _is_cancelled():
+        return
+
     if verbose:
         print(
             f"\n{Emojis.START}Starting Item Raid (Max: {max_iterations}, Mission ID: {mission_id})...",
@@ -72,6 +81,9 @@ def run_item_raid(
     stop_reason: str | None = None
     failure: tuple[str | None, str] | None = None
     for i in range(max_iterations):
+        if _is_cancelled():
+            stop_reason = "cancelled"
+            break
         if verbose:
             print(f"{Emojis.STEP}Iteration {i + 1}: Executing Request...", end=" ", flush=True)
 
@@ -114,6 +126,6 @@ def run_item_raid(
             print(f"{Emojis.ERROR}Item Raid failed ({failure[0]}){failure[1]}", flush=True)
 
     # Status
-    if status_check:
+    if status_check and not _is_cancelled():
         status = client.fetch_player_status()
         print_player_status(status)

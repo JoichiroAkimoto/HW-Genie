@@ -299,6 +299,14 @@ class _AccountPrefixStream:
             self._local.state = state
         return state
 
+    @staticmethod
+    def _prefix_line(account: str, line: str) -> str:
+        if not line:
+            return "\n"
+        if f"[{account}]" in line:
+            return f"{line}\n"
+        return f"[{account}] {line}\n"
+
     def write(self, data: str) -> int:
         with self._lock:
             account = get_log_account()
@@ -312,7 +320,7 @@ class _AccountPrefixStream:
             complete, _, remainder = buf.rpartition("\n")
             state["buf"] = remainder
             text = "".join(
-                f"[{account}] {line}\n" if line else "\n"
+                self._prefix_line(account, line)
                 for line in complete.split("\n")
             )
             self._target.write(text)
@@ -330,7 +338,7 @@ class _AccountPrefixStream:
                 return
             buffered = state["buf"]
             state["buf"] = ""
-            self._target.write(f"[{account}] {buffered}\n")
+            self._target.write(self._prefix_line(account, buffered))
 
     def flush(self) -> None:
         with self._lock:
@@ -674,11 +682,17 @@ def _run_daily_pipeline(
         status_check=False,
         verbose=False,
     )
+    if is_cancelled():
+        return None
     # Quest auto-completion: non-interactive (confirm=True), gated per account
     # by quest_defaults enabled flags. Failures are printed by the command, not
     # raised, so a quest hiccup never fails the whole daily run.
     run_quest_execute(client, account_alias=account, dry_run=False, confirm=True, verbose=False)
+    if is_cancelled():
+        return None
     exchange_soul_stones(client, verbose=False)
+    if is_cancelled():
+        return None
     try:
         return client.fetch_player_status()
     except Exception:  # pragma: no cover - best-effort, never abort summary

@@ -13,6 +13,13 @@ from hw_genie.core.shop import ShopNotFoundError, ShopReadError, fetch_shops, ge
 
 logger = logging.getLogger(__name__)
 
+
+def _is_cancelled() -> bool:
+    from hw_genie.runner import is_cancelled
+
+    return bool(is_cancelled())
+
+
 class ShopId(Enum):
     TOWN = "1"
     ARENA = "4"
@@ -108,6 +115,9 @@ def run_hero_shopping(
         client = HWClient(client_or_headers)
     else:
         client = client_or_headers
+
+    if _is_cancelled():
+        return [], None
 
     if verbose:
         print(f"\n{Emojis.STEP}--- Fetching current shop status ---", flush=True)
@@ -215,7 +225,11 @@ def run_hero_shopping(
     else:
         total_souls_bought = 0
         skipped_shops_due_to_funds = set()
+        cancelled = False
         for i, item in enumerate(buy_queue):
+            if _is_cancelled():
+                cancelled = True
+                break
             if item.shopId in skipped_shops_due_to_funds:
                 if verbose:
                     print(f"[{i + 1}/{len(buy_queue)}] {Emojis.WARNING}Skipping {item.label} (Insufficient funds).", flush=True)
@@ -261,12 +275,15 @@ def run_hero_shopping(
         if verbose:
             print(f"\n{Emojis.FINISH}--- Shopping Results Summary ---", flush=True)
             print(f"  {Emojis.SUCCESS}Total Hero Souls Purchased: {total_souls_bought}", flush=True)
+            if cancelled:
+                print(f"  {Emojis.WARNING}Shopping stopped early (cancelled).", flush=True)
         else:
             bought = sum(1 for r in results if r.status == ResponseStatus.SUCCESS)
             failed = sum(1 for r in results if r.status != ResponseStatus.SUCCESS)
+            cancelled_note = " (cancelled)" if cancelled else ""
             print(
                 f"{Emojis.FINISH}Shopping: {bought} bought, {failed} failed "
-                f"({total_souls_bought} hero soul(s))",
+                f"({total_souls_bought} hero soul(s)){cancelled_note}",
                 flush=True,
             )
 

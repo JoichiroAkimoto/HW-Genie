@@ -105,3 +105,32 @@ def test_item_raid_compact_skips_status_and_iteration_lines(mock_client, mock_sl
     out = capsys.readouterr().out
     assert "Iteration" not in out
     assert "Item Raid: 1 successful raid(s) (stopped: limitReached)" in out
+
+
+def test_item_raid_stops_on_cooperative_cancel(mock_client, mock_sleep, capsys):
+    from hw_genie import runner
+
+    client, _ = mock_client
+    res_success = MagicMock()
+    res_success.is_success = True
+    runner.reset_cancel()
+
+    def fake_call(payload):
+        runner.request_cancel()
+        return res_success
+
+    client.call = fake_call
+    try:
+        with patch("hw_genie.commands.item_raid.resolve_account", return_value="TestUser"):
+            run_item_raid(
+                client,
+                {"calls": []},
+                max_iterations=5,
+                status_check=False,
+                verbose=False,
+            )
+    finally:
+        runner.reset_cancel()
+
+    out = capsys.readouterr().out
+    assert "Item Raid: 1 successful raid(s) (stopped: cancelled)" in out

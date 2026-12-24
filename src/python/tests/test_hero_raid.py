@@ -343,3 +343,37 @@ def test_hero_raid_compact_skips_status_exchange_and_progress(mock_client, mock_
     assert "Hero Raid: 1 success, 0 limit, 1 skipped, 0 failed" in out
     assert "Skipping Mission ID" not in out
     assert "Executing Raid" not in out
+
+
+def test_hero_raid_stops_between_missions_when_cancelled(mock_client, mock_sleep):
+    from hw_genie import runner
+
+    client, _ = mock_client
+    res_all = MagicMock()
+    res_all.is_success = True
+    res_all.detail = {"response": []}
+    res_success = MagicMock()
+    res_success.is_success = True
+    res_success.detail = dummy.MISSION_RAID_SUCCESS["results"][0]["result"]
+    calls = []
+
+    def fake_call(payload):
+        calls.append(payload)
+        if payload["calls"][0]["name"] == ApiAction.MISSION_GET_ALL:
+            return res_all
+        runner.request_cancel()
+        return res_success
+
+    client.call = fake_call
+    runner.reset_cancel()
+    try:
+        results, recovery_count, ex_info = run_hero_raid(
+            client, [1, 5], times=3, exchange=False, status_check=False, verbose=False
+        )
+    finally:
+        runner.reset_cancel()
+
+    assert len(results) == 1
+    assert recovery_count == 0
+    assert ex_info is None
+    assert len(calls) == 2

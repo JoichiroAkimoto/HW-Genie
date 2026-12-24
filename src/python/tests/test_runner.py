@@ -4248,3 +4248,51 @@ def test_run_all_accounts_non_prefix_routine_output_untouched(monkeypatch, capsy
     out = capsys.readouterr().out
     assert "line from alpha" in out
     assert "[alpha] line from alpha" not in out
+
+
+def test_account_prefix_stream_does_not_duplicate_account_label():
+    """Lines already carrying [account] from quest messages get no second prefix."""
+    import io
+    from hw_genie.core.utils import reset_log_account, set_log_account
+    from hw_genie.runner import _AccountPrefixStream
+
+    target = io.StringIO()
+    proxy = _AccountPrefixStream(target)
+    token = set_log_account("Alice")
+    try:
+        proxy.write("❌ [Alice] quest failed\nℹ️  [Alice] skipped\nplain\n")
+    finally:
+        reset_log_account(token)
+
+    assert target.getvalue() == "❌ [Alice] quest failed\nℹ️  [Alice] skipped\n[Alice] plain\n"
+
+
+def test_daily_routine_cancelled_during_raid_skips_remaining_steps(monkeypatch):
+    """A cooperative cancel during run_daily_raid stops before quests/exchange/status."""
+    import hw_genie.runner as runner
+
+    class FakeClient:
+        def exchange_stones(self):
+            raise AssertionError("exchange must be skipped after cancel")
+
+        def fetch_player_status(self):
+            raise AssertionError("status fetch must be skipped after cancel")
+
+    def fake_daily(client, **kwargs):
+        runner.request_cancel()
+        return "ok"
+
+    def fake_quests(*args, **kwargs):
+        raise AssertionError("quests must be skipped after cancel")
+
+    monkeypatch.setattr("hw_genie.commands.daily_raid.run_daily_raid", fake_daily)
+    monkeypatch.setattr("hw_genie.commands.quests.run_quest_execute", fake_quests)
+    monkeypatch.setattr(
+        "hw_genie.core.session_manager.SessionManager.build_item_raid_payload",
+        lambda account="default": None,
+    )
+    runner.reset_cancel()
+    try:
+        assert runner.daily_routine(FakeClient(), "acc") is None
+    finally:
+        runner.reset_cancel()

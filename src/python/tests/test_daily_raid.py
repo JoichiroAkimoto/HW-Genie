@@ -5,7 +5,7 @@ from hw_genie.core.client import ResponseStatus, ApiAction, ErrorName
 
 @patch("hw_genie.commands.daily_raid.HERO_MISSION_IDS", [1, 2])
 def test_daily_raid_phase1_stamina_stops_phase2(mock_client, mock_sleep):
-    """Phase 1 でスタミナ切れが発生した際、Phase 2 がスキップされることを検証"""
+    """Phase 1 でスタミナ切れが発生した際、Phase 2 だけをスキップしショップと換金は継続する"""
     client, mock_call = mock_client
     # DB初期化（実名の単一アカウント）
     SessionManager.repo.save_data("DailyUser", {"headers": {}, "player": {"id": "daily_id", "name": "DailyUser"}})
@@ -33,7 +33,13 @@ def test_daily_raid_phase1_stamina_stops_phase2(mock_client, mock_sleep):
     res_m2.detail = {"description": "need stamina"}
     mock_responses.append(res_m2)
 
-    # 4. Hero Raid - inventoryExchangeStones
+    # 4. Shop - shopGetAll
+    res_shop_all = MagicMock()
+    res_shop_all.is_success = True
+    res_shop_all.detail = {"response": {}}
+    mock_responses.append(res_shop_all)
+
+    # 5. inventoryExchangeStones
     res_h_ex = MagicMock()
     res_h_ex.is_success = True
     res_h_ex.exchange_info = MagicMock(stones=0)
@@ -43,13 +49,14 @@ def test_daily_raid_phase1_stamina_stops_phase2(mock_client, mock_sleep):
 
     run_daily_raid(client)
 
-    # 検証
-    assert mock_call.call_count == 4
+    # 検証: アイテムレイドはスキップされるが、ショップと換金は継続する
+    assert mock_call.call_count == 5
     mock_call.assert_has_calls([
         call({'calls': [{'name': ApiAction.MISSION_GET_ALL, 'args': {}, 'ident': 'body'}]}),
         call({'calls': [{'name': ApiAction.MISSION_RAID, 'args': {'id': 1, 'times': 3}, 'context': {'actionTs': 0}, 'ident': 'body'}]}),
         call({'calls': [{'name': ApiAction.MISSION_RAID, 'args': {'id': 2, 'times': 3}, 'context': {'actionTs': 0}, 'ident': 'body'}]}),
-        call({'calls': [{'name': ApiAction.INVENTORY_EXCHANGE_STONES, 'args': {}, 'ident': 'exchange_stones'}]})
+        call({'calls': [{'name': ApiAction.SHOP_GET_ALL, 'args': {}, 'ident': 'shopGetAll'}]}),
+        call({'calls': [{'name': ApiAction.INVENTORY_EXCHANGE_STONES, 'args': {}, 'ident': 'exchange_stones'}]}),
     ])
 
 @patch("hw_genie.commands.daily_raid.run_item_raid")
@@ -228,3 +235,63 @@ def test_daily_raid_forwards_hero_shop_options(monkeypatch, mock_client, mock_sl
     }
     client.exchange_stones.assert_not_called()
     client.fetch_player_status.assert_not_called()
+
+
+def test_daily_raid_stamina_empty_skips_only_item_raid(monkeypatch, mock_client, mock_sleep):
+    """Stamina empty in hero raid skips item raid but still runs merged shop, exchange and status."""
+    from hw_genie.commands import daily_raid as mod
+    from hw_genie.commands.hero_shopping import TARGET_SHOP_IDS
+    from hw_genie.core.client import PlayerStatus
+
+    client, _ = mock_client
+    calls = []
+    client.exchange_stones = MagicMock(
+        side_effect=lambda: (calls.append("exchange"), MagicMock(exchange_info=None))[1]
+    )
+    client.fetch_player_status = MagicMock(
+        side_effect=lambda: (
+            calls.append("status"),
+            PlayerStatus(
+                name="TestUser",
+                level=130,
+                gold=1000,
+                gems=100,
+                energy=100,
+                arena_rank=1,
+                grand_rank=1,
+            ),
+        )[1]
+    )
+    monkeypatch.setattr(mod, "resolve_account", lambda alias=None: "daily_user")
+    monkeypatch.setattr(
+        mod,
+        "run_hero_raid",
+        lambda *a, **k: (
+            calls.append("hero"),
+            ([MagicMock(status=ResponseStatus.STAMINA_ERROR)], 0, None),
+        )[1],
+    )
+    monkeypatch.setattr(
+        mod,
+        "run_item_raid",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("item raid must be skipped")),
+    )
+    monkeypatch.setattr(
+        mod,
+        "run_hero_shopping",
+        lambda *a, **k: (calls.append(("shop", k)), ([], None))[1],
+    )
+
+    run_daily_raid(
+        client,
+        item_payload={"mission_id": 176, "calls": []},
+        hero_shop_ids=TARGET_SHOP_IDS,
+        verbose=False,
+    )
+
+    assert calls[0] == "hero"
+    assert calls[1][0] == "shop"
+    shop_kwargs = calls[1][1]
+    assert shop_kwargs["buy_pet_potions"] is True
+    assert shop_kwargs["hero_shop_ids"] == TARGET_SHOP_IDS
+    assert calls[2:] == ["exchange", "status"]

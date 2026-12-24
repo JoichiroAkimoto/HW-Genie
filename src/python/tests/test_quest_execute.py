@@ -2506,3 +2506,20 @@ def test_quest_execute_compact_verbose_false_prints_summary_and_failures_only(ca
     assert "already claimable" not in out
     assert "Reward claimed" not in out
     assert "reward claim failed" in out
+
+
+def test_quest_execute_cancelled_before_start_skips_fetch():
+    from hw_genie import runner
+
+    client = _make_client([_claimable_guild(20000082)])
+    runner.reset_cancel()
+    runner.request_cancel()
+    try:
+        succeeded, failed, skipped = run_quest_execute(
+            client, account_alias="Alex", confirm=True, verbose=False
+        )
+    finally:
+        runner.reset_cancel()
+
+    assert (succeeded, failed, skipped) == ([], [], [])
+    client.quest_get_all.assert_not_called()

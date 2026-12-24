@@ -99,6 +99,12 @@ def is_limit_reached_error(error_name: str | None, detail: Any) -> bool:
     return False
 
 
+def _is_cancelled() -> bool:
+    from hw_genie.runner import is_cancelled
+
+    return bool(is_cancelled())
+
+
 def exchange_soul_stones(
     client: HWClient, *, verbose: bool = True
 ) -> ExchangeInfo | None:
@@ -151,6 +157,9 @@ def run_hero_raid(
     if isinstance(mission_ids, int):
         mission_ids = [mission_ids]
 
+    if _is_cancelled():
+        return [], 0, None
+
     results: list[MissionResult] = []
     total_recovery_count = 0
 
@@ -179,6 +188,8 @@ def run_hero_raid(
                     mission_status[mid] = tries
 
     for m_id in mission_ids:
+        if _is_cancelled():
+            break
         tries_spent = mission_status.get(m_id, 0)
         if tries_spent > 0:
             if verbose:
@@ -190,6 +201,8 @@ def run_hero_raid(
         stamina_recovered_for_this_mission = False
 
         while True:
+            if _is_cancelled():
+                break
             if verbose:
                 print(f"{Emojis.STEP}Executing Raid for Mission ID: {m_id}...", flush=True)
             res = client.call(payload)
@@ -240,9 +253,16 @@ def run_hero_raid(
                     print(f"  Result: {Emojis.SUCCESS}Success", flush=True)
                 results.append(MissionResult(id=m_id, status=ResponseStatus.SUCCESS))
                 break
+        if _is_cancelled():
+            break
         client.sleep()
 
-    ex_info = exchange_soul_stones(client, verbose=verbose) if exchange else None
+    cancelled = _is_cancelled()
+    ex_info = (
+        exchange_soul_stones(client, verbose=verbose)
+        if exchange and not cancelled
+        else None
+    )
 
     # Summary
     success_ids = [r.id for r in results if r.status == ResponseStatus.SUCCESS]
@@ -278,7 +298,7 @@ def run_hero_raid(
             print(f"{Emojis.ERROR}Hero Raid failures: {details}", flush=True)
 
     # Status
-    if status_check:
+    if status_check and not cancelled:
         status = client.fetch_player_status()
         print_player_status(status)
 
