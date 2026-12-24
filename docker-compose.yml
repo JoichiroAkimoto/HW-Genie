@@ -12,6 +12,35 @@ x-db-env: &db-env
   TURSO_AUTH_TOKEN: ${TURSO_AUTH_TOKEN:-}
   TURSO_SYNC_INTERVAL: ${TURSO_SYNC_INTERVAL:-}
 
+# Shared environment/mounts for the bulk one-shot services (daily/full/cli).
+# Compose interpolates only the variables listed here: add new ones to this
+# map to forward them from .env.
+x-bulk-environment: &bulk-environment
+  <<: *db-env
+  # 長時間稼働のためバックグラウンド sync で replica を新鮮に保つ
+  # （短命なホスト CLI では設定しないこと: プロセスの間だけ
+  # 定期 pull/push スレッドが動く）。
+  TURSO_SYNC_INTERVAL: "30"
+  HW_MAX_PARALLEL: ${HW_MAX_PARALLEL:-}
+  # run_logs の実行環境識別子（user@host）。compose はホストのシェル環境変数を
+  # 展開するため、WSL・Mac・Linux（USER / HOSTNAME）とネイティブ Windows
+  # （USERNAME / COMPUTERNAME）の両方を渡す。どちらかが空でも Python 側が
+  # フォールバックする。.env の HWGENIE_HOST で明示上書きも可能。
+  HWGENIE_USER: ${USERNAME:-}
+  HWGENIE_USER_UNIX: ${USER:-}
+  HWGENIE_MACHINE: ${COMPUTERNAME:-}
+  HWGENIE_MACHINE_UNIX: ${HOSTNAME:-}
+
+x-bulk-runner: &bulk-runner
+  build: .
+  image: ghcr.io/joichiroakimoto/hw-genie:latest
+  pull_policy: missing
+  environment: *bulk-environment
+  volumes:
+    - ./data:/app/data:z
+    - ./src/python/hw_genie:/app/hw_genie:z
+  profiles: ["bulk"]
+
 services:
   auth-server:
     build: .
@@ -48,55 +77,26 @@ services:
   #
   # Examples (run with the service's profile enabled, or `docker compose run`):
   #   docker compose --profile bulk up -d daily
-  #   docker compose run --rm daily --parallel 4 account1 account2
+  #   docker compose run --rm daily
+  #   docker compose run --rm daily hw-genie multi daily --parallel 4 account1 account2
   #   docker compose run --rm full
+  #   docker compose run --rm cli hw-genie multi quests
+  #   docker compose run --rm cli hw-genie auth --list
   #
-  # The service `command` already supplies `multi daily` / `multi full`, so
-  # pass only ACCOUNT ALIASES and/or --parallel. Do NOT re-pass `multi daily`.
+  # Arguments after the service name replace the service command, so include
+  # `hw-genie ...` when passing accounts/options to `docker compose run`.
+  # Without arguments, `daily` / `full` use their baked-in `multi daily` /
+  # `multi full` command. For any other subcommand use the generic `cli`
+  # service and override its command with `hw-genie <args...>`.
   # HW_MAX_PARALLEL caps concurrency (0/unset = unbounded).
+  cli:
+    <<: *bulk-runner
+    command: ["hw-genie", "--help"]
+
   daily:
-    build: .
-    image: ghcr.io/joichiroakimoto/hw-genie:latest
-    pull_policy: missing
-    environment:
-      <<: *db-env
-      # 長時間稼働のためバックグラウンド sync で replica を新鮮に保つ
-      # （短命なホスト CLI では設定しないこと: プロセスの間だけ
-      # 定期 pull/push スレッドが動く）。
-      TURSO_SYNC_INTERVAL: "30"
-      HW_MAX_PARALLEL: ${HW_MAX_PARALLEL:-}
-      # run_logs の実行環境識別子（user@host）。compose はホストのシェル環境変数を
-      # 展開するため、WSL・Mac・Linux（USER / HOSTNAME）とネイティブ Windows
-      # （USERNAME / COMPUTERNAME）の両方を渡す。どちらかが空でも Python 側が
-      # フォールバックする。.env の HWGENIE_HOST で明示上書きも可能。
-      HWGENIE_USER: ${USERNAME:-}
-      HWGENIE_USER_UNIX: ${USER:-}
-      HWGENIE_MACHINE: ${COMPUTERNAME:-}
-      HWGENIE_MACHINE_UNIX: ${HOSTNAME:-}
-    volumes:
-      - ./data:/app/data:z
-      - ./src/python/hw_genie:/app/hw_genie:z
+    <<: *bulk-runner
     command: ["hw-genie", "multi", "daily"]
-    profiles: ["bulk"]
 
   full:
-    build: .
-    image: ghcr.io/joichiroakimoto/hw-genie:latest
-    pull_policy: missing
-    environment:
-      <<: *db-env
-      TURSO_SYNC_INTERVAL: "30"
-      HW_MAX_PARALLEL: ${HW_MAX_PARALLEL:-}
-      # run_logs の実行環境識別子（user@host）。compose はホストのシェル環境変数を
-      # 展開するため、WSL・Mac・Linux（USER / HOSTNAME）とネイティブ Windows
-      # （USERNAME / COMPUTERNAME）の両方を渡す。どちらかが空でも Python 側が
-      # フォールバックする。.env の HWGENIE_HOST で明示上書きも可能。
-      HWGENIE_USER: ${USERNAME:-}
-      HWGENIE_USER_UNIX: ${USER:-}
-      HWGENIE_MACHINE: ${COMPUTERNAME:-}
-      HWGENIE_MACHINE_UNIX: ${HOSTNAME:-}
-    volumes:
-      - ./data:/app/data:z
-      - ./src/python/hw_genie:/app/hw_genie:z
+    <<: *bulk-runner
     command: ["hw-genie", "multi", "full"]
-    profiles: ["bulk"]

@@ -307,13 +307,31 @@ docker compose logs -f
 
 ```bash
 docker compose --profile bulk up -d daily
-docker compose run --rm daily --parallel 4 account1 account2
-docker compose run --rm full
-uv run hw-genie multi daily --parallel 4 account1 account2  # ホスト上で直接実行する場合
+docker compose run --rm daily          # 全アカウントの daily（サービス定義の command を使用）
+docker compose run --rm full           # 全アカウントの full
+docker compose run --rm daily hw-genie multi daily --parallel 4 account1 account2
+
+# その他のサブコマンドは汎用の cli サービスで実行（hw-genie から指定する）
+docker compose run --rm cli hw-genie multi quests --dry-run
+docker compose run --rm cli hw-genie auth --list
+docker compose run --rm cli hw-genie multi seers-game --dry-run
+
+# ホスト上で直接実行する場合
+uv run hw-genie multi daily --parallel 4 account1 account2
 uv run hw-genie multi full
 ```
 
-- `daily` サービスは `hw-genie multi daily`（全アカウントのデイリールーチン）、`full` は `multi full`（全デフォルトヒーローミッション + アイテムレイド + 統合ショップ + クエスト）です。サービスの command に既にモードが含まれるため、都度実行で渡すのはアカウント名と `--parallel` のみです（モードの重複指定なし）。
+- `daily` サービスは `hw-genie multi daily`（全アカウントのデイリールーチン）、`full` は `multi full`（全デフォルトヒーローミッション + アイテムレイド + 統合ショップ + クエスト）です。引数なしの `docker compose run --rm daily` / `up -d daily` ではサービス定義の command がそのまま使われます。
+- `docker compose run` は **サービス名の後ろに渡した引数で service の command 全体を置き換えます**。アカウントや `--parallel` を渡す場合は `docker compose run --rm daily hw-genie multi daily --parallel 4 account1 account2` のように `hw-genie` から完全に指定してください。
+- 任意のサブコマンドは汎用 `cli` サービスで実行できます。`cli` は `daily` / `full` と同じ環境変数・ボリュームを共有し、`docker compose run --rm cli hw-genie <args...>` の形で `hw-genie` から指定します（サービス側の既定 command は `hw-genie --help` で、引数指定時に置き換わります）。
+- シェル関数にしておくと `hw-genie` と同じ感覚で呼べます:
+  ```bash
+  hwgenie() { docker compose run --rm cli hw-genie "$@"; }
+  hwgenie multi daily --parallel 4 account1 account2
+  hwgenie multi quests --dry-run
+  hwgenie auth --list
+  ```
+  Compose の `environment` は `docker-compose.yml` で `${VAR}` 補間している変数だけがコンテナへ渡るため、新しい環境変数を使う場合は `x-bulk-environment` に追加してください。コンテナ内から認証サーバーへ接続するコマンド（`multi toe` / `multi invasion` の `--engine hybrid` や `--engine live` 等）は `--auth-server-url http://auth-server:8765` を指定します。
 - `multi daily` / `multi full` はステータス取得をルーチン末尾の1回に集約し、ソウルストーン換金もクエスト後に1回だけ実行します。`full` は `DEFAULT_HERO_MISSION_IDS`（54件）のヒーローレイドを1回実行し、ヒーローソウル・ソウルショップ非ヒーロー・ペットポーション・タウン固定枠を1回のショップでまとめて購入します。
 - その他の単機能モード: `multi quests`（デイリークエスト自動完了のみ。daily / full は実行後に各アカウントの `quest_defaults.enabled` クエストと `guild_glyph_defaults.enabled` のグリフ強化を自動実行します）、`multi asgard-shop`（Osh / Maestro 週を自動判定）、`multi asgard-raid`（登録済みチームを slot 順に実行し週次ランキング報酬を受取。攻撃回数を消費するため **`--yes` 必須**）、`multi arena-watch`（保存済み候補を監視し out-of-band のときだけ攻撃。既定 dry-run、`--execute` 時は **`--yes` 必須**）、`multi seers-game`、`multi fats-wish`、`multi invasion`、`multi power-tournament`、`multi consumable`、`multi battle`、`multi toe`、`multi challenge`（各アカウントから実メッセージを送るため **`--yes` 必須**）、`multi gift-up` / `multi gift-reset` / `multi skill-up`（書き込みは **`--yes` 必須**）。各モードのオプション・exit 条件は該当スキル（[quest-status](.agents/skills/quest-status/SKILL.md)、[asgard-shop](.agents/skills/asgard-shop/SKILL.md)、[asgard-raid](.agents/skills/asgard-raid/SKILL.md)、[arena](.agents/skills/arena/SKILL.md)、[seers-game](.agents/skills/seers-game/SKILL.md)、[fats-wish](.agents/skills/fats-wish/SKILL.md)、[invasion](.agents/skills/invasion/SKILL.md)、[power-tournament](.agents/skills/power-tournament/SKILL.md)、[consumable](.agents/skills/consumable/SKILL.md)、[titan-arena](.agents/skills/titan-arena/SKILL.md)、[challenge](.agents/skills/challenge/SKILL.md)、[element-gift](.agents/skills/element-gift/SKILL.md)、[hero-skill](.agents/skills/hero-skill/SKILL.md)）を参照してください。
 - `multi <mode> --dry-run`: 対応は `quests` / `consumable` / `seers-game` / `fats-wish` / `invasion` / `power-tournament` / `gift-up` / `gift-reset` / `skill-up` / `challenge` / `asgard-raid` / `arena-watch` のみ。`daily` / `full` / `asgard-shop` / `toe` / `battle` では exit 2。
