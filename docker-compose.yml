@@ -59,8 +59,9 @@ services:
   # cli is in the `bulk` profile: normal `docker compose up -d` only starts
   # auth-server. `docker compose --profile bulk up` starts cli, which prints
   # `hw-genie --help` and exits immediately; use `docker compose run --rm cli
-  # hw-genie <args...>` for actual commands, and
-  # `docker compose --profile bulk pull` to fetch a new cli image.
+  # hw-genie <args...>` for actual commands. cli shares the same image as
+  # auth-server, so `docker compose pull` updates the image used by both
+  # auth-server and the next `docker compose run --rm cli`.
   cli:
     build: .
     image: ghcr.io/joichiroakimoto/hw-genie:latest
