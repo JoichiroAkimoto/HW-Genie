@@ -7,12 +7,12 @@
 - `docs/assets/hw-genie-demo.gif` — `vhs` で生成された GIF（約 1.1 MB 圧縮後、1100×750（テープの `Set Width 1100` / `Set Height 750` と GIF 実測の論理画面が一致）, 約 34 秒, Dracula テーマ）
 - ソース: `scripts/demo/demo.tape`（VHS テープ）+ `scripts/demo/mock_uv.sh`（`uv` シム）
 
-> **Git LFS 見送りの根拠**: GIF は単発・約 2.4 MB（圧縮後）のみ。今後の追加予定はなく、リポジトリ肥大化の牽引にはなりません。LFS 導入の複雑さに見合わないため通常の Git 管理としています（`.gitattributes` で `*.gif binary linguist-generated` を付与）。
+> **Git LFS 見送りの根拠**: GIF は単発・約 1.1 MB（圧縮後）のみ。今後の追加予定はなく、リポジトリ肥大化の牽引にはなりません。LFS 導入の複雑さに見合わないため通常の Git 管理としています（`.gitattributes` で `*.gif binary linguist-generated` を付与）。
 
 ## 必要環境
 
 - `vhs` 0.11.0+ (`brew install vhs` — `ffmpeg` `ttyd` も依存で導入)
-- `zsh` + `zsh-autosuggestions`（ghost 補完）のみ。`~/.zshrc` は読まず、`if [[ -f $(brew --prefix 2>/dev/null)/share/... ]]; then ...; elif [[ -f /opt/homebrew/... ]]; then ...; elif [[ -f /usr/local/... ]]; then ...; fi` の3分岐で可搬性を確保し、`PS1="%F{green}➜%f %F{cyan}~/dev/HW-Genie%f $ "` で完結（ユーザ環境に依存しない）
+- `zsh` + `zsh-autosuggestions`（ghost 補完）のみ。`~/.zshrc` は読まず、`if [[ -f $(brew --prefix 2>/dev/null)/share/... ]]; then ...; elif [[ -f /opt/homebrew/... ]]; then ...; elif [[ -f /usr/local/... ]]; then ...; elif [[ -f /usr/share/... ]]; then ...; fi` の4分岐（Linux の `/usr/share` を含む）で可搬性を確保し、`PS1="%F{green}➜%f %F{cyan}~/dev/HW-Genie%f $ "` で完結（ユーザ環境に依存しない）
 - `gifsicle` (`brew install gifsicle`) — 生成後の圧縮に使用
 - `sleep` / `mktemp`（coreutils）
 

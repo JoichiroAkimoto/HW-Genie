@@ -91,6 +91,10 @@ services:
   # HW_MAX_PARALLEL caps concurrency (0/unset = unbounded).
   cli:
     <<: *bulk-runner
+    environment:
+      <<: *bulk-environment
+      # cli は短命なワンショット実行も想定するためバックグラウンド同期は無効にする
+      TURSO_SYNC_INTERVAL: ""
     command: ["hw-genie", "--help"]
 
   daily:

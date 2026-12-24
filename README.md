@@ -379,7 +379,7 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 
 `TURSO_SYNC_URL` を設定すると、ローカルの SQLite ファイルをリモート DB の **Turso Sync レプリカ**として動作させられます。接続時にリモートの変更を pull し、commit 時にローカルの変更を push します。設定例（`DATABASE_URL` / `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` / `TURSO_SYNC_ON_CONNECT` / `TURSO_WRITE_REMOTE` 等と各項目の説明）は [.env.example](.env.example) を参照してください。設定例の補足として、運用上の注意点は次のとおりです:
 
-- `TURSO_SYNC_INTERVAL` は長時間稼働のプロセス用です: 設定するとバックグラウンドスレッドが一定間隔で push/pull します。短命な CLI コマンドでは不要です（新鮮さは接続時 pull と commit 時 push が担保します）。長時間稼働の bulk コンテナ（docker-compose.yml の `daily` / `full` サービス）用にのみ個別指定しています。
+- `TURSO_SYNC_INTERVAL` は長時間稼働のプロセス用です: 設定するとバックグラウンドスレッドが一定間隔で push/pull します。短命な CLI コマンドでは不要です（新鮮さは接続時 pull と commit 時 push が担保します）。長時間稼働の bulk コンテナ（docker-compose.yml の `daily` / `full` サービス）用に個別指定し、汎用 `cli` サービスでは無効化しています。
 - 自動同期 (`TURSO_SYNC_ON_CONNECT=true`、既定) では、レプリカ接続のたびに `pull()` をブロック実行し、commit のたびに `push()` を実行します。`false` にすると自動の pull/push を止めますが、明示 `hw-genie sync` は実行できます。
 - 書き込みの隔離 (`TURSO_WRITE_REMOTE=true`): ローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成で `TURSO_READ_REMOTE` が無効な場合のみ、`SessionRepository` の書き込み系メソッド（`update_config` 等）は読み取り用レプリカとは別の隔離ライターレプリカ（`<stem>.write.db`、例: `data/hw_genie.write.db`）を使い、commit のたびに push します。読み取りは引き続きローカルレプリカ（`TURSO_SYNC_ON_CONNECT` で最新化）を使用します。`TURSO_READ_REMOTE=true` 併用時およびリモート URL 形式の `DATABASE_URL` 構成では読み書きとも隔離レプリカ `<stem>.remote.db` を共有し、`TURSO_WRITE_REMOTE` は効果を持ちません（リモート URL では `TURSO_SYNC_URL` も無視されます）。`TURSO_WRITE_REMOTE` 未設定時は読み書きとも同じレプリカ経由で動作します。
 - WAL 競合の自動リトライ: 同一プロセス内では接続時 pull / commit 時 push と書き込みトランザクションが共有ロック（RLock）で直列化され、プロセス間の競合のみ指数バックオフ付きで自動リトライされます（非競合エラーは即時失敗）。頻発する場合は `TURSO_READ_REMOTE=true` の隔離レプリカ構成（`<stem>.remote.db` を使い、チェックアウトごとに pull、ホスト CLI のレプリカとは別ファイル）に切り替えることで構造的に回避できます。
