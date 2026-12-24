@@ -57,7 +57,7 @@ def test_strip_ansi():
 
 
 def test_record_and_list():
-    run_id = _record(log_file="data/logs/hwda_20260812_013936.log")
+    run_id = _record(log_file="data/logs/multi_20260812_013936.log")
     assert run_id is not None
     rows = list_run_logs(limit=10)
     assert len(rows) == 1
@@ -69,7 +69,7 @@ def test_record_and_list():
     assert row.accounts == [{"account": "Alice", "ok": True, "error": None}]
     assert row.error_summary is None
     assert row.log_text == "line1\nline2\n"
-    assert row.log_file == "data/logs/hwda_20260812_013936.log"
+    assert row.log_file == "data/logs/multi_20260812_013936.log"
 
 
 def test_record_failed_with_error_summary():

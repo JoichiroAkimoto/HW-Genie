@@ -169,7 +169,7 @@ Unique constraint: `(account_id, boss, slot)`
 
 ### `run_logs`
 
-`multi` 実行（hwda / hwsa / CLI 直実行 / Docker）1 回ごとの結果サマリーと出力全文。
+`multi` 実行（CLI 直実行 / Docker）1 回ごとの結果サマリーと出力全文。
 
 | カラム | 型 | 制約 | 説明 |
 |--------|----|------|------|
@@ -182,7 +182,7 @@ Unique constraint: `(account_id, boss, slot)`
 | `accounts` | JSON | NOT NULL | アカウント別結果 `[{account, ok, error, interrupted, warnings?}]`（`error` は失敗理由、`interrupted` は協調キャンセルの影響を受けたか、`warnings` は非致命警告の件数。`warnings` は現在 `battle` モードの部分失敗・パース不能/取り込みスキップ時のみ付き、`ok` は true のまま） |
 | `error_summary` | VARCHAR | | 失敗アカウント一覧とエラー要約（1 件以上失敗した場合のみ） |
 | `log_text` | TEXT | | 出力全文（ANSI 除去済み） |
-| `log_file` | VARCHAR | | 対応する `data/logs/` のログファイルパス（`HWGENIE_LOG_FILE` 経由。ラッパーが export した場合のみ記録され、CLI 直実行・Docker では `NULL`） |
+| `log_file` | VARCHAR | | 対応するログファイルパス（`HWGENIE_LOG_FILE` を設定した場合のみ記録され、未設定・Docker では `NULL`） |
 | `hostname` | VARCHAR | | 実行環境識別子（`user@host` 形式。`HWGENIE_HOST` で明示上書き可能。既存行は `NULL`） |
 
 古い行は `record_run_log`（`core/run_log.py`）が記録のたびに

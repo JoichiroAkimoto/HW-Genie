@@ -118,11 +118,11 @@ _FG_CODES = {
 def supports_color(stream: TextIO | None = None) -> bool:
     """Whether ANSI color codes should be emitted for ``stream`` (default stdout).
 
-    Disabled when the stream is not a TTY (e.g. piped into hwda logs), when
+    Disabled when the stream is not a TTY (e.g. piped output), when
     ``NO_COLOR`` is set (industry convention), or when ``TERM=dumb``.
-    ``FORCE_COLOR`` overrides the TTY check (opt-in for piped output, e.g.
-    hwda/hwsa) but loses to ``NO_COLOR``; ``"0"`` (like chalk) or an empty
-    value keeps the TTY check.
+    ``FORCE_COLOR`` overrides the TTY check (opt-in for piped output) but
+    loses to ``NO_COLOR``; ``"0"`` (like chalk) or an empty value keeps the
+    TTY check.
     """
     if stream is None:
         stream = sys.stdout

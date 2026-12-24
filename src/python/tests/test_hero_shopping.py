@@ -471,3 +471,58 @@ def test_shopping_purchase_order_is_numeric(mock_client, mock_sleep):
     buy_shop_ids = [c.args[0]["calls"][0]["args"]["shopId"] for c in mock_call.call_args_list[1:]]
     assert buy_shop_ids == [1, 4, 8, 9, 17]
     assert mock_call.call_count == 6
+
+
+def test_hero_shopping_compact_summary(mock_client, mock_sleep, capsys):
+    """Compact mode suppresses per-item lines and prints a summary line."""
+    client, mock_call = mock_client
+    res_all = MagicMock()
+    res_all.is_success = True
+    res_all.detail = dummy.SHOP_GET_ALL_VARIED["results"][0]["result"]
+    buys = []
+    for _ in range(4):
+        res_buy = MagicMock()
+        res_buy.is_success = True
+        buys.append(res_buy)
+    mock_call.side_effect = [res_all, *buys]
+
+    results, _ = run_hero_shopping(client, hero_shop_ids=TARGET_SHOP_IDS, verbose=False)
+
+    assert len(results) == 4
+    out = capsys.readouterr().out
+    assert "Purchasing" not in out
+    assert "Shopping: 4 bought, 0 failed (13 hero soul(s))" in out
+
+
+def test_hero_shopping_stops_on_cooperative_cancel(mock_client, mock_sleep, capsys):
+    from hw_genie import runner
+    from hw_genie.core.client import ApiAction
+
+    client, mock_call = mock_client
+    res_all = MagicMock()
+    res_all.is_success = True
+    res_all.detail = dummy.SHOP_GET_ALL_VARIED["results"][0]["result"]
+    res_buy = MagicMock()
+    res_buy.is_success = True
+    runner.reset_cancel()
+    calls = []
+
+    def fake_call(payload):
+        calls.append(payload)
+        if payload["calls"][0]["name"] == ApiAction.SHOP_GET_ALL:
+            return res_all
+        runner.request_cancel()
+        return res_buy
+
+    client.call = fake_call
+    try:
+        results, _ = run_hero_shopping(
+            client, hero_shop_ids=TARGET_SHOP_IDS, verbose=False
+        )
+    finally:
+        runner.reset_cancel()
+
+    assert len(results) == 1
+    assert len(calls) == 2
+    out = capsys.readouterr().out
+    assert "(cancelled)" in out

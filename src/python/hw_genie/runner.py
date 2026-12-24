@@ -1,6 +1,6 @@
 """Single-process multi-account parallel execution.
 
-This module powers :mod:`bin.hwda` / :mod:`bin.hwsa` style bulk runs without
+This module powers ``hw-genie multi <mode>`` bulk runs without
 spawning one OS process per account. Running every account's routine inside a
 single Python process means all Turso Sync connections share one process, so the
 Turso Sync replica (local file + Turso Sync) can be opened concurrently without
@@ -12,8 +12,10 @@ for good concurrency and keeps each account's work isolated behind its own
 ``try/except`` so one account's failure cannot abort the others.
 """
 
+import functools
 import logging
 import re
+import sys
 import threading
 import time
 import traceback
@@ -21,7 +23,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
+from contextlib import contextmanager, nullcontext
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Sequence
 
 from hw_genie.battle.engine import DEFAULT_AUTH_SERVER_URL
 from hw_genie.core.client import (
@@ -34,6 +37,7 @@ from hw_genie.core.client import (
 from hw_genie.core.session_manager import SessionManager
 from hw_genie.core.utils import (
     display_width,
+    get_log_account,
     pad,
     rank_color,
     reset_log_account,
@@ -43,6 +47,7 @@ from hw_genie.core.utils import (
 )
 
 if TYPE_CHECKING:
+    from hw_genie.commands.hero_shopping import ShopId
     from hw_genie.core.battle_log import ImportStats
 
 # Auth-expiry recovery for opt-in long-running routines (ToE live / Invasion):
@@ -105,7 +110,7 @@ def list_account_aliases() -> list[str]:
     """Return all registered account aliases in registration order.
 
     ``list_accounts`` already orders by id (the rowid alias), so multi runs
-    and hwda/hwsa execute accounts in the order they were registered.
+    execute accounts in the order they were registered.
     """
     return SessionManager.list_accounts()
 
@@ -273,6 +278,100 @@ class ToeProgressDashboard:
                 pass
 
 
+class _AccountPrefixStream:
+    """Thread-aware stdout proxy that prefixes worker lines with ``[account]``.
+
+    Each worker buffers a partial line in thread-local state and emits complete
+    lines atomically under a lock, so concurrent accounts never interleave
+    mid-line. Writes from threads without a log-account context (for example
+    the main thread's summary) pass straight through untouched.
+    """
+
+    def __init__(self, target: Any) -> None:
+        self._target = target
+        self._lock = threading.RLock()
+        self._local = threading.local()
+
+    def _state(self) -> dict[str, str]:
+        state = getattr(self._local, "state", None)
+        if state is None:
+            state = {"buf": ""}
+            self._local.state = state
+        return state
+
+    @staticmethod
+    def _prefix_line(account: str, line: str) -> str:
+        if not line:
+            return "\n"
+        if f"[{account}]" in line:
+            return f"{line}\n"
+        return f"[{account}] {line}\n"
+
+    def write(self, data: str) -> int:
+        with self._lock:
+            account = get_log_account()
+            if not account:
+                return self._target.write(data)
+            state = self._state()
+            buf = state["buf"] + data
+            if "\n" not in buf:
+                state["buf"] = buf
+                return len(data)
+            complete, _, remainder = buf.rpartition("\n")
+            state["buf"] = remainder
+            text = "".join(
+                self._prefix_line(account, line)
+                for line in complete.split("\n")
+            )
+            self._target.write(text)
+            return len(data)
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush_account(self, account: str) -> None:
+        """Emit any buffered partial line for the current thread."""
+        with self._lock:
+            state = self._state()
+            if not state["buf"]:
+                return
+            buffered = state["buf"]
+            state["buf"] = ""
+            self._target.write(self._prefix_line(account, buffered))
+
+    def flush(self) -> None:
+        with self._lock:
+            self._target.flush()
+
+    def isatty(self) -> bool:
+        try:
+            return bool(self._target.isatty())
+        except Exception:
+            return False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target, name)
+
+
+@contextmanager
+def _account_prefixed_stdout() -> Iterator[_AccountPrefixStream]:
+    """Install :class:`_AccountPrefixStream` for the duration of a multi run."""
+    stream = sys.stdout
+    if isinstance(stream, _AccountPrefixStream):
+        yield stream
+        return
+    proxy = _AccountPrefixStream(stream)
+    sys.stdout = proxy
+    try:
+        yield proxy
+    finally:
+        try:
+            proxy.flush()
+        finally:
+            sys.stdout = stream
+
+
 def _run_for_account_entry(
     account: str,
     routine: Callable[[HWClient, str], object],
@@ -281,7 +380,12 @@ def _run_for_account_entry(
     try:
         return run_for_account(account, routine)
     finally:
-        reset_log_account(token)
+        try:
+            flush_account = getattr(sys.stdout, "flush_account", None)
+            if callable(flush_account):
+                flush_account(account)
+        finally:
+            reset_log_account(token)
 
 
 def run_for_account(
@@ -438,8 +542,11 @@ def run_all_accounts(
             hybrid engine, asgard-raid, arena-watch, and Invasion's emblem /
             shop / boss loop, which returns an ``InvasionResult`` with
             ``interrupted=True`` and partial wins/buys/cycles); other routines
-            would block until they finish. Ignored for pending futures, which
-            stay ``Interrupted``.
+            would block until they finish. Prefix-output routines (daily/full)
+            are always awaited on interrupt even when this is False so the
+            stdout prefix proxy stays installed until in-flight workers finish;
+            their completed results are absorbed rather than replaced with
+            ``InterruptedError``. Pending futures stay ``Interrupted``.
 
     Returns:
         Mapping of ``account -> (result, error)``. Entries with an error are the
@@ -462,93 +569,105 @@ def run_all_accounts(
     )
 
     results: dict[str, tuple[object | None, BaseException | None]] = {}
-    pool = ThreadPoolExecutor(max_workers=workers)
-    futures = {
-        pool.submit(_run_for_account_entry, acc, routine): acc for acc in accounts
-    }
-    try:
-        for fut in as_completed(futures):
-            acc, res, err = fut.result()
-            results[acc] = (res, err)
-    except KeyboardInterrupt:
-        request_cancel()
-        for fut in futures:
-            if not fut.done():
-                try:
-                    fut.cancel()
-                except Exception:  # pragma: no cover - defensive
-                    pass
-        # Cooperative wait: a still-running worker was signalled via
-        # request_cancel() and, when it polls the cancel flag (ToE tier loop /
-        # Invasion boss loop), returns its partial summary/result after the
-        # current attempt. Waiting keeps that progress (wins/total, buys/cycles)
-        # instead of a dashes-only row; pending and non-cooperative routines
-        # stay Interrupted. A 2nd Ctrl+C raises SystemExit here and force-aborts.
-        waiting_printed = False
-        for fut, acc in futures.items():
-            if acc in results:
-                continue
-            if fut.cancelled():
-                results.setdefault(
-                    acc, (None, InterruptedError("interrupted by user"))
-                )
-                continue
-            if fut.done():
-                _record_future_result(fut, acc, results, pool)
-                continue
-            if not cooperative_wait:
-                results.setdefault(
-                    acc, (None, InterruptedError("interrupted by user"))
-                )
-                continue
-            if not waiting_printed:
-                if not is_quiet():
-                    print(
-                        "waiting for running account(s) to stop "
-                        "after the current attempt...",
-                        flush=True,
-                    )
-                waiting_printed = True
-            _record_future_result(fut, acc, results, pool)
+    prefix_enabled = _prefix_output_enabled(routine)
+    prefix_context = (
+        _account_prefixed_stdout() if prefix_enabled else nullcontext()
+    )
+    with prefix_context:
+        pool = ThreadPoolExecutor(max_workers=workers)
+        futures = {
+            pool.submit(_run_for_account_entry, acc, routine): acc for acc in accounts
+        }
         try:
-            pool.shutdown(wait=False, cancel_futures=True)
-        except TypeError:  # pragma: no cover - Python < 3.9
-            pool.shutdown(wait=False)
-        return {acc: results.get(acc, (None, InterruptedError("interrupted by user"))) for acc in accounts}
-    else:
-        pool.shutdown(wait=True)
-        # 完了順ではなく投入順（= 登録順）で返す。dict は挿入順を保持するため、
-        # summarize などの呼び出し側はそのまま並び順を表示に使える。
-        return {acc: results[acc] for acc in accounts}
+            for fut in as_completed(futures):
+                acc, res, err = fut.result()
+                results[acc] = (res, err)
+        except KeyboardInterrupt:
+            request_cancel()
+            for fut in futures:
+                if not fut.done():
+                    try:
+                        fut.cancel()
+                    except Exception:  # pragma: no cover - defensive
+                        pass
+            # Cooperative wait: a still-running worker was signalled via
+            # request_cancel() and, when it polls the cancel flag (ToE tier loop /
+            # Invasion boss loop), returns its partial summary/result after the
+            # current attempt. Waiting keeps that progress (wins/total, buys/cycles)
+            # instead of a dashes-only row; pending and non-cooperative routines
+            # stay Interrupted. Prefix-output routines are always waited for so
+            # the stdout prefix proxy stays installed until workers finish, and
+            # their completed results are absorbed normally. A 2nd Ctrl+C raises
+            # SystemExit here and force-aborts.
+            wait_for_workers = cooperative_wait or prefix_enabled
+            waiting_printed = False
+            for fut, acc in futures.items():
+                if acc in results:
+                    continue
+                if fut.cancelled():
+                    results.setdefault(
+                        acc, (None, InterruptedError("interrupted by user"))
+                    )
+                    continue
+                if fut.done():
+                    _record_future_result(fut, acc, results, pool)
+                    continue
+                if not wait_for_workers:
+                    results.setdefault(
+                        acc, (None, InterruptedError("interrupted by user"))
+                    )
+                    continue
+                if not waiting_printed:
+                    if not is_quiet():
+                        print(
+                            "waiting for running account(s) to stop "
+                            "after the current attempt...",
+                            flush=True,
+                        )
+                    waiting_printed = True
+                _record_future_result(fut, acc, results, pool)
+            try:
+                if prefix_enabled:
+                    # Keep the prefix stream installed until in-flight workers
+                    # finish so residual output keeps its account prefix.
+                    pool.shutdown(wait=True, cancel_futures=True)
+                else:
+                    pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:  # pragma: no cover - Python < 3.9
+                pool.shutdown(wait=prefix_enabled)
+            return {acc: results.get(acc, (None, InterruptedError("interrupted by user"))) for acc in accounts}
+        else:
+            pool.shutdown(wait=True)
+            # 完了順ではなく投入順（= 登録順）で返す。dict は挿入順を保持するため、
+            # summarize などの呼び出し側はそのまま並び順を表示に使える。
+            return {acc: results[acc] for acc in accounts}
 
 
 # --- Convenience routines usable with run_all_accounts / run_for_account ---
 
 
-def daily_routine(
-    client: HWClient, account: str, item_max_iterations: int = 9999
+def _run_daily_pipeline(
+    client: HWClient,
+    account: str,
+    item_max_iterations: int = 9999,
+    *,
+    hero_mission_ids: Sequence[int] | None = None,
+    hero_allow_recovery: bool = False,
+    hero_shop_ids: "list[ShopId] | None" = None,
 ) -> object:
-    """Run the full daily routine for ``account``.
+    """Run daily steps in compact multi-account mode and return final status.
 
-    Returns the final :class:`PlayerStatus` so the runner can render a
-    per-account summary table (see :func:`summarize`).
-
-    Unlike the single-account CLI (which requires a ``--curl`` payload to know
-    the item-raid mission), this builds an item-raid payload from the mission
-    id stored in the DB (``SessionManager.build_item_raid_payload``) so the
-    item raid actually runs to the stamina limit inside ``run_daily_raid``.
-
-    After the raids/shop the account's enabled quests are completed too (see
-    ``run_quest_execute``): the per-account ``quest_defaults`` ``enabled``
-    flags are the safety gate (default disabled), and quest failures are
-    reported to stdout without failing the daily routine itself.
+    The status is fetched once at the end (for the consolidated summary table)
+    instead of inside each raid/shop step, and soul stones are exchanged once
+    after quests. The item-raid payload comes from the stored mission id
+    (``SessionManager.build_item_raid_payload``); quest failures are printed
+    by the command without failing the routine.
     """
     from hw_genie.commands.daily_raid import run_daily_raid
+    from hw_genie.commands.hero_raid import exchange_soul_stones
     from hw_genie.commands.quests import run_quest_execute
     from hw_genie.core.session_manager import SessionManager
 
-    # The payload shape (calls/ident/context) is owned by SessionManager; the
-    # runner just consumes it. Returns None when no mission id is configured.
     item_payload = SessionManager.build_item_raid_payload(account=account)
 
     run_daily_raid(
@@ -556,19 +675,36 @@ def daily_routine(
         item_payload=item_payload,
         account_alias=account,
         item_max_iterations=item_max_iterations,
+        hero_mission_ids=hero_mission_ids,
+        hero_allow_recovery=hero_allow_recovery,
+        hero_shop_ids=hero_shop_ids,
+        exchange=False,
+        status_check=False,
+        verbose=False,
     )
+    if is_cancelled():
+        return None
     # Quest auto-completion: non-interactive (confirm=True), gated per account
     # by quest_defaults enabled flags. Failures are printed by the command, not
     # raised, so a quest hiccup never fails the whole daily run.
-    run_quest_execute(client, account_alias=account, dry_run=False, confirm=True)
-    # Fetch the latest status for the summary table. run_daily_raid already
-    # prints it, but returning it lets multi-account runs show a consolidated
-    # view at the end.
+    run_quest_execute(client, account_alias=account, dry_run=False, confirm=True, verbose=False)
+    if is_cancelled():
+        return None
+    exchange_soul_stones(client, verbose=False)
+    if is_cancelled():
+        return None
     try:
         return client.fetch_player_status()
     except Exception:  # pragma: no cover - best-effort, never abort summary
         logger.error("Failed to fetch final status for account '%s'.", account)
         return None
+
+
+def daily_routine(
+    client: HWClient, account: str, item_max_iterations: int = 9999
+) -> object:
+    """Run the full daily routine for ``account`` in compact multi mode."""
+    return _run_daily_pipeline(client, account, item_max_iterations)
 
 
 def quests_routine(dry_run: bool = False) -> Callable[[HWClient, str], object]:
@@ -878,19 +1014,48 @@ def arena_watch_routine(
 def full_routine(
     client: HWClient, account: str, item_max_iterations: int = 9999
 ) -> object:
-    """Run raid-hero + shop + daily, the equivalent of ``bin/hwsa``."""
-    from hw_genie.commands.hero_raid import run_hero_raid
-    from hw_genie.commands.hero_shopping import TARGET_SHOP_IDS, run_hero_shopping
+    """Run the full routine (all default hero missions + item raid + shop + quests)."""
+    from hw_genie.commands.hero_raid import DEFAULT_HERO_MISSION_IDS
+    from hw_genie.commands.hero_shopping import TARGET_SHOP_IDS
 
-    hero_res, _, _ = run_hero_raid(client, None, times=3, allow_recovery=True)
-    # NOTE: full は直下と daily_routine 経由（daily 内の run_hero_shopping 呼び出し）で
-    # Town 買いを2回行う。2回目は bought 判定で空振り想定（shopGetAll 1回分のコストのみ）。
-    # 重複購入は発生しないため動作は変えない。
-    run_hero_shopping(
-        client, buy_soul_shop_items=True, hero_shop_ids=TARGET_SHOP_IDS, buy_town_shop_items=True
+    return _run_daily_pipeline(
+        client,
+        account,
+        item_max_iterations,
+        hero_mission_ids=DEFAULT_HERO_MISSION_IDS,
+        hero_allow_recovery=True,
+        hero_shop_ids=TARGET_SHOP_IDS,
     )
-    client.exchange_stones()
-    return daily_routine(client, account, item_max_iterations=item_max_iterations)
+
+
+def _mark_prefix_output(routine: Callable[..., object]) -> None:
+    """Mark ``routine`` so ``run_all_accounts`` prefixes its worker output."""
+    setattr(routine, "prefix_output", True)
+
+
+_mark_prefix_output(daily_routine)
+_mark_prefix_output(full_routine)
+
+
+def _prefix_output_enabled(routine: Callable[..., object]) -> bool:
+    """True when ``routine`` or a wrapped/partial target requests prefixes."""
+    seen: set[int] = set()
+    current: Any = routine
+    while True:
+        if getattr(current, "prefix_output", False):
+            return True
+        marker = id(current)
+        if marker in seen:
+            return False
+        seen.add(marker)
+        if isinstance(current, functools.partial):
+            current = current.func
+            continue
+        wrapped = getattr(current, "__wrapped__", None)
+        if wrapped is not None:
+            current = wrapped
+            continue
+        return False
 
 
 def battle_import_routine(

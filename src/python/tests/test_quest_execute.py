@@ -2486,3 +2486,153 @@ def test_fmt_value_none_shows_null():
     assert _fmt_value(None) == "null"
     assert _fmt_value(True) == "true"
     assert _fmt_value(61) == "61"
+
+
+def test_quest_execute_compact_verbose_false_prints_summary_and_failures_only(capsys):
+    """verbose=False collapses progress lines to one summary while keeping failures."""
+    client = _make_client([_claimable_guild(20000082), _claimable_guild(20000083)])
+    client.quest_farm = MagicMock(
+        side_effect=[_ok_response({}), _error_response("NotEnough")]
+    )
+
+    succeeded, failed, _ = run_quest_execute(
+        client, account_alias="Alex", confirm=True, verbose=False
+    )
+    out = capsys.readouterr().out
+
+    assert len(succeeded) == 1
+    assert len(failed) == 1
+    assert "Quests: 1 succeeded, 1 failed, 0 skipped" in out
+    assert "already claimable" not in out
+    assert "Reward claimed" not in out
+    assert "reward claim failed" in out
+
+
+def test_quest_execute_cancelled_before_start_skips_fetch():
+    from hw_genie import runner
+
+    client = _make_client([_claimable_guild(20000082)])
+    runner.reset_cancel()
+    runner.request_cancel()
+    try:
+        succeeded, failed, skipped = run_quest_execute(
+            client, account_alias="Alex", confirm=True, verbose=False
+        )
+    finally:
+        runner.reset_cancel()
+
+    assert (succeeded, failed, skipped) == ([], [], [])
+    client.quest_get_all.assert_not_called()
+
+
+def test_quest_execute_cancelled_during_quest_get_all_sends_no_more_rpcs():
+    """Cancellation detected right after questGetAll skips setup and later RPCs."""
+    from hw_genie import runner
+
+    client = _make_client(
+        [
+            _claimable_guild(20000083),
+            _active(10028),
+            _active_guild(20000082),
+        ],
+        player=PlayerStatus(
+            name="Alex",
+            level=130,
+            gold=0,
+            gems=0,
+            energy=0,
+            arena_rank=1,
+            grand_rank=1,
+        ),
+    )
+    _enable("Alex", 10028)
+    set_quest_guild_defaults("Alex", "enabled", True)
+    client.quest_operation = MagicMock()
+    runner.reset_cancel()
+
+    def cancel_after_get_all():
+        res = client.quest_get_all.return_value
+        runner.request_cancel()
+        return res
+
+    client.quest_get_all = MagicMock(side_effect=cancel_after_get_all)
+    try:
+        result = run_quest_execute(
+            client, account_alias="Alex", confirm=True, verbose=False
+        )
+    finally:
+        runner.reset_cancel()
+
+    assert result == ([], [], [])
+    client.quest_get_all.assert_called_once()
+    client.call.assert_not_called()
+    client.fetch_player_status.assert_not_called()
+    client.quest_farm.assert_not_called()
+    client.quest_operation.assert_not_called()
+
+
+def test_quest_execute_cancelled_during_step_skips_claim_and_later_rpcs():
+    """Cancellation set during a quest step prevents questFarm and later RPCs."""
+    from hw_genie import runner
+
+    status = PlayerStatus(
+        name="Alex",
+        level=130,
+        gold=0,
+        gems=0,
+        energy=0,
+        arena_rank=1,
+        grand_rank=1,
+    )
+    client = _make_client(
+        [_active(10024), _active(10028), _active_guild(20000082)],
+        player=status,
+    )
+    _enable("Alex", 10024)
+    _enable("Alex", 10028)
+    set_quest_guild_defaults("Alex", "enabled", True)
+    inventory = _shop_inventory(
+        {
+            "18": {
+                "reward": {"fragmentTitanArtifact": {"2001": 1}},
+                "cost": {"coin": {"18": 12}},
+            }
+        }
+    )
+    events: list[tuple[str, bool]] = []
+
+    def call(payload):
+        events.append(("shopGetAll", runner.is_cancelled()))
+        return inventory
+
+    def fetch_status():
+        events.append(("fetch_player_status", runner.is_cancelled()))
+        return status
+
+    def quest_operation(rpc, args):
+        events.append(("quest_operation", runner.is_cancelled()))
+        runner.request_cancel()
+        return _ok_response({"quests": [{"id": 10024, "state": 2}]})
+
+    client.call = MagicMock(side_effect=call)
+    client.fetch_player_status = MagicMock(side_effect=fetch_status)
+    client.quest_operation = MagicMock(side_effect=quest_operation)
+    client.quest_farm = MagicMock(
+        side_effect=AssertionError("questFarm must not run after cancel")
+    )
+    runner.reset_cancel()
+    try:
+        result = run_quest_execute(
+            client, account_alias="Alex", confirm=True, verbose=False
+        )
+    finally:
+        runner.reset_cancel()
+
+    assert result == ([], [], [])
+    assert events == [
+        ("shopGetAll", False),
+        ("fetch_player_status", False),
+        ("quest_operation", False),
+    ]
+    client.quest_get_all.assert_called_once()
+    client.quest_farm.assert_not_called()

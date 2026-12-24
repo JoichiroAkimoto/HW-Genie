@@ -1,15 +1,15 @@
 """Execution run log recording (Turso-backed).
 
-``multi`` 実行（hwda / hwsa / Docker / 別ホストの CLI 直実行）の結果サマリーと
+``multi`` 実行（Docker / 別ホストの CLI 直実行）の結果サマリーと
 出力全文を ``run_logs`` テーブルに保存し、Turso レプリカ同期経由で全環境から
 閲覧できるようにする（``hw-genie log ls`` / ``log show <id>``）。
 
 設計方針:
 - 書き込みは実行終了時に 1 回・1 レコード（running 状態は持たない。プロセスが
-  途中で死んだ場合はレコード自体が残らない = ファイルログと同じ挙動）。
+  途中で死んだ場合はレコード自体が残らない）。
 - best-effort: DB 書き込みに失敗しても呼び出し元の実行は落とさない。
 - 古いレコードは ``HW_LOG_KEEP_DAYS``（デフォルト 7 日、0 で無効化）に基づき
-  記録のたびに削除する（``bin/hwda`` / ``bin/hwsa`` のファイル削除と同じ値）。
+  記録のたびに削除する。
 """
 
 import logging
@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-# bin/hwda の perl 除去と同じ ANSI SGR エスケープ（\x1b[...m）パターン
+# ANSI SGR エスケープ（\x1b[...m）パターン
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -44,8 +44,7 @@ def strip_ansi(text: str) -> str:
 def log_keep_days() -> int:
     """Retention days for ``run_logs`` rows (``HW_LOG_KEEP_DAYS``).
 
-    Default 7; ``0`` disables pruning (matching ``bin/hwda``'s file cleanup).
-    Invalid values fall back to the default.
+    Default 7; ``0`` disables pruning. Invalid values fall back to the default.
     """
     try:
         return int(os.environ.get("HW_LOG_KEEP_DAYS", "7"))

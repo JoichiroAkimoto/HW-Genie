@@ -99,12 +99,50 @@ def is_limit_reached_error(error_name: str | None, detail: Any) -> bool:
     return False
 
 
+def _is_cancelled() -> bool:
+    from hw_genie.runner import is_cancelled
+
+    return bool(is_cancelled())
+
+
+def exchange_soul_stones(
+    client: HWClient, *, verbose: bool = True
+) -> ExchangeInfo | None:
+    """Exchange leftover soul stones and report the result.
+
+    In compact mode the line is only shown when stones were actually
+    exchanged; verbose mode keeps the heading and the zero-stone line.
+    """
+    if verbose:
+        print(f"\n{Emojis.STEP}Exchanging Soul Stones", flush=True)
+    ex_res = client.exchange_stones()
+    info = ex_res.exchange_info
+    if info is not None and (verbose or info.stones > 0):
+        indent = "  " if verbose else ""
+        print(
+            f"{indent}{Emojis.SOUL_STONE}Soul Stones Exchanged: {info.stones} stones",
+            flush=True,
+        )
+    return info
+
+
 def run_hero_raid(
     client_or_headers: HWClient | dict[str, str],
     mission_ids: list[int] | int | None = None,
     times: int = 3,
     allow_recovery: bool = True,
+    *,
+    status_check: bool = True,
+    exchange: bool = True,
+    verbose: bool = True,
 ) -> tuple[list[MissionResult], int, ExchangeInfo | None]:
+    """Run hero raids and return ``(results, recovery_count, exchange_info)``.
+
+    ``status_check=False`` skips the final player-status fetch/print,
+    ``exchange=False`` skips soul-stone exchange (callers exchange once at the
+    end of the routine), and ``verbose=False`` prints only a compact summary
+    plus failure details.
+    """
     if isinstance(client_or_headers, dict):
         from hw_genie.core.client import HWClient
 
@@ -119,14 +157,19 @@ def run_hero_raid(
     if isinstance(mission_ids, int):
         mission_ids = [mission_ids]
 
+    if _is_cancelled():
+        return [], 0, None
+
     results: list[MissionResult] = []
     total_recovery_count = 0
 
-    print(f"\n{Emojis.STEP}Executing Hero Raids", flush=True)
+    if verbose:
+        print(f"\n{Emojis.STEP}Executing Hero Raids", flush=True)
 
     # 実行前に各ミッションのクリア状況を取得してスキップ判定
     mission_status = {}
-    print(f"{Emojis.STEP}Checking mission status...", flush=True)
+    if verbose:
+        print(f"{Emojis.STEP}Checking mission status...", flush=True)
     status_res = client.mission_get_all()
     if status_res.is_success and isinstance(status_res.detail, dict):
         missions = status_res.detail.get("response", [])
@@ -145,9 +188,12 @@ def run_hero_raid(
                     mission_status[mid] = tries
 
     for m_id in mission_ids:
+        if _is_cancelled():
+            break
         tries_spent = mission_status.get(m_id, 0)
         if tries_spent > 0:
-            print(f"  {Emojis.INFO}Skipping Mission ID: {m_id} (Already completed today)", flush=True)
+            if verbose:
+                print(f"  {Emojis.INFO}Skipping Mission ID: {m_id} (Already completed today)", flush=True)
             results.append(MissionResult(id=m_id, status=ResponseStatus.SKIPPED))
             continue
 
@@ -155,7 +201,10 @@ def run_hero_raid(
         stamina_recovered_for_this_mission = False
 
         while True:
-            print(f"{Emojis.STEP}Executing Raid for Mission ID: {m_id}...", flush=True)
+            if _is_cancelled():
+                break
+            if verbose:
+                print(f"{Emojis.STEP}Executing Raid for Mission ID: {m_id}...", flush=True)
             res = client.call(payload)
 
             if not res.is_success:
@@ -164,62 +213,93 @@ def run_hero_raid(
 
                 if is_stamina_error(error_name, detail):
                     if not allow_recovery:
-                        print(f"  {Emojis.ERROR}Stamina deficiency detected.", flush=True)
+                        if verbose:
+                            print(f"  {Emojis.ERROR}Stamina deficiency detected.", flush=True)
                         results.append(MissionResult(id=m_id, status=ResponseStatus.STAMINA_ERROR))
                         break
                     if stamina_recovered_for_this_mission:
-                        print(f"  {Emojis.ERROR}Continuous stamina deficiency. Stopping for safety.", flush=True)
+                        if verbose:
+                            print(f"  {Emojis.ERROR}Continuous stamina deficiency. Stopping for safety.", flush=True)
                         results.append(MissionResult(id=m_id, status=ResponseStatus.STAMINA_ERROR))
                         break
-                    print(f"  {Emojis.RECOVERY}Not enough stamina. Recovering...", flush=True)
+                    if verbose:
+                        print(f"  {Emojis.RECOVERY}Not enough stamina. Recovering...", flush=True)
                     recovery_res = client.recover_stamina(lib_id=17, amount=1)
                     if recovery_res.is_success:
-                        print(f"  {Emojis.RECOVERY}Stamina recovered! Retrying...", flush=True)
+                        if verbose:
+                            print(f"  {Emojis.RECOVERY}Stamina recovered! Retrying...", flush=True)
                         stamina_recovered_for_this_mission = True
                         total_recovery_count += 1
                         client.sleep()
                         continue
                     else:
-                        print(f"  {Emojis.ERROR}Recovery failed.", flush=True)
+                        if verbose:
+                            print(f"  {Emojis.ERROR}Recovery failed.", flush=True)
                         results.append(MissionResult(id=m_id, status=ResponseStatus.STAMINA_ERROR))
                         break
 
                 if is_limit_reached_error(error_name, detail):
-                    print(f"  Result: {Emojis.WARNING}Daily limit reached", flush=True)
+                    if verbose:
+                        print(f"  Result: {Emojis.WARNING}Daily limit reached", flush=True)
                     results.append(MissionResult(id=m_id, status=ResponseStatus.LIMIT_REACHED))
                     break
                 else:
-                    print(f"  Result: {Emojis.ERROR}Error - {error_name}", flush=True)
+                    if verbose:
+                        print(f"  Result: {Emojis.ERROR}Error - {error_name}", flush=True)
                     results.append(MissionResult(id=m_id, status=ResponseStatus.ERROR, name=error_name))
                     break
             else:
-                print(f"  Result: {Emojis.SUCCESS}Success", flush=True)
+                if verbose:
+                    print(f"  Result: {Emojis.SUCCESS}Success", flush=True)
                 results.append(MissionResult(id=m_id, status=ResponseStatus.SUCCESS))
                 break
+        if _is_cancelled():
+            break
         client.sleep()
 
-    print(f"\n{Emojis.STEP}Exchanging Soul Stones", flush=True)
-    ex_res = client.exchange_stones()
+    cancelled = _is_cancelled()
+    ex_info = (
+        exchange_soul_stones(client, verbose=verbose)
+        if exchange and not cancelled
+        else None
+    )
 
     # Summary
     success_ids = [r.id for r in results if r.status == ResponseStatus.SUCCESS]
     limit_ids = [r.id for r in results if r.status == ResponseStatus.LIMIT_REACHED]
     skipped_ids = [r.id for r in results if r.status == ResponseStatus.SKIPPED]
-    error_ids = [r.id for r in results if r.status not in [ResponseStatus.SUCCESS, ResponseStatus.LIMIT_REACHED, ResponseStatus.SKIPPED]]
+    failed_results = [r for r in results if r.status not in [
+        ResponseStatus.SUCCESS, ResponseStatus.LIMIT_REACHED, ResponseStatus.SKIPPED
+    ]]
+    error_ids = [r.id for r in failed_results]
 
-    print(f"\n{Emojis.FINISH}--- Hero Raid Results Summary ---", flush=True)
-    print(f"  {Emojis.SUCCESS}Successfully Completed: {len(success_ids)} missions", flush=True)
-    print(f"  {Emojis.WARNING}Daily Limit Reached: {len(limit_ids)} missions", flush=True)
-    if skipped_ids:
-        print(f"  {Emojis.INFO}Skipped (Already Completed): {len(skipped_ids)} missions", flush=True)
-    if ex_res.exchange_info:
-        print(f"  {Emojis.SOUL_STONE}Soul Stones Exchanged: {ex_res.exchange_info.stones} stones", flush=True)
-    if error_ids:
-        print(f"  {Emojis.ERROR}Failed/Stopped: {len(error_ids)} missions", flush=True)
-    print(f"  {Emojis.RECOVERY}Total Stamina Recoveries: {total_recovery_count} times", flush=True)
+    if verbose:
+        print(f"\n{Emojis.FINISH}--- Hero Raid Results Summary ---", flush=True)
+        print(f"  {Emojis.SUCCESS}Successfully Completed: {len(success_ids)} missions", flush=True)
+        print(f"  {Emojis.WARNING}Daily Limit Reached: {len(limit_ids)} missions", flush=True)
+        if skipped_ids:
+            print(f"  {Emojis.INFO}Skipped (Already Completed): {len(skipped_ids)} missions", flush=True)
+        if error_ids:
+            print(f"  {Emojis.ERROR}Failed/Stopped: {len(error_ids)} missions", flush=True)
+        print(f"  {Emojis.RECOVERY}Total Stamina Recoveries: {total_recovery_count} times", flush=True)
+    else:
+        recovery_note = f" (recoveries: {total_recovery_count})" if total_recovery_count else ""
+        print(
+            f"{Emojis.FINISH}Hero Raid: {len(success_ids)} success, "
+            f"{len(limit_ids)} limit, {len(skipped_ids)} skipped, "
+            f"{len(failed_results)} failed{recovery_note}",
+            flush=True,
+        )
+        if failed_results:
+            details = ", ".join(
+                f"{r.id} ({r.name or getattr(r.status, 'value', r.status)})"
+                for r in failed_results
+            )
+            print(f"{Emojis.ERROR}Hero Raid failures: {details}", flush=True)
 
     # Status
-    status = client.fetch_player_status()
-    print_player_status(status)
+    if status_check and not cancelled:
+        status = client.fetch_player_status()
+        print_player_status(status)
 
-    return results, total_recovery_count, ex_res.exchange_info
+    return results, total_recovery_count, ex_info

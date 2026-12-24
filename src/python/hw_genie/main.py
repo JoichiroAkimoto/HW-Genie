@@ -2035,7 +2035,7 @@ def cmd_db_check(args: argparse.Namespace) -> None:
     """全アカウントの account_configs に壊れた JSON が無いか検査する。
 
     ``get_data`` は壊れた行を（警告付きで）スキップして読み取りを続行する
-    ため、破損があっても hwda / auth / quests 等は落ちない。その代わり、
+    ため、破損があっても multi / auth / quests 等は落ちない。その代わり、
     どこが破損しているかを確認する手段として本コマンドを提供する。
     壊れた行が 1 つでも見つかれば exit code 1 を返す。
     """

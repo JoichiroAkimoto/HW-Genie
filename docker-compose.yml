@@ -47,14 +47,14 @@ services:
   # so the DB (and optional Turso Sync replica) is already present.
   #
   # Examples (run with the service's profile enabled, or `docker compose run`):
-  #   docker compose --profile bulk up -d hwda
-  #   docker compose run --rm hwda --parallel 4 account1 account2   # daily
-  #   docker compose run --rm hwsa                                   # full
+  #   docker compose --profile bulk up -d daily
+  #   docker compose run --rm daily --parallel 4 account1 account2
+  #   docker compose run --rm full
   #
   # The service `command` already supplies `multi daily` / `multi full`, so
   # pass only ACCOUNT ALIASES and/or --parallel. Do NOT re-pass `multi daily`.
   # HW_MAX_PARALLEL caps concurrency (0/unset = unbounded).
-  hwda:
+  daily:
     build: .
     image: ghcr.io/joichiroakimoto/hw-genie:latest
     pull_policy: missing
@@ -79,7 +79,7 @@ services:
     command: ["hw-genie", "multi", "daily"]
     profiles: ["bulk"]
 
-  hwsa:
+  full:
     build: .
     image: ghcr.io/joichiroakimoto/hw-genie:latest
     pull_policy: missing

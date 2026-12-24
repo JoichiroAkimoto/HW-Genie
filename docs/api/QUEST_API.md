@@ -112,7 +112,7 @@ title: Quest API Reference
 ```
 
 *   **Tips**: 応答に含まれる `quests` 配列でバトルパス・ギルド報酬の進捗が更新される（state=3）。
-*   **実装状況**: `quests --execute`（アカウント指定）と `multi quests`（全アカウント一括）で自動完了を実装済み。`multi daily` / `multi full`（bin/hwda / bin/hwsa）は実行後に各アカウントの `quest_defaults.enabled` クエストを自動完了する。
+*   **実装状況**: `quests --execute`（アカウント指定）と `multi quests`（全アカウント一括）で自動完了を実装済み。`multi daily` / `multi full` は実行後に各アカウントの `quest_defaults.enabled` クエストを自動完了する。
 
 ---
 

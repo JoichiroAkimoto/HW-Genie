@@ -34,7 +34,7 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 
 ## 主な機能
 
-- **Daily Routine**: ヒーローレイドとショッピングをワンコマンドで連続実行。アイテムレイドはスタミナ限界、または `--iterations N` で反復回数指定（1 リクエストあたり 10 回 × N）。`multi daily` / `multi full` も同様に `--iterations` で制御可能。[daily-raid](.agents/skills/daily-raid/SKILL.md)
+- **Daily Routine**: ヒーローレイドとショッピングをワンコマンドで連続実行。アイテムレイドはスタミナ限界、または `--iterations N` で反復回数指定（1 リクエストあたり 10 回 × N）。`multi daily` / `multi full` も同様に `--iterations` で制御可能で、各アカウントの出力は `[account]` 接頭辞付きのコンパクトな1行サマリーに集約され、最後にアカウント別サマリー表を表示します。[daily-raid](.agents/skills/daily-raid/SKILL.md)
 - **Hero / Item Raid**: 指定ミッションのヒーローレイド（`--times`、既定 3）と、特定アイテムの繰り返しレイド（スタミナ不足または指定回数まで）。[hero-raid](.agents/skills/hero-raid/SKILL.md) / [item-raid](.agents/skills/item-raid/SKILL.md)
 - **Quest Status**: デイリー・週次・ギルド・メイン・イベント等のクエスト状態をカテゴリ別に表示。`--execute` でデイリーの自動完了も可能（アカウントごとの `quest_defaults` / `guild_glyph_defaults` で制御）。`multi quests` で全アカウント一括自動完了、daily / full ルーチンにも統合済み。[quest-status](.agents/skills/quest-status/SKILL.md)
 - **Hero Shopping**: ターゲットショップのヒーローソウル購入と、ソウルショップ全アイテム・タウンショップ固定スロット（2,4,5,6）の一括購入。ペットポーションは `shop` では買わず daily / full でのみ購入します。タウン購入はゴールドを消費するため残高に注意してください。[hero-shopping](.agents/skills/hero-shopping/SKILL.md)
@@ -264,7 +264,7 @@ uv run hw-genie multi challenge --yes
 
 ### その他のセットアップ（Nix / direnv）
 
-[direnv](https://direnv.net/) を使用すると、ディレクトリに移動するだけで `.env` の読み込み、`bin/` 内スクリプトへのパス、Nix flake（`has nix` の場合）と `.venv` の有効化が自動で行われます。
+[direnv](https://direnv.net/) を使用すると、ディレクトリに移動するだけで `.env` の読み込み、Nix flake（`has nix` の場合）と `.venv` の有効化が自動で行われます。
 
 ```bash
 cp copy.envrc .envrc
@@ -275,13 +275,13 @@ uv sync --locked
 - Nix がインストール済みの環境では、flake が Python 3.15 や uv、turso-cli 等のツールを Nix 経由で自動的に提供します。Nix 未インストールの場合は [Nix](https://nixos.org/) を導入してください（例: `curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install`）。
 
 - 有効化後は `uv run` を付けずに直接 `hw-genie` や `pytest`、`ruff` を実行でき、`uv run --locked` での実行も可能です。`.venv` 作成前に direnv が評価された場合は `direnv reload` またはシェル再起動後に有効になります。
-- `bin/hwda` / `bin/hwsa` は起動時に仮想環境を再同期しない `uv run --no-sync` で実行されるため、初回実行前と依存関係（`pyproject.toml` / `uv.lock`）の更新後は、事前に `uv sync`（Nix 環境では `uv sync --locked`）を一度実行してください。既存の `.envrc` を手動で作成している場合は、`copy.envrc` の最新版（`.env` の `dotenv` 読み込みを含む）を `.envrc` に反映してください。含まれていないと `TURSO_*` 等が未設定となります。
+- 初回実行前と依存関係（`pyproject.toml` / `uv.lock`）の更新後は、事前に `uv sync`（Nix 環境では `uv sync --locked`）を一度実行してください。既存の `.envrc` を手動で作成している場合は、`copy.envrc` の最新版（`.env` の `dotenv` 読み込みを含む）を `.envrc` に反映してください。含まれていないと `TURSO_*` 等が未設定となります。
 
 ### Docker での実行 (推奨)
 
 環境構築なしでコンテナを使用して認証サーバーや一括実行を起動できます。以下の `docker` コマンドは、`docker` コマンドがない Podman 環境では `docker` を `podman` に読み替えてください（例: `docker compose` → `podman compose`、`docker run` → `podman run`。Podman Compose プロバイダーが必要です）。
 
-> **イメージの取得**: Docker イメージは GitHub Actions でビルドされ GHCR（`ghcr.io/joichiroakimoto/hw-genie`）に公開されています（main → `latest`、バージョンタグ → `vX.Y.Z`）。ローカルに無い場合は自動 pull され、ローカルビルドは原則不要です（pull 失敗時のみフォールバックでローカルビルド。フォールバック後は `docker compose pull` を実行するまで最新化されません）。初回公開時は GHCR パッケージの可視性を public に変更してください（private のままだと匿名 pull が失敗します。一度 public にすれば、以後の push も public のままです）。最新イメージへ更新するには `docker compose pull` → `docker compose up -d` です（hwda / hwsa の bulk プロファイルごと更新する場合は `--profile bulk` を付けます。例: `docker compose --profile bulk pull`）。
+> **イメージの取得**: Docker イメージは GitHub Actions でビルドされ GHCR（`ghcr.io/joichiroakimoto/hw-genie`）に公開されています（main → `latest`、バージョンタグ → `vX.Y.Z`）。ローカルに無い場合は自動 pull され、ローカルビルドは原則不要です（pull 失敗時のみフォールバックでローカルビルド。フォールバック後は `docker compose pull` を実行するまで最新化されません）。初回公開時は GHCR パッケージの可視性を public に変更してください（private のままだと匿名 pull が失敗します。一度 public にすれば、以後の push も public のままです）。最新イメージへ更新するには `docker compose pull` → `docker compose up -d` です（daily / full の bulk プロファイルごと更新する場合は `--profile bulk` を付けます。例: `docker compose --profile bulk pull`）。
 
 > **コンテナ実行時の権限**: コンテナは起動時に bind mount 先（`./data`）の所有者へ UID/GID を自動調整するため、Docker / Podman（rootless・rootful）で `userns_mode` や `--user` の追加設定は不要です。`data/` は `data/.gitignore` ごとリポジトリに含まれるため、clone 直後からそのまま使えます（削除した場合は `mkdir -p data`、root 所有になっている場合は `chown -R "$(id -u):$(id -g)" data`）。
 
@@ -303,17 +303,18 @@ docker compose logs -f
 
 #### コンテナ内での全アカウント一括実行（並列）
 
-`hwda` / `hwsa` 相当の処理は、1 つのコンテナプロセス内で全アカウントを並列（スレッドプール）実行する `hw-genie multi <mode>` コマンドで行います。プロセス内並列のため、Turso Sync レプリカ（ローカルファイル + Turso Sync）をそのまま共有でき、`wal_insert_begin failed` の WAL 競合を回避できます（issue #47 の「案 E」）。
+全アカウントの一括実行は、1 つのコンテナプロセス内で全アカウントを並列（スレッドプール）実行する `hw-genie multi <mode>` コマンドで行います。プロセス内並列のため、Turso Sync レプリカ（ローカルファイル + Turso Sync）をそのまま共有でき、`wal_insert_begin failed` の WAL 競合を回避できます（issue #47 の「案 E」）。
 
 ```bash
-docker compose --profile bulk up -d hwda
-docker compose run --rm hwda --parallel 4 account1 account2
-docker compose run --rm hwsa
-bin/hwda --parallel 4 account1 account2  # ホスト上で直接実行する場合
-bin/hwsa
+docker compose --profile bulk up -d daily
+docker compose run --rm daily --parallel 4 account1 account2
+docker compose run --rm full
+uv run hw-genie multi daily --parallel 4 account1 account2  # ホスト上で直接実行する場合
+uv run hw-genie multi full
 ```
 
-- `hwda` サービスは `hw-genie multi daily`（全アカウントのデイリールーチン）、`hwsa` は `multi full`（ヒーローレイド + ショップ + デイリー）です。サービスの command に既にモードが含まれるため、都度実行で渡すのはアカウント名と `--parallel` のみです（モードの重複指定なし）。
+- `daily` サービスは `hw-genie multi daily`（全アカウントのデイリールーチン）、`full` は `multi full`（全デフォルトヒーローミッション + アイテムレイド + 統合ショップ + クエスト）です。サービスの command に既にモードが含まれるため、都度実行で渡すのはアカウント名と `--parallel` のみです（モードの重複指定なし）。
+- `multi daily` / `multi full` はステータス取得をルーチン末尾の1回に集約し、ソウルストーン換金もクエスト後に1回だけ実行します。`full` は `DEFAULT_HERO_MISSION_IDS`（54件）のヒーローレイドを1回実行し、ヒーローソウル・ソウルショップ非ヒーロー・ペットポーション・タウン固定枠を1回のショップでまとめて購入します。
 - その他の単機能モード: `multi quests`（デイリークエスト自動完了のみ。daily / full は実行後に各アカウントの `quest_defaults.enabled` クエストと `guild_glyph_defaults.enabled` のグリフ強化を自動実行します）、`multi asgard-shop`（Osh / Maestro 週を自動判定）、`multi asgard-raid`（登録済みチームを slot 順に実行し週次ランキング報酬を受取。攻撃回数を消費するため **`--yes` 必須**）、`multi arena-watch`（保存済み候補を監視し out-of-band のときだけ攻撃。既定 dry-run、`--execute` 時は **`--yes` 必須**）、`multi seers-game`、`multi fats-wish`、`multi invasion`、`multi power-tournament`、`multi consumable`、`multi battle`、`multi toe`、`multi challenge`（各アカウントから実メッセージを送るため **`--yes` 必須**）、`multi gift-up` / `multi gift-reset` / `multi skill-up`（書き込みは **`--yes` 必須**）。各モードのオプション・exit 条件は該当スキル（[quest-status](.agents/skills/quest-status/SKILL.md)、[asgard-shop](.agents/skills/asgard-shop/SKILL.md)、[asgard-raid](.agents/skills/asgard-raid/SKILL.md)、[arena](.agents/skills/arena/SKILL.md)、[seers-game](.agents/skills/seers-game/SKILL.md)、[fats-wish](.agents/skills/fats-wish/SKILL.md)、[invasion](.agents/skills/invasion/SKILL.md)、[power-tournament](.agents/skills/power-tournament/SKILL.md)、[consumable](.agents/skills/consumable/SKILL.md)、[titan-arena](.agents/skills/titan-arena/SKILL.md)、[challenge](.agents/skills/challenge/SKILL.md)、[element-gift](.agents/skills/element-gift/SKILL.md)、[hero-skill](.agents/skills/hero-skill/SKILL.md)）を参照してください。
 - `multi <mode> --dry-run`: 対応は `quests` / `consumable` / `seers-game` / `fats-wish` / `invasion` / `power-tournament` / `gift-up` / `gift-reset` / `skill-up` / `challenge` / `asgard-raid` / `arena-watch` のみ。`daily` / `full` / `asgard-shop` / `toe` / `battle` では exit 2。
 - 呼び出し形式: `hw-genie multi <mode> [accounts...] [mode-options] [--parallel N] [--debug]`（例: `hw-genie multi toe --engine live --parallel 1 Alice`、`hw-genie multi daily Alice --iterations 5`）。`<mode>` は必須で17モードのいずれか、モード固有オプションはモードより後ろに置きます。`--parallel` / `--debug` はモードの前後どちらに置いても構いません（正規形はモード後）。ロングオプションは完全な綴りで記述します（省略形は受け付けません）。モード省略（裸の `multi`）、モード固有オプションの前置、および他のモードのオプションは起動前にエラー（exit 2）になります。
@@ -347,20 +348,20 @@ TURSO_AUTH_TOKEN=[your-token]
 
 #### 実行ログの確認
 
-`multi` 実行（hwda / hwsa / CLI 直実行 / Docker）は、終了時に結果サマリーと出力全文を DB の `run_logs` テーブルへ保存します（best-effort: DB 書き込みが失敗しても実行自体は中断されません）。Turso 同期を利用している場合、別ホストからも同じログを確認できます。フルログのファイル（`data/logs/`）は `bin/hwda` / `bin/hwsa` が保存します。
+`multi` 実行（CLI 直実行 / Docker）は、終了時に結果サマリーと出力全文を DB の `run_logs` テーブルへ保存します（best-effort: DB 書き込みが失敗しても実行自体は中断されません）。Turso 同期を利用している場合、別ホストからも同じログを確認できます。
 
 ```bash
 uv run hw-genie log ls          # 直近の実行一覧（--limit N で件数指定）
 uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力全文）
 ```
 
-保持日数は `HW_LOG_KEEP_DAYS`（デフォルト 7 日、`0` で無効化）です。各レコードには実行環境識別子（`ユーザー名@ホスト名`）が自動記録され、Turso 同期で混在する複数環境の実行を切り分けられます（`log ls` の最終列・`log show` の `Host:` 行で確認）。識別子は `HWGENIE_HOST`（明示指定）が最優先で、Docker 実行時はホストのシェル環境変数が Compose 補間で自動反映されるため `.env` の設定は不要です（WSL・Mac・Linux は `USER` / `HOSTNAME`、ネイティブ Windows は `USERNAME` / `COMPUTERNAME` が自動反映。ホスト名は bash 実行時のみで、zsh 等では `HOSTNAME` が環境変数にならないため `.env` の `HWGENIE_HOST` 指定を推奨）。ユーザー名は `HWGENIE_USER` → `HWGENIE_USER_UNIX` → `USER` → `USERNAME` → `getpass.getuser()`、ホスト名は `HWGENIE_MACHINE` → `HWGENIE_MACHINE_UNIX` → `COMPUTERNAME` → `HOSTNAME` → `socket.gethostname()` の順で取得します（取得できない場合は `unknown` にフォールバック）。[docs/db/schema.md の `run_logs`](docs/db/schema.md#run_logs) の通り、`log_file` 列にはラッパーが `HWGENIE_LOG_FILE` を export した場合のみファイルパスが記録されます（現行は `bin/hwda` / `bin/hwsa`。CLI 直実行・Docker では `NULL`）。
+保持日数は `HW_LOG_KEEP_DAYS`（デフォルト 7 日、`0` で無効化）です。各レコードには実行環境識別子（`ユーザー名@ホスト名`）が自動記録され、Turso 同期で混在する複数環境の実行を切り分けられます（`log ls` の最終列・`log show` の `Host:` 行で確認）。識別子は `HWGENIE_HOST`（明示指定）が最優先で、Docker 実行時はホストのシェル環境変数が Compose 補間で自動反映されるため `.env` の設定は不要です（WSL・Mac・Linux は `USER` / `HOSTNAME`、ネイティブ Windows は `USERNAME` / `COMPUTERNAME` が自動反映。ホスト名は bash 実行時のみで、zsh 等では `HOSTNAME` が環境変数にならないため `.env` の `HWGENIE_HOST` 指定を推奨）。ユーザー名は `HWGENIE_USER` → `HWGENIE_USER_UNIX` → `USER` → `USERNAME` → `getpass.getuser()`、ホスト名は `HWGENIE_MACHINE` → `HWGENIE_MACHINE_UNIX` → `COMPUTERNAME` → `HOSTNAME` → `socket.gethostname()` の順で取得します（取得できない場合は `unknown` にフォールバック）。[docs/db/schema.md の `run_logs`](docs/db/schema.md#run_logs) の通り、`log_file` 列には `HWGENIE_LOG_FILE` を設定した場合のみそのパスが記録されます（未設定・Docker では `NULL`）。
 
 #### Turso Sync レプリカの利用
 
 `TURSO_SYNC_URL` を設定すると、ローカルの SQLite ファイルをリモート DB の **Turso Sync レプリカ**として動作させられます。接続時にリモートの変更を pull し、commit 時にローカルの変更を push します。設定例（`DATABASE_URL` / `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` / `TURSO_SYNC_ON_CONNECT` / `TURSO_WRITE_REMOTE` 等と各項目の説明）は [.env.example](.env.example) を参照してください。設定例の補足として、運用上の注意点は次のとおりです:
 
-- `TURSO_SYNC_INTERVAL` は長時間稼働のプロセス用です: 設定するとバックグラウンドスレッドが一定間隔で push/pull します。短命な CLI コマンドでは不要です（新鮮さは接続時 pull と commit 時 push が担保します）。長時間稼働の hwda/hwsa コンテナ用にのみ docker-compose.yml で個別指定しています。
+- `TURSO_SYNC_INTERVAL` は長時間稼働のプロセス用です: 設定するとバックグラウンドスレッドが一定間隔で push/pull します。短命な CLI コマンドでは不要です（新鮮さは接続時 pull と commit 時 push が担保します）。長時間稼働の bulk コンテナ（docker-compose.yml の `daily` / `full` サービス）用にのみ個別指定しています。
 - 自動同期 (`TURSO_SYNC_ON_CONNECT=true`、既定) では、レプリカ接続のたびに `pull()` をブロック実行し、commit のたびに `push()` を実行します。`false` にすると自動の pull/push を止めますが、明示 `hw-genie sync` は実行できます。
 - 書き込みの隔離 (`TURSO_WRITE_REMOTE=true`): ローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成で `TURSO_READ_REMOTE` が無効な場合のみ、`SessionRepository` の書き込み系メソッド（`update_config` 等）は読み取り用レプリカとは別の隔離ライターレプリカ（`<stem>.write.db`、例: `data/hw_genie.write.db`）を使い、commit のたびに push します。読み取りは引き続きローカルレプリカ（`TURSO_SYNC_ON_CONNECT` で最新化）を使用します。`TURSO_READ_REMOTE=true` 併用時およびリモート URL 形式の `DATABASE_URL` 構成では読み書きとも隔離レプリカ `<stem>.remote.db` を共有し、`TURSO_WRITE_REMOTE` は効果を持ちません（リモート URL では `TURSO_SYNC_URL` も無視されます）。`TURSO_WRITE_REMOTE` 未設定時は読み書きとも同じレプリカ経由で動作します。
 - WAL 競合の自動リトライ: 同一プロセス内では接続時 pull / commit 時 push と書き込みトランザクションが共有ロック（RLock）で直列化され、プロセス間の競合のみ指数バックオフ付きで自動リトライされます（非競合エラーは即時失敗）。頻発する場合は `TURSO_READ_REMOTE=true` の隔離レプリカ構成（`<stem>.remote.db` を使い、チェックアウトごとに pull、ホスト CLI のレプリカとは別ファイル）に切り替えることで構造的に回避できます。
@@ -380,7 +381,7 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 | 変数 | 既定値 | 説明 |
 | --- | --- | --- |
 | `HWGENIE_TZ` | `UTC` | `auth --list` の `Updated` 列の表示タイムゾーン（IANA 名、例: `Asia/Tokyo`）。DB には常に UTC で保存され、表示時のみ変換されます。 |
-| `HW_LOG_KEEP_DAYS` | `7` | `bin/hwda` / `bin/hwsa` が `data/logs/` の古いログ（`hwda_*.log` / `hwsa_*.log`）を自動削除する保持日数。DB 上の実行ログ（`run_logs` テーブル）の保持日数も兼ねる（`hw-genie multi <mode>` 実行が記録のたびに古い行を削除）。`0` で削除を無効化。 |
+| `HW_LOG_KEEP_DAYS` | `7` | DB 上の実行ログ（`run_logs` テーブル）の保持日数。`hw-genie multi <mode>` 実行が記録のたびに古い行を削除します。`0` で削除を無効化。 |
 
 ### 認証方法
 
@@ -434,7 +435,7 @@ git pull
 make sync   # = uv sync --locked（依存のダウンロードはこの時だけ）
 ```
 
-`hwda` / `hwsa` は `uv run --no-sync` で起動するため、未同期のまま実行すると実行時エラーになります（起動時に未同期を検出して警告を表示します）。実行依存は `src/python/pyproject.toml` の `dependencies`、開発依存はルート `pyproject.toml` の `dependency-groups`（`dev`）に定義します。新規依存の追加は `uv add --project src/python <pkg>` で行ってください。
+実行依存は `src/python/pyproject.toml` の `dependencies`、開発依存はルート `pyproject.toml` の `dependency-groups`（`dev`）に定義します。新規依存の追加は `uv add --project src/python <pkg>` で行ってください。
 
 ## サポート
 
