@@ -238,6 +238,43 @@ def test_persist_multi_player_statuses_saves_all_valid_accounts_in_one_call(
         assert after["status"] == "success"
 
 
+def test_repository_update_player_statuses_skips_commit_when_all_aliases_unknown(
+    monkeypatch,
+):
+    repo = SessionRepository()
+    _seed_full("Alice")
+    before = repo.get_data("Alice")
+    commits = {"n": 0}
+    real_sm = repo_module.get_session_local()
+
+    class CountingFactory:
+        def __call__(self, *args, **kwargs):
+            session = real_sm()
+            orig_commit = session.commit
+
+            def commit():
+                commits["n"] += 1
+                return orig_commit()
+
+            session.commit = commit
+            return session
+
+    monkeypatch.setattr(
+        repo_module, "get_write_session_local", lambda: CountingFactory()
+    )
+
+    repo.update_player_statuses(
+        {
+            "Ghost": _status("Ghost", 111).to_dict(),
+            "Unknown": _status("Unknown", 222).to_dict(),
+        },
+        updated_at="2026-01-01T00:00:00+00:00",
+    )
+
+    assert commits["n"] == 0
+    assert repo.get_data("Alice") == before
+
+
 def test_repository_update_player_statuses_rolls_back_all_on_mid_failure(monkeypatch):
     repo = SessionRepository()
     accounts = ("Alice", "Bob")

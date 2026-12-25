@@ -308,6 +308,7 @@ class SessionRepository:
             with _wal_io_lock:
                 with get_write_session_local()() as db:
                     try:
+                        updated = False
                         for account, player in statuses.items():
                             account_rec = _find_account_by_alias(db, account)
                             if account_rec is None:
@@ -317,7 +318,9 @@ class SessionRepository:
                             self._upsert_config(
                                 db, account_rec.id, "last_updated", updated_at
                             )
-                        db.commit()
+                            updated = True
+                        if updated:
+                            db.commit()
                     except Exception:
                         db.rollback()
                         raise
