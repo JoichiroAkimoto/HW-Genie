@@ -659,14 +659,15 @@ class DailyRunResult:
 
 def _quest_counts(result: object) -> tuple[int, int]:
     """Extract ``(succeeded, failed)`` counts from a quest execution result."""
-    if isinstance(result, tuple) and len(result) >= 2:
-        succeeded, failed = result[0], result[1]
-
-        def _count(value: object) -> int:
-            return len(value) if isinstance(value, (list, tuple)) else 0
-
-        return _count(succeeded), _count(failed)
-    return 0, 0
+    if not isinstance(result, tuple) or len(result) != 3:
+        raise ValueError(
+            "quest execution result must be a (succeeded, failed, skipped) 3-tuple"
+        )
+    for value in result:
+        if not isinstance(value, (list, tuple)):
+            raise TypeError("quest execution result elements must be lists or tuples")
+    succeeded, failed, _ = result
+    return len(succeeded), len(failed)
 
 
 def _run_daily_pipeline(
@@ -1501,11 +1502,9 @@ def _status_cells(account: str, result: object) -> list[str] | None:
     """Return the column cells for one account, or None if status is unavailable."""
     from hw_genie.core.utils import format_number_with_suffix
 
-    quest_cells = ["-", "-"]
-    status = result
-    if isinstance(result, DailyRunResult):
-        quest_cells = [str(result.quests_succeeded), str(result.quests_failed)]
-        status = result.status
+    if not isinstance(result, DailyRunResult):
+        return None
+    status = result.status
     if not isinstance(status, PlayerStatus) or not status.is_valid:
         return None
     return [
@@ -1515,7 +1514,8 @@ def _status_cells(account: str, result: object) -> list[str] | None:
         str(status.grand_rank),
         format_number_with_suffix(status.gold),
         format_number_with_suffix(status.gems),
-        *quest_cells,
+        str(result.quests_succeeded),
+        str(result.quests_failed),
     ]
 
 

@@ -3062,7 +3062,9 @@ def _run_log_account_failure(
     # daily / full: 最終ステータスが取れない場合のみ失敗（summarize と同様）。
     from hw_genie.core.client import PlayerStatus
 
-    status = result.status if isinstance(result, DailyRunResult) else result
+    if not isinstance(result, DailyRunResult):
+        return "status unavailable"
+    status = result.status
     if not isinstance(status, PlayerStatus) or not status.is_valid:
         return "status unavailable"
     return None
