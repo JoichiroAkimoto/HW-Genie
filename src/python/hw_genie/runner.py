@@ -32,6 +32,7 @@ from hw_genie.core.client import (
     Emojis,
     HWAuthError,
     HWClient,
+    PlayerStatus,
     get_header,
     load_session_headers,
 )
@@ -651,7 +652,7 @@ def run_all_accounts(
 class DailyRunResult:
     """Result of one multi daily/full worker (final status + quest counts)."""
 
-    status: object | None
+    status: PlayerStatus | None
     quests_succeeded: int = 0
     quests_failed: int = 0
 
@@ -677,7 +678,7 @@ def _run_daily_pipeline(
     hero_allow_recovery: bool = False,
     hero_shop_ids: "list[ShopId] | None" = None,
 ) -> DailyRunResult | None:
-    """Run daily steps in compact multi-account mode and return final status.
+    """Run daily steps in compact multi-account mode and return final status with quest counts.
 
     The status is fetched once at the end (for the consolidated summary table)
     instead of inside each raid/shop step, and soul stones are exchanged once
@@ -720,9 +721,10 @@ def _run_daily_pipeline(
     exchange_soul_stones(client, verbose=False)
     if is_cancelled():
         return None
+    status: PlayerStatus | None
     try:
         status = client.fetch_player_status()
-    except Exception:  # pragma: no cover - best-effort, never abort summary
+    except Exception:
         logger.error("Failed to fetch final status for account '%s'.", account)
         status = None
     return DailyRunResult(
@@ -3088,6 +3090,7 @@ __all__ = [
     "_toe_real_errors",
     "daily_routine",
     "full_routine",
+    "DailyRunResult",
     "battle_import_routine",
     "quests_routine",
     "asgard_shop_routine",
