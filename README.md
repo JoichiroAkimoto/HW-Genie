@@ -34,7 +34,7 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 
 ## 主な機能
 
-- **Daily Routine**: ヒーローレイドとショッピングをワンコマンドで連続実行。アイテムレイドはスタミナ限界、または `--iterations N` で反復回数指定（1 リクエストあたり 10 回 × N）。`multi daily` / `multi full` も同様に `--iterations` で制御可能で、各アカウントの出力は `[account]` 接頭辞付きのコンパクトな1行サマリーに集約され、最後にアカウント別サマリー表を表示します。[daily-raid](.agents/skills/daily-raid/SKILL.md)
+- **Daily Routine**: ヒーローレイドとショッピングをワンコマンドで連続実行。アイテムレイドはスタミナ限界、または `--iterations N` で反復回数指定（1 リクエストあたり 10 回 × N）。`multi daily` / `multi full` も同様に `--iterations` で制御可能で、各アカウントの出力は `[account]` 接頭辞付きのコンパクトな1行サマリーに集約され、最後にクエストの成功数・失敗数を含むアカウント別サマリー表を表示します。[daily-raid](.agents/skills/daily-raid/SKILL.md)
 - **Hero / Item Raid**: 指定ミッションのヒーローレイド（`--times`、既定 3）と、特定アイテムの繰り返しレイド（スタミナ不足または指定回数まで）。[hero-raid](.agents/skills/hero-raid/SKILL.md) / [item-raid](.agents/skills/item-raid/SKILL.md)
 - **Quest Status**: デイリー・週次・ギルド・メイン・イベント等のクエスト状態をカテゴリ別に表示。`--execute` でデイリーの自動完了も可能（アカウントごとの `quest_defaults` / `guild_glyph_defaults` で制御）。`multi quests` で全アカウント一括自動完了、daily / full ルーチンにも統合済み。[quest-status](.agents/skills/quest-status/SKILL.md)
 - **Hero Shopping**: ターゲットショップのヒーローソウル購入と、ソウルショップ全アイテム・タウンショップ固定スロット（2,4,5,6）の一括購入。ペットポーションは `shop` では買わず daily / full でのみ購入します。タウン購入はゴールドを消費するため残高に注意してください。[hero-shopping](.agents/skills/hero-shopping/SKILL.md)

@@ -488,7 +488,11 @@ def test_daily_routine_runs_quest_completion(monkeypatch):
         lambda account="default": None,
     )
 
-    assert runner.daily_routine(fake_client, "acc") == "status_ok"
+    result = runner.daily_routine(fake_client, "acc")
+    assert result is not None
+    assert result.status == "status_ok"
+    assert result.quests_succeeded == 0
+    assert result.quests_failed == 1
     assert calls["quests"] == ("acc", False, True, False)
 
 
@@ -915,7 +919,7 @@ def test_daily_routine_invokes_run_daily_raid(monkeypatch):
 
     def fake_quests(*args, **kwargs):
         events.append("quests")
-        return ([], [])
+        return ([{"quest_id": 1}], [{"quest_id": 2}], [3])
 
     monkeypatch.setattr("hw_genie.commands.daily_raid.run_daily_raid", fake_daily)
     monkeypatch.setattr("hw_genie.commands.quests.run_quest_execute", fake_quests)
@@ -923,9 +927,13 @@ def test_daily_routine_invokes_run_daily_raid(monkeypatch):
         "hw_genie.core.session_manager.SessionManager.build_item_raid_payload",
         lambda account="default": {"mission_id": 123, "calls": [{"args": {"id": 123}}]},
     )
-    # daily_routine returns the fetched PlayerStatus for the summary table,
-    # runs quests, then exchanges stones once and fetches status once.
-    assert runner.daily_routine(fake_client, "acc") == "status_ok"
+    # daily_routine returns the fetched PlayerStatus + quest counts for the
+    # summary table, runs quests, then exchanges stones once and fetches status once.
+    result = runner.daily_routine(fake_client, "acc")
+    assert result is not None
+    assert result.status == "status_ok"
+    assert result.quests_succeeded == 1
+    assert result.quests_failed == 1
     assert calls["client"] is fake_client
     assert calls["account"] == "acc"
     assert calls["item_payload"]["mission_id"] == 123
@@ -1106,7 +1114,7 @@ def test_full_routine_single_hero_raid_shop_and_exchange(monkeypatch):
     def fake_quests(client, **kwargs):
         events.append("quests")
         assert kwargs == {"account_alias": "acc", "dry_run": False, "confirm": True, "verbose": False}
-        return ([], [])
+        return ([{"quest_id": 1}], [], [])
 
     monkeypatch.setattr("hw_genie.commands.daily_raid.run_hero_raid", fake_hero_raid)
     monkeypatch.setattr("hw_genie.commands.daily_raid.run_item_raid", fake_item_raid)
@@ -1117,7 +1125,11 @@ def test_full_routine_single_hero_raid_shop_and_exchange(monkeypatch):
         lambda account="default": {"mission_id": 123, "calls": [{"args": {"id": 123}}]},
     )
 
-    assert runner.full_routine(fake_client, "acc") == "status_ok"
+    result = runner.full_routine(fake_client, "acc")
+    assert result is not None
+    assert result.status == "status_ok"
+    assert result.quests_succeeded == 1
+    assert result.quests_failed == 0
     assert events == ["hero", "item", "shop", "quests", "exchange", "status"]
 
 
@@ -1467,8 +1479,8 @@ def test_main_ensures_env_loaded_before_setup_logging(monkeypatch):
 def test_render_summary_table_widths_are_dynamic_and_have_no_lv():
     """The summary table sizes columns to content and never shows Lv (UX fix)."""
     rows = [
-        ["Alice", "76/190", "11", "17", "900.8M", "570.1K"],
-        ["AVeryLongTestAccountName", "38/190", "53", "8", "2.3B", "180.2K"],
+        ["Alice", "76/190", "11", "17", "900.8M", "570.1K", "2", "0"],
+        ["AVeryLongTestAccountName", "38/190", "53", "8", "2.3B", "180.2K", "1", "1"],
     ]
     table = _render_summary_table(rows)
 
@@ -1480,11 +1492,11 @@ def test_render_summary_table_widths_are_dynamic_and_have_no_lv():
 
     # Widths are dynamic: a longer account name yields a wider table than a
     # short one (not a fixed 64-char box).
-    narrow = _render_summary_table([["Test", "82/190", "4", "3", "28.8B", "502.0K"]])
+    narrow = _render_summary_table([["Test", "82/190", "4", "3", "28.8B", "502.0K", "0", "0"]])
     assert len(table.splitlines()[0]) > len(narrow.splitlines()[0])
 
     # Header labels present (emoji-prefixed, self-labeling).
-    for label in ("Account", "⚡Energy", "🏆Arena", "👑GA", "💰Gold", "💎Gems"):
+    for label in ("Account", "⚡Energy", "🏆Arena", "👑GA", "💰Gold", "💎Gems", "✅Quest", "❌Quest"):
         assert label in table
 
 
@@ -1497,14 +1509,14 @@ def test_render_summary_table_is_display_aligned_with_emoji(monkeypatch):
     """
     monkeypatch.delenv("FORCE_COLOR", raising=False)
     rows = [
-        ["Alice", "76/190", "11", "17", "900.8M", "570.1K"],
-        ["Test Account", "38/190", "53", "8", "2.3B", "180.2K"],
+        ["Alice", "76/190", "11", "17", "900.8M", "570.1K", "2", "0"],
+        ["Test Account", "38/190", "53", "8", "2.3B", "180.2K", "1", "1"],
     ]
     lines = _render_summary_table(rows).splitlines()
     widths = {_display_width(line) for line in lines}
     # All lines (===, header, ---, body rows, ===) render to one width.
     assert len(widths) == 1
-    # The header carries 5 double-width emoji (⚡🏆👑💰💎), so its display
+    # The header carries double-width emoji (⚡🏆👑💰💎✅❌), so its display
     # width must exceed the raw code-point length.
     header = lines[1]
     assert _display_width(header) > len(header)
@@ -1514,8 +1526,8 @@ def test_render_summary_table_colors_when_supported(monkeypatch):
     """TTY ではヘッダー・アカウント・順位・エネルギー超過が色付けされる。"""
     monkeypatch.setattr("hw_genie.core.utils.supports_color", lambda stream=None: True)
     table = _render_summary_table([
-        ["Alice", "76/190", "1", "8", "900.8M", "570.1K"],
-        ["Test Account", "200/190", "53", "3", "2.3B", "180.2K"],
+        ["Alice", "76/190", "1", "8", "900.8M", "570.1K", "3", "0"],
+        ["Test Account", "200/190", "53", "3", "2.3B", "180.2K", "1", "2"],
     ])
     assert "\033[1;36m" in table  # ヘッダー
     assert "\033[1m" in table  # 1行目アカウント名太字
@@ -1531,8 +1543,8 @@ def test_render_summary_table_zebra_dims_even_rows(monkeypatch):
     """偶数番目の行は全体 dim され、行の区別がつく。"""
     monkeypatch.setattr("hw_genie.core.utils.supports_color", lambda stream=None: True)
     table = _render_summary_table([
-        ["Alice", "76/190", "11", "17", "900.8M", "570.1K"],
-        ["Test Account", "38/190", "53", "8", "2.3B", "180.2K"],
+        ["Alice", "76/190", "11", "17", "900.8M", "570.1K", "2", "0"],
+        ["Test Account", "38/190", "53", "8", "2.3B", "180.2K", "1", "1"],
     ]).splitlines()
     assert table[3].startswith("\033[1m") and not table[3].startswith("\033[1;2m")
     assert table[4].startswith("\033[1;2m")
@@ -1541,7 +1553,7 @@ def test_render_summary_table_zebra_dims_even_rows(monkeypatch):
 def test_render_summary_table_no_red_when_energy_within_cap(monkeypatch):
     """上限内の Energy は赤にならない。"""
     monkeypatch.setattr("hw_genie.core.utils.supports_color", lambda stream=None: True)
-    table = _render_summary_table([["Alice", "76/190", "11", "17", "900.8M", "570.1K"]])
+    table = _render_summary_table([["Alice", "76/190", "11", "17", "900.8M", "570.1K", "2", "0"]])
     assert "\033[31m" not in table
 
 
@@ -4296,3 +4308,46 @@ def test_daily_routine_cancelled_during_raid_skips_remaining_steps(monkeypatch):
         assert runner.daily_routine(FakeClient(), "acc") is None
     finally:
         runner.reset_cancel()
+
+
+def test_summarize_shows_quest_success_failure_counts(capsys, monkeypatch):
+    """daily/full summary includes quest success/failure columns."""
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    from hw_genie import runner
+    from hw_genie.core.client import PlayerStatus
+
+    status = PlayerStatus(
+        name="Alpha", level=130, gold=1000, gems=10, energy=80, arena_rank=3, grand_rank=2
+    )
+    results = [
+        ("Alice", (runner.DailyRunResult(status, quests_succeeded=2, quests_failed=1), None)),
+        ("Bob", (status, None)),
+    ]
+    failed = runner.summarize(results)
+    out = capsys.readouterr().out
+    assert failed == 0
+    assert "✅Quest" in out
+    assert "❌Quest" in out
+    alice_cells = [c.strip() for c in next(
+        line for line in out.splitlines() if line.startswith("Alice")
+    ).split("|")]
+    assert alice_cells[-2:] == ["2", "1"]
+    bob_cells = [c.strip() for c in next(
+        line for line in out.splitlines() if line.startswith("Bob")
+    ).split("|")]
+    assert bob_cells[-2:] == ["-", "-"]
+
+
+def test_run_log_account_failure_handles_daily_run_result():
+    from hw_genie import main, runner
+    from hw_genie.core.client import PlayerStatus
+
+    status = PlayerStatus(
+        name="Alpha", level=130, gold=1000, gems=10, energy=80, arena_rank=3, grand_rank=2
+    )
+    assert main._run_log_account_failure(
+        "daily", runner.DailyRunResult(status, quests_succeeded=2, quests_failed=1), None
+    ) is None
+    assert main._run_log_account_failure(
+        "full", runner.DailyRunResult(None, quests_succeeded=2, quests_failed=1), None
+    ) == "status unavailable"
