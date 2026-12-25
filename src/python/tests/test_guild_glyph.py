@@ -52,7 +52,8 @@ def _register(account: str = "Alex") -> None:
 
 def _stored(account: str = "Alex") -> dict:
     """保存済みの guild_glyph_defaults を読む（公開 getter は持たない）。"""
-    return SessionManager.load(account).get(GUILD_GLYPH_DEFAULTS_KEY) or {}
+    value = SessionManager.load(account).get(GUILD_GLYPH_DEFAULTS_KEY)
+    return value if isinstance(value, dict) else {}
 
 
 def _force_config(account: str = "Alex", **values: object) -> None:
@@ -91,11 +92,11 @@ def _make_client(
 ) -> HWClient:
     _register(account)
     client = HWClient(headers={"x-auth-token": "test"})
-    client.quest_get_all = MagicMock(return_value=_ok_response({"response": quests or []}))
-    client.quest_farm = MagicMock(return_value=_ok_response({}))
-    client.call = MagicMock(return_value=_ok_response({"response": {}}))
-    client.clan_get_info = MagicMock(return_value=_clan_response(flag, reset_time))
-    client.quest_operation = MagicMock(return_value=_ok_response({}))
+    setattr(client, "quest_get_all", MagicMock(return_value=_ok_response({"response": quests or []})))
+    setattr(client, "quest_farm", MagicMock(return_value=_ok_response({})))
+    setattr(client, "call", MagicMock(return_value=_ok_response({"response": {}})))
+    setattr(client, "clan_get_info", MagicMock(return_value=_clan_response(flag, reset_time)))
+    setattr(client, "quest_operation", MagicMock(return_value=_ok_response({})))
     return client
 
 

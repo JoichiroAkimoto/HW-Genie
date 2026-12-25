@@ -43,7 +43,7 @@ def _make_client(quests: list[dict] | None = None) -> HWClient:
     res.status = ResponseStatus.SUCCESS
     res.error_name = None
     res.detail = {"response": quests if quests is not None else MOCK_QUESTS}
-    client.quest_get_all = MagicMock(return_value=res)
+    setattr(client, "quest_get_all", MagicMock(return_value=res))
     return client
 
 

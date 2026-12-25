@@ -8,6 +8,8 @@ override instead of relying on these defaults.
 """
 from __future__ import annotations
 
+from typing import Any
+
 from hw_genie.core.database import Account, get_session_local
 
 #: Replay id used when a test does not care about it.
@@ -124,7 +126,7 @@ def hwa_hero(
     Only the indices :data:`hw_genie.core.hwa_log.HWA_HERO_FIELDS` uses are
     populated; the rest are ``None`` like a real snapshot's unused slots.
     """
-    c = [None] * 36
+    c: list[Any] = [None] * 36
     c[0] = 100
     c[1] = 100
     c[2] = 100

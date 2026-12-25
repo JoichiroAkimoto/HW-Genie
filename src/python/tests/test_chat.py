@@ -122,19 +122,19 @@ def _make_client(
     res.status = status
     res.error_name = error_name
     res.detail = {"response": response if response is not None else MOCK_CHAT_RESPONSE}
-    client.chat_get_all = MagicMock(return_value=res)
+    setattr(client, "chat_get_all", MagicMock(return_value=res))
 
     talks_res = MagicMock()
     talks_res.status = status
     talks_res.error_name = error_name
     talks_res.detail = {"response": talks if talks is not None else MOCK_TALKS_RESPONSE}
-    client.chat_get_talks = MagicMock(return_value=talks_res)
+    setattr(client, "chat_get_talks", MagicMock(return_value=talks_res))
 
     names_res = MagicMock()
     names_res.status = names_status
     names_res.error_name = None
     names_res.detail = {"response": {"users": talk_users if talk_users is not None else MOCK_TALK_USERS}}
-    client.user_get_info_by_ids = MagicMock(return_value=names_res)
+    setattr(client, "user_get_info_by_ids", MagicMock(return_value=names_res))
     return client
 
 

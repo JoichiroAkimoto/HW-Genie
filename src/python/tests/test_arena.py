@@ -3,8 +3,10 @@
 All API access is mocked; no live calls and no real account names are used.
 """
 
-import pytest
+from typing import cast
 from unittest.mock import MagicMock
+
+import pytest
 
 from hw_genie.commands import arena as arena_mod
 from hw_genie.commands.arena import (
@@ -224,7 +226,7 @@ def test_validate_team_treats_banner_zero_as_absent():
         ArenaTeam(heroes=[1, 2, 3, 4, 6008]),
         ArenaTeam(heroes=[1, 2, 3, 4, 5], pet=1234),
         ArenaTeam(heroes=[1, 2, 3, 4, 5], favor={99: 6002}),
-        ArenaTeam(heroes=[1, 2, 3, 4, 5], banners=["x"]),
+        ArenaTeam(heroes=[1, 2, 3, 4, 5], banners=cast(list[int], ["x"])),
         ArenaTeam(heroes=[1, 2, 3, 4, 5], banners=[-1]),
     ],
 )

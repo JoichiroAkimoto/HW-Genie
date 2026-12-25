@@ -128,24 +128,42 @@ def _make_client(
     player_id: str = "12345678",
 ) -> HWClient:
     client = HWClient(headers={"x-auth-token": "test"})
-    client.chat_get_all = MagicMock(
-        return_value=_res({"response": thread if thread is not None else {"chat": [], "users": {}, "clans": []}})
+    setattr(
+        client,
+        "chat_get_all",
+        MagicMock(
+            return_value=_res({"response": thread if thread is not None else {"chat": [], "users": {}, "clans": []}})
+        ),
     )
-    client.team_get_all = MagicMock(
-        return_value=_res(
-            {
-                "response": teams
-                if teams is not None
-                else {"challenge_titan": [4000, 4001, 4002], "challenge": [11, 22]}
-            }
-        )
+    setattr(
+        client,
+        "team_get_all",
+        MagicMock(
+            return_value=_res(
+                {
+                    "response": teams
+                    if teams is not None
+                    else {"challenge_titan": [4000, 4001, 4002], "challenge": [11, 22]}
+                }
+            )
+        ),
     )
-    client.chat_send_challenge = MagicMock(
-        return_value=_res({"response": send_detail if send_detail is not None else {"result": True}})
+    setattr(
+        client,
+        "chat_send_challenge",
+        MagicMock(
+            return_value=_res({"response": send_detail if send_detail is not None else {"result": True}})
+        ),
     )
-    client.chat_accept_challenge = MagicMock(return_value=_res(accept_detail if accept_detail is not None else _battle_detail()))
-    client.user_get_info = MagicMock(
-        return_value=_res({"response": {"id": player_id, "name": "Alice"}})
+    setattr(
+        client,
+        "chat_accept_challenge",
+        MagicMock(return_value=_res(accept_detail if accept_detail is not None else _battle_detail())),
+    )
+    setattr(
+        client,
+        "user_get_info",
+        MagicMock(return_value=_res({"response": {"id": player_id, "name": "Alice"}})),
     )
     return client
 

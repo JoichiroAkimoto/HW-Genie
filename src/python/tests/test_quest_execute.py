@@ -64,11 +64,11 @@ def _make_client(raw_quests: list[dict], account: str = "Alex", player: PlayerSt
     _register(account)
     client = HWClient(headers={"x-auth-token": "test"})
     res = _ok_response({"response": raw_quests})
-    client.quest_get_all = MagicMock(return_value=res)
-    client.quest_farm = MagicMock(return_value=_ok_response({}))
-    client.call = MagicMock(return_value=_ok_response({"response": {}}))
+    setattr(client, "quest_get_all", MagicMock(return_value=res))
+    setattr(client, "quest_farm", MagicMock(return_value=_ok_response({})))
+    setattr(client, "call", MagicMock(return_value=_ok_response({"response": {}})))
     if player is not None:
-        client.fetch_player_status = MagicMock(return_value=player)
+        setattr(client, "fetch_player_status", MagicMock(return_value=player))
     return client
 
 
