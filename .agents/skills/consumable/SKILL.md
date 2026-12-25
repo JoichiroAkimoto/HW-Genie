@@ -44,7 +44,7 @@ description: HW-Genie を使用して所持している consumable（消費ア�
 - 認証エラーが発生した場合は、ユーザーに新しい `curl` コマンドの提供を求めるか、`auth-server` の起動を促してください。
 
 ## 完了後の報告
-消費結果（消費数・報酬のカテゴリ別合計・スキップや失敗の有無）をユーザーに報告してください。`multi` 実行時はアカウント別サマリテーブル（✅ Consumed / ⏭️ Skipped / ❌ Failed）をそのまま提示できます。
+消費結果（消費数・報酬の `category:id` ごとの合計（ライブラリの名称解決済み）・スキップや失敗の有無）をユーザーに報告してください。`multi` 実行時はアカウント別サマリテーブル（✅ Consumed / ⏭️ Skipped / ❌ Failed）をそのまま提示できます。
 
 ## 使用例
 **ユーザーの入力**: 「Bob と Carol の Equipment Fragment Chest を全部開けて」

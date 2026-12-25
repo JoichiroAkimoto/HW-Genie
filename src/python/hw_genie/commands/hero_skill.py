@@ -32,7 +32,7 @@ from hw_genie.core.client import (
     ResponseStatus,
 )
 from hw_genie.core.library import resolve_name
-from hw_genie.core.utils import pad
+from hw_genie.core.utils import display_width, pad
 
 logger = logging.getLogger(__name__)
 
@@ -433,11 +433,17 @@ def print_status(client: HWClient, account: str, raw: bool = False) -> None:
         f"planned now | {max(0, snapshot.points - planned)} point(s) left after plan"
     )
     if candidates:
+        hero_width = max(
+            [4, *(display_width(_hero_label(hero.hero_id)) for hero, _ in candidates)]
+        )
+        skill_width = max(
+            [5, *(display_width(_skill_label(skill.skill_id)) for _, skill in candidates)]
+        )
         print("  unmaxed skills (plan order):")
         for hero, skill in candidates:
             print(
-                f"    hero {pad(_hero_label(hero.hero_id), 4)} lv {hero.level} "
-                f"skill {pad(_skill_label(skill.skill_id), 5)} "
+                f"    hero {pad(_hero_label(hero.hero_id), hero_width)} lv {hero.level} "
+                f"skill {pad(_skill_label(skill.skill_id), skill_width)} "
                 f"(tier {skill.tier}) {skill.level}/{skill.max_level} "
                 f"(-{skill.deficit})"
             )
@@ -585,10 +591,16 @@ def run_skill_up(
         f"  plan: {planned} level(s) on {len(actions)} skill(s) / {planned_heroes} hero(es) "
         f"(spend {planned} of {snapshot.points} point(s))"
     )
+    hero_width = max(
+        [4, *(display_width(_hero_label(action.hero_id)) for action in actions)]
+    )
+    skill_width = max(
+        [5, *(display_width(_skill_label(action.skill_id)) for action in actions)]
+    )
     for action in actions:
         print(
-            f"    hero {pad(_hero_label(action.hero_id), 4)} "
-            f"skill {pad(_skill_label(action.skill_id), 5)} "
+            f"    hero {pad(_hero_label(action.hero_id), hero_width)} "
+            f"skill {pad(_skill_label(action.skill_id), skill_width)} "
             f"(tier {action.tier}) {action.from_level} -> {action.to_level} "
             f"(+{action.levels})"
         )

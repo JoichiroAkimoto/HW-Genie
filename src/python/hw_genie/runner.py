@@ -36,7 +36,7 @@ from hw_genie.core.client import (
     get_header,
     load_session_headers,
 )
-from hw_genie.core.library import format_reward_key
+from hw_genie.core.library import format_reward_key, id_label
 from hw_genie.core.session_manager import SessionManager
 from hw_genie.core.utils import (
     display_width,
@@ -2691,7 +2691,7 @@ def summarize_invasion(
         elif res.lives_exhausted:
             note_base = "lives exhausted"
         elif res.team:
-            note_base = "team " + ",".join(str(tid) for tid in res.team)
+            note_base = "team " + ",".join(id_label("hero", tid) for tid in res.team)
         else:
             note_base = res.last_error
         note = _format_reward_note(note_base, res.rewards)

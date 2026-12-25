@@ -846,3 +846,98 @@ def test_team_display_formatters_resolve_library_names():
     assert challenge_mod._format_team_list([17, 9999]) == "[17 (Mojo), 9999]"
     assert invasion_mod._format_team_ids((17, 9999)) == "17 (Mojo),9999"
     assert toe_mod._format_team_ids([17, 9999]) == "17 (Mojo), 9999"
+
+def test_failed_index_sync_keeps_existing_cache_bytes_unchanged():
+    _seed_cache()
+    path = library.cache_path()
+    before = path.read_bytes()
+    lib_index_url = "https://cdn.example.test/wb/lib/index.lib.1.json.gz"
+    locales_index_url = "https://cdn.example.test/wb/locales/index.locales.1.json.gz"
+    lib_raw = _gzip_json(_sample_lib())
+    locale_raw = _gzip_json(_sample_locale())
+    resources = {
+        lib_index_url: _gzip_json(
+            {
+                "lib.json.gz": {
+                    "path": "lib.json.gz",
+                    "size": len(lib_raw),
+                    "md5": "0" * 32,
+                }
+            }
+        ),
+        locales_index_url: _gzip_json(
+            {
+                "en.json.gz": {
+                    "path": "en.json.gz",
+                    "size": len(locale_raw),
+                    "md5": hashlib.md5(locale_raw).hexdigest(),
+                }
+            }
+        ),
+        "https://cdn.example.test/wb/lib/lib.json.gz": lib_raw,
+    }
+
+    with pytest.raises(LibraryError, match="md5 mismatch"):
+        sync_library_from_index(
+            lib_index_url, locales_index_url, fetch=lambda url: resources[url]
+        )
+    assert path.read_bytes() == before
+
+    def failing_fetch(url: str) -> bytes:
+        raise LibraryError(f"failed to fetch {url}: boom")
+
+    with pytest.raises(LibraryError, match="failed to fetch"):
+        sync_library_from_index(lib_index_url, locales_index_url, fetch=failing_fetch)
+    assert path.read_bytes() == before
+    assert load_library().name("hero", 17) == "Mojo"
+
+
+def test_load_library_missing_cache_is_silent(caplog):
+    with caplog.at_level("WARNING"):
+        assert load_library() is None
+    assert caplog.records == []
+
+
+def test_load_library_stat_oserror_warns_once(monkeypatch, caplog):
+    import hw_genie.core.library as lib
+
+    calls: list[object] = []
+
+    def failing_stat(self, *args, **kwargs):
+        calls.append(self)
+        raise PermissionError("stat denied")
+
+    monkeypatch.setattr(lib.Path, "stat", failing_stat)
+    with caplog.at_level("WARNING"):
+        assert load_library() is None
+        assert load_library() is None
+    warnings = [
+        record
+        for record in caplog.records
+        if "library cache could not be read" in record.message
+    ]
+    assert len(warnings) == 1
+    assert len(calls) == 1
+
+
+def test_load_library_read_oserror_warns_once(monkeypatch, caplog):
+    path = library.cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"version": 1, "names": {}}', encoding="utf-8")
+    original_open = library.Path.open
+
+    def failing_open(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError("read denied")
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(library.Path, "open", failing_open)
+    with caplog.at_level("WARNING"):
+        assert load_library() is None
+        assert load_library() is None
+    warnings = [
+        record
+        for record in caplog.records
+        if "library cache could not be read" in record.message
+    ]
+    assert len(warnings) == 1

@@ -1954,3 +1954,37 @@ def test_print_status_shows_library_names_for_hero_and_skill(mock_client, capsys
     out = capsys.readouterr().out
     assert "hero 1 (オーロラ)" in out
     assert "skill 10 (全幅スキル)" in out
+
+def test_print_status_aligns_fullwidth_hero_and_skill_names(mock_client, capsys):
+    from hw_genie.core.library import save_library
+
+    save_library(
+        {
+            "hero": {"1": "オーロラ", "2": "Al"},
+            "skill": {"10": "全幅スキル", "20": "Short"},
+        },
+        locale="ja",
+        source={},
+    )
+    client, mock_call = mock_client
+    mock_call.return_value = _res(
+        _state_detail(
+            _heroes_payload(
+                _hero(1, skills={10: 128, 11: 130, 12: 130, 13: 130}),
+                _hero(2, skills={20: 128, 21: 130, 22: 130, 23: 130}),
+            )
+        )
+    )
+
+    print_status(client, "Alice")
+
+    lines = [
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if line.lstrip().startswith("hero ")
+    ]
+    assert len(lines) == 2
+    lv_positions = [display_width(line.split(" lv ")[0]) for line in lines]
+    tier_positions = [display_width(line.split(" (tier ")[0]) for line in lines]
+    assert len(set(lv_positions)) == 1
+    assert len(set(tier_positions)) == 1

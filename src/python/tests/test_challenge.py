@@ -1080,3 +1080,49 @@ def test_summarize_challenge_counts_failures_and_shows_results(capsys):
     out = capsys.readouterr().out
     assert "Multi challenge summary" in out
     assert "WIN" in out and "planned" in out and "boom" in out
+
+def test_challenge_dry_run_shows_library_names(capsys):
+    from hw_genie.core.library import save_library
+
+    save_library(
+        {"hero": {"11": "Chabba", "4000": "Sigurd", "4001": "Astaroth", "4002": "Hero 4002"}},
+        locale="en",
+        source={},
+    )
+    client = _make_client()
+    run_challenge_send(client, "Alice", PEER_ID, "hero", [11], dry_run=True)
+    out = capsys.readouterr().out
+    assert "target team (1 unit(s)): 11 (Chabba)" in out
+
+    sender = _make_client(player_id=SENDER_ID)
+    accept = _make_client(player_id=PEER_ID)
+    run_challenge_battle(sender, "Alice", accept, "Bob", dry_run=True)
+    out = capsys.readouterr().out
+    assert (
+        "with target team [4000 (Sigurd)], and Bob would battle it with "
+        "[4000 (Sigurd), 4001 (Astaroth), 4002 (Hero 4002)]."
+    ) in out
+
+    run_challenge_self_battle(client, "Alice", PEER_ID, dry_run=True)
+    out = capsys.readouterr().out
+    assert (
+        "with target team [4000 (Sigurd)] and battle it on the same account "
+        "with [4000 (Sigurd), 4001 (Astaroth), 4002 (Hero 4002)]."
+    ) in out
+
+    accept_client = _make_client(
+        thread=_thread_with_challenges(_challenge_message(3, PEER_ID, 1002))
+    )
+    run_challenge_accept(accept_client, "Alice", PEER_ID, dry_run=True)
+    out = capsys.readouterr().out
+    assert (
+        "with 3 unit(s): 4000 (Sigurd), 4001 (Astaroth), 4002 (Hero 4002)"
+    ) in out
+
+
+def test_challenge_dry_run_falls_back_to_raw_ids(capsys):
+    client = _make_client()
+    run_challenge_send(client, "Alice", PEER_ID, "hero", [11], dry_run=True)
+    out = capsys.readouterr().out
+    assert "target team (1 unit(s)): 11" in out
+    assert "Chabba" not in out

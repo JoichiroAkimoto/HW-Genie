@@ -1304,7 +1304,7 @@ def run_asgard_raid(
 
             print(
                 f"{Emojis.STEP}slot {team.slot}: starting boss battle "
-                f"(heroes={list(team.heroes)} pet={team.pet})..."
+                f"({format_team(team)})..."
             )
             start_res = client.call(_start_payload(team), max_retries=0)
             if not start_res.is_success:

@@ -3,8 +3,9 @@
 ``inventoryGet`` のレスポンスは ``response.<カテゴリ> = {libId: 個数}`` という
 構造（カテゴリ: ``consumable`` / ``gear`` / ``scroll`` / ``fragmentScroll`` /
 ``fragmentGear`` 等）。消費系（``consumableUseLootBox`` 等）のレスポンスは
-``response.<消費数> = {カテゴリ: {libId: 報酬量}}`` のため、カテゴリ別の
-合計報酬量に集計して返す。
+``response.<消費数> = {カテゴリ: {libId: 報酬量}}`` のため、``category:id``
+（スカラーは ``category``）ごとの報酬量に集計して返す。表示時は ``category:id``
+をライブラリの名称へ解決し、未登録はキーのまま表示する。
 
 認証エラー（HWAuthError）以外の失敗は ``InventoryReadError`` で表し、
 消費自体の失敗は呼び出し側で判定できるよう ``ConsumableUseResult`` に
@@ -51,7 +52,7 @@ class ConsumableUseResult:
     name: str | None = None
     stock: int = 0  # 直近ラウンドの在庫（dry-run では消費予定数）
     consumed: int = 0  # 実際に消費した数（dry-run では 0）
-    rewards: dict[str, int] = field(default_factory=dict)  # カテゴリ → 合計報酬量
+    rewards: dict[str, int] = field(default_factory=dict)  # category:id → 合計報酬量（スカラーは category）
     status: ResponseStatus = ResponseStatus.ERROR
     error_name: str | None = None
 

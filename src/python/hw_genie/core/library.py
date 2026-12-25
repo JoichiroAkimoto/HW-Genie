@@ -105,7 +105,7 @@ _INVENTORY_PREFIXES: dict[str, str] = {
 }
 
 _CACHE_LOCK = threading.Lock()
-_cache_key: tuple[str, int] | None = None
+_cache_key: tuple[str, int | None] | None = None
 _cache_info: LibraryInfo | None = None
 _cache_loaded = False
 
@@ -139,11 +139,25 @@ def load_library(path: Path | None = None) -> LibraryInfo | None:
     """ライブラリキャッシュを読み込む（未作成・破損時は ``None``）。"""
     global _cache_key, _cache_info, _cache_loaded
     target = path or cache_path()
+    error_key = (str(target), None)
+    with _CACHE_LOCK:
+        if _cache_loaded and _cache_key == error_key:
+            return _cache_info
     try:
         stat = target.stat()
-        key = (str(target), stat.st_mtime_ns)
-    except OSError:
+    except FileNotFoundError:
         return None
+    except OSError as exc:
+        error_key = (str(target), None)
+        with _CACHE_LOCK:
+            if _cache_loaded and _cache_key == error_key:
+                return _cache_info
+            logger.warning("library cache could not be read (%s); ignoring", exc)
+            _cache_key = error_key
+            _cache_info = None
+            _cache_loaded = True
+            return None
+    key = (str(target), stat.st_mtime_ns)
     with _CACHE_LOCK:
         if _cache_loaded and _cache_key == key:
             return _cache_info

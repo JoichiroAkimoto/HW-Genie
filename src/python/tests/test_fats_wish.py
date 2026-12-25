@@ -2165,3 +2165,28 @@ def test_dry_run_displays_initial_super_result_and_zero_super_prizes(
     assert "consumable:1 x100" in out
     assert "display only" in out
     assert "Super prize entries: 0" in out
+
+def test_summarize_fats_wish_resolves_library_names_and_fallback(capsys):
+    from hw_genie.commands.fats_wish import FatsWishResult
+    from hw_genie.core.library import save_library
+    from hw_genie.runner import summarize_fats_wish
+
+    save_library(
+        {"consumable": {"20": "Wish Shard"}, "coin": {"1": "Arena coin"}},
+        locale="en",
+        source={},
+    )
+    result = FatsWishResult(
+        spins=1,
+        super_games=0,
+        wheel_ticket_balance=0,
+        super_game_ticket_balance=0,
+        rewards={"consumable:20": 150, "coin:1": 5, "pseudo:999": 7},
+    )
+
+    assert summarize_fats_wish([("Alice", (result, None))]) == 0
+
+    out = capsys.readouterr().out
+    assert (
+        "🎁 Total rewards: Arena coin x5, Wish Shard x150, pseudo:999 x7"
+    ) in out

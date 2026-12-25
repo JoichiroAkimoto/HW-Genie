@@ -1705,3 +1705,17 @@ def test_library_cli_sync_and_status_text(monkeypatch, capsys, tmp_path):
     assert "Library ready (locale=ja, 2 names)" in status_out
     assert "names : consumable: 1 | hero: 1" in status_out
     assert init_calls == []
+
+def test_library_cli_status_corrupt_cache_falls_back(monkeypatch, capsys):
+    from hw_genie.core import library
+
+    init_calls = _patch_main_for_library(monkeypatch)
+    path = library.cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{broken", encoding="utf-8")
+
+    main(["library", "status"])
+
+    out = capsys.readouterr().out
+    assert "Library cache is not initialized." in out
+    assert init_calls == []

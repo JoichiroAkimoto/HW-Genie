@@ -1147,6 +1147,7 @@ def cmd_arena_attack(args: argparse.Namespace) -> None:
     """Attack a player ranked above the current account."""
     from hw_genie.commands.arena import (
         ArenaError,
+        _format_hero_ids,
         fetch_arena_status,
         load_arena_presets,
         load_arena_snapshot,
@@ -1207,7 +1208,7 @@ def cmd_arena_attack(args: argparse.Namespace) -> None:
     )
     if missing:
         print(
-            f"⚠️  No favor entry for heroes: {', '.join(map(str, missing))}",
+            f"⚠️  No favor entry for heroes: {_format_hero_ids(missing)}",
             file=sys.stderr,
         )
     if snapshot is not None:

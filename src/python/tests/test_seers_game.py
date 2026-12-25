@@ -589,3 +589,43 @@ def test_summarize_seers_game_multiline_rewards_in_note(capsys):
     table_lines = [line for line in out.splitlines() if " | " in line]
     assert table_lines
     assert len({display_width(line) for line in table_lines}) == 1
+
+def test_run_seers_game_prints_library_reward_names(mock_client, mock_sleep, capsys):
+    from hw_genie.commands.seers_game import run_seers_game
+    from hw_genie.core.library import save_library
+
+    save_library({"consumable": {"12": "Seer Shard"}}, locale="en", source={})
+    client, mock_call = mock_client
+    mock_call.side_effect = [
+        _res_from(_event_envelope(_NEW_GAME_EVENT)),
+        _res_from(_event_envelope(_START_EVENT)),
+        _res_from(_event_envelope(_play_event(2), {"result": "win"})),
+        _res_from(_event_envelope(_play_event(3), {"result": "win"})),
+        _res_from(_event_envelope(_play_event(4), {"result": "win"})),
+        _res_from(_event_envelope(_play_event(5), {"result": "win"})),
+        _res_from(_event_envelope(_FINISH_EVENT)),
+    ]
+
+    result = run_seers_game(client, max_games=1)
+
+    assert result.rewards == {"consumable:12": 40}
+    out = capsys.readouterr().out
+    assert "Rewards: Seer Shard x40" in out
+
+
+def test_summarize_seers_game_resolves_total_reward_names(capsys):
+    from hw_genie.commands.seers_game import SeersGameResult
+    from hw_genie.core.library import save_library
+    from hw_genie.runner import summarize_seers_game
+
+    save_library({"consumable": {"12": "Seer Shard"}}, locale="en", source={})
+    result = SeersGameResult(
+        games_played=1,
+        last_state="idle",
+        rewards={"consumable:12": 40, "coin:999": 2},
+    )
+
+    assert summarize_seers_game([("Alice", (result, None))]) == 0
+
+    out = capsys.readouterr().out
+    assert "🎁 Total rewards: coin:999 x2, Seer Shard x40" in out

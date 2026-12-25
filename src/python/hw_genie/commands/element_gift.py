@@ -21,7 +21,7 @@ from typing import Any
 
 from hw_genie.core.consumables import item_label
 from hw_genie.core.library import id_label
-from hw_genie.core.utils import pad
+from hw_genie.core.utils import display_width, pad
 from hw_genie.core.client import (
     ApiAction,
     AUTH_ERROR_NAMES,
@@ -398,7 +398,7 @@ def warn_unknown_power_up_candidates(targets: list[GiftHero]) -> None:
     unknown = [h for h in targets if not h.power_known]
     if not unknown:
         return
-    ids = ", ".join(str(h.hero_id) for h in unknown)
+    ids = ", ".join(_hero_label(h.hero_id) for h in unknown)
     print(
         f"  {Emojis.WARNING}{len(unknown)} unmaxed hero(es) planned last: "
         f"power unreadable ({ids})."
@@ -500,10 +500,17 @@ def _confirm(text: str, confirm: bool) -> bool:
 # ---------------------------------------------------------------- 表示
 
 
-def _hero_row(hero: GiftHero) -> str:
+def _hero_label_width(heroes: list[GiftHero], minimum: int = 4) -> int:
+    return max(
+        [minimum, *(display_width(_hero_label(h.hero_id)) for h in heroes)]
+    )
+
+
+def _hero_row(hero: GiftHero, label_width: int = 4) -> str:
     flag = "MAX" if hero.is_max else f"{hero.gift_level}/{GIFT_MAX_LEVEL}"
     return (
-        f"  hero {pad(_hero_label(hero.hero_id), 4)} power={hero.power:<9,} star={hero.star} "
+        f"  hero {pad(_hero_label(hero.hero_id), label_width)} "
+        f"power={hero.power:<9,} star={hero.star} "
         f"gift={flag:<10} spent={hero.coins_spent:,}"
     )
 
@@ -562,8 +569,9 @@ def print_status(client: HWClient, account: str, raw: bool = False) -> None:
             f"  {Emojis.WARNING}{len(skipped)} gifted hero(es) excluded from reset: "
             f"power unreadable ({ids})."
         )
+    hero_width = _hero_label_width(heroes)
     for hero in heroes:
-        print(_hero_row(hero))
+        print(_hero_row(hero, hero_width))
 
 
 # ---------------------------------------------------------------- 実行
@@ -629,10 +637,11 @@ def run_gift_up(
           + (f" | {beyond_limit} beyond --limit" if beyond_limit else ""))
     # power が読めない体は 0 扱いで計画の末尾に回る（黙って後回しせず警告する）。
     warn_unknown_power_up_candidates([a.hero for a in actions])
+    hero_width = _hero_label_width([a.hero for a in actions])
     for action in actions:
         hero = action.hero
         print(
-            f"    hero {pad(_hero_label(hero.hero_id), 4)} power={hero.power:<9,} "
+            f"    hero {pad(_hero_label(hero.hero_id), hero_width)} power={hero.power:<9,} "
             f"gift {hero.gift_level} -> {GIFT_MAX_LEVEL} ({action.levels} levels, ~{action.cost:,})"
         )
     result.blocked = blocked
@@ -821,9 +830,10 @@ def run_gift_reset(
 
     expected = sum(h.refundable for h in targets)
     print(f"  plan: {len(targets)} hero(es), refund ~{expected:,} coins")
+    hero_width = _hero_label_width(targets)
     for hero in targets:
         print(
-            f"    hero {pad(_hero_label(hero.hero_id), 4)} power={hero.power:<9,} "
+            f"    hero {pad(_hero_label(hero.hero_id), hero_width)} power={hero.power:<9,} "
             f"gift {hero.gift_level}/{GIFT_MAX_LEVEL} refund ~{hero.refundable:,}"
         )
     if dry_run:

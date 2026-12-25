@@ -1676,3 +1676,40 @@ def test_run_gift_up_uses_library_names_in_plan_and_details(
     out = capsys.readouterr().out
     assert "hero 1 (Aurora)" in out
     assert "hero 2 (Galahad)" in out
+
+def test_print_status_unknown_power_warning_uses_library_names(mock_client, capsys):
+    from hw_genie.core.library import save_library
+
+    save_library({"hero": {"7": "Hero Seven"}}, locale="en", source={})
+    client, mock_call = mock_client
+    payload = _heroes_payload((7, float("inf"), 0))
+    mock_call.return_value = _res(_state_detail(payload, GIFT_FULL_COST))
+
+    print_status(client, "Alice")
+
+    out = capsys.readouterr().out
+    assert "power unreadable (7 (Hero Seven))" in out
+
+
+def test_print_status_aligns_fullwidth_hero_names(mock_client, capsys):
+    from hw_genie.core.library import save_library
+    from hw_genie.core.utils import display_width
+
+    save_library(
+        {"hero": {"1": "オーロラ", "2": "Al"}}, locale="ja", source={}
+    )
+    client, mock_call = mock_client
+    heroes = _heroes_payload((1, 200000, 0), (2, 150000, 0))
+    mock_call.return_value = _res(_state_detail(heroes, 100))
+
+    print_status(client, "Alice")
+
+    lines = [
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if line.lstrip().startswith("hero ")
+    ]
+    assert len(lines) == 2
+    positions = [display_width(line.split("power=")[0]) for line in lines]
+    assert len(set(positions)) == 1
+    assert "1 (オーロラ)" in lines[0] and "2 (Al)" in lines[1]

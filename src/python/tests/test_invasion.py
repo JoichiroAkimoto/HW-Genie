@@ -6377,3 +6377,23 @@ def test_farm_does_not_duplicate_interrupted_message(
     assert result.is_failure is False
     out = capsys.readouterr().out
     assert out.count("Interrupted by user.") == 1
+
+def test_summarize_invasion_team_uses_library_names_and_fallback(capsys):
+    from hw_genie.commands.invasion import InvasionResult
+    from hw_genie.core.library import save_library
+    from hw_genie.runner import summarize_invasion
+
+    result = InvasionResult(chapter_id=CHAPTER_ID, team=(4054, 4014))
+    save_library(
+        {"hero": {"4054": "A", "4014": "B"}},
+        locale="en",
+        source={},
+    )
+    summarize_invasion([("Alice", (result, None))])
+    out = capsys.readouterr().out
+    assert "team 4054 (A),4014 (B)" in out
+
+    save_library({}, locale="en", source={})
+    summarize_invasion([("Alice", (result, None))])
+    out = capsys.readouterr().out
+    assert "team 4054,4014" in out

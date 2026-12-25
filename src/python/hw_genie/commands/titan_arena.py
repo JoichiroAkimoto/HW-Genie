@@ -18,7 +18,7 @@ import math
 import sys
 import threading
 import time
-from typing import Any, Callable, cast
+from typing import Any, Callable, Iterable, cast
 
 from hw_genie.battle.engine import (
     BattleEngine,
@@ -33,6 +33,7 @@ from hw_genie.battle.engine import (
 )
 from hw_genie.core.battle_log import as_int
 from hw_genie.core.client import ApiAction, Emojis, HWClient, ResponseStatus, get_header
+from hw_genie.core.library import id_label
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,10 @@ def _interrupted_error(partial_results: list | None = None) -> InterruptedError:
     # BridgeDeadError-style payload so tier callers can still report progress.
     err.partial_results = list(partial_results or [])  # type: ignore[attr-defined]
     return err
+
+
+def _format_team_ids(team: Iterable[int | str]) -> str:
+    return ", ".join(id_label("hero", unit_id) for unit_id in team)
 
 
 def _shorten_response(response: Any, limit: int = 300) -> str:
@@ -796,7 +801,8 @@ def run_titan_arena(
         power = info.get("power", "?")
         is_wall = str(rival_id_str).startswith("-")
         print(
-            f"{Emojis.INFO}Auto-selected rival {rival_id_str} (score={score} wall={is_wall} power={power})  titans={titans}",
+            f"{Emojis.INFO}Auto-selected rival {rival_id_str} (score={score} wall={is_wall} power={power})  "
+            f"titans=[{_format_team_ids(titans)}]",
             flush=True,
         )
     else:
@@ -804,7 +810,11 @@ def run_titan_arena(
 
     attempt_prefix = f"[{attempt_label}] " if attempt_label else ""
     account_prefix = f"[{account_label}] " if account_label else ""
-    _vprint(progress, f"\n{Emojis.STEP}Titan Arena: {account_prefix}{attempt_prefix}rivalId={rival_id_str} titans={titans}")
+    _vprint(
+        progress,
+        f"\n{Emojis.STEP}Titan Arena: {account_prefix}{attempt_prefix}"
+        f"rivalId={rival_id_str} titans=[{_format_team_ids(titans)}]",
+    )
     if dry_run:
         _vprint(progress, f"{Emojis.INFO}Dry-run: verifying titanArenaStartBattle is accepted with arbitrary titans...")
 
@@ -1783,7 +1793,8 @@ def _run_raid(
         # server started, so never simulate it or report it to EndRaid.
         raid_summary["error"] = (
             "StartRaid attackers do not match the requested titans "
-            f"({sorted(attackers)} != {sorted(expected_attackers)})"
+            f"([{_format_team_ids(sorted(attackers))}] != "
+            f"[{_format_team_ids(sorted(expected_attackers))}])"
         )
         raid_summary["no_verified"] = True
         raid_summary["payload_error"] = True

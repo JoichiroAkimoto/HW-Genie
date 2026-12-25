@@ -565,3 +565,50 @@ def test_cmd_arena_plan_error_raises_arena_error(monkeypatch):
     monkeypatch.setattr(arena_mod, "run_arena_plan", _raise)
     with pytest.raises(ArenaError, match="no saved Arena snapshot"):
         cli.cmd_arena_plan(_plan_args())
+
+def test_run_arena_plan_shows_library_names_and_keeps_recommended_ids(
+    monkeypatch, capsys
+):
+    from hw_genie.core.library import save_library
+
+    save_library(
+        {
+            "hero": {
+                "1": "Aurora",
+                "2": "Galahad",
+                "3": "Keira",
+                "4": "Thea",
+                "5": "Astrid",
+                "11": "Def11",
+                "12": "Def12",
+                "13": "Def13",
+                "14": "Def14",
+                "15": "Def15",
+                "6001": "Oliver",
+                "6002": "Fenris",
+            },
+            "banner": {"1": "Banner One", "2": "Banner Two"},
+        },
+        locale="en",
+        source={},
+    )
+    entry = ArenaTopEntry(
+        place=5, user_id=222, heroes=[11, 12, 13, 14, 15], pet=6002, banner=1
+    )
+    target = ArenaTarget(user_id=222, place=5, candidate=entry)
+    monkeypatch.setattr(arena_mod, "fetch_arena_status", lambda *a, **k: MagicMock())
+    monkeypatch.setattr(arena_mod, "resolve_target", lambda *a, **k: target)
+    monkeypatch.setattr(arena_mod, "query_plans", lambda **k: [_plan()])
+
+    run_arena_plan(MagicMock(), user_id=222)
+
+    out = capsys.readouterr().out
+    assert (
+        "Defender lineup: 11 (Def11),12 (Def12),13 (Def13),14 (Def14),15 (Def15) "
+        "pet 6002 (Fenris) banner 1 (Banner One)"
+    ) in out
+    assert "1 (Aurora),2 (Galahad),3 (Keira),4 (Thea),5 (Astrid)" in out
+    rec_line = next(line for line in out.splitlines() if "Recommended:" in line)
+    assert "--heroes 1 2 3 4 5" in rec_line
+    assert "--pet 6001" in rec_line and "--banner 2" in rec_line
+    assert "Aurora" not in rec_line
