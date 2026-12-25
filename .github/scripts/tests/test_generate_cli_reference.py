@@ -6,7 +6,6 @@ import re
 import sys
 
 import pytest
-import yaml
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -183,6 +182,11 @@ def test_check_detects_drift(reference, tmp_path, capsys):
     captured = capsys.readouterr()
     assert "out of date" in captured.err
     assert "---" in captured.err
+    assert (
+        "uv run --isolated --python "
+        f"{gen.GENERATION_PYTHON_LABEL} --locked python "
+        ".github/scripts/generate_cli_reference.py"
+    ) in captured.err
 
 
 def test_check_reports_missing_file(reference, tmp_path, capsys):
@@ -225,25 +229,40 @@ def test_main_rejects_unsupported_python(monkeypatch, tmp_path, capsys):
     assert ".".join(str(part) for part in sys.version_info[:3]) in err
 
 
-def test_ci_and_readme_pin_the_generation_python():
+def test_readme_pins_generation_python_and_regeneration_command():
     label = gen.GENERATION_PYTHON_LABEL
-    workflow = yaml.safe_load(
-        (REPO_ROOT / ".github/workflows/python-tests.yml").read_text(encoding="utf-8")
-    )
-    job = workflow["jobs"]["test"]
-    assert job["env"]["UV_PYTHON"] == label
-    steps = {step.get("name"): step for step in job["steps"]}
-    assert steps["Set up Python"]["run"] == f"uv python install {label}"
-    assert steps["Check CLI reference drift"]["run"] == (
-        f"uv run --locked --python {label} "
-        "python .github/scripts/generate_cli_reference.py --check"
-    )
-
     readme = re.sub(r"\s+", " ", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
     assert "Python 3.15 系（3.15.x、3.16 未満）が必要です" in readme
-    assert f"Python {label} の使用を推奨しています" in readme
+    assert (
+        f"Python {label} を推奨しています（`make verify` 内の version sync / "
+        f"CLI drift 検証と CLI リファレンスの生成・検証では {label} が必須で、"
+        "ruff / mypy / pytest は 3.15 系の `.venv` で実行します）"
+    ) in readme
     assert "[uv](https://github.com/astral-sh/uv)" in readme
     assert (
         f"CLI リファレンスの生成・検証は CI と同じ Python {label} で行います"
         in readme
     )
+    assert (
+        f"生成・検証には Python {label} が必須で、{label} 以外の Python "
+        "で実行すると exit 2 で失敗します"
+    ) in readme
+    assert (
+        f"uv run --isolated --python {label} --locked python "
+        ".github/scripts/generate_cli_reference.py"
+    ) in readme
+    assert (
+        f"uv run --locked --python {label} python "
+        ".github/scripts/generate_cli_reference.py"
+    ) not in readme
+
+def test_agents_and_generator_docstring_pin_generation_python_and_command():
+    label = gen.GENERATION_PYTHON_LABEL
+    command = gen.GENERATION_COMMAND
+    agents = re.sub(r"\s+", " ", (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8"))
+    assert label in agents
+    assert f"--isolated --python {label} --locked" in agents
+    assert gen.GENERATION_SCRIPT in agents
+    docstring = re.sub(r"\s+", " ", gen.__doc__ or "")
+    assert command in docstring
+    assert f"{command} --check" in docstring

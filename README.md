@@ -60,7 +60,7 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 
 ### 必要なもの
 
-- Python 3.15 系（3.15.x、3.16 未満）が必要です。なかでも Python 3.15.3 の使用を推奨しています。
+- Python 3.15 系（3.15.x、3.16 未満）が必要です。Python 3.15.3 を推奨しています（`make verify` 内の version sync / CLI drift 検証と CLI リファレンスの生成・検証では 3.15.3 が必須で、ruff / mypy / pytest は 3.15 系の `.venv` で実行します）。
 - git と [uv](https://github.com/astral-sh/uv)（クイックスタートで必須。git でリポジトリを取得し、uv で依存導入・`uv run` 実行）
 - 自動キャプチャを使う場合: 認証サーバー（Docker / Podman 推奨。ホスト直接起動も可）と Tampermonkey / Violentmonkey 等のユーザースクリプト対応ブラウザ拡張（手動 curl 認証のみなら不要）
 - Userscript を開発ビルドする場合: [Bun](https://bun.sh/)（リリース版を使う場合は不要）
@@ -77,7 +77,7 @@ uv sync --locked
 
 - Turso を使う場合（Sync レプリカまたはリモート URL）や、環境変数を `.env` で設定したい場合は `cp .env.example .env` で作成します（`.env` は git 管理外）。ローカル SQLite だけなら `.env` なしでも動きます。ホスト実行時は `.env` がシェル環境変数より優先されますが、Docker Compose の `${VAR}` 補間では逆にシェル環境変数が `.env` より優先されるため、Compose 利用時は同じキーをシェルに残さないでください（または `.env` と一致させてください）。Docker Compose で `.env` の値がコンテナへ渡るのは、`docker-compose.yml` の `environment` で `${VAR}` 補間している変数のみです（`HW_GENIE_AUTH_PORT: 8765` のような固定値は `docker-compose.yml` の編集が必要）。`HWGENIE_TZ` 等を追加する場合は `HWGENIE_TZ: ${HWGENIE_TZ:-}` のように補間で追加するか、ホスト直接実行時に `.env` を使ってください。
 - `data/` はリポジトリに含まれるので事前作成は不要です（DB・ログ・セッション等の中身は git 管理外）。
-- 既存の `.venv` が古い Python のままの場合は、一度 `.venv` を削除してから `uv sync --locked` を実行してください。`.python-version`（3.15）は Nix の `python315` と揃えるため minor 固定です。CLI リファレンスの生成・検証は CI と同じ Python 3.15.3 で行います。ローカルで再生成する場合は `uv run --locked --python 3.15.3 python .github/scripts/generate_cli_reference.py` を実行してください（3.15 系のパッチ差では生成物を更新しません）。
+- 既存の `.venv` が古い Python のままの場合は、一度 `.venv` を削除してから `uv sync --locked` を実行してください（`.github/scripts` のテストも含めた同期は[検証](#検証)を参照）。`.python-version`（3.15）は Nix の `python315` と揃えるため minor 固定です。CLI リファレンスの生成・検証は CI と同じ Python 3.15.3 で行います。ローカルで再生成する場合は `uv run --isolated --python 3.15.3 --locked python .github/scripts/generate_cli_reference.py` を実行してください（メインの `.venv` は置き換えません）。生成・検証には Python 3.15.3 が必須で、3.15.3 以外の Python で実行すると exit 2 で失敗します。
 - 手動の curl 認証だけを使う場合は、手順2・3（認証サーバーと Userscript）をスキップして[認証方法](#認証方法)へ進んでください。
 
 ### 2. 認証サーバーを起動
@@ -275,7 +275,7 @@ uv sync --locked
 - Nix がインストール済みの環境では、flake が Python 3.15 や uv、turso-cli 等のツールを Nix 経由で自動的に提供します。Nix 未インストールの場合は [Nix](https://nixos.org/) を導入してください（例: `curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install`）。
 
 - 有効化後は `uv run` を付けずに直接 `hw-genie` や `pytest`、`ruff` を実行でき、`uv run --locked` での実行も可能です。`.venv` 作成前に direnv が評価された場合は `direnv reload` またはシェル再起動後に有効になります。
-- 初回実行前と依存関係（`pyproject.toml` / `uv.lock`）の更新後は、事前に `uv sync`（Nix 環境では `uv sync --locked`）を一度実行してください。既存の `.envrc` を手動で作成している場合は、`copy.envrc` の最新版（`.env` の `dotenv` 読み込みを含む）を `.envrc` に反映してください。含まれていないと `TURSO_*` 等が未設定となります。
+- 初回実行前と依存関係（`pyproject.toml` / `uv.lock`）の更新後は、事前に `uv sync`（Nix 環境では `uv sync --locked`）を一度実行してください。`.github/scripts` のテストも含めた開発環境の同期は[検証](#検証)を参照してください。既存の `.envrc` を手動で作成している場合は、`copy.envrc` の最新版（`.env` の `dotenv` 読み込みを含む）を `.envrc` に反映してください。含まれていないと `TURSO_*` 等が未設定となります。
 
 ### Docker での実行 (推奨)
 
@@ -440,20 +440,26 @@ uv run hw-genie auth --list --fresh  # 最新ステータスを取得して DB �
 - **Backend**: Python 3.15 (Ruff, mypy, pytest)
 - **Frontend**: TypeScript (Bun, Vite)
 
+### 検証
+
+開発環境の不足（Python / uv / Python 3.15.3 / 実行依存 / 開発依存 / `ci` 依存グループ / DB 設定 / DB パスの権限等）は `make doctor`、コード変更後の必須検証は `make verify` で確認できます。`make doctor` は uv が未導入でも起動でき（プロジェクトの `.venv` があればその Python、なければ `python3 scripts/dev_doctor.py` で実行）、uv と Python 3.15.3 の有無は内部で確認します。`make verify` は CI の Python Checks と同じコマンドで、`uv sync --locked --group ci`（ローカルは `.python-version` の 3.15 系、CI は `UV_PYTHON=3.15.3` で同期）のうえ、ruff check . / mypy / pytest を `uv run --locked --group ci`、version sync / CLI reference drift の検証を `uv run --isolated --python 3.15.3 --locked`（メインの `.venv` は置き換えない）で一括実行します。
+
+```bash
+make doctor
+make verify
+```
+
+`dev` / `ci` グループの責務はルート `pyproject.toml` の `dependency-groups` のコメントを参照してください。`make setup` と `make verify` は開始時に `uv sync --locked --group ci` を実行し、`make sync` は `uv sync --locked`（exact sync）で `ci` グループを削除します。`make test` / `make test-cov` / `make lint` / `make format` も `uv run --locked --group ci` を使います。`src/python` の通常開発（実行・開発依存のみ）なら `make sync`、`.github/scripts` のテストや `ci` 依存（google-genai / unidiff）まで含める場合は `make setup` または `make verify` を使ってください。`git pull` 後は用途に応じて `make setup` / `make sync` のどちらか一方だけを実行してください（両方実行すると `ci` グループを削除してから再導入する無駄が生じます）。
+
 ### 依存関係の更新
 
-依存関係は Dependabot が月次で更新 PR を出します。patch アップデート（`uv` エコシステムのみ）は `.github/workflows/dependabot-auto-merge.yml` が auto-merge を有効化し、CI（Python Checks の `test`）成功後に自動マージされます（リポジトリ設定で **Allow auto-merge** と **main の保護（Rulesets の `Main Protection` 等）／必須チェック `test`** が必要。本リポジトリは設定済み。`github-actions` の更新と minor / major は手動マージ）。`nix` エコシステム（flake.lock）の更新も月次で PR が出ますが、CI に Nix 環境の検証が無いため自動マージ対象外とし、手動で devShell が起動すること（`direnv exec . bash -c 'uv --version'` 等）を確認してマージしてください。`docker` エコシステム（Dockerfile のベースイメージ digest）の更新も月次で PR が出て、Docker イメージビルド CI（PR でも起動）で検証されますが、自動マージ対象外のため手動マージです。`python` イメージは semver 更新を ignore して digest のみを追従し、Python 系の更新（builder・Chainguard runtime・`PYTHON_VERSION`・`requires-python` の整合を含む）は手動で行います（不一致は entrypoint の起動時バージョン検証と Docker smoke で検出）。マージ後に `git pull` したら `uv sync --locked`（または `make sync`）を 1 回実行してください。
+依存関係は Dependabot が月次で更新 PR を出します。patch アップデート（`uv` エコシステムのみ）は `.github/workflows/dependabot-auto-merge.yml` が auto-merge を有効化し、CI（Python Checks の `test`）成功後に自動マージされます（リポジトリ設定で **Allow auto-merge** と **main の保護（Rulesets の `Main Protection` 等）／必須チェック `test`** が必要。本リポジトリは設定済み。`github-actions` の更新と minor / major は手動マージ）。`nix` エコシステム（flake.lock）の更新も月次で PR が出ますが、CI に Nix 環境の検証が無いため自動マージ対象外とし、手動で devShell が起動すること（`direnv exec . bash -c 'uv --version'` 等）を確認してマージしてください。`docker` エコシステム（Dockerfile のベースイメージ digest）の更新も月次で PR が出て、Docker イメージビルド CI（PR でも起動）で検証されますが、自動マージ対象外のため手動マージです。`python` イメージは semver 更新を ignore して digest のみを追従し、Python 系の更新（builder・Chainguard runtime・`PYTHON_VERSION`・`requires-python` の整合を含む）は手動で行います（不一致は entrypoint の起動時バージョン検証と Docker smoke で検出）。マージ後に `git pull` したら、用途に応じた依存同期（`make setup` / `make sync`）は[検証](#検証)を参照してください。
 
 > **⚠️ リポジトリ設定と自動マージの注意**: 設定は **先に** main の保護（Rulesets の `Main Protection` 等）で必須チェック `test` を強制し、**その後に** Allow auto-merge を有効にしてください。Allow auto-merge だけが有効で必須チェックが無い場合は CI を待たずに **即時マージ** される危険があるため、必ずこの順序を守ってください。本リポジトリは Ruleset と Allow auto-merge の両方が **設定済み** です。
 >
-> 自動マージ対象は `uv` エコシステムの patch のみで、`github-actions` の更新は手動マージです（GITHUB_TOKEN には workflow ファイル変更のマージ権限がなく、`test` も workflow 構文を検証しないため）。workflow 導入前に作成済みの open PR は自動対象外なので、`gh workflow run '.github/workflows/dependabot-auto-merge.yml' -f pr_number=<番号>` で処理するか、手動で `gh pr merge --auto --squash <PR>` を実行してください。`workflow_dispatch` は patch 判定をスキップする手動オーバーライドですが、uv PR のみ受け付けます。初回自動マージ後は main への push ワークフロー（Docker ビルド等）が起動することも確認してください（GITHUB_TOKEN 経由のマージで push ワークフローが起動しない可能性の運用確認）。
+> 自動マージ対象は `uv` エコシステムの patch のみで、`github-actions` の更新は手動マージです（GITHUB_TOKEN には workflow ファイル変更のマージ権限がなく、`test` が検証するのは `python-tests.yml` の契約のみで、他 workflow や Actions の実行妥当性は検証しないため）。workflow 導入前に作成済みの open PR は自動対象外なので、`gh workflow run '.github/workflows/dependabot-auto-merge.yml' -f pr_number=<番号>` で処理するか、手動で `gh pr merge --auto --squash <PR>` を実行してください。`workflow_dispatch` は patch 判定をスキップする手動オーバーライドですが、uv PR のみ受け付けます。初回自動マージ後は main への push ワークフロー（Docker ビルド等）が起動することも確認してください（GITHUB_TOKEN 経由のマージで push ワークフローが起動しない可能性の運用確認）。
 
-```bash
-git pull
-make sync   # = uv sync --locked（依存のダウンロードはこの時だけ）
-```
-
-実行依存は `src/python/pyproject.toml` の `dependencies`、開発依存はルート `pyproject.toml` の `dependency-groups`（`dev`）に定義します。新規依存の追加は `uv add --project src/python <pkg>` で行ってください。
+実行依存は `src/python/pyproject.toml` の `dependencies`、開発依存はルート `pyproject.toml` の `dependency-groups` に定義します（グループの責務は同ファイルのコメント、同期手順は[検証](#検証)を参照）。新規依存の追加は `uv add --project src/python <pkg>` で行ってください。
 
 ## サポート
 

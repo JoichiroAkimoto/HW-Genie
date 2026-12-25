@@ -1316,6 +1316,18 @@ def test_bash_completion_multi_context_behavior(parser, tmp_path):
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("bash not available")
+    try:
+        probe = subprocess.run(
+            [bash, "-c", "type complete >/dev/null 2>&1 && type compgen >/dev/null 2>&1"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.skip("bash programmable completion probe timed out")
+    if probe.returncode != 0:
+        pytest.skip("bash programmable completion is not available")
     from hw_genie.main import _generate_bash_completion
 
     script = tmp_path / "hwgenie.bash"
