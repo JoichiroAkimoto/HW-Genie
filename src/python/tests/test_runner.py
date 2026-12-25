@@ -4519,3 +4519,26 @@ def test_run_log_account_failure_handles_daily_run_result():
     assert main._run_log_account_failure("daily", status, None) == "status unavailable"
     assert main._run_log_account_failure("full", status, None) == "status unavailable"
     assert main._run_log_account_failure("daily", invalid, None) == "status unavailable"
+
+
+def test_daily_pipeline_status_fetch_auth_error_propagates(monkeypatch):
+    """HWAuthError from fetch_player_status propagates instead of being swallowed."""
+    from pytest import raises
+    from hw_genie import runner
+    from hw_genie.core.client import HWAuthError
+
+    class FakeClient:
+        def exchange_stones(self):
+            return type("R", (), {"exchange_info": None})()
+
+        def fetch_player_status(self):
+            raise HWAuthError("Session expired")
+
+    monkeypatch.setattr("hw_genie.commands.daily_raid.run_daily_raid", lambda *a, **k: "ok")
+    monkeypatch.setattr(
+        "hw_genie.core.session_manager.SessionManager.build_item_raid_payload",
+        lambda account="default": None,
+    )
+
+    with raises(HWAuthError):
+        runner.daily_routine(FakeClient(), "acc")

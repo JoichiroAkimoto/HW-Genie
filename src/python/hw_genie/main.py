@@ -3060,8 +3060,6 @@ def _run_log_account_failure(
             return None
         return "arena-watch result unavailable"
     # daily / full: ステータスが取れない場合のみ失敗（summarize と同様）。
-    from hw_genie.core.client import PlayerStatus
-
     if not isinstance(result, DailyRunResult):
         return "status unavailable"
     status = result.status

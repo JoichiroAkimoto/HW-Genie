@@ -715,8 +715,10 @@ def _run_daily_pipeline(
     status: PlayerStatus | None
     try:
         status = client.fetch_player_status()
-    except Exception:  # best-effort, never abort summary
-        logger.error("Failed to fetch status for account '%s'.", account)
+    except HWAuthError:
+        raise
+    except Exception as exc:  # best-effort, never abort summary
+        logger.error("Failed to fetch status for account '%s': %s", account, exc)
         status = None
     if is_cancelled():
         return None
