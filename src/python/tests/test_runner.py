@@ -1584,6 +1584,7 @@ def test_render_summary_table_quest_cell_colors(monkeypatch):
         ["Eve", "76/190", "53", "17", "100", "5", "-/-"],
         ["Frank", "76/190", "53", "17", "100", "5", "0/0"],
         ["Grace", "76/190", "53", "17", "100", "5", "2/1"],
+        ["Hank", "76/190", "53", "17", "100", "5", "-/-"],
     ])
     lines = table.splitlines()
     alice_cell = lines[3].split(" | ")[-1]
@@ -1593,6 +1594,7 @@ def test_render_summary_table_quest_cell_colors(monkeypatch):
     eve_cell = lines[7].split(" | ")[-1]
     frank_cell = lines[8].split(" | ")[-1]
     grace_cell = lines[9].split(" | ")[-1]
+    hank_cell = lines[10].split(" | ")[-1]
 
     # Non-zebra row: successes only -> green, not dimmed.
     assert "\033[32m" in alice_cell
@@ -1617,9 +1619,11 @@ def test_render_summary_table_quest_cell_colors(monkeypatch):
     assert "\033[2m" not in dave_cell
 
     # Non-zebra placeholder is plain.
+    assert "-/-" in eve_cell
     assert "\033[" not in eve_cell
 
-    # Zebra placeholder -> dim only.
+    # Zebra zero-count cell -> dim only.
+    assert "0/0" in frank_cell
     assert "\033[2m" in frank_cell
     assert "\033[31m" not in frank_cell
     assert "\033[32m" not in frank_cell
@@ -1628,6 +1632,12 @@ def test_render_summary_table_quest_cell_colors(monkeypatch):
     assert "\033[31m" in grace_cell
     assert "\033[32m" not in grace_cell
     assert "\033[2m" not in grace_cell
+
+    # Zebra placeholder -> dim only.
+    assert "-/-" in hank_cell
+    assert "\033[2m" in hank_cell
+    assert "\033[31m" not in hank_cell
+    assert "\033[32m" not in hank_cell
 
     assert "\033[2;31m" not in table
     assert "\033[2;32m" not in table

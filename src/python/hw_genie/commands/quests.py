@@ -1361,7 +1361,12 @@ def run_quest_execute(
             )
         except HWAuthError:
             raise
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "Failed to fetch player status for quest guild guard for account '%s': %s",
+                account,
+                exc,
+            )
             guild_boundary = None
         guild_recipe_done_today = _guild_ran_recipe_today(guild_defaults, guild_boundary)
 
