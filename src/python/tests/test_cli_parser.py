@@ -5,6 +5,7 @@ the database or the network.
 """
 
 import argparse
+import json
 
 import pytest
 
@@ -121,6 +122,7 @@ def test_common_option_defaults_are_normalized(parser):
         ["asgard-raid"],
         ["asgard-raid", "team"],
         ["multi"],
+        ["library"],
     ],
 )
 def test_missing_subcommand_exits_2(parser, argv):
@@ -908,6 +910,7 @@ def test_top_level_common_options(parser):
         ["-a", "Alice", "sync"],
         ["-a", "Alice", "db-check"],
         ["-a", "Alice", "completion", "bash"],
+        ["-a", "Alice", "library", "status"],
     ],
 )
 def test_top_level_account_rejected_for_account_less_commands(monkeypatch, capsys, argv):
@@ -1555,3 +1558,92 @@ def test_single_invasion_defaults_and_option_values(parser):
     assert opts.surrender_before_last is True
     assert opts.engine == "playwright"
     assert opts.auth_server_url == "http://127.0.0.1:9999"
+
+
+def _patch_main_for_library(monkeypatch):
+    import hw_genie.main as main_mod
+
+    init_calls = []
+    monkeypatch.setattr(main_mod, "setup_logging", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "hw_genie.core.database.init_db",
+        lambda **kwargs: init_calls.append(kwargs),
+    )
+    monkeypatch.setattr("hw_genie.core.database.ensure_env_loaded", lambda: None)
+    monkeypatch.setattr(
+        "hw_genie.core.database.install_token_masking_filter", lambda: None
+    )
+    return init_calls
+
+
+def test_library_cli_status_uninitialized_json(monkeypatch, capsys):
+    from hw_genie.core import library
+
+    init_calls = _patch_main_for_library(monkeypatch)
+    main(["library", "status", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {"initialized": False, "cache": str(library.cache_path())}
+    assert init_calls == []
+
+
+def test_library_cli_sync_and_status_json(monkeypatch, capsys, tmp_path):
+    from hw_genie.core import library
+
+    init_calls = _patch_main_for_library(monkeypatch)
+    lib_path = tmp_path / "lib.json"
+    locale_path = tmp_path / "ja.json"
+    lib_path.write_text(
+        json.dumps(
+            {
+                "hero": {"17": {"id": 17}},
+                "inventoryItem": {"consumable": {"17": {"id": 17}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    locale_path.write_text(
+        json.dumps(
+            {
+                "LIB_HERO_NAME_17": "Mojo",
+                "LIB_CONSUMABLE_NAME_17": "Bottled Energy",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    main(
+        [
+            "library",
+            "sync",
+            "--lib-file",
+            str(lib_path),
+            "--locale-file",
+            str(locale_path),
+            "--locale",
+            "ja",
+            "--json",
+        ]
+    )
+    synced = json.loads(capsys.readouterr().out)
+    assert synced["initialized"] is True
+    assert synced["locale"] == "ja"
+    assert synced["counts"] == {"consumable": 1, "hero": 1}
+    assert synced["cache"] == str(library.cache_path())
+    assert synced["source"]["lib_file"] == str(lib_path.resolve())
+
+    main(["library", "status", "--json"])
+    status = json.loads(capsys.readouterr().out)
+    assert status["initialized"] is True
+    assert status["locale"] == "ja"
+    assert status["counts"] == {"consumable": 1, "hero": 1}
+    assert status["cache"] == str(library.cache_path())
+    assert init_calls == []
+
+
+def test_library_cli_sync_rejects_incomplete_source(monkeypatch, capsys):
+    init_calls = _patch_main_for_library(monkeypatch)
+    with pytest.raises(SystemExit) as exc:
+        main(["library", "sync", "--lib-index-url", "https://example.test/lib"])
+    assert exc.value.code == 1
+    assert "must be specified together" in capsys.readouterr().err
+    assert init_calls == []

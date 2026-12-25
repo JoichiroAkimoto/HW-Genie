@@ -130,7 +130,7 @@ ID の名称は RPC では返らず、ゲームクライアントが CDN から�
 
 HW-Genie は `hw-genie library sync` で index 経由（またはローカルファイル）から
 名称だけを `data/library.json` に保存し、CLI 表示では API を呼ばずに参照します。
-未取得・未登録の ID は従来どおり ID 表示にフォールバックします。
+未取得・未登録の ID は ID 表示にフォールバックします。
 
 ---
 

@@ -275,7 +275,7 @@ options:
                         URL of index.lib.<hash>.json.gz
   --locales-index-url LOCALES_INDEX_URL
                         URL of index.locales.<hash>.json.gz
-  --locale LOCALE       Locale code to fetch (default: en)
+  --locale LOCALE       Locale code to fetch (default: saved locale or en)
   --lib-file LIB_FILE   Local lib.json(.gz) path (offline import)
   --locale-file LOCALE_FILE
                         Local locale JSON(.gz) path (offline import)

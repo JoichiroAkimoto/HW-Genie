@@ -21,7 +21,7 @@ description: HW-Genie の Library ID（アイテム・ヒーロー・スキル�
    uv run hw-genie library status
    uv run hw-genie library status --json
    ```
-4. **表示への反映**: `inventory` / `inventory --all`、クエスト報酬（`quests` 等の `format_reward`）、ショッピング購入ログ、consumable 表示はキャッシュから名称を解決します。未登録・未取得 ID は従来どおり `libId N` 等の ID 表示にフォールバックします。
+4. **表示への反映**: `inventory` / `inventory --all`、クエスト報酬（`quests` 等の `format_reward`）、ショッピング購入ログ、consumable 表示はキャッシュから名称を解決します。未登録・未取得 ID は `libId N` 等の ID 表示にフォールバックします。
    ```bash
    uv run hw-genie inventory -a <アカウント名> --all
    ```
@@ -29,5 +29,5 @@ description: HW-Genie の Library ID（アイテム・ヒーロー・スキル�
 ## キャッシュ仕様
 - 保存先: `data/library.json`（ローカルキャッシュ。Turso には同期しません）。
 - 内容: カテゴリ別 `ID → 名称` の正規化マップ、locale、取得日時、取得元 URL/ファイルパス。
-- 破損・未作成時は警告を出さず ID 表示へフォールバックします（CLI は落ちません）。
+- 破損時は警告を 1 回出して ID 表示へフォールバックします（CLI は落ちません）。未作成時は警告なしで ID 表示へフォールバックします。
 - index エントリの `size` / `md5` を検証してから保存します。ネットワーク・検証エラー時は既存キャッシュを変更しません。

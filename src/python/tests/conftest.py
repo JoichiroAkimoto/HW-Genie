@@ -102,7 +102,7 @@ def isolate_library_cache(tmp_path, monkeypatch):
     """本番の data/library.json がテスト結果へ漏れないよう隔離する。"""
     import hw_genie.core.library as library
 
-    monkeypatch.setattr(library, "cache_path", lambda: tmp_path / "library.json")
+    monkeypatch.setattr(library, "PKG_ROOT", str(tmp_path))
     library.reset_cache()
     yield
     library.reset_cache()

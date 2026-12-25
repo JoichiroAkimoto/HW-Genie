@@ -41,6 +41,7 @@ def _sample_lib() -> dict:
             "consumable": {
                 "17": {"id": 17, "nameLocaleId": None},
                 "513": {"id": 513, "nameLocaleId": "493"},
+                "514": {"id": 514, "nameLocaleId": 493},
             },
             "gear": {"1": {"id": 1}},
             "scroll": {"141": {"id": 141}},
@@ -86,15 +87,6 @@ def _gzip_json(payload: dict) -> bytes:
     return gzip.compress(json.dumps(payload).encode("utf-8"))
 
 
-def _index_payload(path: str, raw: bytes) -> dict:
-    return {
-        "target.json.gz": {
-            "path": path,
-            "size": len(raw),
-            "md5": hashlib.md5(raw).hexdigest(),
-        }
-    }
-
 
 # --- 名称解決 ---
 
@@ -111,6 +103,7 @@ def test_build_names_resolves_ids_and_aliases():
     assert info.name("mission", 1) == "Ashen Road"
     assert info.name("consumable", 17) == "Bottled Energy"
     assert info.name("consumable", 513) == "Titan Upgrade Chest"
+    assert info.name("consumable", 514) == "Titan Upgrade Chest"
     assert info.name("fragmentGear", 1) == "Orcish Knuckles"
     assert info.name("scroll", 141) == "Screaming blade - Recipe"
     assert info.name("coin", 1) == "Arena coin"
@@ -135,7 +128,7 @@ def test_missing_cache_falls_back_without_error():
 # --- 取得・キャッシュ ---
 
 
-def test_sync_library_from_index_downloads_and_reuses_saved_source(monkeypatch):
+def test_sync_library_from_index_downloads_and_reuses_saved_source():
     lib_raw = _gzip_json(_sample_lib())
     locale_raw = _gzip_json(_sample_locale())
     lib_index_url = "https://cdn.example.test/wb/lib/index.lib.deadbeef.json.gz?js=1"
@@ -210,7 +203,7 @@ def test_sync_library_from_local_files_and_corrupt_cache(tmp_path):
 
     # 壊れたキャッシュは無視してフォールバック
     library.reset_cache()
-    (tmp_path / "library.json").write_text("{broken", encoding="utf-8")
+    library.cache_path().write_text("{broken", encoding="utf-8")
     assert load_library() is None
     assert resolve_name("consumable", 17) is None
 
@@ -277,3 +270,189 @@ def test_run_inventory_labels_categories_with_master_names(capsys):
     assert "Bottled Energy (libId 17)" in out
     assert "Orcish Knuckles (libId 1)" in out
     assert "Screaming blade - Recipe (libId 141)" in out
+
+
+# --- 入力検証・異常系 ---
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"path": "lib.json.gz", "md5": "a" * 32},
+        {"path": "lib.json.gz", "size": True, "md5": "a" * 32},
+        {"path": "lib.json.gz", "size": -1, "md5": "a" * 32},
+        {"path": "lib.json.gz", "size": "10", "md5": "a" * 32},
+        {"path": "lib.json.gz", "size": 10},
+        {"path": "lib.json.gz", "size": 10, "md5": ""},
+        {"path": "lib.json.gz", "size": 10, "md5": "xyz"},
+        {"path": "lib.json.gz", "size": 10, "md5": 123},
+    ],
+)
+def test_sync_library_index_rejects_invalid_checksum_metadata(entry):
+    lib_index_url = "https://cdn.example.test/wb/lib/index.lib.1.json.gz"
+    locales_index_url = "https://cdn.example.test/wb/locales/index.locales.1.json.gz"
+    index = {"lib.json.gz": entry}
+
+    def fake_fetch(url: str) -> bytes:
+        if url == lib_index_url:
+            return _gzip_json(index)
+        raise AssertionError(f"unexpected fetch: {url}")
+
+    with pytest.raises(LibraryError, match="invalid (size|md5)"):
+        sync_library_from_index(lib_index_url, locales_index_url, fetch=fake_fetch)
+
+
+def test_sync_library_index_rejects_size_mismatch():
+    raw = _gzip_json(_sample_lib())
+    lib_index_url = "https://cdn.example.test/wb/lib/index.lib.1.json.gz"
+    locales_index_url = "https://cdn.example.test/wb/locales/index.locales.1.json.gz"
+    entry = {"path": "lib.json.gz", "size": len(raw) + 1, "md5": hashlib.md5(raw).hexdigest()}
+    index = {"lib.json.gz": entry}
+    resources = {
+        lib_index_url: _gzip_json(index),
+        "https://cdn.example.test/wb/lib/lib.json.gz": raw,
+    }
+
+    with pytest.raises(LibraryError, match="size mismatch"):
+        sync_library_from_index(lib_index_url, locales_index_url, fetch=lambda url: resources[url])
+
+
+@pytest.mark.parametrize(
+    "index_url,path,message",
+    [
+        ("ftp://cdn.example.test/lib/index.json.gz", "lib.json.gz", "invalid index URL"),
+        ("https://cdn.example.test/lib/index.json.gz", "https://evil.test/lib.json.gz", "absolute URL"),
+        ("https://cdn.example.test/lib/index.json.gz", "//evil.test/lib.json.gz", "absolute URL"),
+        ("https://cdn.example.test/lib/index.json.gz", "../lib.json.gz", "invalid resource path"),
+        ("https://cdn.example.test/lib/index.json.gz", "dir/../../lib.json.gz", "invalid resource path"),
+        ("https://cdn.example.test/lib/index.json.gz", "lib.json.gz?x=1", "query or fragment"),
+    ],
+)
+def test_resource_url_rejects_unsafe_paths(index_url, path, message):
+    with pytest.raises(LibraryError, match=message):
+        library._resource_url(index_url, path)
+
+
+def test_resource_url_preserves_index_query():
+    url = library._resource_url(
+        "https://cdn.example.test/wb/lib/index.lib.deadbeef.json.gz?js=1",
+        "lib.0001.json.gz",
+    )
+    assert url == "https://cdn.example.test/wb/lib/lib.0001.json.gz?js=1"
+
+
+def test_decode_rejects_truncated_and_invalid_gzip():
+    good = gzip.compress(b'{"a":1}')
+    with pytest.raises(LibraryError, match="failed to decompress"):
+        library._parse_json_object(good[:-5], "truncated")
+    with pytest.raises(LibraryError, match="failed to decompress"):
+        library._parse_json_object(b"\x1f\x8bnot-gzip", "invalid")
+
+
+def test_decode_rejects_oversized_payload(monkeypatch):
+    monkeypatch.setattr(library, "MAX_PAYLOAD_BYTES", 50)
+    with pytest.raises(LibraryError, match="exceeds"):
+        library._parse_json_object(gzip.compress(b"x" * 100), "gzip-bomb")
+    with pytest.raises(LibraryError, match="exceeds"):
+        library._parse_json_object(b"x" * 100, "plain-too-large")
+
+
+class _FakeResponse:
+    def __init__(self, content: bytes, headers: dict[str, str] | None = None):
+        self.content = content
+        self.headers = headers or {}
+
+    def __enter__(self) -> "_FakeResponse":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def iter_content(self, chunk_size: int = 8192):
+        for index in range(0, len(self.content), chunk_size):
+            yield self.content[index : index + chunk_size]
+
+
+def test_http_get_rejects_content_length_over_limit(monkeypatch):
+    monkeypatch.setattr(library, "MAX_HTTP_RESPONSE_BYTES", 10)
+    monkeypatch.setattr(
+        library.requests,
+        "get",
+        lambda *args, **kwargs: _FakeResponse(b"", headers={"Content-Length": "11"}),
+    )
+    with pytest.raises(LibraryError, match="content length 11 exceeds"):
+        library._http_get("https://cdn.example.test/lib/index.json.gz")
+
+
+def test_http_get_rejects_stream_over_limit(monkeypatch):
+    monkeypatch.setattr(library, "MAX_HTTP_RESPONSE_BYTES", 10)
+    monkeypatch.setattr(
+        library.requests,
+        "get",
+        lambda *args, **kwargs: _FakeResponse(b"x" * 11),
+    )
+    with pytest.raises(LibraryError, match="response exceeds 10 bytes"):
+        library._http_get("https://cdn.example.test/lib/index.json.gz")
+
+
+def test_save_library_wraps_errors_and_keeps_existing_cache(tmp_path, monkeypatch):
+    _seed_cache()
+    cache_file = library.cache_path()
+    before = cache_file.read_bytes()
+
+    def fail_replace(src: str, dst: str) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(library.os, "replace", fail_replace)
+    with pytest.raises(LibraryError, match="failed to write library cache"):
+        save_library({"hero": {"1": "X"}}, locale="en", source={})
+    assert cache_file.read_bytes() == before
+    assert list(cache_file.parent.glob(".library.json.*")) == []
+
+
+def test_save_library_wraps_parent_directory_error(tmp_path):
+    blocker = tmp_path / "blocker"
+    blocker.write_text("file", encoding="utf-8")
+    with pytest.raises(LibraryError, match="failed to write library cache"):
+        save_library(
+            {"hero": {"1": "X"}},
+            locale="en",
+            source={},
+            path=blocker / "library.json",
+        )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "[]",
+        '{"version": 999, "names": {}}',
+        '{"version": 1, "names": []}',
+        "{broken",
+    ],
+)
+def test_load_library_ignores_invalid_cache_documents(raw, caplog):
+    path = library.cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(raw, encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        assert load_library() is None
+        # 同一内容では再パース・再警告しない
+        assert load_library() is None
+    assert len([record for record in caplog.records if "library cache" in record.message]) == 1
+
+
+def test_container_layout_resolves_cache_path(tmp_path, monkeypatch):
+    from hw_genie.core.utils import find_pkg_root
+
+    app = tmp_path / "app"
+    module_file = app / "hw_genie" / "core" / "library.py"
+    module_file.parent.mkdir(parents=True)
+    module_file.write_text("", encoding="utf-8")
+    assert find_pkg_root(str(module_file)) == str(app)
+
+    monkeypatch.setattr(library, "PKG_ROOT", str(app))
+    assert library.cache_path() == app / "data" / "library.json"

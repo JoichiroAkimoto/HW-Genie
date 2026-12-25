@@ -36,6 +36,30 @@ def reset_log_account(token: Token[str | None]) -> None:
     log_account_var.reset(token)
 
 
+def find_pkg_root(start: str) -> str:
+    """``start`` からプロジェクトルート（``data/`` や ``.env`` の基点）を解決する。
+
+    1) ``.git``（ディレクトリまたは worktree の gitdir ポインタファイル）が
+    ある階層を優先する。
+    2) ``.git`` が無い環境（コンテナ等）は ``hw_genie`` パッケージを直接
+    含む階層（例: ``/app``）をルートとする。
+    """
+    current = os.path.dirname(os.path.abspath(start))
+    while True:
+        if os.path.exists(os.path.join(current, ".git")):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            # start = .../hw_genie/core/<module>.py -> 3階層上がパッケージの親。
+            return os.path.dirname(
+                os.path.dirname(os.path.dirname(os.path.abspath(start)))
+            )
+        current = parent
+
+
+PKG_ROOT = find_pkg_root(__file__)
+
+
 @overload
 def safe_int(value: Any) -> int: ...
 

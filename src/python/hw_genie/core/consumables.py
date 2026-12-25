@@ -348,7 +348,7 @@ def recursive_flag(lib_id: int) -> bool:
 def display_name(lib_id: int) -> str | None:
     """表示名を返す（ライブラリキャッシュ優先、レジストリへフォールバック）。
 
-    マスタ未取得・未登録の場合は ``None``。
+    マスタにも ``CONSUMABLE_REGISTRY`` にも登録が無い場合のみ ``None``。
     """
     from hw_genie.core.library import resolve_name
 

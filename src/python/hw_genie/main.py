@@ -56,6 +56,7 @@ _NamespaceT = TypeVar("_NamespaceT")
 
 if TYPE_CHECKING:
     from hw_genie.core.database import RunLog
+    from hw_genie.core.library import LibraryInfo
 
 _SENSITIVE_HEADER_PREFIXES = ("x-auth-", "authorization", "cookie")
 
@@ -591,11 +592,12 @@ def cmd_inventory(args: argparse.Namespace) -> None:
         print(json.dumps(raw, indent=2))
 
 
-def _print_library_summary(info: Any, *, as_json: bool = False) -> None:
+def _print_library_summary(info: "LibraryInfo", *, as_json: bool = False) -> None:
     from hw_genie.core.library import cache_path
 
     if as_json:
         payload = {
+            "initialized": True,
             "locale": info.locale,
             "fetched_at": info.fetched_at,
             "source": info.source,
@@ -639,7 +641,13 @@ def cmd_library_status(args: argparse.Namespace) -> None:
     info = load_library()
     if info is None:
         if bool(getattr(args, "json", False)):
-            print(json.dumps({"cache": str(cache_path())}, ensure_ascii=False, indent=2))
+            print(
+                json.dumps(
+                    {"initialized": False, "cache": str(cache_path())},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
         else:
             print(
                 f"{Emojis.WARNING}Library cache is not initialized. "
@@ -4219,7 +4227,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_library_sync.add_argument("--lib-index-url", help="URL of index.lib.<hash>.json.gz")
     p_library_sync.add_argument("--locales-index-url", help="URL of index.locales.<hash>.json.gz")
-    p_library_sync.add_argument("--locale", default=None, help="Locale code to fetch (default: en)")
+    p_library_sync.add_argument(
+        "--locale",
+        default=None,
+        help="Locale code to fetch (default: saved locale or en)",
+    )
     p_library_sync.add_argument("--lib-file", help="Local lib.json(.gz) path (offline import)")
     p_library_sync.add_argument("--locale-file", help="Local locale JSON(.gz) path (offline import)")
     _output_group(p_library_sync).add_argument("--json", action="store_true", help="Print summary as JSON")

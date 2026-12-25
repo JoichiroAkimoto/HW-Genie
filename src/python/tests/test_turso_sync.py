@@ -37,7 +37,7 @@ def test_find_pkg_root_supports_git_file_worktree(tmp_path):
     がこの形式もルートとして扱えることを確認する（従来は ``isdir`` のみだったため
     worktree で PKG_ROOT が誤解決し、``.env`` や ``data/`` の参照が壊れていた）。
     """
-    from hw_genie.core.database import _find_pkg_root
+    from hw_genie.core.utils import find_pkg_root as _find_pkg_root
 
     wt = tmp_path / "hidden-nebula"
     wt.mkdir()
@@ -65,7 +65,7 @@ def test_find_pkg_root_falls_back_to_pkg_parent_without_git(tmp_path):
     の ``/app``）を返す。worktree 対応で取得条件を広げてもフォールバックが
     壊れないことを確認する。
     """
-    from hw_genie.core.database import _find_pkg_root
+    from hw_genie.core.utils import find_pkg_root as _find_pkg_root
 
     app = tmp_path / "app"
     app.mkdir()

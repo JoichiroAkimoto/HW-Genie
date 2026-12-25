@@ -8,33 +8,42 @@ Hero Wars のアイテム名・ヒーロー名・スキル名などは RPC 応�
 このモジュールは index JSON から ``lib.json.gz`` / ``<locale>.json.gz`` を
 取得して必要な名前だけを正規化し、``data/library.json`` にキャッシュする。
 API 呼び出しや CLI 表示ではキャッシュを読み、未登録 ID は ``None`` を返して
-呼び出し側で従来の ID 表示へフォールバックさせる。
+呼び出し側で ID 表示（``libId N``）へフォールバックさせる。
 """
 
 from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
+import zlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
+
+from hw_genie.core.utils import PKG_ROOT
 
 logger = logging.getLogger(__name__)
 
 CACHE_SCHEMA_VERSION = 1
 
-# 入力の最低限の形（壊れたキャッシュで CLI 全体を落とさない）
+# 入力サイズの上限（壊れたキャッシュや gzip bomb で CLI 全体を落とさない）
 _MAX_GZIP_LAYERS = 3
+MAX_PAYLOAD_BYTES = 128 * 1024 * 1024
+MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024
+_MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_SAFE_RELATIVE_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 
 
 class LibraryError(Exception):
@@ -100,53 +109,56 @@ _INVENTORY_PREFIXES: dict[str, str] = {
 _CACHE_LOCK = threading.Lock()
 _cache_key: tuple[str, int] | None = None
 _cache_info: LibraryInfo | None = None
-
-
-def repo_root() -> Path:
-    """リポジトリルート（``src/python/hw_genie/core/library.py`` から 4 階層上）。"""
-    return Path(__file__).resolve().parents[4]
+_cache_loaded = False
 
 
 def cache_path() -> Path:
     """ライブラリキャッシュ JSON のパス。"""
-    return repo_root() / "data" / "library.json"
+    return Path(PKG_ROOT) / "data" / "library.json"
 
 
 def reset_cache() -> None:
     """プロセス内キャッシュをクリアする（テスト用）。"""
-    global _cache_key, _cache_info
+    global _cache_key, _cache_info, _cache_loaded
     with _CACHE_LOCK:
         _cache_key = None
         _cache_info = None
+        _cache_loaded = False
 
 
 def load_library(path: Path | None = None) -> LibraryInfo | None:
     """ライブラリキャッシュを読み込む（未作成・破損時は ``None``）。"""
-    global _cache_key, _cache_info
+    global _cache_key, _cache_info, _cache_loaded
     target = path or cache_path()
     try:
         stat = target.stat()
-    except OSError:
-        return None
-    try:
         key = (str(target), stat.st_mtime_ns)
     except OSError:
         return None
     with _CACHE_LOCK:
-        if _cache_key == key and _cache_info is not None:
+        if _cache_loaded and _cache_key == key:
             return _cache_info
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError) as exc:
         logger.warning("library cache could not be read (%s); ignoring", exc)
+        with _CACHE_LOCK:
+            _cache_key = key
+            _cache_info = None
+            _cache_loaded = True
         return None
     info = _parse_cache_document(raw)
     if info is None:
         logger.warning("library cache has unexpected format; ignoring")
+        with _CACHE_LOCK:
+            _cache_key = key
+            _cache_info = None
+            _cache_loaded = True
         return None
     with _CACHE_LOCK:
         _cache_key = key
         _cache_info = info
+        _cache_loaded = True
     return info
 
 
@@ -199,21 +211,31 @@ def label_for(category: str, item_id: int | str, *, library: LibraryInfo | None 
 
 
 def _decode_payload(data: bytes, label: str) -> bytes:
-    """gzip 圧縮されていれば展開する（未圧縮 JSON も許容）。"""
+    """gzip 圧縮されていれば上限付きで展開する（未圧縮 JSON も許容）。"""
     decoded = data
     for _ in range(_MAX_GZIP_LAYERS):
         if not decoded.startswith(b"\x1f\x8b"):
             break
         try:
-            decoded = gzip.decompress(decoded)
-        except OSError as exc:
+            with gzip.GzipFile(fileobj=io.BytesIO(decoded)) as handle:
+                out = handle.read(MAX_PAYLOAD_BYTES + 1)
+        except (OSError, EOFError, zlib.error) as exc:
             raise LibraryError(f"failed to decompress {label}: {exc}") from exc
+        if len(out) > MAX_PAYLOAD_BYTES:
+            raise LibraryError(
+                f"{label}: decompressed payload exceeds {MAX_PAYLOAD_BYTES} bytes"
+            )
+        decoded = out
+    if len(decoded) > MAX_PAYLOAD_BYTES:
+        raise LibraryError(f"{label}: payload exceeds {MAX_PAYLOAD_BYTES} bytes")
     return decoded
 
 
 def _parse_json_object(data: bytes, label: str) -> dict[str, Any]:
     try:
         parsed = json.loads(_decode_payload(data, label).decode("utf-8"))
+    except LibraryError:
+        raise
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise LibraryError(f"failed to parse {label}: {exc}") from exc
     if not isinstance(parsed, dict):
@@ -223,21 +245,58 @@ def _parse_json_object(data: bytes, label: str) -> dict[str, Any]:
 
 def _http_get(url: str) -> bytes:
     try:
-        response = requests.get(url, timeout=60, headers={"Accept-Encoding": "identity"})
-        response.raise_for_status()
+        with requests.get(
+            url,
+            timeout=60,
+            headers={"Accept-Encoding": "identity"},
+            stream=True,
+        ) as response:
+            response.raise_for_status()
+            content_length_raw = response.headers.get("Content-Length")
+            if content_length_raw is not None:
+                try:
+                    content_length = int(content_length_raw)
+                except (TypeError, ValueError):
+                    content_length = None
+                if content_length is not None and content_length > MAX_HTTP_RESPONSE_BYTES:
+                    raise LibraryError(
+                        f"failed to fetch {url}: content length {content_length} exceeds "
+                        f"{MAX_HTTP_RESPONSE_BYTES} bytes"
+                    )
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in response.iter_content(chunk_size=8192):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_HTTP_RESPONSE_BYTES:
+                    raise LibraryError(
+                        f"failed to fetch {url}: response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
+                    )
+                chunks.append(chunk)
+            return b"".join(chunks)
+    except LibraryError:
+        raise
     except requests.RequestException as exc:
         raise LibraryError(f"failed to fetch {url}: {exc}") from exc
-    return response.content
 
 
 def _resource_url(index_url: str, path: str) -> str:
     parsed = urlsplit(index_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise LibraryError(f"invalid index URL: {index_url!r}")
+    relative = urlsplit(path)
+    if relative.scheme or relative.netloc:
+        raise LibraryError(f"invalid resource path (absolute URL not allowed): {path!r}")
+    if relative.query or relative.fragment:
+        raise LibraryError(f"invalid resource path (query or fragment not allowed): {path!r}")
+    rel_path = relative.path
+    if not rel_path or not _SAFE_RELATIVE_PATH_RE.fullmatch(rel_path):
+        raise LibraryError(f"invalid resource path: {path!r}")
+    if any(segment in ("", ".", "..") for segment in rel_path.split("/")):
+        raise LibraryError(f"invalid resource path: {path!r}")
     directory = parsed.path.rsplit("/", 1)[0] + "/"
-    base = urlunsplit((parsed.scheme, parsed.netloc, directory, "", ""))
-    resolved = urljoin(base, path)
-    if parsed.query and "?" not in resolved:
-        resolved = f"{resolved}?{parsed.query}"
-    return resolved
+    return urlunsplit((parsed.scheme, parsed.netloc, directory + rel_path, parsed.query, ""))
 
 
 def _entry_for(index: dict[str, Any], keys: tuple[str, ...], label: str) -> dict[str, Any]:
@@ -246,6 +305,20 @@ def _entry_for(index: dict[str, Any], keys: tuple[str, ...], label: str) -> dict
         if isinstance(candidate, dict):
             return candidate
     raise LibraryError(f"{label} index has no entry for {keys[0]!r}")
+
+
+def _validate_entry_checksums(entry: Mapping[str, Any], path: str) -> tuple[int, str]:
+    expected_size = entry.get("size")
+    if (
+        isinstance(expected_size, bool)
+        or not isinstance(expected_size, int)
+        or expected_size < 0
+    ):
+        raise LibraryError(f"{path}: index entry has invalid size")
+    expected_md5 = entry.get("md5")
+    if not isinstance(expected_md5, str) or not _MD5_RE.fullmatch(expected_md5):
+        raise LibraryError(f"{path}: index entry has invalid md5")
+    return expected_size, expected_md5
 
 
 def _fetch_indexed_resource(
@@ -259,20 +332,18 @@ def _fetch_indexed_resource(
     path = entry.get("path")
     if not isinstance(path, str) or not path:
         raise LibraryError(f"index entry {index_keys[0]!r} has no path")
+    expected_size, expected_md5 = _validate_entry_checksums(entry, path)
     resource_url = _resource_url(index_url, path)
     raw = fetch(resource_url)
-    expected_size = entry.get("size")
-    if isinstance(expected_size, int) and expected_size >= 0 and len(raw) != expected_size:
+    if len(raw) != expected_size:
         raise LibraryError(
             f"{path}: size mismatch (expected {expected_size}, got {len(raw)})"
         )
-    expected_md5 = entry.get("md5")
-    if isinstance(expected_md5, str) and expected_md5:
-        actual_md5 = hashlib.md5(raw).hexdigest()
-        if actual_md5.lower() != expected_md5.lower():
-            raise LibraryError(
-                f"{path}: md5 mismatch (expected {expected_md5}, got {actual_md5})"
-            )
+    actual_md5 = hashlib.md5(raw).hexdigest()
+    if actual_md5.lower() != expected_md5.lower():
+        raise LibraryError(
+            f"{path}: md5 mismatch (expected {expected_md5}, got {actual_md5})"
+        )
     return _parse_json_object(raw, path)
 
 
@@ -286,8 +357,13 @@ def _resolve_locale_key(
 ) -> str | None:
     """エントリの任意フィールド（nameLocaleId 等）→ prefix+id の順で名称を解決する。"""
     raw = entry.get(id_field)
-    if isinstance(raw, str) and raw:
-        candidates = [raw] if raw.startswith("LIB_") else [raw, f"{prefix}{raw}"]
+    text = ""
+    if isinstance(raw, str):
+        text = raw.strip()
+    elif isinstance(raw, int) and not isinstance(raw, bool):
+        text = str(raw)
+    if text:
+        candidates = [text] if text.startswith("LIB_") else [text, f"{prefix}{text}"]
         for candidate in candidates:
             value = locale_map.get(candidate)
             if isinstance(value, str) and value:
@@ -405,7 +481,6 @@ def save_library(
 ) -> LibraryInfo:
     """名称マップをキャッシュへアトミックに保存する。"""
     target = path or cache_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
     fetched_at = datetime.now(timezone.utc).isoformat()
     payload = {
         "version": CACHE_SCHEMA_VERSION,
@@ -415,16 +490,27 @@ def save_library(
         "names": _normalize_names(names),
     }
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+    fd: int | None = None
+    tmp_name: str | None = None
     try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
         with os.fdopen(fd, "wb") as handle:
+            fd = None
             handle.write(encoded)
         os.replace(tmp_name, target)
+        tmp_name = None
     except OSError as exc:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
         raise LibraryError(f"failed to write library cache {target}: {exc}") from exc
     reset_cache()
     return LibraryInfo(
