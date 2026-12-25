@@ -44,8 +44,8 @@ ln -s /path/to/main-worktree/.env .env
   実体を削除してしまう恐れがあります。`cp` でコピーした場合は、解除前に
   `ls -la .env` で実ファイル（`-` 始まり）かリンク（`l` 始まり）かを必ず確認してください。
 - 注意: リンク経由の書き込みは main の `.env` に反映されます（読み取り用途が基本）。
-- なお、`_find_pkg_root` は worktree の `.git` ファイル（`gitdir:` ポインタ）にも
-  対応しているため、リンクを貼れば DB パス解決は worktree 内で正しく動きます。
+- なお、`find_pkg_root`（`core/utils.py`、`PKG_ROOT` として公開）は worktree の
+  `.git` ファイル（`gitdir:` ポインタ）にも対応しているため、リンクを貼れば DB パス解決は worktree 内で正しく動きます。
 
 ## 操作方法
 

@@ -601,13 +601,39 @@ def test_load_library_ignores_deeply_nested_cache(tmp_path, caplog):
     path.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
     with caplog.at_level("WARNING"):
         assert load_library(path) is None
-    assert any("library cache could not be read" in record.message for record in caplog.records)
+    assert any("library cache" in record.message for record in caplog.records)
 
 
 def test_load_cached_source_ignores_deeply_nested_cache(caplog):
     path = library.cache_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        assert library._load_cached_source() == {}
+
+
+def test_load_library_handles_json_recursion_error(tmp_path, monkeypatch, caplog):
+    path = tmp_path / "library.json"
+    path.write_text('{"version": 1, "names": {}}', encoding="utf-8")
+
+    def raise_recursion_error(*args, **kwargs):
+        raise RecursionError("too deeply nested")
+
+    monkeypatch.setattr(library.json, "loads", raise_recursion_error)
+    with caplog.at_level("WARNING"):
+        assert load_library(path) is None
+    assert any("library cache could not be read" in record.message for record in caplog.records)
+
+
+def test_load_cached_source_handles_json_recursion_error(monkeypatch, caplog):
+    path = library.cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"version": 1, "names": {}}', encoding="utf-8")
+
+    def raise_recursion_error(*args, **kwargs):
+        raise RecursionError("too deeply nested")
+
+    monkeypatch.setattr(library.json, "loads", raise_recursion_error)
     with caplog.at_level("WARNING"):
         assert library._load_cached_source() == {}
     assert any(

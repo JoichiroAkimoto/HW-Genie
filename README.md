@@ -493,7 +493,7 @@ HW-Genie の開発を継続・改善するために、[GitHub Sponsors](https://
 <details>
 <summary><strong>Q. アカウントはどうやって指定しますか</strong></summary>
 
-`-a` / `--account` オプションでプレイヤー名を指定します。`-a` / `--account` と `--debug`・`--quiet` はトップレベル先頭を含む任意の階層に置けます（正規形は葉の直前。同じオプションを複数階層に書いた場合は最後の指定が勝ちます）。アカウントを受け付けない `log` / `auth-server` / `multi`（`multi` は位置引数 accounts で指定）は `-a/--account` を受け付けません。登録アカウントが 1 件のみの場合は自動選択されます。複数アカウントを扱う場合は `hw-genie multi <mode>` を使います。
+`-a` / `--account` オプションでプレイヤー名を指定します。`-a` / `--account` と `--debug`・`--quiet` はトップレベル先頭を含む任意の階層に置けます（正規形は葉の直前。同じオプションを複数階層に書いた場合は最後の指定が勝ちます）。アカウントを受け付けない `log` / `auth-server` / `multi`（`multi` は位置引数 accounts で指定）/ `sync` / `db-check` / `completion` / `library` は `-a/--account` を受け付けません。登録アカウントが 1 件のみの場合は自動選択されます。複数アカウントを扱う場合は `hw-genie multi <mode>` を使います。
 </details>
 
 <details>
