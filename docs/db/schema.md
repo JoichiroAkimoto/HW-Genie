@@ -348,4 +348,12 @@ SessionManager.save(alias, data)
     → Account: 存在確認 / 作成 → カラム更新
     → AccountConfig: 各 key を upsert
     → commit (write_lock で排他制御)
+
+SessionManager.update_player_statuses(statuses, updated_at)
+  → SessionRepository.update_player_statuses(statuses, updated_at=...)
+    → 1 トランザクションで全アカウントをまとめて更新（失敗時は全件ロールバック）
+    → Account: player カラム更新（headers は読み書きしない）
+    → AccountConfig: status = "success" / last_updated = updated_at を upsert
+    → 未知 alias は skip
+    → commit (write_lock で排他制御、一時エラーは再試行)
 ```
