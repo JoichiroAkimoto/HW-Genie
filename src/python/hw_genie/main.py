@@ -287,7 +287,7 @@ def cmd_auth(args: argparse.Namespace) -> None:
         )
 
         tz_label = display_timezone_name()
-        updated_col = f"Updated ({tz_label})"
+        updated_col = f"Last auth ({tz_label})"
 
         # 固定列（Memo は端末幅の残りを取る最終列）。
         fixed_headers = [

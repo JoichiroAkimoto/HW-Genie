@@ -398,7 +398,7 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 
 | 変数 | 既定値 | 説明 |
 | --- | --- | --- |
-| `HWGENIE_TZ` | `UTC` | `auth --list` の `Updated` 列の表示タイムゾーン（IANA 名、例: `Asia/Tokyo`）。DB には常に UTC で保存され、表示時のみ変換されます。 |
+| `HWGENIE_TZ` | `UTC` | `auth --list` の `Last auth` 列の表示タイムゾーン（IANA 名、例: `Asia/Tokyo`）。DB には常に UTC で保存され、表示時のみ変換されます。 |
 | `HW_LOG_KEEP_DAYS` | `7` | DB 上の実行ログ（`run_logs` テーブル）の保持日数。`hw-genie multi <mode>` 実行が記録のたびに古い行を削除します。`0` で削除を無効化。 |
 
 ### 認証方法
@@ -410,7 +410,7 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 
 ```bash
 uv run hw-genie auth --curl 'PASTE_CURL_COMMAND_HERE'
-uv run hw-genie auth --list          # DB キャッシュを表示
+uv run hw-genie auth --list          # 認証情報の保存時（auth / auth --list --fresh / auth-server のキャプチャ等）に最後に保存したキャッシュを表示（multi daily 等の通常ルーティンでは更新されない）
 uv run hw-genie auth --list --fresh  # 最新ステータスを取得して DB を更新してから表示（全アカウント並列。-a で単一指定可）
 ```
 

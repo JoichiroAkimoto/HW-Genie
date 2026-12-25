@@ -493,6 +493,24 @@ def test_cmd_auth_list_without_fresh_skips_refresh(capsys):
     assert "Bob" in capsys.readouterr().out
 
 
+def test_cmd_auth_list_labels_updated_column_as_last_auth(capsys, monkeypatch):
+    """--list の保存時刻列は認証情報の保存時点であることを見出しで示す。"""
+    import re
+
+    monkeypatch.setenv("HWGENIE_TZ", "Asia/Tokyo")
+    _save_accounts()
+    args = SimpleNamespace(fresh=False, list=True, list_names=False, account=None)
+    cmd_auth(args)
+    out = capsys.readouterr().out
+    ansi = re.compile(r"\x1b\[[0-9;]*m")
+    header = next(
+        line for line in out.splitlines() if ansi.sub("", line).lstrip().startswith("Name")
+    )
+    cells = [cell.strip() for cell in ansi.sub("", header).split(" | ")]
+    assert "Last auth (Asia/Tokyo)" in cells
+    assert "Updated (" not in ansi.sub("", out)
+
+
 def test_cmd_auth_fresh_reflects_new_values_in_table(capsys):
     """--fresh の取得結果が DB を経由して一覧表に反映される（配線の検証）。"""
 
