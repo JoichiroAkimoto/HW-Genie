@@ -4395,11 +4395,11 @@ def test_summarize_shows_quest_success_failure_counts(capsys, monkeypatch):
     assert bob_cells[-2:] == ["-", "-"]
 
 
-def test_quest_counts_three_tuple_and_legacy_two_tuple():
+def test_quest_counts_three_tuple_and_two_tuple():
     from hw_genie.runner import _quest_counts
 
     assert _quest_counts((["a", "b"], ["c"], ["d"])) == (2, 1)
-    # Legacy 2-tuple results still expose succeeded/failed counts.
+    # Two-element (succeeded, failed) tuples are also accepted.
     assert _quest_counts((["a"], ["b", "c"])) == (1, 2)
 
 
@@ -4470,7 +4470,7 @@ def test_run_log_account_failure_handles_daily_run_result():
     assert main._run_log_account_failure(
         "daily", runner.DailyRunResult(invalid, quests_succeeded=1, quests_failed=0), None
     ) == "status unavailable"
-    # Plain PlayerStatus (pre-DailyRunResult results) still works.
+    # Plain PlayerStatus inputs are also accepted.
     assert main._run_log_account_failure("daily", status, None) is None
     assert main._run_log_account_failure("full", status, None) is None
     assert main._run_log_account_failure("daily", invalid, None) == "status unavailable"

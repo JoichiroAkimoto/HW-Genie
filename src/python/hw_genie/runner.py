@@ -1499,7 +1499,6 @@ def gift_reset_routine(
 
 def _status_cells(account: str, result: object) -> list[str] | None:
     """Return the column cells for one account, or None if status is unavailable."""
-    from hw_genie.core.client import PlayerStatus
     from hw_genie.core.utils import format_number_with_suffix
 
     quest_cells = ["-", "-"]
