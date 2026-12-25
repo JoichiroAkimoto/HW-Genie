@@ -11,8 +11,8 @@
 CI と同じ Python で再生成すること。
 
 Usage:
-  uv run --locked --python 3.15.3 python .github/scripts/generate_cli_reference.py            # docs/cli.md を再生成
-  uv run --locked --python 3.15.3 python .github/scripts/generate_cli_reference.py --check    # drift 検品（差があれば exit 1）
+  uv run --isolated --python 3.15.3 --locked python .github/scripts/generate_cli_reference.py            # docs/cli.md を再生成
+  uv run --isolated --python 3.15.3 --locked python .github/scripts/generate_cli_reference.py --check    # drift 検品（差があれば exit 1）
 
 終了コード: 0 = 生成完了／一致 / 1 = --check で drift / 2 = 使い方・IO エラー・Python 版違い
 """
@@ -30,9 +30,17 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUTPUT = REPO_ROOT / "docs" / "cli.md"
 HELP_WIDTH = 100
 # argparse の usage 整形は Python のパッチ版でも変わり得る。CI（python-tests.yml の
-# UV_PYTHON）と同じ完全な版で生成する。値を変えるときは CI・README・生成物も揃える。
+# UV_PYTHON）と同じ完全な版で生成する。値を変えるときは CI・Makefile・doctor
+# （scripts/dev_doctor.py の RECOMMENDED_PYTHON）・AGENTS.md・README.md・
+# .github/scripts/check_version_sync.py（docstring）・このファイルの docstring・
+# 生成物（docs/cli.md）を揃える。
 GENERATION_PYTHON = (3, 15, 3)
 GENERATION_PYTHON_LABEL = ".".join(str(part) for part in GENERATION_PYTHON)
+GENERATION_SCRIPT = ".github/scripts/generate_cli_reference.py"
+GENERATION_COMMAND = (
+    f"uv run --isolated --python {GENERATION_PYTHON_LABEL} --locked python "
+    f"{GENERATION_SCRIPT}"
+)
 
 FRONT_MATTER = """---
 layout: page
@@ -49,7 +57,7 @@ INTRO = f"""このページは `src/python/hw_genie/main.py` の argparse 定義
 コマンドや引数を変更したら、リポジトリルートで次を実行して再生成してください。
 
 ```bash
-uv run --locked --python {GENERATION_PYTHON_LABEL} python .github/scripts/generate_cli_reference.py
+{GENERATION_COMMAND}
 ```
 
 argparse のヘルプ整形は Python の版で変わるため、生成は CI（Python Checks）と同じ {GENERATION_PYTHON_LABEL} で行います。
@@ -133,7 +141,7 @@ def check_reference(path: Path, generated: str) -> int:
         sys.stderr.write("\n")
     print(
         "\nCLI reference is out of date. Run:\n"
-        f"  uv run --locked --python {GENERATION_PYTHON_LABEL} python .github/scripts/generate_cli_reference.py",
+        f"  {GENERATION_COMMAND}",
         file=sys.stderr,
     )
     return 1
