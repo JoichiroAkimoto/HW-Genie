@@ -1,3 +1,4 @@
+import tomllib
 from importlib.metadata import metadata
 from pathlib import Path
 
@@ -17,8 +18,6 @@ def test_package_license_file_matches_repo_root():
 
 
 def test_mypy_gate_includes_tests_with_relaxed_untyped_policy():
-    import tomllib
-
     config = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     mypy = config["tool"]["mypy"]
     assert "src/python/tests" in mypy["files"]
@@ -29,5 +28,9 @@ def test_mypy_gate_includes_tests_with_relaxed_untyped_policy():
     ]
     assert len(tests_overrides) == 1
     override = tests_overrides[0]
+    assert set(override["module"]) == {"tests", "tests.*"}
     assert override["disallow_untyped_defs"] is False
     assert override["check_untyped_defs"] is False
+    assert override["disable_error_code"] == ["annotation-unchecked"]
+    for permissive_flag in ("ignore_errors", "ignore_missing_imports"):
+        assert override.get(permissive_flag, False) is False

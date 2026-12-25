@@ -3,9 +3,10 @@
 All API access is mocked; no live calls and no real account names are used.
 """
 
-import pytest
 from typing import cast
 from unittest.mock import MagicMock
+
+import pytest
 
 from hw_genie.commands import arena as arena_mod
 from hw_genie.commands.arena import (
