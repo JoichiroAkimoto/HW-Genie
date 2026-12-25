@@ -39,6 +39,7 @@ from hw_genie.core.client import (
     ResponseStatus,
     _safe_int,
 )
+from hw_genie.core.library import id_label
 from hw_genie.core.utils import format_number_with_suffix
 
 BOSS_OSH = "osh"
@@ -362,12 +363,14 @@ def format_team(team: AsgardTeam) -> str:
 def _format_team_parts(
     heroes: tuple[int, ...], pet: int | None, favor: dict[int, int]
 ) -> str:
-    parts = [f"heroes={list(heroes)}"]
+    hero_labels = ", ".join(id_label("hero", hero) for hero in heroes)
+    parts = [f"heroes=[{hero_labels}]"]
     if pet is not None:
-        parts.append(f"pet={pet}")
+        parts.append(f"pet={id_label('pet', pet)}")
     if favor:
         favor_text = " ".join(
-            f"{hero}={patron}" for hero, patron in sorted(favor.items())
+            f"{id_label('hero', hero)}={id_label('pet', patron)}"
+            for hero, patron in sorted(favor.items())
         )
         parts.append(f"favor={favor_text}")
     return " ".join(parts)

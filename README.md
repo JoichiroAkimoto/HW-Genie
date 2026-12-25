@@ -79,7 +79,7 @@ uv sync --locked
 - Turso を使う場合（Sync レプリカまたはリモート URL）や、環境変数を `.env` で設定したい場合は `cp .env.example .env` で作成します（`.env` は git 管理外）。ローカル SQLite だけなら `.env` なしでも動きます。ホスト実行時は `.env` がシェル環境変数より優先されますが、Docker Compose の `${VAR}` 補間では逆にシェル環境変数が `.env` より優先されるため、Compose 利用時は同じキーをシェルに残さないでください（または `.env` と一致させてください）。Docker Compose で `.env` の値がコンテナへ渡るのは、`docker-compose.yml` の `environment` で `${VAR}` 補間している変数のみです（`HW_GENIE_AUTH_PORT: 8765` のような固定値は `docker-compose.yml` の編集が必要）。`HWGENIE_TZ` 等を追加する場合は `HWGENIE_TZ: ${HWGENIE_TZ:-}` のように補間で追加するか、ホスト直接実行時に `.env` を使ってください。
 - `data/` はリポジトリに含まれるので事前作成は不要です（DB・ログ・セッション等の中身は git 管理外）。
 - 既存の `.venv` が古い Python のままの場合は、一度 `.venv` を削除してから `uv sync --locked` を実行してください。`.python-version`（3.15）は Nix の `python315` と揃えるため minor 固定です。CLI リファレンスの生成・検証は CI と同じ Python 3.15.3 で行います。ローカルで再生成する場合は `uv run --locked --python 3.15.3 python .github/scripts/generate_cli_reference.py` を実行してください（3.15 系のパッチ差では生成物を更新しません）。
-- 手動の curl 認証だけを使う場合は、手順2・3（認証サーバーと Userscript）をスキップして[認証方法](#認証方法)へ進んでください。
+- 手動の curl 認証だけを使う場合は、手順2・3（認証サーバーと Userscript）をスキップし、必要なら手順4の Library 同期を行ってから[認証方法](#認証方法)へ進んでください。
 
 ### 2. 認証サーバーを起動
 

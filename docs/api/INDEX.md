@@ -16,7 +16,7 @@ Hero WarsのAPIは、**「機能ごとに独立したメソッド (`xxxGetAll` �
 1つのHTTPリクエスト（`POST /api/`）の中に、`calls`という配列で多数のRPCメソッド呼び出し（APIコール）を詰め込み、サーバーからプレイヤーの全データを一括で取得したり、必要なデータだけをピンポイントで取得したりすることができます。
 
 ## 今後の課題 (TODO)
-- [x] **Library ID (アイテムID) のマスタデータ取得**: CDN の `lib.json.gz` / locale JSON からアイテム名・ヒーロー名・スキル名等を取得し、`data/library.json` に保存して CLI 表示で名称解決する（[SHOP_API.md](./SHOP_API.md#アイテム報酬-id-について-library-id)）。
+- [x] **Library ID (アイテムID) のマスタデータ取得**: CDN の `lib.json.gz` / locale JSON からアイテム名・ヒーロー名・スキル名等を取得し、`data/library.json` に保存して CLI 表示で名称解決する（[SHOP_API.md](./SHOP_API.html#アイテム報酬-id-について-library-id)）。
 - [ ] **各 API の詳細な Request Payload 仕様の追記**: 現在は主要なもののみ。
 
 ## カテゴリ別API詳細ドキュメント

@@ -53,6 +53,7 @@ from hw_genie.core.client import (
     ResponseStatus,
 )
 from hw_genie.core.battle_log import PlanCandidate, lineup_key_from_ids, query_plans
+from hw_genie.core.library import id_label
 
 # Re-exported: the parser default for ``arena target-watch --min-gap`` lives in
 # the lightweight ``battle.engine`` module so ``main`` does not need to import
@@ -1097,16 +1098,30 @@ def resolve_target(
 # ---------------------------------------------------------------------------
 
 
+def _format_hero_ids(heroes: Any, *, sep: str = ", ") -> str:
+    return sep.join(id_label("hero", hero) for hero in heroes)
+
+
+def _format_heroes_summary(summary: str) -> str:
+    tokens = [token.strip() for token in summary.split(",") if token.strip()]
+    if not tokens or not all(token.isdigit() for token in tokens):
+        return summary
+    return _format_hero_ids(tokens, sep=",")
+
+
 def _format_team(team: ArenaTeam | None) -> str:
     if team is None:
         return "not available"
-    parts = [f"heroes {team.heroes}"]
+    parts = [f"heroes [{_format_hero_ids(team.heroes)}]"]
     if team.pet is not None:
-        parts.append(f"pet {team.pet}")
+        parts.append(f"pet {id_label('pet', team.pet)}")
     if team.banner is not None:
-        parts.append(f"banner {team.banner}")
+        parts.append(f"banner {id_label('banner', team.banner)}")
     if team.favor:
-        favor = ", ".join(f"{h}->{p}" for h, p in sorted(team.favor.items()))
+        favor = ", ".join(
+            f"{id_label('hero', h)}->{id_label('pet', p)}"
+            for h, p in sorted(team.favor.items())
+        )
         parts.append(f"favor {favor}")
     else:
         parts.append("favor none")
@@ -2105,9 +2120,10 @@ def run_arena_top(
     print("-" * len(header))
     for entry in entries:
         name = (entry.name or "?")[:20]
-        heroes = ",".join(str(h) for h in entry.heroes)
+        heroes = _format_hero_ids(entry.heroes, sep=",")
         if entry.pet is not None:
-            heroes = f"{heroes} + pet {entry.pet}" if heroes else f"pet {entry.pet}"
+            pet_text = id_label("pet", entry.pet)
+            heroes = f"{heroes} + pet {pet_text}" if heroes else f"pet {pet_text}"
         print(
             f"{entry.place:>5}  {name:<20} {entry.user_id:>12} "
             f"{_human_int(entry.power):>10}  {heroes}"
@@ -2250,10 +2266,10 @@ def run_arena_plan(
         f"{Emojis.INFO}Target: rank {entry.place} - "
         f"{_format_user_id(target.user_id, target.name)}"
     )
-    pet_text = entry.pet if entry.pet is not None else "-"
-    banner_text = entry.banner if entry.banner is not None else "-"
+    pet_text = id_label("pet", entry.pet) if entry.pet is not None else "-"
+    banner_text = id_label("banner", entry.banner) if entry.banner is not None else "-"
     print(
-        f"{Emojis.INFO}Defender lineup: {','.join(str(h) for h in entry.heroes)} "
+        f"{Emojis.INFO}Defender lineup: {_format_hero_ids(entry.heroes, sep=',')} "
         f"pet {pet_text} banner {banner_text}"
     )
     if entry.pet is None or entry.banner is None:
@@ -2292,10 +2308,11 @@ def run_arena_plan(
         sendable = _complete_lineup(plan.heroes_summary) is not None
         mark = "REC" if plan.recommended and sendable else "   "
         last_seen = plan.last_seen.strftime("%Y-%m-%d") if plan.last_seen else "-"
-        pet = str(plan.pet_id) if plan.pet_id is not None else "-"
-        banner = str(plan.banner_id) if plan.banner_id is not None else "-"
+        pet = id_label("pet", plan.pet_id) if plan.pet_id is not None else "-"
+        banner = id_label("banner", plan.banner_id) if plan.banner_id is not None else "-"
+        heroes = _format_heroes_summary(plan.heroes_summary)
         print(
-            f"{mark} {index:>2}  {plan.heroes_summary:<24} {pet:>5} {banner:>4} "
+            f"{mark} {index:>2}  {heroes:<24} {pet:>5} {banner:>4} "
             f"{plan.battles:>3} {plan.wins:>3} {plan.win_rate * 100:>4.0f}% "
             f"{plan.wilson_low * 100:>5.0f}%  {plan.tier:<14} {last_seen}"
         )
@@ -3300,7 +3317,7 @@ def _run_snapshot_target_watch(
         "current rank's max attackable width (out-of-band)."
     )
     for entry in targets:
-        heroes = ",".join(str(hero) for hero in entry.heroes) or "?"
+        heroes = _format_hero_ids(entry.heroes, sep=",") or "?"
         print(
             f"  {Emojis.INFO}snapshot rank {entry.place} - "
             f"{_format_user_id(entry.user_id, entry.name)}, defense {heroes}"
@@ -3328,7 +3345,7 @@ def _run_snapshot_target_watch(
                     "top 50 (rank cannot be verified)"
                 )
                 continue
-            heroes = ",".join(str(hero) for hero in live.heroes) or "?"
+            heroes = _format_hero_ids(live.heroes, sep=",") or "?"
             if live.place >= poll.own_place:
                 print(
                     f"  {Emojis.INFO}{label}: rank {live.place} "
@@ -3584,13 +3601,14 @@ def run_arena_target_watch(
     print(
         f"  {Emojis.INFO}Excluded {len(excluded_ids)} own/guild account id(s)"
     )
+    target_labels = [_format_hero_ids([hero]) for hero in sorted(target_heroes)]
     print(
         f"  {Emojis.INFO}Watching {len(targets)} target(s) captured with "
-        f"defense {sorted(target_heroes)}; a target must be at least {min_gap} "
+        f"defense [{', '.join(target_labels)}]; a target must be at least {min_gap} "
         f"rank(s) above you (your rank - target rank >= {min_gap})"
     )
     for entry in targets:
-        heroes = ",".join(str(hero) for hero in entry.heroes) or "?"
+        heroes = _format_hero_ids(entry.heroes, sep=",") or "?"
         print(
             f"  {Emojis.INFO}rank {entry.place} - "
             f"{_format_user_id(entry.user_id, entry.name)}, defense {heroes}"
@@ -3623,7 +3641,7 @@ def run_arena_target_watch(
                     "candidate list"
                 )
                 continue
-            heroes = ",".join(str(hero) for hero in live.heroes) or "?"
+            heroes = _format_hero_ids(live.heroes, sep=",") or "?"
             if live.place >= poll.status.place:
                 print(
                     f"  {Emojis.INFO}{label}: rank {live.place} "

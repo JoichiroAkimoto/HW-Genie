@@ -19,6 +19,9 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
+from hw_genie.core.consumables import item_label
+from hw_genie.core.library import id_label
+from hw_genie.core.utils import pad
 from hw_genie.core.client import (
     ApiAction,
     AUTH_ERROR_NAMES,
@@ -52,6 +55,11 @@ class GiftReadError(Exception):
     エラー名はメッセージ文字列に埋め込んで報告する（属性として持たせず、
     誰も読まない状態を作らない）。
     """
+
+
+def _hero_label(hero_id: int) -> str:
+    """ヒーロー名をライブラリから解決し、未登録は ID を返す。"""
+    return id_label("hero", hero_id)
 
 
 @dataclass(frozen=True)
@@ -495,7 +503,7 @@ def _confirm(text: str, confirm: bool) -> bool:
 def _hero_row(hero: GiftHero) -> str:
     flag = "MAX" if hero.is_max else f"{hero.gift_level}/{GIFT_MAX_LEVEL}"
     return (
-        f"  hero {hero.hero_id:<4} power={hero.power:<9,} star={hero.star} "
+        f"  hero {pad(_hero_label(hero.hero_id), 4)} power={hero.power:<9,} star={hero.star} "
         f"gift={flag:<10} spent={hero.coins_spent:,}"
     )
 
@@ -534,7 +542,7 @@ def print_status(client: HWClient, account: str, raw: bool = False) -> None:
     reset_targets = plan_reset(heroes)
     print(f"\n=== Element gift status: {account} ===")
     print(
-        f"  coins (libId {GIFT_COIN_LIB_ID}): {balance:,} | "
+        f"  coins ({item_label(GIFT_COIN_LIB_ID)}): {balance:,} | "
         f"heroes: {len(heroes)} (MAX {len(maxed)} / not MAX {len(unmaxed)})"
     )
     print(
@@ -549,7 +557,7 @@ def print_status(client: HWClient, account: str, raw: bool = False) -> None:
     )
     skipped = unknown_power_gifted_heroes(heroes)
     if skipped:
-        ids = ", ".join(str(h.hero_id) for h in skipped)
+        ids = ", ".join(_hero_label(h.hero_id) for h in skipped)
         print(
             f"  {Emojis.WARNING}{len(skipped)} gifted hero(es) excluded from reset: "
             f"power unreadable ({ids})."
@@ -624,7 +632,7 @@ def run_gift_up(
     for action in actions:
         hero = action.hero
         print(
-            f"    hero {hero.hero_id:<4} power={hero.power:<9,} "
+            f"    hero {pad(_hero_label(hero.hero_id), 4)} power={hero.power:<9,} "
             f"gift {hero.gift_level} -> {GIFT_MAX_LEVEL} ({action.levels} levels, ~{action.cost:,})"
         )
     result.blocked = blocked
@@ -655,9 +663,9 @@ def run_gift_up(
             # err 経路（アカウント単位の失敗）に渡す。
             auth_error = exc
             result.failed += 1
-            result.details.append(f"hero {hero.hero_id}: auth error")
-            result.error = f"hero {hero.hero_id}: auth error"
-            print(f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {hero.hero_id}: "
+            result.details.append(f"hero {_hero_label(hero.hero_id)}: auth error")
+            result.error = f"hero {_hero_label(hero.hero_id)}: auth error"
+            print(f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {_hero_label(hero.hero_id)}: "
                   f"auth error; stopping.")
             break
         succeeded, raw_error_name = _call_results(res, action.levels)
@@ -669,7 +677,7 @@ def run_gift_up(
             result.changed += 1
             result.levels += succeeded
             spent_estimate += action.cost
-            print(f"  {Emojis.SUCCESS}[{index}/{len(actions)}] hero {hero.hero_id}: "
+            print(f"  {Emojis.SUCCESS}[{index}/{len(actions)}] hero {_hero_label(hero.hero_id)}: "
                   f"+{succeeded} levels (gift MAX)")
             continue
 
@@ -680,21 +688,21 @@ def run_gift_up(
             auth_error = HWAuthError(Messages.AUTH_ERROR)
             result.failed += 1
             result.levels += succeeded
-            result.details.append(f"hero {hero.hero_id}: auth error")
-            result.error = f"hero {hero.hero_id}: auth error"
-            print(f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {hero.hero_id}: "
+            result.details.append(f"hero {_hero_label(hero.hero_id)}: auth error")
+            result.error = f"hero {_hero_label(hero.hero_id)}: auth error"
+            print(f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {_hero_label(hero.hero_id)}: "
                   f"auth error; stopping.")
             break
 
         reason = error_name or "unknown"
         result.failed += 1
         result.levels += succeeded
-        result.details.append(f"hero {hero.hero_id} partial: {succeeded}/{action.levels} ({reason})")
+        result.details.append(f"hero {_hero_label(hero.hero_id)} partial: {succeeded}/{action.levels} ({reason})")
         if error_name in RESOURCE_EXHAUSTED_ERROR_NAMES:
             # コイン枯れ: 同じ残高では次の体も失敗するため打ち切る。
-            print(f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {hero.hero_id}: "
+            print(f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {_hero_label(hero.hero_id)}: "
                   f"{succeeded}/{action.levels} level(s) applied ({reason}); stopping.")
-            result.error = f"hero {hero.hero_id}: {reason}"
+            result.error = f"hero {_hero_label(hero.hero_id)}: {reason}"
             break
         if error_name not in HERO_SPECIFIC_ERROR_NAMES:
             # ヒーロー単位の業務エラー名（`core.client.HERO_SPECIFIC_ERROR_NAMES`）以
@@ -702,14 +710,14 @@ def run_gift_up(
             # `ResponseStatus.UNEXPECTED`、`error_name` が読めない（応答の形変更）など
             # は全アカウント共通の事故なので、資源を消費する書き込みを 40 体 x 30 calls
             # 積み続けず安全側に打ち切る（読み取り側が同じ状況で止まるのとも揃える）。
-            print(f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {hero.hero_id}: "
+            print(f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {_hero_label(hero.hero_id)}: "
                   f"{succeeded}/{action.levels} level(s) applied ({reason}); "
                   f"not a hero-specific error, stopping.")
-            result.error = f"hero {hero.hero_id}: {reason} (unrecoverable)"
+            result.error = f"hero {_hero_label(hero.hero_id)}: {reason} (unrecoverable)"
             break
         # 既知のヒーロー個別業務エラーのみ: この体だけを失敗として記録し、
         # 次の体は買える可能性があるので継続する（drop と同じ契約）。
-        print(f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {hero.hero_id}: "
+        print(f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {_hero_label(hero.hero_id)}: "
               f"{succeeded}/{action.levels} level(s) applied ({reason}); continuing.")
 
     # 見積ではなく実測で報告する（heroGetAll + inventoryGet を 1 リクエストで再読）。
@@ -798,7 +806,7 @@ def run_gift_reset(
     )
     if skipped_power:
         # power が読めない gifted 体は閾値を判定できないので対象外（黙って除外せず警告）。
-        ids = ", ".join(str(h.hero_id) for h in skipped_power)
+        ids = ", ".join(_hero_label(h.hero_id) for h in skipped_power)
         print(
             f"  {Emojis.WARNING}{len(skipped_power)} gifted hero(es) skipped: "
             f"power unreadable ({ids}). Verify `gift status` before resetting."
@@ -815,7 +823,7 @@ def run_gift_reset(
     print(f"  plan: {len(targets)} hero(es), refund ~{expected:,} coins")
     for hero in targets:
         print(
-            f"    hero {hero.hero_id:<4} power={hero.power:<9,} "
+            f"    hero {pad(_hero_label(hero.hero_id), 4)} power={hero.power:<9,} "
             f"gift {hero.gift_level}/{GIFT_MAX_LEVEL} refund ~{hero.refundable:,}"
         )
     if dry_run:
@@ -840,21 +848,21 @@ def run_gift_reset(
             # up と同じく、認証切れでも drop 済みの体数と回収コインを報告してから上げる。
             auth_error = exc
             result.failed += 1
-            result.details.append(f"hero {hero.hero_id}: auth error")
-            print(f"  {Emojis.ERROR}[{index}/{len(targets)}] hero {hero.hero_id}: drop failed (auth error)")
+            result.details.append(f"hero {_hero_label(hero.hero_id)}: auth error")
+            print(f"  {Emojis.ERROR}[{index}/{len(targets)}] hero {_hero_label(hero.hero_id)}: drop failed (auth error)")
             break
         refunded = _drop_refund(res) if res.status == ResponseStatus.SUCCESS else 0
         client.sleep()
         if res.status != ResponseStatus.SUCCESS:
             result.failed += 1
             error_name = res.error_name or res.status.value
-            result.details.append(f"hero {hero.hero_id}: {error_name}")
-            print(f"  {Emojis.ERROR}[{index}/{len(targets)}] hero {hero.hero_id}: drop failed ({error_name})")
+            result.details.append(f"hero {_hero_label(hero.hero_id)}: {error_name}")
+            print(f"  {Emojis.ERROR}[{index}/{len(targets)}] hero {_hero_label(hero.hero_id)}: drop failed ({error_name})")
             continue
         result.changed += 1
         result.coins += refunded
         note = "" if refunded or not hero.refundable else " (no refund reported)"
-        print(f"  {Emojis.SUCCESS}[{index}/{len(targets)}] hero {hero.hero_id}: "
+        print(f"  {Emojis.SUCCESS}[{index}/{len(targets)}] hero {_hero_label(hero.hero_id)}: "
               f"gift dropped, +{refunded:,} coins{note}")
 
     # 返却額は応答の実測値を合計しているので、ここでの再読は残高と残ったギフトの

@@ -28,7 +28,8 @@ import logging
 from typing import Any
 
 from hw_genie.core.client import Emojis, HWClient, ResponseStatus, _safe_int
-from hw_genie.core.library import label_for
+from hw_genie.core.library import format_reward_key, label_for
+from hw_genie.core.utils import display_width, pad
 from hw_genie.core.consumables import (
     CONSUMABLE_USE_TARGETS,
     display_name,
@@ -53,7 +54,9 @@ MAX_USE_ROUNDS = 30
 def _reward_text(rewards: dict[str, int]) -> str:
     if not rewards:
         return "none"
-    return ", ".join(f"{category} x{total}" for category, total in sorted(rewards.items()))
+    return ", ".join(
+        f"{format_reward_key(key)} x{total}" for key, total in sorted(rewards.items())
+    )
 
 
 def _chunk_sizes(stock: int, max_amount: int) -> list[int]:
@@ -379,7 +382,7 @@ def run_inventory(client: HWClient, show_all: bool = False, min_amount: int = 0)
         if not rows:
             print("  (none)")
             continue
-        width = max(len(label) for label, _ in rows)
+        width = max(display_width(label) for label, _ in rows)
         for label, count in rows:
-            print(f"  {label.ljust(width)} : {count:,}")
+            print(f"  {pad(label, width)} : {count:,}")
     return snapshot.raw

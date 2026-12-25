@@ -124,6 +124,17 @@ def reset_cache() -> None:
         _cache_loaded = False
 
 
+def _read_limited_file(path: Path) -> bytes:
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(MAX_PAYLOAD_BYTES + 1)
+    except OSError as exc:
+        raise LibraryError(f"failed to read {path}: {exc}") from exc
+    if len(data) > MAX_PAYLOAD_BYTES:
+        raise LibraryError(f"{path}: payload exceeds {MAX_PAYLOAD_BYTES} bytes")
+    return data
+
+
 def load_library(path: Path | None = None) -> LibraryInfo | None:
     """ライブラリキャッシュを読み込む（未作成・破損時は ``None``）。"""
     global _cache_key, _cache_info, _cache_loaded
@@ -136,34 +147,32 @@ def load_library(path: Path | None = None) -> LibraryInfo | None:
     with _CACHE_LOCK:
         if _cache_loaded and _cache_key == key:
             return _cache_info
-    try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError) as exc:
-        logger.warning("library cache could not be read (%s); ignoring", exc)
-        with _CACHE_LOCK:
+        try:
+            raw = json.loads(_read_limited_file(target).decode("utf-8"))
+        except (LibraryError, OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError) as exc:
+            logger.warning("library cache could not be read (%s); ignoring", exc)
             _cache_key = key
             _cache_info = None
             _cache_loaded = True
-        return None
-    info = _parse_cache_document(raw)
-    if info is None:
-        logger.warning("library cache has unexpected format; ignoring")
-        with _CACHE_LOCK:
+            return None
+        info = _parse_cache_document(raw)
+        if info is None:
+            logger.warning("library cache has unexpected format; ignoring")
             _cache_key = key
             _cache_info = None
             _cache_loaded = True
-        return None
-    with _CACHE_LOCK:
+            return None
         _cache_key = key
         _cache_info = info
         _cache_loaded = True
-    return info
+        return info
 
 
 def _parse_cache_document(raw: Any) -> LibraryInfo | None:
     if not isinstance(raw, dict):
         return None
-    if raw.get("version") != CACHE_SCHEMA_VERSION:
+    version = raw.get("version")
+    if isinstance(version, bool) or not isinstance(version, int) or version != CACHE_SCHEMA_VERSION:
         return None
     names_raw = raw.get("names")
     if not isinstance(names_raw, dict):
@@ -185,7 +194,9 @@ def _parse_cache_document(raw: Any) -> LibraryInfo | None:
         source = {
             str(key): str(value)
             for key, value in source_raw.items()
-            if isinstance(key, str) and isinstance(value, (str, int, float))
+            if isinstance(key, str)
+            and isinstance(value, (str, int, float))
+            and not isinstance(value, bool)
         }
     if not isinstance(locale, str):
         locale = "en"
@@ -206,6 +217,12 @@ def label_for(category: str, item_id: int | str, *, library: LibraryInfo | None 
     """名前が解決できれば ``名前 (libId N)``、なければ ``libId N`` を返す。"""
     name = resolve_name(category, item_id, library=library)
     return f"{name} (libId {item_id})" if name else f"libId {item_id}"
+
+
+def id_label(category: str, item_id: int | str, *, library: LibraryInfo | None = None) -> str:
+    """名前が解決できれば ``ID (名前)``、なければ ``ID`` を返す。"""
+    name = resolve_name(category, item_id, library=library)
+    return f"{item_id} ({name})" if name else str(item_id)
 
 
 def format_reward_key(key: str) -> str:
@@ -289,15 +306,30 @@ def _http_get(url: str) -> bytes:
 
 
 def _validate_index_url(index_url: str) -> None:
-    parsed = urlsplit(index_url)
+    try:
+        parsed = urlsplit(index_url)
+    except ValueError as exc:
+        raise LibraryError(f"invalid index URL: {index_url!r}") from exc
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise LibraryError(f"invalid index URL: {index_url!r}")
+    try:
+        hostname = parsed.hostname
+        parsed.port
+    except ValueError as exc:
+        raise LibraryError(f"invalid index URL: {index_url!r}") from exc
+    if not hostname or any(
+        ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in parsed.netloc
+    ):
         raise LibraryError(f"invalid index URL: {index_url!r}")
 
 
 def _resource_url(index_url: str, path: str) -> str:
     _validate_index_url(index_url)
     parsed = urlsplit(index_url)
-    relative = urlsplit(path)
+    try:
+        relative = urlsplit(path)
+    except ValueError as exc:
+        raise LibraryError(f"invalid resource path: {path!r}") from exc
     if relative.scheme or relative.netloc:
         raise LibraryError(f"invalid resource path (absolute URL not allowed): {path!r}")
     if relative.query or relative.fragment:
@@ -495,12 +527,13 @@ def save_library(
     """名称マップをキャッシュへアトミックに保存する。"""
     target = path or cache_path()
     fetched_at = datetime.now(timezone.utc).isoformat()
+    normalized = _normalize_names(names)
     payload = {
         "version": CACHE_SCHEMA_VERSION,
         "locale": locale,
         "fetched_at": fetched_at,
         "source": dict(source),
-        "names": _normalize_names(names),
+        "names": normalized,
     }
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     fd: int | None = None
@@ -527,7 +560,7 @@ def save_library(
         raise LibraryError(f"failed to write library cache {target}: {exc}") from exc
     reset_cache()
     return LibraryInfo(
-        names=_normalize_names(names),
+        names=normalized,
         locale=locale,
         fetched_at=fetched_at,
         source=dict(source),
@@ -537,15 +570,22 @@ def save_library(
 def _load_cached_source() -> dict[str, str]:
     target = cache_path()
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+        raw = json.loads(_read_limited_file(target).decode("utf-8"))
+    except (LibraryError, OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError) as exc:
+        logger.warning("library cache source could not be read (%s); ignoring", exc)
         return {}
     if not isinstance(raw, dict):
         return {}
     source = raw.get("source")
     if not isinstance(source, dict):
         return {}
-    return {str(k): str(v) for k, v in source.items() if isinstance(v, (str, int, float))}
+    return {
+        str(k): str(v)
+        for k, v in source.items()
+        if isinstance(k, str)
+        and isinstance(v, (str, int, float))
+        and not isinstance(v, bool)
+    }
 
 
 def sync_library_from_index(
@@ -580,15 +620,11 @@ def sync_library_from_index(
     )
 
 
-def _read_limited_file(path: Path) -> bytes:
+def _resolve_local_path(value: str | Path, label: str) -> Path:
     try:
-        with path.open("rb") as handle:
-            data = handle.read(MAX_PAYLOAD_BYTES + 1)
-    except OSError as exc:
-        raise LibraryError(f"failed to read {path}: {exc}") from exc
-    if len(data) > MAX_PAYLOAD_BYTES:
-        raise LibraryError(f"{path}: payload exceeds {MAX_PAYLOAD_BYTES} bytes")
-    return data
+        return Path(value).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise LibraryError(f"invalid {label}: {value!r} ({exc})") from exc
 
 
 def sync_library_from_files(
@@ -598,8 +634,8 @@ def sync_library_from_files(
     locale: str = "en",
 ) -> LibraryInfo:
     """ローカルに保存済みの lib / locale JSON（.gz 可）からキャッシュを作る。"""
-    lib_path = Path(lib_file).expanduser().resolve()
-    locale_path = Path(locale_file).expanduser().resolve()
+    lib_path = _resolve_local_path(lib_file, "lib-file")
+    locale_path = _resolve_local_path(locale_file, "locale-file")
     lib_raw = _read_limited_file(lib_path)
     locale_raw = _read_limited_file(locale_path)
     lib_data = _parse_json_object(lib_raw, str(lib_path))
@@ -635,8 +671,8 @@ def sync_library(
         raise LibraryError("use either index URLs or files, not both")
 
     saved = _load_cached_source()
-    saved_locale = saved.get("locale")
-    effective_locale = locale or saved_locale or "en"
+    saved_locale = saved.get("locale") or "en"
+    effective_locale = locale or saved_locale
 
     if lib_file is not None and locale_file is not None:
         return sync_library_from_files(lib_file, locale_file, locale=effective_locale)
@@ -661,7 +697,7 @@ def sync_library(
             fetch=fetch,
         )
     if saved.get("lib_file") and saved.get("locale_file"):
-        if locale is not None and saved_locale is not None and locale != saved_locale:
+        if locale is not None and locale != saved_locale:
             raise LibraryError(
                 "changing --locale for a saved local file source requires "
                 "--lib-file and --locale-file"

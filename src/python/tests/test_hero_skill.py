@@ -1935,3 +1935,22 @@ def test_run_skill_up_prints_hero_and_skill_names_when_library_is_cached(
     assert "skill 10 (Tornado)" in out
     assert "✅ [1/1] hero 1 (Mojo) skill 10 (Tornado)" in out
     assert result.summary == "1 (Mojo):10 (Tornado) +1"
+
+def test_print_status_shows_library_names_for_hero_and_skill(mock_client, capsys):
+    from hw_genie.core.library import save_library
+
+    save_library(
+        {"hero": {"1": "オーロラ"}, "skill": {"10": "全幅スキル"}},
+        locale="ja",
+        source={},
+    )
+    client, mock_call = mock_client
+    mock_call.return_value = _res(
+        _state_detail(_heroes_payload(_hero(1, skills={10: 128, 11: 130, 12: 130, 13: 130})))
+    )
+
+    print_status(client, "Alice")
+
+    out = capsys.readouterr().out
+    assert "hero 1 (オーロラ)" in out
+    assert "skill 10 (全幅スキル)" in out

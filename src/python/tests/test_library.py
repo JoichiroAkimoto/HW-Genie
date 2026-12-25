@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -330,6 +331,7 @@ def test_sync_library_index_rejects_size_mismatch():
         ("https://cdn.example.test/lib/index.json.gz", "../lib.json.gz", "invalid resource path"),
         ("https://cdn.example.test/lib/index.json.gz", "dir/../../lib.json.gz", "invalid resource path"),
         ("https://cdn.example.test/lib/index.json.gz", "lib.json.gz?x=1", "query or fragment"),
+        ("https://cdn.example.test/lib/index.json.gz", "http://[::1", "invalid resource path"),
     ],
 )
 def test_resource_url_rejects_unsafe_paths(index_url, path, message):
@@ -337,7 +339,17 @@ def test_resource_url_rejects_unsafe_paths(index_url, path, message):
         library._resource_url(index_url, path)
 
 
-@pytest.mark.parametrize("bad_index_url", ["ftp://cdn.example.test/lib/index.json.gz", "https:///lib/index.json.gz", "not-a-url"])
+@pytest.mark.parametrize(
+    "bad_index_url",
+    [
+        "ftp://cdn.example.test/lib/index.json.gz",
+        "https:///lib/index.json.gz",
+        "https://[::1/lib/index.json.gz",
+        "https://cdn.example.test:bad/lib/index.json.gz",
+        "https://bad host/lib/index.json.gz",
+        "not-a-url",
+    ],
+)
 def test_sync_library_rejects_invalid_index_url_before_fetch(bad_index_url):
     called: list[str] = []
 
@@ -554,3 +566,283 @@ def test_runner_and_fats_wish_reward_labels_resolve_cached_names():
     assert "Titan Upgrade Chest x2" in note
     assert "Arena coin x3" in note
     assert _format_reward_dict({"consumable:513": 2}) == "Titan Upgrade Chest x2"
+
+# --- 異常系・境界値 ---
+
+
+def test_load_library_rejects_bool_version_and_filters_bool_source(tmp_path):
+    version_path = tmp_path / "bool-version.json"
+    version_path.write_text(json.dumps({"version": True, "names": {}}), encoding="utf-8")
+    assert load_library(version_path) is None
+
+    source_path = tmp_path / "bool-source.json"
+    source_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "names": {"hero": {"1": "Aurora"}},
+                "source": {
+                    "locale": True,
+                    "lib_file": "lib.json",
+                    "retries": 3,
+                    "ok": 1.5,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    info = load_library(source_path)
+    assert info is not None
+    assert info.source == {"lib_file": "lib.json", "retries": "3", "ok": "1.5"}
+
+
+def test_load_library_ignores_deeply_nested_cache(tmp_path, caplog):
+    path = tmp_path / "library.json"
+    path.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        assert load_library(path) is None
+    assert any("library cache could not be read" in record.message for record in caplog.records)
+
+
+def test_load_cached_source_ignores_deeply_nested_cache(caplog):
+    path = library.cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        assert library._load_cached_source() == {}
+    assert any(
+        "library cache source could not be read" in record.message for record in caplog.records
+    )
+
+
+def test_load_library_ignores_oversized_cache(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(library, "MAX_PAYLOAD_BYTES", 20)
+    path = tmp_path / "library.json"
+    path.write_text('{"version": 1, "names": {}}' + " " * 100, encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        assert load_library(path) is None
+    assert any("library cache could not be read" in record.message for record in caplog.records)
+
+
+def test_load_cached_source_ignores_oversized_cache(monkeypatch, caplog):
+    monkeypatch.setattr(library, "MAX_PAYLOAD_BYTES", 20)
+    path = library.cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"source": {"locale": "en"}}' + " " * 100, encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        assert library._load_cached_source() == {}
+    assert any(
+        "library cache source could not be read" in record.message for record in caplog.records
+    )
+
+
+def test_load_library_warns_once_for_corrupt_cache_across_threads(caplog):
+    path = library.cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{broken", encoding="utf-8")
+    library.reset_cache()
+    workers = 8
+    barrier = threading.Barrier(workers)
+    results: list[object] = []
+
+    def worker() -> None:
+        barrier.wait()
+        results.append(load_library())
+
+    with caplog.at_level("WARNING"):
+        threads = [threading.Thread(target=worker) for _ in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    assert results == [None] * workers
+    warnings = [
+        record
+        for record in caplog.records
+        if "library cache could not be read" in record.message
+    ]
+    assert len(warnings) == 1
+
+
+def test_sync_library_from_files_rejects_invalid_path(tmp_path):
+    with pytest.raises(LibraryError, match="invalid lib-file"):
+        sync_library_from_files("bad\0path", tmp_path / "en.json")
+
+
+def test_parse_json_object_rejects_non_object(tmp_path):
+    for raw in (b"[]", b"null", b'"text"', b"123"):
+        with pytest.raises(LibraryError, match="not a JSON object"):
+            library._parse_json_object(raw, "payload")
+
+
+def test_http_get_wraps_http_error(monkeypatch):
+    class ErrorResponse(_FakeResponse):
+        def raise_for_status(self) -> None:
+            raise library.requests.HTTPError("404 Not Found")
+
+    monkeypatch.setattr(library.requests, "get", lambda *args, **kwargs: ErrorResponse(b""))
+    with pytest.raises(LibraryError, match="failed to fetch"):
+        library._http_get("https://cdn.example.test/lib/index.json.gz")
+
+
+def test_http_get_wraps_request_exception(monkeypatch):
+    def raise_request_error(*args, **kwargs):
+        raise library.requests.ConnectionError("network down")
+
+    monkeypatch.setattr(library.requests, "get", raise_request_error)
+    with pytest.raises(LibraryError, match="failed to fetch"):
+        library._http_get("https://cdn.example.test/lib/index.json.gz")
+
+
+def test_sync_library_rejects_index_and_file_together(tmp_path):
+    with pytest.raises(LibraryError, match="either index URLs or files"):
+        sync_library(
+            lib_index_url="https://cdn.example.test/lib/index.json.gz",
+            locales_index_url="https://cdn.example.test/locales/index.json.gz",
+            lib_file=str(tmp_path / "lib.json"),
+            locale_file=str(tmp_path / "en.json"),
+        )
+
+
+def test_resync_saved_source_missing_one_index_url_fails():
+    save_library(
+        build_names(_sample_lib(), _sample_locale()),
+        locale="en",
+        source={"lib_index_url": "https://cdn.example.test/lib/index.json.gz"},
+    )
+    with pytest.raises(LibraryError, match="No library source"):
+        sync_library()
+
+
+def test_resync_saved_index_source_allows_explicit_locale_override():
+    lib_raw = _gzip_json(_sample_lib())
+    locale_raw = _gzip_json(_sample_locale())
+    lib_index_url = "https://cdn.example.test/wb/lib/index.lib.deadbeef.json.gz"
+    locales_index_url = "https://cdn.example.test/wb/locales/index.locales.cafebabe.json.gz"
+    lib_index = {
+        "lib.json.gz": {
+            "path": "lib.0001.json.gz",
+            "size": len(lib_raw),
+            "md5": hashlib.md5(lib_raw).hexdigest(),
+        }
+    }
+    locales_index = {
+        "en.json.gz": {
+            "path": "en.0001.json.gz",
+            "size": len(locale_raw),
+            "md5": hashlib.md5(locale_raw).hexdigest(),
+        },
+        "ja.json.gz": {
+            "path": "ja.0002.json.gz",
+            "size": len(locale_raw),
+            "md5": hashlib.md5(locale_raw).hexdigest(),
+        },
+    }
+    resources = {
+        lib_index_url: _gzip_json(lib_index),
+        locales_index_url: _gzip_json(locales_index),
+        "https://cdn.example.test/wb/lib/lib.0001.json.gz": lib_raw,
+        "https://cdn.example.test/wb/locales/en.0001.json.gz": locale_raw,
+        "https://cdn.example.test/wb/locales/ja.0002.json.gz": locale_raw,
+    }
+    calls: list[str] = []
+
+    def fake_fetch(url: str) -> bytes:
+        calls.append(url)
+        return resources[url]
+
+    save_library(
+        build_names(_sample_lib(), _sample_locale()),
+        locale="en",
+        source={
+            "lib_index_url": lib_index_url,
+            "locales_index_url": locales_index_url,
+            "locale": "en",
+        },
+    )
+
+    info = sync_library(locale="ja", fetch=fake_fetch)
+
+    assert info.locale == "ja"
+    assert "https://cdn.example.test/wb/locales/ja.0002.json.gz" in calls
+    assert "https://cdn.example.test/wb/locales/en.0001.json.gz" not in calls
+
+
+def test_resync_saved_file_source_without_locale_rejects_locale_change(tmp_path):
+    lib_path = tmp_path / "lib.json"
+    locale_path = tmp_path / "en.json"
+    lib_path.write_text(json.dumps(_sample_lib()), encoding="utf-8")
+    locale_path.write_text(json.dumps(_sample_locale()), encoding="utf-8")
+    save_library(
+        build_names(_sample_lib(), _sample_locale()),
+        locale="en",
+        source={"lib_file": str(lib_path), "locale_file": str(locale_path)},
+    )
+    with pytest.raises(LibraryError, match="requires --lib-file and --locale-file"):
+        sync_library(locale="ja")
+
+
+# --- 表示統合（キャッシュあり / フォールバック） ---
+
+
+def test_run_inventory_aligns_fullwidth_library_labels(capsys):
+    from hw_genie.core.utils import display_width, pad
+
+    _seed_cache()
+    save_library(
+        {"gear": {"1": "剣", "2": "ABC"}},
+        locale="ja",
+        source={},
+    )
+    client = MagicMock()
+    res = MagicMock()
+    res.is_success = True
+    res.detail = {"response": {"gear": {"1": 5, "2": 3}}}
+    client.call.return_value = res
+
+    run_inventory(client, show_all=True)
+
+    out = capsys.readouterr().out
+    labels = ["剣 (libId 1)", "ABC (libId 2)"]
+    width = max(display_width(label) for label in labels)
+    assert f"  {pad(labels[0], width)} : 5" in out
+    assert f"  {pad(labels[1], width)} : 3" in out
+
+
+def test_team_display_formatters_resolve_library_names():
+    from hw_genie.commands import arena as arena_mod
+    from hw_genie.commands import asgard_raid as asgard_mod
+    from hw_genie.commands import challenge as challenge_mod
+    from hw_genie.commands import invasion as invasion_mod
+    from hw_genie.commands import toe_live as toe_mod
+
+    _seed_cache()
+    arena_team = arena_mod.ArenaTeam(
+        heroes=[17, 4000],
+        pet=6000,
+        favor={17: 6000},
+        banners=[1],
+    )
+    assert arena_mod._format_team(arena_team) == (
+        "heroes [17 (Mojo), 4000 (Sigurd)], pet 6000 (Fenris), "
+        "banner 1 (War Flag of Fervor), favor 17 (Mojo)->6000 (Fenris)"
+    )
+    assert arena_mod._format_heroes_summary("17,4000,9999") == "17 (Mojo),4000 (Sigurd),9999"
+
+    asgard_team = asgard_mod.AsgardTeam(
+        boss=asgard_mod.BOSS_OSH,
+        slot=1,
+        heroes=(17, 4000),
+        pet=6000,
+        favor={17: 6000},
+    )
+    assert asgard_mod.format_team(asgard_team) == (
+        "heroes=[17 (Mojo), 4000 (Sigurd)] pet=6000 (Fenris) "
+        "favor=17 (Mojo)=6000 (Fenris)"
+    )
+
+    assert challenge_mod._format_team_ids((17, 9999)) == "17 (Mojo), 9999"
+    assert challenge_mod._format_team_list([17, 9999]) == "[17 (Mojo), 9999]"
+    assert invasion_mod._format_team_ids((17, 9999)) == "17 (Mojo),9999"
+    assert toe_mod._format_team_ids([17, 9999]) == "17 (Mojo), 9999"

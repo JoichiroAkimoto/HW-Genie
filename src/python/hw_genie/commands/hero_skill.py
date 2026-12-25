@@ -32,6 +32,7 @@ from hw_genie.core.client import (
     ResponseStatus,
 )
 from hw_genie.core.library import resolve_name
+from hw_genie.core.utils import pad
 
 logger = logging.getLogger(__name__)
 
@@ -435,8 +436,8 @@ def print_status(client: HWClient, account: str, raw: bool = False) -> None:
         print("  unmaxed skills (plan order):")
         for hero, skill in candidates:
             print(
-                f"    hero {_hero_label(hero.hero_id):<4} lv {hero.level} "
-                f"skill {_skill_label(skill.skill_id):<5} "
+                f"    hero {pad(_hero_label(hero.hero_id), 4)} lv {hero.level} "
+                f"skill {pad(_skill_label(skill.skill_id), 5)} "
                 f"(tier {skill.tier}) {skill.level}/{skill.max_level} "
                 f"(-{skill.deficit})"
             )
@@ -586,8 +587,8 @@ def run_skill_up(
     )
     for action in actions:
         print(
-            f"    hero {_hero_label(action.hero_id):<4} "
-            f"skill {_skill_label(action.skill_id):<5} "
+            f"    hero {pad(_hero_label(action.hero_id), 4)} "
+            f"skill {pad(_skill_label(action.skill_id), 5)} "
             f"(tier {action.tier}) {action.from_level} -> {action.to_level} "
             f"(+{action.levels})"
         )

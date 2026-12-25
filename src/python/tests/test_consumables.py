@@ -110,14 +110,24 @@ def test_item_label_unregistered():
 # --- parse_use_rewards / use_consumable ---
 
 
-def test_parse_use_rewards_sums_category_quantities():
-    """報酬をカテゴリ別合計に集計する（実測レスポンス準拠）。"""
+def test_parse_use_rewards_sums_item_quantities():
+    """報酬を ``category:id`` 別合計に集計する（実測レスポンス準拠）。"""
     detail = dummy.CONSUMABLE_USE_LOOT_BOX_SUCCESS["results"][0]["result"]
+    expected = {
+        "fragmentScroll:218": 5,
+        "fragmentScroll:192": 10,
+        "fragmentScroll:193": 15,
+        "fragmentScroll:216": 5,
+        "fragmentGear:91": 10,
+        "fragmentGear:93": 10,
+        "fragmentGear:171": 5,
+        "fragmentGear:94": 5,
+    }
 
     rewards = parse_use_rewards(detail, 48)
 
-    assert rewards == {"fragmentScroll": 35, "fragmentGear": 30}
-    assert parse_use_rewards(detail, 99) == {"fragmentScroll": 35, "fragmentGear": 30}  # キー不一致でもキャップ応答として集計
+    assert rewards == expected
+    assert parse_use_rewards(detail, 99) == expected  # キー不一致でもキャップ応答として集計
 
 
 def test_parse_use_rewards_scalar_values():
@@ -140,7 +150,7 @@ def test_use_consumable_success(mock_client):
     assert result.status == ResponseStatus.SUCCESS
     assert result.consumed == 48
     assert result.name == "Equipment Fragment Chest"
-    assert result.rewards["fragmentScroll"] == 35
+    assert sum(v for k, v in result.rewards.items() if k.startswith("fragmentScroll:")) == 35
 
 
 def test_use_consumable_includes_reward_choice_index(mock_client):
@@ -298,7 +308,7 @@ def test_use_consumable_capped_response_counts_actual(mock_client):
 
     assert result.status == ResponseStatus.SUCCESS
     assert result.consumed == 48  # requested (1000) ではなく実際の消費数
-    assert result.rewards["fragmentScroll"] == 5
+    assert result.rewards["fragmentScroll:218"] == 5
 
 
 def test_use_consumable_empty_response_falls_back_to_requested(mock_client):
@@ -1063,3 +1073,42 @@ def test_cmd_consumable_run_error_result_raises_cli_error(monkeypatch):
     args = SimpleNamespace(lib_ids=None, method=None, dry_run=False)
     with pytest.raises(HWCliError, match="consumable run reported errors"):
         main_mod.cmd_consumable_run(args)
+
+def test_reward_text_resolves_library_names_and_keeps_fallback():
+    from hw_genie.commands.consumables import _reward_text
+    from hw_genie.core.library import save_library
+
+    save_library(
+        {"scroll": {"218": "Sword Recipe"}, "consumable": {"17": "Bottled Energy"}},
+        locale="en",
+        source={},
+    )
+
+    assert _reward_text({"scroll:218": 5, "scroll:999": 2, "gold": 3}) == (
+        "gold x3, Sword Recipe x5, scroll:999 x2"
+    )
+    assert _reward_text({}) == "none"
+
+
+def test_run_consumable_use_prints_resolved_reward_names(mock_client, mock_sleep, capsys):
+    from hw_genie.core.library import save_library
+
+    save_library({"scroll": {"218": "Sword Recipe"}}, locale="en", source={})
+    client, mock_call = mock_client
+    inv = MagicMock()
+    inv.is_success = True
+    inv.error_name = None
+    inv.detail = {"response": {"consumable": {"215": 1}}}
+    mock_call.side_effect = [
+        inv,
+        _lootbox_success(1),
+        _res_from(dummy.INVENTORY_GET_NO_STOCK),
+    ]
+
+    results = run_consumable_use(client, lib_ids=[215])
+
+    assert results[0].status == ResponseStatus.SUCCESS
+    out = capsys.readouterr().out
+    assert "Rewards: " in out
+    assert "Sword Recipe x5" in out
+    assert "fragmentScroll:192 x10" in out

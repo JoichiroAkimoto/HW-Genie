@@ -290,8 +290,7 @@ common options:
                         --debug is also given)
 
 examples:
-  hw-genie library sync --lib-index-url <lib_index_url> --locales-index-url <locales_index_url>
-  --locale en
+  hw-genie library sync --lib-index-url <URL> --locales-index-url <URL> --locale en
   hw-genie library sync --lib-file data/lib.json.gz --locale-file data/en.json.gz
   hw-genie library sync
 ```

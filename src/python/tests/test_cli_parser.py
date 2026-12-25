@@ -1647,3 +1647,61 @@ def test_library_cli_sync_rejects_incomplete_source(monkeypatch, capsys):
     assert exc.value.code == 1
     assert "must be specified together" in capsys.readouterr().err
     assert init_calls == []
+
+def test_library_cli_status_uninitialized_text(monkeypatch, capsys):
+    init_calls = _patch_main_for_library(monkeypatch)
+    main(["library", "status"])
+    out = capsys.readouterr().out
+    assert "Library cache is not initialized." in out
+    assert "library sync --help" in out
+    assert init_calls == []
+
+
+def test_library_cli_sync_and_status_text(monkeypatch, capsys, tmp_path):
+    from hw_genie.core import library
+
+    init_calls = _patch_main_for_library(monkeypatch)
+    lib_path = tmp_path / "lib.json"
+    locale_path = tmp_path / "ja.json"
+    lib_path.write_text(
+        json.dumps(
+            {
+                "hero": {"17": {"id": 17}},
+                "inventoryItem": {"consumable": {"17": {"id": 17}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    locale_path.write_text(
+        json.dumps(
+            {
+                "LIB_HERO_NAME_17": "Mojo",
+                "LIB_CONSUMABLE_NAME_17": "Bottled Energy",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    main(
+        [
+            "library",
+            "sync",
+            "--lib-file",
+            str(lib_path),
+            "--locale-file",
+            str(locale_path),
+            "--locale",
+            "ja",
+        ]
+    )
+    sync_out = capsys.readouterr().out
+    assert "Library ready (locale=ja, 2 names)" in sync_out
+    assert "names : consumable: 1 | hero: 1" in sync_out
+    assert f"cache : {library.cache_path()}" in sync_out
+    assert f"lib_file: {lib_path.resolve()}" in sync_out
+
+    main(["library", "status"])
+    status_out = capsys.readouterr().out
+    assert "Library ready (locale=ja, 2 names)" in status_out
+    assert "names : consumable: 1 | hero: 1" in status_out
+    assert init_calls == []

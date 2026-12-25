@@ -377,3 +377,52 @@ def test_hero_raid_stops_between_missions_when_cancelled(mock_client, mock_sleep
     assert recovery_count == 0
     assert ex_info is None
     assert len(calls) == 2
+
+def test_hero_raid_resolves_mission_names(mock_client, mock_sleep, capsys):
+    from hw_genie.core.library import save_library
+
+    save_library({"mission": {"1": "Ashen Road"}}, locale="en", source={})
+    client, mock_call = mock_client
+    res_all = MagicMock()
+    res_all.is_success = True
+    res_all.detail = {"response": [{"id": 1, "triesSpent": 3}]}
+    res_success = MagicMock()
+    res_success.is_success = True
+    res_success.detail = dummy.MISSION_RAID_SUCCESS["results"][0]["result"]
+    mock_call.side_effect = [res_all, res_success]
+
+    run_hero_raid(
+        client,
+        [1, 5],
+        times=3,
+        status_check=False,
+        exchange=False,
+        verbose=True,
+    )
+
+    out = capsys.readouterr().out
+    assert "Skipping Mission ID: 1 (Ashen Road) (Already completed today)" in out
+    assert "Executing Raid for Mission ID: 5..." in out
+
+
+def test_hero_raid_failure_details_resolve_mission_names(mock_client, mock_sleep, capsys):
+    from hw_genie.core.library import save_library
+
+    save_library({"mission": {"999": "Ghost Road"}}, locale="en", source={})
+    client, mock_call = mock_client
+    res_all = MagicMock()
+    res_all.is_success = True
+    res_all.detail = {"response": []}
+    res_invalid = MagicMock()
+    res_invalid.is_success = False
+    res_invalid.error_name = "invalidMissionId"
+    res_invalid.detail = {"description": "Mission ID not found"}
+    res_exchange = MagicMock()
+    res_exchange.is_success = True
+    res_exchange.detail = dummy.INVENTORY_EXCHANGE_STONES_SINGLE["results"][0]["result"]
+    mock_call.side_effect = [res_all, res_invalid, res_exchange]
+
+    run_hero_raid(client, [999], times=3, status_check=False, exchange=False, verbose=False)
+
+    out = capsys.readouterr().out
+    assert "Hero Raid failures: 999 (Ghost Road) (invalidMissionId)" in out

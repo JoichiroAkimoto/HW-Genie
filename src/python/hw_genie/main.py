@@ -4223,7 +4223,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "sync",
         help="Fetch and cache Library ID names",
         description='Fetch lib.json.gz and <locale>.json.gz via their CDN index URLs and cache normalized names in data/library.json.\nIndex URLs come from window.NXFlashVars.index_url in the game page: lib_index and locales_index.\nWith no source options, the source saved in the cache metadata is reused.',
-        epilog='examples:\n  hw-genie library sync --lib-index-url <lib_index_url> --locales-index-url <locales_index_url> --locale en\n  hw-genie library sync --lib-file data/lib.json.gz --locale-file data/en.json.gz\n  hw-genie library sync',
+        epilog='examples:\n  hw-genie library sync --lib-index-url <URL> --locales-index-url <URL> --locale en\n  hw-genie library sync --lib-file data/lib.json.gz --locale-file data/en.json.gz\n  hw-genie library sync',
     )
     p_library_sync.add_argument("--lib-index-url", help="URL of index.lib.<hash>.json.gz")
     p_library_sync.add_argument("--locales-index-url", help="URL of index.locales.<hash>.json.gz")

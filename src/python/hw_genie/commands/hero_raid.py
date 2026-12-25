@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from typing import Any
 
+from hw_genie.core.library import id_label
 from hw_genie.core.client import (
     Emojis,
     ErrorName,
@@ -193,7 +194,7 @@ def run_hero_raid(
         tries_spent = mission_status.get(m_id, 0)
         if tries_spent > 0:
             if verbose:
-                print(f"  {Emojis.INFO}Skipping Mission ID: {m_id} (Already completed today)", flush=True)
+                print(f"  {Emojis.INFO}Skipping Mission ID: {id_label('mission', m_id)} (Already completed today)", flush=True)
             results.append(MissionResult(id=m_id, status=ResponseStatus.SKIPPED))
             continue
 
@@ -204,7 +205,7 @@ def run_hero_raid(
             if _is_cancelled():
                 break
             if verbose:
-                print(f"{Emojis.STEP}Executing Raid for Mission ID: {m_id}...", flush=True)
+                print(f"{Emojis.STEP}Executing Raid for Mission ID: {id_label('mission', m_id)}...", flush=True)
             res = client.call(payload)
 
             if not res.is_success:
@@ -292,7 +293,7 @@ def run_hero_raid(
         )
         if failed_results:
             details = ", ".join(
-                f"{r.id} ({r.name or getattr(r.status, 'value', r.status)})"
+                f"{id_label('mission', r.id)} ({r.name or getattr(r.status, 'value', r.status)})"
                 for r in failed_results
             )
             print(f"{Emojis.ERROR}Hero Raid failures: {details}", flush=True)

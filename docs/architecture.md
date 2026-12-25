@@ -44,8 +44,8 @@ flowchart LR
 | モジュール | 責務 | 主な依存先 |
 | :--- | :--- | :--- |
 | [main.py][main] | CLI ツリーの定義（`_build_parser`）、共通オプションの正規化、`init_db()`、`args.func` へのディスパッチ、単一アカウント向けハンドラ、`multi`（`cmd_multi`）のモード分岐と `run_logs` 記録 | `commands/*`, `runner.py`, `battle/engine.py`, `core/*` |
-| [runner.py][runner] | `multi` の実行基盤。アカウントごとの routine をスレッドプールで並列実行し、要約表・キャンセル・認証再取得を担う | `commands/*`, `battle/engine.py`, `core/client.py`, `core/session_manager.py`, `core/battle_log.py` |
-| [commands/*][commands] | 機能単位の実装。`HWClient` を受け取り、RPC の組み立てと表示を行う。CLI と `multi` の双方から呼ばれる | `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, 機能別の `core/*`（`shop` / `inventory` / `consumables` / `hwa_log` / `utils`）, `core/database.py`（一部）, `runner.py`（`is_cancelled` の遅延 import により commands ↔ runner は相互依存） |
+| [runner.py][runner] | `multi` の実行基盤。アカウントごとの routine をスレッドプールで並列実行し、要約表・キャンセル・認証再取得を担う | `commands/*`, `battle/engine.py`, `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, `core/library.py` |
+| [commands/*][commands] | 機能単位の実装。`HWClient` を受け取り、RPC の組み立てと表示を行う。CLI と `multi` の双方から呼ばれる | `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, `core/library.py`, 機能別の `core/*`（`shop` / `inventory` / `consumables` / `hwa_log` / `utils`）, `core/database.py`（一部）, `runner.py`（`is_cancelled` の遅延 import により commands ↔ runner は相互依存） |
 | [core/client.py][client] | `HWClient.call`（payload の前処理・リトライ・署名付き送信）、`sleep()`（レート制限）、`ResponseStatus` / `Emojis` / `HWAuthError`、アカウント解決 | `core/signing.py`, `core/session_manager.py` |
 | [core/signing.py][signing] | 送信するバイト列に対するリクエスト署名の計算 | なし |
 | [core/session_manager.py][session_manager] | アカウント単位のヘッダー・設定の保存と読み出し。署名ヘッダーの除去など境界の正規化 | `core/repository.py`, `core/signing.py` |
@@ -58,7 +58,7 @@ flowchart LR
 | [core/shop.py][shop] / [core/inventory.py][inventory] | ショップ・在庫の取得と解釈の共通ヘルパー | `core/client.py`（`core/inventory.py` は `core/consumables.py` にも依存） |
 | [core/consumables.py][consumables] | consumable の libId → `(名前, メソッド)` 定義レジストリ（名称は `core/library.py` のマスタ優先、レジストリへフォールバック） | `core/library.py`（遅延 import） |
 | [core/library.py][library] | Library ID マスタ（lib / locale JSON）の取得、`data/library.json` キャッシュ、ID→名称解決 | `core/utils.py`（`PKG_ROOT`）, `requests`（HTTP 取得） |
-| [core/utils.py][utils] | 表示幅・色・タイムゾーンなどの表示ユーティリティ | なし |
+| [core/utils.py][utils] | 表示幅・色・タイムゾーンなどの表示ユーティリティ、パッケージルート解決（`find_pkg_root` / `PKG_ROOT`） | なし |
 | [core/reload_schedule.py][reload_schedule] | Userscript に返すリロード時刻の計算 | なし |
 | [battle/engine.py][battle_engine] | 戦闘の推定・シミュレーション（ToE の live 対戦用ブリッジ / Invasion の progress 計算 / Playwright エンジンを含む） | `runner.py`（`is_cancelled` の遅延 import により engine ↔ runner は相互依存）。`main.py` / `runner.py` から定数・エンジン取得の import は engine への一方向 |
 | [commands/auth_server.py][auth_server] + [`src/userscripts/`][userscripts] | ブラウザ側で認証ヘッダーを捕捉して DB に渡す経路と、ToE / Invasion のジョブキュー | `core/auth.py`, `core/database.py`, `core/reload_schedule.py` |
@@ -68,7 +68,7 @@ flowchart LR
 ### 単一コマンド
 
 1. `main()` が `_build_parser()` で CLI ツリーを構築し、`parse_args` のあと `_normalize_parsed_args` で共通オプションを補う。
-2. `init_db()` がスキーマ版を確認し、必要なら migration と Turso 同期を行う。`completion` は DB に触れず、`sync` は版の強制検査を外して復旧経路として動く。
+2. `init_db()` がスキーマ版を確認し、必要なら migration と Turso 同期を行う。`completion` と `library` は DB に触れず、`sync` は版の強制検査を外して復旧経路として動く。
 3. `args.func`（`main.py` の `cmd_*`。多くはここから `commands/*` を呼ぶ）が処理する。
 
 ### API 呼び出し
