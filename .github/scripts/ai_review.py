@@ -323,6 +323,19 @@ def load_model_config():
         # Fallback basic config（models.json が読めなくても既定モデルと
         # Gemini / OpenCode フォールバック連鎖が成立するよう連鎖内の全モデルを定義する）
         return {
+            "helium": {
+                "name": "gemini-helium",
+                "aliases": [
+                    "gemini-helium",
+                    "helium",
+                    "gemini-4-helium",
+                ],
+                "input_cost_per_1m": 1.50,
+                "output_cost_per_1m": 7.50,
+                "max_diff_chars": 400000,
+                "provider": "gemini",
+                "thinking_level": "HIGH",
+            },
             "hydrogen": {
                 "name": "gemini-4-hydrogen",
                 "aliases": [
@@ -393,11 +406,11 @@ def load_model_config():
 
 # 既定は AI Studio の Gemini チェーン。以降のフォールバックは
 # OPENCODE_FALLBACK_MODEL_KEYS に定義された順に試す。
-DEFAULT_MODEL_KEY = "hydrogen"
+DEFAULT_MODEL_KEY = "helium"
 # Gemini チェーン全滅後に試す OpenCode モデル（models.json のキーで順序を定義）。
 OPENCODE_FALLBACK_MODEL_KEYS = ("opencode-go-deepseek-flash", "opencode-deepseek-free")
 
-GEMINI_FALLBACK_CHAIN = ("hydrogen", "flash-lite", "flash")
+GEMINI_FALLBACK_CHAIN = ("helium", "hydrogen", "flash-lite", "flash")
 
 
 def resolve_model(model_key: str, model_config: dict) -> tuple[dict, str]:
@@ -2651,7 +2664,7 @@ def main():
             and _budget_allows(start_time, POST_FALLBACK_MARGIN_SECONDS + 60)
         ):
             rebuild_prompt_for(model_info)
-            # 1) Gemini: Hydrogen -> Flash-Lite -> Flash の順に試す
+            # 1) Gemini: Helium -> Hydrogen -> Flash-Lite -> Flash の順に試す
             (
                 response,
                 used_model_name,

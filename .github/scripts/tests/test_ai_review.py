@@ -258,7 +258,7 @@ def test_models_json_uses_explicit_gemini_model_ids():
     google-genai 3.x では Gemini Developer API の既定が v1 になり、``-latest``
     系エイリアスは 404 を返す。このテストは各エントリの ``name`` フィールド
     そのものを検証する（エイリアスは対象外）。既定の flash-lite / flash と
-    hydrogen の ``name`` が明示 ID であり、provider=gemini の全エントリの
+    helium / hydrogen の ``name`` が明示 ID であり、provider=gemini の全エントリの
     ``name`` が ``-latest`` / ``-preview`` を含まないことを確認する。
     """
     path = os.path.join(os.path.dirname(__file__), "..", "models.json")
@@ -266,6 +266,7 @@ def test_models_json_uses_explicit_gemini_model_ids():
         config = json.load(f)
     assert config["flash"]["name"] == "gemini-3.8-flash"
     assert config["flash-lite"]["name"] == "gemini-3.5-flash-lite"
+    assert config["helium"]["name"] == "gemini-helium"
     assert config["hydrogen"]["name"] == "gemini-4-hydrogen"
     for key, info in config.items():
         if info.get("provider") != "gemini":
@@ -287,15 +288,25 @@ def test_resolve_model_hydrogen_alias():
     assert resolve_model("gemini-hydrogen", config)[1] == "gemini-4-hydrogen"
 
 
+def test_resolve_model_helium_alias():
+    """実 models.json で helium を解決すると正式名と thinking_level が返る。"""
+    config = _prod_model_config()
+    info, name = resolve_model("helium", config)
+    assert name == "gemini-helium"
+    assert info["thinking_level"] == "HIGH"
+    # "gemini-4-helium" エイリアスも同じ正式名へ正規化される
+    assert resolve_model("gemini-4-helium", config)[1] == "gemini-helium"
+
+
 def _prod_model_config():
     path = os.path.join(os.path.dirname(__file__), "..", "models.json")
     with open(path) as f:
         return json.load(f)
 
 
-def test_default_model_key_is_hydrogen():
-    """既定は Gemini チェーンの先頭。DeepSeek はその後（gemini-3.8-flash の次）。"""
-    assert ai_review.DEFAULT_MODEL_KEY == "hydrogen"
+def test_default_model_key_is_helium():
+    """既定は Gemini チェーンの先頭（Helium）。DeepSeek はその後（gemini-3.8-flash の次）。"""
+    assert ai_review.DEFAULT_MODEL_KEY == "helium"
     assert ai_review.OPENCODE_FALLBACK_MODEL_KEYS == (
         "opencode-go-deepseek-flash",
         "opencode-deepseek-free",
@@ -378,22 +389,43 @@ def test_workflows_have_no_stale_model_ids():
 
 
 def test_gemini_model_chain_default_order():
-    chain = ai_review._gemini_model_chain("hydrogen", _prod_model_config())
+    chain = ai_review._gemini_model_chain("helium", _prod_model_config())
     assert [name for _, _, name in chain] == [
+        "gemini-helium",
         "gemini-4-hydrogen",
         "gemini-3.5-flash-lite",
         "gemini-3.8-flash",
     ]
-    assert [info["thinking_level"] for _, info, _ in chain] == ["HIGH", "HIGH", "MEDIUM"]
+    assert [info["thinking_level"] for _, info, _ in chain] == [
+        "HIGH",
+        "HIGH",
+        "HIGH",
+        "MEDIUM",
+    ]
 
 
 def test_gemini_model_chain_starts_at_selected_model():
     config = _prod_model_config()
+    assert [name for _, _, name in ai_review._gemini_model_chain("hydrogen", config)] == [
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+    ]
     assert [name for _, _, name in ai_review._gemini_model_chain("flash-lite", config)] == [
         "gemini-3.5-flash-lite",
         "gemini-3.8-flash",
     ]
     assert [name for _, _, name in ai_review._gemini_model_chain("flash", config)] == [
+        "gemini-3.8-flash",
+    ]
+
+
+def test_gemini_model_chain_resolves_helium_alias():
+    chain = ai_review._gemini_model_chain("gemini-4-helium", _prod_model_config())
+    assert [name for _, _, name in chain] == [
+        "gemini-helium",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
         "gemini-3.8-flash",
     ]
 
@@ -1264,9 +1296,13 @@ def test_get_thinking_level_display():
 
 
 def test_models_json_per_model_default_effort():
-    """models.json の既定: flash=MEDIUM / flash-lite=HIGH / openrouter=high。"""
+    """models.json の既定: helium=HIGH / flash=MEDIUM / flash-lite=HIGH / openrouter=high。"""
     cfg = ai_review.load_model_config()
     with mock.patch.dict(os.environ, {}, clear=True):
+        helium_cfg = ai_review._build_thinking_config(cfg["helium"])
+        assert helium_cfg is not None
+        assert str(helium_cfg.thinking_level).upper().endswith("HIGH")
+
         flash_cfg = ai_review._build_thinking_config(cfg["flash"])
         assert flash_cfg is not None
         assert str(flash_cfg.thinking_level).upper().endswith("MEDIUM")
@@ -2330,6 +2366,7 @@ def test_prod_model_diff_limits():
     expected = {
         "flash": 400000,
         "flash-lite": 400000,
+        "helium": 400000,
         "hydrogen": 400000,
         "gemma": 400000,
         "openrouter-free": 500000,
@@ -2709,11 +2746,11 @@ def test_main_insufficient_budget_skips_all_providers(tmp_path, monkeypatch):
     assert "OpenCode 予算不足" in failure_text
 
 
-def test_main_opencode_without_key_falls_back_to_hydrogen(tmp_path, monkeypatch):
+def test_main_opencode_without_key_falls_back_to_helium(tmp_path, monkeypatch):
     oc, gc, orp, review = _run_main_opencode(tmp_path, monkeypatch, opencode_key=None)
     assert oc.call_count == 0
     assert gc.call_count == 1
-    assert gc.call_args.args[0][0][0] == "hydrogen"
+    assert gc.call_args.args[0][0][0] == "helium"
     assert "Gemini 本文" in review
 
 
