@@ -344,7 +344,9 @@ curl -s 'https://heroes-wb.nextersglobal.com/api/' \
 
 `response` のキーは**消費した数量**（例: `"48"`）で、その値のカテゴリ
 （`fragmentScroll` 等）ごとに `{libId: 報酬量}` として報酬が返ります。
-`hw-genie` ではこのカテゴリごとの合計を `ConsumableUseResult.rewards` に集計します。
+`hw-genie` では `category:id`（例: `fragmentScroll:218`、スカラーは `stamina` 等）
+ごとの合計を `ConsumableUseResult.rewards` に集計し、表示時はライブラリの名称
+（未登録は元のキー）に解決します。
 
 選択式報酬ボックス（Chest of X Titans / Titan of Your Choice / Artifact 系
 Chest 等）は args に `playerRewardChoiceIndex` を追加して報酬を選択します

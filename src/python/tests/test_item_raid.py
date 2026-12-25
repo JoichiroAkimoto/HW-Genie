@@ -166,3 +166,31 @@ def test_item_raid_cancelled_before_start_skips_db_payload_and_api():
     client.fetch_player_status.assert_not_called()
     client.prepare_item_payload.assert_not_called()
     client.call.assert_not_called()
+
+def test_item_raid_resolves_mission_name(mock_client, mock_sleep, capsys):
+    from hw_genie.core.library import save_library
+    from hw_genie.commands import item_raid as item_raid_mod
+
+    save_library({"mission": {"176": "Ashen Road"}}, locale="en", source={})
+    client, mock_call = mock_client
+    res_success = MagicMock()
+    res_success.is_success = True
+    res_limit = MagicMock()
+    res_limit.is_success = False
+    res_limit.error_name = "limitReached"
+    mock_call.side_effect = [res_success, res_limit]
+
+    with (
+        patch("hw_genie.commands.item_raid.resolve_account", return_value="TestUser"),
+        patch.object(item_raid_mod.SessionManager, "set_last_mission_id"),
+    ):
+        run_item_raid(
+            client,
+            {"mission_id": 176, "calls": []},
+            max_iterations=5,
+            status_check=False,
+            verbose=True,
+        )
+
+    out = capsys.readouterr().out
+    assert "Mission ID: 176 (Ashen Road)" in out

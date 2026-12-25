@@ -843,3 +843,39 @@ def test_safe_int_handles_numeric_strings_and_non_finite(value, expected):
     from hw_genie.battle.engine import _safe_int
 
     assert _safe_int(value) == expected
+
+def test_run_titan_arena_shows_library_names(monkeypatch, capsys):
+    from hw_genie.commands import titan_arena as mod
+    from hw_genie.core.library import save_library
+
+    save_library(
+        {"hero": {"1": "Aurora", "2": "Galahad", "6001": "Oliver"}},
+        locale="en",
+        source={},
+    )
+    monkeypatch.setattr(mod, "_resolve_titans", lambda client, titans: [1, 2, 6001, 4, 5])
+    monkeypatch.setattr(
+        mod,
+        "fetch_titan_arena_status",
+        lambda client: {"rivals": {"7": {"attackScore": 0, "power": 100}}},
+    )
+
+    class FakeClient:
+        def call(self, payload):
+            res = MagicMock()
+            res.is_success = True
+            res.status = ResponseStatus.SUCCESS
+            res.error_name = None
+            res.detail = {"response": {"battle": {}}}
+            return res
+
+    result = mod.run_titan_arena(
+        FakeClient(), rival_id=None, titans=None, dry_run=True
+    )
+
+    assert result["status"] == ResponseStatus.SUCCESS
+    out = capsys.readouterr().out
+    expected = "titans=[1 (Aurora), 2 (Galahad), 6001 (Oliver), 4, 5]"
+    assert "Auto-selected rival 7" in out and expected in out
+    assert "Titan Arena: rivalId=7" in out
+    assert out.count(expected) >= 2

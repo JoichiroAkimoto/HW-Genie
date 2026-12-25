@@ -958,3 +958,43 @@ def test_run_arena_auto_skips_plan_when_team_resolution_fails(monkeypatch, capsy
     out = capsys.readouterr().out
     assert "could not build the plan team" in out
     assert "trying the next recommended plan" in out
+
+def test_run_arena_auto_shows_library_names(monkeypatch, capsys):
+    from hw_genie.core.library import save_library
+
+    save_library(
+        {
+            "hero": {
+                "1": "Aurora",
+                "2": "Galahad",
+                "3": "Keira",
+                "4": "Thea",
+                "5": "Astrid",
+                "6001": "Oliver",
+                "6011": "Patron",
+            },
+            "banner": {"2": "Banner Two"},
+        },
+        locale="en",
+        source={},
+    )
+    saved = ArenaTeam(
+        heroes=list(PLAN_HEROES), pet=6009, favor={}, banners=[7]
+    )
+    _patch_auto(
+        monkeypatch,
+        candidates=[_entry(5, 222)],
+        saved_team=saved,
+        plans=lambda _defender_id: [_plan(favor={1: 6011})],
+    )
+    _patch_attack(monkeypatch)
+
+    run_arena_auto(MagicMock(), execute=True, max_attacks=1)
+
+    out = capsys.readouterr().out
+    assert "Plan: 1 (Aurora),2 (Galahad),3 (Keira),4 (Thea),5 (Astrid)" in out
+    assert "pet 6001 (Oliver) banner 2 (Banner Two)" in out
+    assert (
+        "hero(es) [2 (Galahad), 3 (Keira), 4 (Thea), 5 (Astrid)]" in out
+    )
+    assert "Favor: 1 (Aurora)=6011 (Patron)" in out

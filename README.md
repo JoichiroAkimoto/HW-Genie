@@ -46,6 +46,7 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 - **Element Gift**: 未 MAX を power 降順に 1 体ずつ MAX（レベル 30 = 65,150 コイン）まで上げ続ける `gift up` と、低 power ヒーローのギフトを drop してコインを全額回収する `gift reset`。[element-gift](.agents/skills/element-gift/SKILL.md)
 - **Hero Skill Up**: 残りのスキルポイント（`userGetInfo` の `refillable` id=2、自然回復上限 20。20 超の報告値もそのまま消費）を未 MAX スキルへ自動配分する `skill status` / `skill up`（ポイント購入は行わず、`heroUpgradeSkill` のみ送信）。実行後は状態を再読し、実測のスキル変化を RPC 成功回数と照合して報告する。`multi skill-up` は全アカウント一括（書き込みは **`--yes` 必須**）。[hero-skill](.agents/skills/hero-skill/SKILL.md)
 - **Consumable**: 所持 consumable の在庫確認（`hw-genie inventory`）と、登録済みアイテムの一括全消費（`consumable run`。1000 上限は分割、マトリョーシカ系は残りが無くなるまで自動反復、`--dry-run` 可）。[consumable](.agents/skills/consumable/SKILL.md)
+- **Library**: ゲームマスタ（Library ID 名称）を CDN の index URL またはローカル JSON から `data/library.json` へキャッシュし、クエスト報酬・ショップ・インベントリ・スキルアップ等の ID 表示をアイテム名・ヒーロー名・スキル名に解決します（`hw-genie library sync` / `library status`。未取得 ID は ID 表示へフォールバック）。[library](.agents/skills/library/SKILL.md)
 - **Guild Chat**: ギルドチャット、Area of Conquest（AoC）、個人チャット（PM）の履歴を表形式と要約で表示（`--type` / `--count` / `--raw` / `--json`）。[guild-chat](.agents/skills/guild-chat/SKILL.md) / [docs/api/CHAT_API.md](docs/api/CHAT_API.md)
 - **Challenge**: 個人チャットのフレンドリーチャレンジ送信・承諾・バトル（送信側・受信側のどちらでも可、`messageId` 自動特定、`multi challenge` 一括実行）。[challenge](.agents/skills/challenge/SKILL.md) / [docs/api/CHAT_API.md](docs/api/CHAT_API.md)
 - **Titan Arena (ToE)**（開発中・実験的）: 状態確認は API のみ。Raid 攻略（`--engine hybrid`）・個別戦（`--engine live`）は Dev userscript（auth-server + ToE ブリッジ）が必要で、**通常版 userscript では動作しません**。v302 以降の個別戦/壁はゲームクライアントでの実戦が必要で、API 単独では攻略できません。Dev 版の干渉リスクは [Dev userscript（ToE / Invasion 用・開発中）](#dev-userscript) を参照してください。[titan-arena](.agents/skills/titan-arena/SKILL.md) / [docs/api/GUILD_API.md#titan-arena-toe](docs/api/GUILD_API.md#titan-arena-toe)
@@ -78,7 +79,7 @@ uv sync --locked
 - Turso を使う場合（Sync レプリカまたはリモート URL）や、環境変数を `.env` で設定したい場合は `cp .env.example .env` で作成します（`.env` は git 管理外）。ローカル SQLite だけなら `.env` なしでも動きます。ホスト実行時は `.env` がシェル環境変数より優先されますが、Docker Compose の `${VAR}` 補間では逆にシェル環境変数が `.env` より優先されるため、Compose 利用時は同じキーをシェルに残さないでください（または `.env` と一致させてください）。Docker Compose で `.env` の値がコンテナへ渡るのは、`docker-compose.yml` の `environment` で `${VAR}` 補間している変数のみです（`HW_GENIE_AUTH_PORT: 8765` のような固定値は `docker-compose.yml` の編集が必要）。`HWGENIE_TZ` 等を追加する場合は `HWGENIE_TZ: ${HWGENIE_TZ:-}` のように補間で追加するか、ホスト直接実行時に `.env` を使ってください。
 - `data/` はリポジトリに含まれるので事前作成は不要です（DB・ログ・セッション等の中身は git 管理外）。
 - 既存の `.venv` が古い Python のままの場合は、一度 `.venv` を削除してから `uv sync --locked` を実行してください（`.github/scripts` のテストも含めた同期は[検証](#検証)を参照）。`.python-version`（3.15）は Nix の `python315` と揃えるため minor 固定です。CLI リファレンスの生成・検証は CI と同じ Python 3.15.3 で行います。ローカルで再生成する場合は `uv run --isolated --python 3.15.3 --locked python .github/scripts/generate_cli_reference.py` を実行してください（メインの `.venv` は置き換えません）。生成・検証には Python 3.15.3 が必須で、3.15.3 以外の Python で実行すると exit 2 で失敗します。
-- 手動の curl 認証だけを使う場合は、手順2・3（認証サーバーと Userscript）をスキップして[認証方法](#認証方法)へ進んでください。
+- 手動の curl 認証だけを使う場合は、手順2・3（認証サーバーと Userscript）をスキップし、必要なら手順4の Library 同期を行ってから[認証方法](#認証方法)へ進んでください。
 
 ### 2. 認証サーバーを起動
 
@@ -130,7 +131,23 @@ ToE の実戦（`--engine hybrid` / `--engine live`）と Invasion のボス戦�
 - Invasion の `--engine hybrid` には `configGetter` 対応の Dev 版 1.0.40 以降が必要です。Invasion は `--engine playwright` も選択できますが、別途 Playwright 環境が必要です。
 - `--dry-run` や状態取得など API のみで完結する操作は通常版でも動作します。
 
-### 4. 動作確認と最初の実行
+### 4. Library マスタを同期（推奨）
+
+アイテム名・ヒーロー名・スキル名を CLI 表示に出すため、ゲームマスタの名称キャッシュを作成します。ゲームページのブラウザ DevTools で `window.NXFlashVars.index_url` を確認し、`lib_index` と `locales_index` の URL を指定して同期します（キャッシュは `data/library.json`、Turso には同期しません）。
+
+```bash
+uv run hw-genie library sync \
+  --lib-index-url '<NXFlashVars.index_url.lib_index>' \
+  --locales-index-url '<NXFlashVars.index_url.locales_index>' \
+  --locale en
+uv run hw-genie library status
+```
+
+- Docker Compose の場合は `docker compose run --rm cli hw-genie library sync ...` で同じ操作ができ、`./data` にキャッシュが保存されます。
+- ゲーム更新で index hash が変わった場合は新しい URL で再実行してください。未同期でも ID 表示で動作します。
+- 取得元は `data/library.json` に保存されるため、URL が有効な間は `uv run hw-genie library sync` だけで再同期できます。
+
+### 5. 動作確認と最初の実行
 
 ```bash
 uv run hw-genie --help
@@ -314,6 +331,11 @@ docker compose run --rm cli hw-genie multi full
 # その他のサブコマンド
 docker compose run --rm cli hw-genie multi quests --dry-run
 docker compose run --rm cli hw-genie auth --list
+docker compose run --rm cli hw-genie library sync \
+  --lib-index-url '<NXFlashVars.index_url.lib_index>' \
+  --locales-index-url '<NXFlashVars.index_url.locales_index>' \
+  --locale en
+docker compose run --rm cli hw-genie library status
 docker compose run --rm cli hw-genie multi seers-game --dry-run
 
 # ホスト上で直接実行する場合
@@ -337,7 +359,7 @@ uv run hw-genie multi full
 - `multi <mode> --dry-run`: 対応は `quests` / `consumable` / `seers-game` / `fats-wish` / `invasion` / `power-tournament` / `gift-up` / `gift-reset` / `skill-up` / `challenge` / `asgard-raid` / `arena-watch` のみ。`daily` / `full` / `asgard-shop` / `toe` / `battle` では exit 2。
 - 呼び出し形式: `hw-genie multi <mode> [accounts...] [mode-options] [--parallel N] [--debug]`（例: `hw-genie multi toe --engine live --parallel 1 Alice`、`hw-genie multi daily Alice --iterations 5`）。`<mode>` は必須で17モードのいずれか、モード固有オプションはモードより後ろに置きます。`--parallel` / `--debug` はモードの前後どちらに置いても構いません（正規形はモード後）。ロングオプションは完全な綴りで記述します（省略形は受け付けません）。モード省略（裸の `multi`）、モード固有オプションの前置、および他のモードのオプションは起動前にエラー（exit 2）になります。
 - `--quiet`: 進捗・ステップログを抑止します（結果サマリーとエラーは表示します。`--debug` を同時指定した場合は quiet は無効になります）。同時実行数は環境変数 `HW_MAX_PARALLEL` で制限できます（0 / 未設定 = アカウント数 = 事実上無制限）。
-- `--json` 対応（単体コマンドのみ。`multi` 配下は対応しません）: `auth --list` / `--list-names`、`log ls` / `log show`、`db-check`、`arena status` / `arena top`、`quests`、`chat`、`power-tournament`、`gift status`、`skill status`、`inventory`。失敗アカウントがある場合はサマリー後に再実行コマンドを表示します。
+- `--json` 対応（単体コマンドのみ。`multi` 配下は対応しません）: `auth --list` / `--list-names`、`log ls` / `log show`、`db-check`、`arena status` / `arena top`、`quests`、`chat`、`power-tournament`、`gift status`、`skill status`、`inventory`、`library sync` / `library status`。失敗アカウントがある場合はサマリー後に再実行コマンドを表示します。
 
 ### Turso の利用
 
@@ -477,7 +499,7 @@ HW-Genie の開発を継続・改善するために、[GitHub Sponsors](https://
 <details>
 <summary><strong>Q. アカウントはどうやって指定しますか</strong></summary>
 
-`-a` / `--account` オプションでプレイヤー名を指定します。`-a` / `--account` と `--debug`・`--quiet` はトップレベル先頭を含む任意の階層に置けます（正規形は葉の直前。同じオプションを複数階層に書いた場合は最後の指定が勝ちます）。アカウントを受け付けない `log` / `auth-server` / `multi`（`multi` は位置引数 accounts で指定）は `-a/--account` を受け付けません。登録アカウントが 1 件のみの場合は自動選択されます。複数アカウントを扱う場合は `hw-genie multi <mode>` を使います。
+`-a` / `--account` オプションでプレイヤー名を指定します。`-a` / `--account` と `--debug`・`--quiet` はトップレベル先頭を含む任意の階層に置けます（正規形は葉の直前。同じオプションを複数階層に書いた場合は最後の指定が勝ちます）。アカウントを受け付けない `log` / `auth-server` / `multi`（`multi` は位置引数 accounts で指定）/ `sync` / `db-check` / `completion` / `library` は `-a/--account` を受け付けません。登録アカウントが 1 件のみの場合は自動選択されます。複数アカウントを扱う場合は `hw-genie multi <mode>` を使います。
 </details>
 
 <details>

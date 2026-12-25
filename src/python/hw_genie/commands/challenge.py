@@ -38,6 +38,7 @@ from hw_genie.core.client import (
     ResponseStatus,
     _safe_int,
 )
+from hw_genie.core.library import id_label
 from hw_genie.core.utils import display_timezone_name, format_timestamp_for_display
 
 CHALLENGE_TYPES = ("titan", "hero")
@@ -115,6 +116,14 @@ def validate_user_id(value: Any) -> str:
     if not text or not (text.isascii() and text.isdigit()) or int(text) <= 0:
         raise ChallengeError(f"Invalid userId: {value!r} (numeric player id required).")
     return text
+
+
+def _format_team_ids(team: tuple[int, ...] | list[int]) -> str:
+    return ", ".join(id_label("hero", unit_id) for unit_id in team)
+
+
+def _format_team_list(team: tuple[int, ...] | list[int]) -> str:
+    return f"[{_format_team_ids(team)}]"
 
 
 def validate_heroes(heroes: Any) -> tuple[int, ...]:
@@ -465,7 +474,7 @@ def run_challenge_send(
     )
     print(
         f"{Emojis.START}[{account_alias}] Sending {resolved_type} challenge to "
-        f"{peer_id} with target team ({len(team)} unit(s)): {', '.join(map(str, team))}"
+        f"{peer_id} with target team ({len(team)} unit(s)): {_format_team_ids(team)}"
     )
     if dry_run:
         print(f"{Emojis.INFO} Dry run: chatSendChallenge was not called.")
@@ -559,7 +568,7 @@ def run_challenge_accept(
     print(
         f"{Emojis.STEP}[{account_alias}] Battling {challenge_type} challenge "
         f"#{target.message_id} ({direction}) with {len(team)} unit(s): "
-        f"{', '.join(map(str, team))}"
+        f"{_format_team_ids(team)}"
     )
     if dry_run:
         print(f"{Emojis.INFO} Dry run: chatAcceptChallenge was not called.")
@@ -716,8 +725,8 @@ def run_challenge_battle(
         print(
             f"{Emojis.INFO}Dry run: {sender_alias} ({sender_id}) would send a "
             f"{resolved_type} challenge to {accept_alias} ({accept_id}) "
-            f"with target team {list(sender_team)}, and {accept_alias} would battle it "
-            f"with {list(accept_team)}."
+            f"with target team {_format_team_list(sender_team)}, and {accept_alias} would battle it "
+            f"with {_format_team_list(accept_team)}."
         )
         return None
 
@@ -797,8 +806,8 @@ def run_challenge_self_battle(
     if dry_run:
         print(
             f"{Emojis.INFO}Dry run: {account_alias} would send a {resolved_type} "
-            f"challenge to {peer_id} with target team {list(target_team)} and battle "
-            f"it on the same account with {list(accept_team)}."
+            f"challenge to {peer_id} with target team {_format_team_list(target_team)} and battle "
+            f"it on the same account with {_format_team_list(accept_team)}."
         )
         return None
 

@@ -38,6 +38,7 @@ from hw_genie.core.client import (
     raise_if_unexpected,
     response_error_name,
 )
+from hw_genie.core.library import format_reward_key
 from hw_genie.core.utils import merge_reward_entries, safe_int
 
 # 1 回の wheelOfFortune_spin で指定できる最大個数。
@@ -391,7 +392,8 @@ def _format_reward_dict(rewards: dict[str, int]) -> str:
     if not rewards:
         return "none"
     return ", ".join(
-        f"{key} x{amount}" for key, amount in sorted(rewards.items())
+        f"{format_reward_key(key)} x{amount}"
+        for key, amount in sorted(rewards.items())
     )
 
 
@@ -648,7 +650,8 @@ def _print_summary(result: FatsWishResult, prefix: str) -> None:
         )
     if result.rewards:
         rewards_str = ", ".join(
-            f"{key} x{amount}" for key, amount in sorted(result.rewards.items())
+            f"{format_reward_key(key)} x{amount}"
+            for key, amount in sorted(result.rewards.items())
         )
         print(f"  {Emojis.INFO}{prefix}Rewards: {rewards_str}", flush=True)
     if result.failed:

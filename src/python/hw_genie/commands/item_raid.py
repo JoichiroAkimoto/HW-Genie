@@ -1,6 +1,7 @@
 from typing import Any
 
 from hw_genie.core.client import Emojis, HWClient, resolve_account
+from hw_genie.core.library import id_label
 from hw_genie.core.utils import print_player_status
 from hw_genie.core.session_manager import SessionManager
 
@@ -72,7 +73,8 @@ def run_item_raid(
 
     if verbose:
         print(
-            f"\n{Emojis.START}Starting Item Raid (Max: {max_iterations}, Mission ID: {mission_id})...",
+            f"\n{Emojis.START}Starting Item Raid (Max: {max_iterations}, "
+            f"Mission ID: {id_label('mission', mission_id) if mission_id else mission_id})...",
             flush=True,
         )
 

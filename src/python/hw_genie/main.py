@@ -56,6 +56,7 @@ _NamespaceT = TypeVar("_NamespaceT")
 
 if TYPE_CHECKING:
     from hw_genie.core.database import RunLog
+    from hw_genie.core.library import LibraryInfo
 
 _SENSITIVE_HEADER_PREFIXES = ("x-auth-", "authorization", "cookie")
 
@@ -591,6 +592,71 @@ def cmd_inventory(args: argparse.Namespace) -> None:
         print(json.dumps(raw, indent=2))
 
 
+def _print_library_summary(info: "LibraryInfo", *, as_json: bool = False) -> None:
+    from hw_genie.core.library import cache_path
+
+    if as_json:
+        payload = {
+            "initialized": True,
+            "locale": info.locale,
+            "fetched_at": info.fetched_at,
+            "source": info.source,
+            "cache": str(cache_path()),
+            "counts": {category: len(entries) for category, entries in sorted(info.names.items())},
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    counts = " | ".join(
+        f"{category}: {len(entries)}" for category, entries in sorted(info.names.items())
+    )
+    print(f"{Emojis.SUCCESS}Library ready (locale={info.locale}, {sum(len(v) for v in info.names.values())} names)")
+    print(f"  cache : {cache_path()}")
+    if info.fetched_at:
+        print(f"  fetched: {info.fetched_at}")
+    if counts:
+        print(f"  names : {counts}")
+    if info.source:
+        for key, value in info.source.items():
+            print(f"  {key}: {value}")
+
+
+def cmd_library_sync(args: argparse.Namespace) -> None:
+    """ライブラリマスタを取得してキャッシュを更新する。"""
+    from hw_genie.core.library import sync_library
+
+    info = sync_library(
+        lib_index_url=args.lib_index_url,
+        locales_index_url=args.locales_index_url,
+        locale=args.locale,
+        lib_file=args.lib_file,
+        locale_file=args.locale_file,
+    )
+    _print_library_summary(info, as_json=bool(getattr(args, "json", False)))
+
+
+def cmd_library_status(args: argparse.Namespace) -> None:
+    """ライブラリキャッシュの状態を表示する。"""
+    from hw_genie.core.library import cache_path, load_library
+
+    info = load_library()
+    if info is None:
+        if bool(getattr(args, "json", False)):
+            print(
+                json.dumps(
+                    {"initialized": False, "cache": str(cache_path())},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(
+                f"{Emojis.WARNING}Library cache is not initialized. "
+                "Run `hw-genie library sync --help` for setup options."
+            )
+        return
+    _print_library_summary(info, as_json=bool(getattr(args, "json", False)))
+
+
 def cmd_consumable_run(args: argparse.Namespace) -> None:
     """登録済み consumable の一括消費"""
     from hw_genie.commands.consumables import run_consumable_use
@@ -1081,6 +1147,7 @@ def cmd_arena_attack(args: argparse.Namespace) -> None:
     """Attack a player ranked above the current account."""
     from hw_genie.commands.arena import (
         ArenaError,
+        _format_hero_ids,
         fetch_arena_status,
         load_arena_presets,
         load_arena_snapshot,
@@ -1141,7 +1208,7 @@ def cmd_arena_attack(args: argparse.Namespace) -> None:
     )
     if missing:
         print(
-            f"⚠️  No favor entry for heroes: {', '.join(map(str, missing))}",
+            f"⚠️  No favor entry for heroes: {_format_hero_ids(missing)}",
             file=sys.stderr,
         )
     if snapshot is not None:
@@ -3408,7 +3475,7 @@ def cmd_completion(args: argparse.Namespace) -> None:
 
 
 _ACCOUNT_LESS_COMMANDS = frozenset(
-    {"multi", "log", "auth-server", "sync", "db-check", "completion"}
+    {"multi", "log", "auth-server", "sync", "db-check", "completion", "library"}
 )
 
 _MULTI_MODES = (
@@ -4135,6 +4202,52 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_common_options(p_shop)
     p_shop.set_defaults(func=cmd_shop)
+
+    # Library (ゲームマスタの取得・キャッシュ・名称解決)
+    p_library = _subparser(
+        subparsers,
+        "library",
+        help="Game master data (Library ID names) cache",
+        usage='hw-genie library [-h] <subcommand>',
+        description='Manage the cached game master data used to resolve item, hero, and skill names.\nChoose sync to fetch lib/locale JSON via CDN index URLs or local files; status to inspect the cache.',
+    )
+    _add_common_options(p_library, account=False)
+    library_sub = p_library.add_subparsers(
+        prog="hw-genie library",
+        metavar="<subcommand>",
+        dest="library_action",
+        help="Library operation",
+        required=True,
+    )
+    p_library_sync = _subparser(
+        library_sub,
+        "sync",
+        help="Fetch and cache Library ID names",
+        description='Fetch lib.json.gz and <locale>.json.gz via their CDN index URLs and cache normalized names in data/library.json.\nIndex URLs come from window.NXFlashVars.index_url in the game page: lib_index and locales_index.\nWith no source options, the source saved in the cache metadata is reused.',
+        epilog='examples:\n  hw-genie library sync --lib-index-url <URL> --locales-index-url <URL> --locale en\n  hw-genie library sync --lib-file data/lib.json.gz --locale-file data/en.json.gz\n  hw-genie library sync',
+    )
+    p_library_sync.add_argument("--lib-index-url", help="URL of index.lib.<hash>.json.gz")
+    p_library_sync.add_argument("--locales-index-url", help="URL of index.locales.<hash>.json.gz")
+    p_library_sync.add_argument(
+        "--locale",
+        default=None,
+        help="Locale code to fetch (default: saved locale or en)",
+    )
+    p_library_sync.add_argument("--lib-file", help="Local lib.json(.gz) path (offline import)")
+    p_library_sync.add_argument("--locale-file", help="Local locale JSON(.gz) path (offline import)")
+    _output_group(p_library_sync).add_argument("--json", action="store_true", help="Print summary as JSON")
+    _add_common_options(p_library_sync, account=False)
+    p_library_sync.set_defaults(func=cmd_library_sync)
+
+    p_library_status = _subparser(
+        library_sub,
+        "status",
+        help="Show Library ID cache status",
+        description='Show the cached Library ID names summary and source metadata.\nRead-only.',
+    )
+    _output_group(p_library_status).add_argument("--json", action="store_true", help="Print status as JSON")
+    _add_common_options(p_library_status, account=False)
+    p_library_status.set_defaults(func=cmd_library_status)
 
     # Inventory (consumable 等の在庫表示)
     p_inventory = _subparser(
@@ -6248,6 +6361,7 @@ def main(argv: Iterable[str] | None = None) -> None:
     from hw_genie.commands.challenge import ChallengeError
     from hw_genie.core.client import HWAuthError
     from hw_genie.core.database import SchemaVersionError, init_db
+    from hw_genie.core.library import LibraryError
 
     setup_logging(getattr(args, "debug", False), quiet=getattr(args, "quiet", False))
     set_quiet(
@@ -6265,8 +6379,8 @@ def main(argv: Iterable[str] | None = None) -> None:
         # refreshes the replica. Every other command enforces it.
         if args.command == "sync":
             init_db(enforce_version=False)
-        elif args.command == "completion":
-            # The completion script comes from the parser tree only.
+        elif args.command in {"completion", "library"}:
+            # completion is parser-only; library manages its own local cache.
             pass
         else:
             init_db()
@@ -6290,6 +6404,7 @@ def main(argv: Iterable[str] | None = None) -> None:
         SkillReadError,
         SeersGameReadError,
         FatsWishReadError,
+        LibraryError,
     ) as e:
         print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
         sys.exit(1)

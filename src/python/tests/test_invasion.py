@@ -384,6 +384,8 @@ def test_dry_run_only_reads_state_inventory_and_shop(mock_client, mock_sleep, ca
     out = capsys.readouterr().out
     assert "Dry-run: no Invasion operations executed." in out
     assert "[Alice]" in out
+    assert "4050: Lv3" in out
+    assert "team: 4054,4014,4051,4050,4010" in out
 
 
 def test_dry_run_headers_show_boss_id_and_default_lives(
@@ -520,6 +522,7 @@ def test_full_run_rolls_emblem_selects_shop_ends_battles(mock_client, mock_sleep
     out = capsys.readouterr().out
     assert "Selected emblem: 8006" in out
     assert "bossStart id=2758" in out
+    assert "team=4054,4014,4051,4050,4010 kind=titan" in out
 
 
 def test_shop_phase_buys_target_and_random_then_stops_without_coins(mock_client, mock_sleep):
@@ -6377,3 +6380,146 @@ def test_farm_does_not_duplicate_interrupted_message(
     assert result.is_failure is False
     out = capsys.readouterr().out
     assert out.count("Interrupted by user.") == 1
+
+def test_summarize_invasion_team_uses_library_names_and_fallback(capsys):
+    from hw_genie.commands.invasion import InvasionResult
+    from hw_genie.core.library import save_library
+    from hw_genie.runner import summarize_invasion
+
+    result = InvasionResult(chapter_id=CHAPTER_ID, team=(4054, 4014))
+    save_library(
+        {"hero": {"4054": "A", "4014": "B"}},
+        locale="en",
+        source={},
+    )
+    summarize_invasion([("Alice", (result, None))])
+    out = capsys.readouterr().out
+    assert "team 4054 (A),4014 (B)" in out
+
+    save_library({}, locale="en", source={})
+    summarize_invasion([("Alice", (result, None))])
+    out = capsys.readouterr().out
+    assert "team 4054,4014" in out
+
+def test_invasion_dry_run_shows_library_names_for_fragments_and_team(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.commands.invasion import run_invasion
+    from hw_genie.core.library import save_library
+
+    save_library(
+        {
+            "hero": {
+                "4050": "Fifty",
+                "4051": "FiftyOne",
+                "4054": "FiftyFour",
+                "4010": "Ten",
+                "4014": "Fourteen",
+            }
+        },
+        locale="en",
+        source={},
+    )
+    client, mock_call = mock_client
+    fragments = {"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1}
+    info = _info([_boss_payload(2758, wins=0)], fragments=fragments)
+    mock_call.side_effect = [
+        _res_from(info),
+        _res_from(TITAN_SHOP_ALL),
+        _res_from({"coin": {"1080": 42}}),
+        _res_from({"id": 2064, "slots": {}}),
+    ]
+
+    result = run_invasion(client, dry_run=True, account_alias="Alice")
+
+    assert result.is_failure is False
+    out = capsys.readouterr().out
+    assert "4050 (Fifty): Lv3" in out
+    assert "4051 (FiftyOne): Lv3" in out
+    assert (
+        "team: 4054 (FiftyFour),4014 (Fourteen),4051 (FiftyOne),"
+        "4050 (Fifty),4010 (Ten)"
+    ) in out
+
+
+def test_invasion_boss_start_shows_library_names(mock_client, mock_sleep, capsys):
+    from hw_genie.commands.invasion import run_invasion
+    from hw_genie.core.library import save_library
+
+    save_library(
+        {
+            "hero": {
+                "4054": "FiftyFour",
+                "4014": "Fourteen",
+                "4051": "FiftyOne",
+                "4050": "Fifty",
+                "4010": "Ten",
+            }
+        },
+        locale="en",
+        source={},
+    )
+    client, mock_call = mock_client
+    state = {"finished": 0}
+
+    def info_for_state() -> dict:
+        if state["finished"] >= 2:
+            actions = [
+                _boss_payload(2758, wins=1),
+                _boss_payload(2759, wins=1, prev_defeated=True),
+            ]
+        elif state["finished"] == 1:
+            actions = [
+                _boss_payload(2758, wins=1),
+                _boss_payload(2759, wins=0, prev_defeated=True),
+            ]
+        else:
+            actions = [
+                _boss_payload(2758, wins=0),
+                _boss_payload(2759, wins=0, prev_defeated=False),
+            ]
+        return _info(
+            actions,
+            fragments={"4050": 3, "4051": 3, "4054": 3, "4010": 1, "4014": 1},
+        )
+
+    emblem_rolls = {"count": 0}
+
+    def fake_call(payload, **kwargs):
+        call = payload["calls"][0]
+        name = call["name"]
+        if name == ApiAction.INVASION_GET_INFO:
+            return _res_from(info_for_state())
+        if name == ApiAction.INVASION_ROLL_EMBLEMS:
+            emblem_rolls["count"] += 1
+            if emblem_rolls["count"] == 1:
+                return _res_from({"emblemIds": [], "rerollsUsed": 0, "rerollsLeft": 0})
+            return _res_from({"emblemIds": [8006, 8008], "rerollsUsed": 0, "rerollsLeft": 0})
+        if name == ApiAction.INVASION_SELECT_EMBLEM:
+            return _res_from({"error": False})
+        if name == ApiAction.SHOP_GET_ALL:
+            return _res_from(TITAN_SHOP_ALL)
+        if name == ApiAction.INVENTORY_GET:
+            return _res_from({"coin": {"1080": 0}})
+        if name == ApiAction.SHOP_GET:
+            return _res_from({"id": 2064, "slots": {}})
+        if name == ApiAction.INVASION_BOSS_START:
+            return _res_from(_battle(int(call["args"]["id"])))
+        if name == ApiAction.INVASION_BOSS_END:
+            state["finished"] += 1
+            return _res_from(
+                {"replay": {}, "reward": {"coin": {"1080": 36}}, "exchangeLivesReward": None}
+            )
+        raise AssertionError(f"unexpected call: {name}")
+
+    mock_call.side_effect = fake_call
+    result = run_invasion(
+        client, chapter_id=CHAPTER_ID, engine=_FakeEngine(), account_alias="Alice"
+    )
+
+    assert result.is_failure is False
+    out = capsys.readouterr().out
+    assert (
+        "team=4054 (FiftyFour),4014 (Fourteen),4051 (FiftyOne),"
+        "4050 (Fifty),4010 (Ten) kind=titan"
+    ) in out

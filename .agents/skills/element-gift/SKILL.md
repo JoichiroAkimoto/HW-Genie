@@ -75,9 +75,9 @@ description: HW-Genie を使用してエレメントギフト（heroTitanGiftLev
 - **`gift up` の打ち切りは power 降順の先頭で途切れた地点**です。1 体の実コストが見積（65,150 − 消費済み）より安い場合、その実行では打ち切り以降を拾いません。`gift status` を見てから再実行すれば追加で上げられます。
 - **`gift up`** でバッチ内にエラーが出たヒーローは**部分成功**として記録します。エラーがコイン枯れ（`NotEnough`）なら同じ残高では次の体も失敗するため**打ち切り**、既知のヒーロー個別業務エラー（`NotAvailable`）なら**その体だけ失敗にして次の体へ継続**、それ以外（未知の名前 / 読めない形 / transport）は**打ち切り**です。部分上昇分も drop で全額回収できます。**`gift reset` は drop が資源を消費しない**ため、`NotEnough` を含む非認証の失敗でもその体を失敗計上して次の体へ継続し（認証切れだけ即中断）、実行後に失敗が残れば exit 1 です。
 - **継続した体はコストを消費していないことがあり、打ち切り地点より後の体は試行されません**（計画が「載った体すべてが cost を消費する」前提で境界を決めるため、`blocked` は計画ベースの数字のまま = 実際には買えたのに買わなかったように見える場合があります）。非コイン系で継続して打ち切ったあとは、`gift status` で残りを確認してから再実行してください。
-- **`power` が読めないヒーローは reset 対象にしません**（欠損・非数値を 0 に丸めて「閾値以下」に化けると、イベント当日に主力のギフトが落ちるため）。`Infinity` / `NaN`（`requests` の JSON デコードが通る形）も「読めない」扱い。gift が载っていて power が読めない体が 1 体でもあれば `gift reset` 実行時に警告 1 行（`N gifted hero(es) skipped: power unreadable (61, 62). …`）を出します。`up` 側も同じ方針で、読めない未 MAX 体は計画の末尾に回るだけなので警告 1 行（`N unmaxed hero(es) planned last: power unreadable (61, 62).`）を出します。`gift status` は両方の警告行を出します。
+- **`power` が読めないヒーローは reset 対象にしません**（欠損・非数値を 0 に丸めて「閾値以下」に化けると、イベント当日に主力のギフトが落ちるため）。`Infinity` / `NaN`（`requests` の JSON デコードが通る形）も「読めない」扱い。gift が载っていて power が読めない体が 1 体でもあれば `gift reset` 実行時に警告 1 行（`N gifted hero(es) skipped: power unreadable (61 (Name), 62). …`）を出します。`up` 側も同じ方針で、読めない未 MAX 体は計画の末尾に回るだけなので警告 1 行（`N unmaxed hero(es) planned last: power unreadable (61 (Name), 62).`）を出します。`gift status` は両方の警告行を出します。
 - MAX レベル 30 / コスト 65,150 はコード内定数（`GIFT_MAX_LEVEL` / `GIFT_FULL_COST`）です。サーバー側の上限がヒーローレベル等で変わる場合は実測して定数を更新してください。
-- ギフトの**表示名・ヒーロー名解決は持っていません**（`heroGetAll` は ID のみ）。出力は `hero 61 power=...` のような ID 表記です。
+- ヒーロー名は `core.library` のキャッシュ（`library sync`）から解決し、`hero 61 (Name) power=...` のように表示します。未登録・キャッシュなしは `hero 61` の ID 表記にフォールバックします。ギフトコインは `item_label(24)` で `Spark of Power (libId 24)` のように表示し、未登録時は `libId 24` です。
 - `multi gift-up --dry-run` / `multi gift-reset --dry-run` は逐次実行に強制されます（他の dry-run モードと同じ）。アカウント別サマリ表は `Account | ✅ Done | 💰 Coins | 🪙 Left | ⏭️ Blocked | ❌ Failed | ℹ️ Note` で、dry-run では**計画体数（Done 列）と計画コイン（Coins 列）**が載ります（`multi consumable --dry-run` と同じ慣習）。`Failed` 列は失敗体の**計数専用**で、理由文字列は `Note` 列に出します（`summarize_seers_game` の Note 列と同じ列分離。直近の失敗理由、無ければ `-`）。
 - 消費は大きめです（例: 75 体中 42 体の MAX 化 = 2,736,300 コイン）。先に `--limit 1` で 1 体検証してから流し込むことをおすすめします。
 
@@ -99,4 +99,4 @@ description: HW-Genie を使用してエレメントギフト（heroTitanGiftLev
   仕様の正は `docs/api/UNIT_API.md` です。
 
 ## 完了後の報告
-実行体数・消費／返却コイン・実行後の残高・合計 power の前後を報告し、打ち切り（コイン不足）や部分成功があればそのヒーロー ID と理由を明記してください。実在アカウント名は報告に含めず、`Alice` 等のプレースホルダを使ってください。
+実行体数・消費／返却コイン・実行後の残高・合計 power の前後を報告し、打ち切り（コイン不足）や部分成功があればそのヒーロー（キャッシュがあれば `hero ID (名前)`、未登録・未取得は ID）と理由を明記してください。実在アカウント名は報告に含めず、`Alice` 等のプレースホルダを使ってください。

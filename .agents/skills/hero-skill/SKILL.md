@@ -94,7 +94,7 @@ API が 20 を超える残量を報告した場合も、非負の報告値とし
 | `🔮 Points` | 実行前 -> 実行後（dry-run は実行前 -> 計画上の残り）。`skill status` と同じ `N/20` 形式（20 超は `N (natural cap 20)`）、不明なら `?` |
 | `💰 Gold` | 実測消費ゴールド（不明なら `?`、dry-run は `-`） |
 | `❌ Failed` | 失敗した RPC 件数（`result.failed`） |
-| `ℹ️ Note` | 最後の失敗理由（`result.details` の最後、なければ `result.error`。なければ `-`）。32 表示桁で切り詰め、切り詰めた場合は表の下に全文を表示 |
+| `ℹ️ Note` | 最後の失敗理由（`result.details` の最後、なければ `result.error`、なければ `result.summary`。成功・dry-run の `result.summary` はライブラリのヒーロー名・スキル名を解決し、未登録は ID 表記）。いずれもなければ `-`。32 表示桁で切り詰め、切り詰めた場合は表の下に全文を表示 |
 
 `🧩 Deficit` の未 MAX スキルは通常 4 スキル（tier 1〜4）で、未解放 tier も
 `ヒーロー level - 現在レベル` を不足分として数えます。そのため `skill status` の

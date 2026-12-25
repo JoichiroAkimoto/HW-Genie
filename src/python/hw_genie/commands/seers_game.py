@@ -24,6 +24,7 @@ from hw_genie.core.client import (
     HWClient,
     raise_if_unexpected,
 )
+from hw_genie.core.library import format_reward_key
 from hw_genie.core.utils import merge_reward_entries, safe_int
 
 # 1 ゲーム開始に消費する Seer's Coin。
@@ -397,7 +398,8 @@ def run_seers_game(
         print(f"  {Emojis.ERROR}Failed: {result.games_failed} game(s)", flush=True)
     if result.rewards:
         rewards_str = ", ".join(
-            f"{key} x{amount}" for key, amount in sorted(result.rewards.items())
+            f"{format_reward_key(key)} x{amount}"
+            for key, amount in sorted(result.rewards.items())
         )
         print(f"  {Emojis.INFO}Rewards: {rewards_str}", flush=True)
     if result.last_error:

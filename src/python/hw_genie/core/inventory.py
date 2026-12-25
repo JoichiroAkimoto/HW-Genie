@@ -3,8 +3,9 @@
 ``inventoryGet`` のレスポンスは ``response.<カテゴリ> = {libId: 個数}`` という
 構造（カテゴリ: ``consumable`` / ``gear`` / ``scroll`` / ``fragmentScroll`` /
 ``fragmentGear`` 等）。消費系（``consumableUseLootBox`` 等）のレスポンスは
-``response.<消費数> = {カテゴリ: {libId: 報酬量}}`` のため、カテゴリ別の
-合計報酬量に集計して返す。
+``response.<消費数> = {カテゴリ: {libId: 報酬量}}`` のため、``category:id``
+（スカラーは ``category``）ごとの報酬量に集計して返す。表示時は ``category:id``
+をライブラリの名称へ解決し、未登録はキーのまま表示する。
 
 認証エラー（HWAuthError）以外の失敗は ``InventoryReadError`` で表し、
 消費自体の失敗は呼び出し側で判定できるよう ``ConsumableUseResult`` に
@@ -51,7 +52,7 @@ class ConsumableUseResult:
     name: str | None = None
     stock: int = 0  # 直近ラウンドの在庫（dry-run では消費予定数）
     consumed: int = 0  # 実際に消費した数（dry-run では 0）
-    rewards: dict[str, int] = field(default_factory=dict)  # カテゴリ → 合計報酬量
+    rewards: dict[str, int] = field(default_factory=dict)  # category:id → 合計報酬量（スカラーは category）
     status: ResponseStatus = ResponseStatus.ERROR
     error_name: str | None = None
 
@@ -88,7 +89,7 @@ def fetch_inventory(client: HWClient) -> InventorySnapshot:
 
 
 def parse_use_rewards(detail: Any, amount: int) -> dict[str, int]:
-    """consumableUse* のレスポンスから報酬をカテゴリ別合計に集計する。
+    """consumableUse* のレスポンスから報酬を ``category:id`` 別合計に集計する。
 
     形式: ``response[str(amount)] = {カテゴリ: {libId: 報酬量}}``。値が
     辞書でない（``"stamina": 120`` のようなスカラー）場合はその値をそのまま
@@ -116,14 +117,18 @@ def parse_use_rewards(detail: Any, amount: int) -> dict[str, int]:
 
 
 def _merge_rewards(rewards: dict[str, int], payload: dict[str, Any]) -> None:
-    """response 内の 1 報酬ブロックをカテゴリ別合計へ足し込む。"""
+    """response 内の 1 報酬ブロックを ``category:id``（スカラーは category）ごとに足し込む。"""
     for category, value in payload.items():
         if isinstance(value, dict):
-            total = sum(_safe_int(qty) for qty in value.values())
+            for item_id, qty in value.items():
+                amount = _safe_int(qty)
+                if amount > 0:
+                    key = f"{category}:{item_id}"
+                    rewards[key] = rewards.get(key, 0) + amount
         else:
             total = _safe_int(value)
-        if total > 0:
-            rewards[category] = rewards.get(category, 0) + total
+            if total > 0:
+                rewards[category] = rewards.get(category, 0) + total
 
 
 def _actual_consumed(detail: Any, requested: int) -> int:

@@ -46,10 +46,23 @@ from hw_genie.core.client import (
     raise_if_unexpected,
     response_error_name,
 )
+from hw_genie.core.library import id_label
 from hw_genie.core.shop import ShopReadError, fetch_shops, is_bought
 from hw_genie.core.utils import merge_reward_entries, safe_int
 
 logger = logging.getLogger(__name__)
+
+def _format_team_ids(team: tuple[int, ...] | list[int]) -> str:
+    return ",".join(id_label("hero", unit_id) for unit_id in team)
+
+
+def _format_fragment_levels(levels: dict[Any, Any]) -> str:
+    if not levels:
+        return "-"
+    return ", ".join(
+        f"{id_label('hero', unit_id)}: Lv{level}" for unit_id, level in levels.items()
+    )
+
 
 #: ストールコインの coin ID。
 EVENT_COIN_ID = 1080
@@ -1685,8 +1698,10 @@ def _run_invasion_impl(
             )
             is not None
         ]
+        team_text = _format_team_ids(result.team) if result.team else "-"
+        fragments_text = _format_fragment_levels(levels)
         print(
-            f"{Emojis.INFO}{prefix}Fragments: {levels} | team: {result.team or '-'} | "
+            f"{Emojis.INFO}{prefix}Fragments: {fragments_text} | team: {team_text} | "
             f"shop: {shop_id} | "
             f"stall coins: {coin} | "
             f"desired shop slots: {desired or 'none'}",
@@ -1896,9 +1911,10 @@ def _run_invasion_impl(
             print(f"{Emojis.ERROR}{prefix}bossStart failed: {exc}", flush=True)
             return result
         result.battles_attempted += 1
+        team_text = _format_team_ids(team)
         print(
             f"  Result: {prefix}{Emojis.START}bossStart id={boss_id} "
-            f"team={','.join(str(unit_id) for unit_id in team)} kind={kind}.",
+            f"team={team_text} kind={kind}.",
             flush=True,
         )
         if not start_response.get("type"):

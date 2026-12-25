@@ -1892,3 +1892,149 @@ def test_cmd_skill_passes_resolved_alias_when_account_is_omitted(monkeypatch):
     )
     main.cmd_skill(_skill_cmd_args("up", account=None))
     assert captured["up_alias"] == "Alice"
+
+
+def test_run_skill_up_prints_hero_and_skill_names_when_library_is_cached(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.core.library import build_names, save_library
+
+    save_library(
+        build_names(
+            {
+                "hero": {"1": {"id": 1}},
+                "skill": {
+                    "10": {"id": 10},
+                    "11": {"id": 11},
+                    "12": {"id": 12},
+                    "13": {"id": 13},
+                },
+            },
+            {
+                "LIB_HERO_NAME_1": "Mojo",
+                "LIB_SKILL_10": "Tornado",
+            },
+        ),
+        locale="en",
+        source={},
+    )
+    client, mock_call = mock_client
+    heroes = _heroes_payload(_hero(1, skills={10: 129, 11: 130, 12: 130, 13: 130}))
+    after = _heroes_payload(_hero(1, skills={10: 130, 11: 130, 12: 130, 13: 130}))
+    mock_call.side_effect = [
+        _res(_state_detail(heroes, points=1, gold=100)),
+        _upgrade_ok(),
+        _res(_state_detail(after, points=0, gold=70)),
+    ]
+
+    result = run_skill_up(client, account_alias="Alice", confirm=True)
+
+    assert not result.is_failure
+    out = capsys.readouterr().out
+    assert "hero 1 (Mojo)" in out
+    assert "skill 10 (Tornado)" in out
+    assert "✅ [1/1] hero 1 (Mojo) skill 10 (Tornado)" in out
+    assert result.summary == "1 (Mojo):10 (Tornado) +1"
+
+def test_print_status_shows_library_names_for_hero_and_skill(mock_client, capsys):
+    from hw_genie.core.library import save_library
+
+    save_library(
+        {"hero": {"1": "オーロラ"}, "skill": {"10": "全幅スキル"}},
+        locale="ja",
+        source={},
+    )
+    client, mock_call = mock_client
+    mock_call.return_value = _res(
+        _state_detail(_heroes_payload(_hero(1, skills={10: 128, 11: 130, 12: 130, 13: 130})))
+    )
+
+    print_status(client, "Alice")
+
+    out = capsys.readouterr().out
+    assert "hero 1 (オーロラ)" in out
+    assert "skill 10 (全幅スキル)" in out
+
+def test_print_status_aligns_fullwidth_hero_and_skill_names(mock_client, capsys):
+    from hw_genie.core.library import save_library
+
+    save_library(
+        {
+            "hero": {"1": "オーロラ", "2": "Al"},
+            "skill": {"10": "全幅スキル", "20": "Short"},
+        },
+        locale="ja",
+        source={},
+    )
+    client, mock_call = mock_client
+    mock_call.return_value = _res(
+        _state_detail(
+            _heroes_payload(
+                _hero(1, skills={10: 128, 11: 130, 12: 130, 13: 130}),
+                _hero(2, skills={20: 128, 21: 130, 22: 130, 23: 130}),
+            )
+        )
+    )
+
+    print_status(client, "Alice")
+
+    lines = [
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if line.lstrip().startswith("hero ")
+    ]
+    assert len(lines) == 2
+    lv_positions = [display_width(line.split(" lv ")[0]) for line in lines]
+    tier_positions = [display_width(line.split(" (tier ")[0]) for line in lines]
+    assert len(set(lv_positions)) == 1
+    assert len(set(tier_positions)) == 1
+
+def test_parse_heroes_error_messages_use_library_names():
+    from hw_genie.core.library import save_library
+
+    save_library(
+        {"hero": {"1": "Aurora"}, "skill": {"10": "Skill Ten"}},
+        locale="en",
+        source={},
+    )
+    with pytest.raises(SkillReadError, match=r"hero 1 \(Aurora\) level is unreadable"):
+        parse_heroes(_heroes_payload(_raw_hero(1, level=0)))
+    with pytest.raises(
+        SkillReadError,
+        match=r"hero 1 \(Aurora\) skill 10 \(Skill Ten\) level is unreadable",
+    ):
+        parse_heroes(
+            _heroes_payload(_raw_hero(1, skills={10: "bad", 11: 1, 12: 1, 13: 1}))
+        )
+
+
+def test_run_skill_up_dry_run_summary_and_multi_note_use_library_names(
+    mock_client, capsys
+):
+    from hw_genie.core.library import save_library
+    from hw_genie.runner import summarize_skill
+
+    save_library(
+        {"hero": {"1": "Aurora"}, "skill": {"10": "全幅スキル"}},
+        locale="ja",
+        source={},
+    )
+    client, mock_call = mock_client
+    heroes = _heroes_payload(_hero(1, skills={10: 127, 11: 130, 12: 130, 13: 130}))
+    mock_call.return_value = _res(_state_detail(heroes, points=11, gold=1000))
+
+    result = run_skill_up(client, account_alias="Alice", dry_run=True)
+
+    assert result.summary == "1 (Aurora):10 (全幅スキル) +3"
+    capsys.readouterr()
+    assert summarize_skill([("Alice", (result, None))], dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert "1 (Aurora):10 (全幅スキル) +3" in out
+
+    save_library({}, locale="en", source={})
+    mock_call.return_value = _res(_state_detail(heroes, points=11, gold=1000))
+    fallback = run_skill_up(client, account_alias="Alice", dry_run=True)
+    assert fallback.summary == "1:10 +3"
+    capsys.readouterr()
+    assert summarize_skill([("Alice", (fallback, None))], dry_run=True) == 0
+    assert "1:10 +3" in capsys.readouterr().out

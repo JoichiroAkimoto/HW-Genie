@@ -526,3 +526,47 @@ def test_hero_shopping_stops_on_cooperative_cancel(mock_client, mock_sleep, caps
     assert len(calls) == 2
     out = capsys.readouterr().out
     assert "(cancelled)" in out
+
+
+def test_hero_shopping_compact_summary_includes_resolved_item_names(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.core.library import build_names, save_library
+
+    save_library(
+        build_names(
+            {
+                "hero": {
+                    "18": {"id": 18},
+                    "31": {"id": 31},
+                    "44": {"id": 44},
+                }
+            },
+            {
+                "LIB_HERO_NAME_18": "Hero18",
+                "LIB_HERO_NAME_31": "Hero31",
+                "LIB_HERO_NAME_44": "Hero44",
+            },
+        ),
+        locale="en",
+        source={},
+    )
+    client, mock_call = mock_client
+    res_all = MagicMock()
+    res_all.is_success = True
+    res_all.detail = dummy.SHOP_GET_ALL_VARIED["results"][0]["result"]
+    buys = []
+    for _ in range(4):
+        res_buy = MagicMock()
+        res_buy.is_success = True
+        buys.append(res_buy)
+    mock_call.side_effect = [res_all, *buys]
+
+    results, _ = run_hero_shopping(client, hero_shop_ids=TARGET_SHOP_IDS, verbose=False)
+
+    assert len(results) == 4
+    out = capsys.readouterr().out
+    assert "Shopping: 4 bought, 0 failed (13 hero soul(s)) |" in out
+    assert "Hero18 x5" in out
+    assert "Hero31 x3" in out
+    assert "Hero44 x5" in out

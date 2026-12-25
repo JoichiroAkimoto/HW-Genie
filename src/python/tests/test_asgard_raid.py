@@ -1861,3 +1861,42 @@ def test_cli_multi_asgard_raid_requires_yes(monkeypatch, capsys):
     )
     assert result.value.code == 2
     assert "Add --yes" in capsys.readouterr().err
+
+def test_run_shows_library_names_in_start_line(mock_client, capsys):
+    from hw_genie.core.library import save_library
+
+    save_library(
+        {
+            "hero": {
+                "50": "Hero Fifty",
+                "60": "Hero Sixty",
+                "58": "Hero FiftyEight",
+                "51": "Hero FiftyOne",
+                "72": "Hero SeventyTwo",
+                "6005": "Pet Five",
+            }
+        },
+        locale="en",
+        source={},
+    )
+    client, mock_call = mock_client
+    _register_alice()
+    set_asgard_raid_team("Alice", _team(slot=1))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5, damage=0)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10, "r1")),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=4, damage=10)),
+    ]
+
+    run_asgard_raid(client, account_alias="Alice")
+
+    out = capsys.readouterr().out
+    assert (
+        "slot 1: starting boss battle "
+        "(heroes=[50 (Hero Fifty), 60 (Hero Sixty), 58 (Hero FiftyEight), "
+        "51 (Hero FiftyOne), 72 (Hero SeventyTwo)] pet=6005 (Pet Five) "
+        "favor=50 (Hero Fifty)=6005 (Pet Five))"
+    ) in out

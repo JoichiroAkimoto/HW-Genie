@@ -36,6 +36,7 @@ from hw_genie.core.client import (
     get_header,
     load_session_headers,
 )
+from hw_genie.core.library import format_reward_key, id_label
 from hw_genie.core.session_manager import SessionManager
 from hw_genie.core.utils import (
     display_width,
@@ -1939,7 +1940,12 @@ def summarize_skill(
     truncated_notes: list[tuple[str, str]] = []
     for account, (res, err) in results:
         if err is None and isinstance(res, SkillRunResult):
-            raw_note = (res.details[-1] if res.details else res.error) or "-"
+            raw_note = (
+                (res.details[-1] if res.details else None)
+                or res.error
+                or res.summary
+                or "-"
+            )
             full_note = " ".join(str(raw_note).split()) or "-"
             note = truncate_display(full_note, _SKILL_NOTE_MAX_WIDTH)
             if note != full_note:
@@ -2399,7 +2405,8 @@ def _reward_note_lines(
     column widens to at most that item's display width.
     """
     items = [
-        f"{key} x{amount}" for key, amount in sorted(rewards.items())
+        f"{format_reward_key(key)} x{amount}"
+        for key, amount in sorted(rewards.items())
     ]
     if not items:
         return []
@@ -2496,7 +2503,8 @@ def summarize_seers_game(
         print(_render_seers_table(rows))
     if totals:
         totals_str = ", ".join(
-            f"{key} x{amount}" for key, amount in sorted(totals.items())
+            f"{format_reward_key(key)} x{amount}"
+            for key, amount in sorted(totals.items())
         )
         print(f"🎁 Total rewards: {totals_str}")
     if failed:
@@ -2581,7 +2589,8 @@ def summarize_fats_wish(
         print(_render_fats_wish_table(rows))
     if totals:
         totals_str = ", ".join(
-            f"{key} x{amount}" for key, amount in sorted(totals.items())
+            f"{format_reward_key(key)} x{amount}"
+            for key, amount in sorted(totals.items())
         )
         print(f"🎁 Total rewards: {totals_str}")
     if failed:
@@ -2682,7 +2691,7 @@ def summarize_invasion(
         elif res.lives_exhausted:
             note_base = "lives exhausted"
         elif res.team:
-            note_base = "team " + ",".join(str(tid) for tid in res.team)
+            note_base = "team " + ",".join(id_label("hero", tid) for tid in res.team)
         else:
             note_base = res.last_error
         note = _format_reward_note(note_base, res.rewards)
@@ -2717,7 +2726,8 @@ def summarize_invasion(
         print(_render_invasion_table(rows))
     if totals:
         totals_str = ", ".join(
-            f"{key} x{amount}" for key, amount in sorted(totals.items())
+            f"{format_reward_key(key)} x{amount}"
+            for key, amount in sorted(totals.items())
         )
         print(f"🎁 Total rewards: {totals_str}")
     if interrupted:

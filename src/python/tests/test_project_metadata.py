@@ -34,3 +34,14 @@ def test_mypy_gate_includes_tests_with_relaxed_untyped_policy():
     assert override["disable_error_code"] == ["annotation-unchecked"]
     for permissive_flag in ("ignore_errors", "ignore_missing_imports"):
         assert override.get(permissive_flag, False) is False
+
+
+def test_mypy_gate_lists_all_package_modules():
+    config = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    mypy_files = set(config["tool"]["mypy"]["files"])
+    package_files = {
+        path.relative_to(REPO_ROOT).as_posix()
+        for path in (REPO_ROOT / "src" / "python" / "hw_genie").rglob("*.py")
+        if "__pycache__" not in path.parts
+    }
+    assert package_files <= mypy_files

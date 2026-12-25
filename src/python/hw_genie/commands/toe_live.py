@@ -41,6 +41,7 @@ from typing import Any
 
 from hw_genie.core.battle_log import as_int
 from hw_genie.core.client import Emojis, HWClient, load_session_headers
+from hw_genie.core.library import id_label
 from hw_genie.commands.titan_arena import (
     _complete_tier,
     _farm_daily_reward,
@@ -48,6 +49,10 @@ from hw_genie.commands.titan_arena import (
     _select_auto_rivals,
     _tier_key,
 )
+
+
+def _format_team_ids(team: tuple[int, ...] | list[int]) -> str:
+    return ", ".join(id_label("hero", unit_id) for unit_id in team)
 
 
 def _status(client: HWClient) -> dict[str, Any]:
@@ -360,7 +365,10 @@ def run_live_tier(
             for rival_id in targets:
                 cleared = False
                 for team in rotation:
-                    emit(f"  - rival {rival_id} team {team}: starting live battle")
+                    emit(
+                        f"  - rival {rival_id} team [{_format_team_ids(team)}]: "
+                        "starting live battle"
+                    )
                     result = _battle_with_retry(live, str(rival_id), team)
                     ok = bool(result.get("ok"))
                     error = result.get("error")

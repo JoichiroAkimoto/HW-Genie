@@ -53,6 +53,8 @@ from hw_genie.core.client import (
     ResponseStatus,
 )
 from hw_genie.core.battle_log import PlanCandidate, lineup_key_from_ids, query_plans
+from hw_genie.core.library import id_label
+from hw_genie.core.utils import display_width, pad
 
 # Re-exported: the parser default for ``arena target-watch --min-gap`` lives in
 # the lightweight ``battle.engine`` module so ``main`` does not need to import
@@ -1097,16 +1099,34 @@ def resolve_target(
 # ---------------------------------------------------------------------------
 
 
+def _format_hero_ids(heroes: Any, *, sep: str = ", ") -> str:
+    return sep.join(id_label("hero", hero) for hero in heroes)
+
+
+def _format_id_list(category: str, ids: list[int]) -> str:
+    return "[" + ", ".join(id_label(category, item_id) for item_id in ids) + "]"
+
+
+def _format_heroes_summary(summary: str) -> str:
+    tokens = [token.strip() for token in summary.split(",") if token.strip()]
+    if not tokens or not all(token.isdigit() for token in tokens):
+        return summary
+    return _format_hero_ids(tokens, sep=",")
+
+
 def _format_team(team: ArenaTeam | None) -> str:
     if team is None:
         return "not available"
-    parts = [f"heroes {team.heroes}"]
+    parts = [f"heroes [{_format_hero_ids(team.heroes)}]"]
     if team.pet is not None:
-        parts.append(f"pet {team.pet}")
+        parts.append(f"pet {id_label('pet', team.pet)}")
     if team.banner is not None:
-        parts.append(f"banner {team.banner}")
+        parts.append(f"banner {id_label('banner', team.banner)}")
     if team.favor:
-        favor = ", ".join(f"{h}->{p}" for h, p in sorted(team.favor.items()))
+        favor = ", ".join(
+            f"{id_label('hero', h)}->{id_label('pet', p)}"
+            for h, p in sorted(team.favor.items())
+        )
         parts.append(f"favor {favor}")
     else:
         parts.append("favor none")
@@ -2105,9 +2125,10 @@ def run_arena_top(
     print("-" * len(header))
     for entry in entries:
         name = (entry.name or "?")[:20]
-        heroes = ",".join(str(h) for h in entry.heroes)
+        heroes = _format_hero_ids(entry.heroes, sep=",")
         if entry.pet is not None:
-            heroes = f"{heroes} + pet {entry.pet}" if heroes else f"pet {entry.pet}"
+            pet_text = id_label("pet", entry.pet)
+            heroes = f"{heroes} + pet {pet_text}" if heroes else f"pet {pet_text}"
         print(
             f"{entry.place:>5}  {name:<20} {entry.user_id:>12} "
             f"{_human_int(entry.power):>10}  {heroes}"
@@ -2250,10 +2271,10 @@ def run_arena_plan(
         f"{Emojis.INFO}Target: rank {entry.place} - "
         f"{_format_user_id(target.user_id, target.name)}"
     )
-    pet_text = entry.pet if entry.pet is not None else "-"
-    banner_text = entry.banner if entry.banner is not None else "-"
+    pet_text = id_label("pet", entry.pet) if entry.pet is not None else "-"
+    banner_text = id_label("banner", entry.banner) if entry.banner is not None else "-"
     print(
-        f"{Emojis.INFO}Defender lineup: {','.join(str(h) for h in entry.heroes)} "
+        f"{Emojis.INFO}Defender lineup: {_format_hero_ids(entry.heroes, sep=',')} "
         f"pet {pet_text} banner {banner_text}"
     )
     if entry.pet is None or entry.banner is None:
@@ -2283,21 +2304,40 @@ def run_arena_plan(
         )
         return plans
 
-    header = (
-        f"  {'#':>2}  {'heroes':<24} {'pet':>5} {'bnr':>4} "
-        f"{'n':>3} {'w':>3} {'rate':>5} {'wilson':>6}  {'tier':<14} last seen"
-    )
-    print(header)
+    table_rows = []
     for index, plan in enumerate(plans, 1):
         sendable = _complete_lineup(plan.heroes_summary) is not None
         mark = "REC" if plan.recommended and sendable else "   "
         last_seen = plan.last_seen.strftime("%Y-%m-%d") if plan.last_seen else "-"
-        pet = str(plan.pet_id) if plan.pet_id is not None else "-"
-        banner = str(plan.banner_id) if plan.banner_id is not None else "-"
+        pet = id_label("pet", plan.pet_id) if plan.pet_id is not None else "-"
+        banner = id_label("banner", plan.banner_id) if plan.banner_id is not None else "-"
+        heroes = _format_heroes_summary(plan.heroes_summary)
+        table_rows.append((mark, index, heroes, pet, banner, plan, last_seen))
+
+    hero_width = max(
+        [display_width("heroes"), *(display_width(row[2]) for row in table_rows)]
+    )
+    pet_width = max(
+        [display_width("pet"), *(display_width(row[3]) for row in table_rows)]
+    )
+    banner_width = max(
+        [display_width("bnr"), *(display_width(row[4]) for row in table_rows)]
+    )
+    tier_width = max(
+        [display_width("tier"), *(display_width(str(row[5].tier)) for row in table_rows)]
+    )
+    header = (
+        f"    {'#':>2}  {pad('heroes', hero_width)} {pad('pet', pet_width)} "
+        f"{pad('bnr', banner_width)} {'n':>3} {'w':>3} {'rate':>5} {'wilson':>6}  "
+        f"{pad('tier', tier_width)} last seen"
+    )
+    print(header)
+    for mark, index, heroes, pet, banner, plan, last_seen in table_rows:
         print(
-            f"{mark} {index:>2}  {plan.heroes_summary:<24} {pet:>5} {banner:>4} "
-            f"{plan.battles:>3} {plan.wins:>3} {plan.win_rate * 100:>4.0f}% "
-            f"{plan.wilson_low * 100:>5.0f}%  {plan.tier:<14} {last_seen}"
+            f"{mark} {index:>2}  {pad(heroes, hero_width)} {pad(pet, pet_width)} "
+            f"{pad(banner, banner_width)} {plan.battles:>3} {plan.wins:>3} "
+            f"{plan.win_rate * 100:>4.0f}% {plan.wilson_low * 100:>5.0f}%  "
+            f"{pad(str(plan.tier), tier_width)} {last_seen}"
         )
 
     # Only a complete 5-distinct-hero lineup is recommendable: `arena auto`
@@ -2652,7 +2692,7 @@ def run_arena_auto(
                         print(
                             f"{Emojis.WARNING}Plan for "
                             f"{_format_user_id(entry.user_id, entry.name)} has "
-                            f"an invalid lineup ({best.heroes_summary}); trying "
+                            f"an invalid lineup ({_format_heroes_summary(best.heroes_summary)}); trying "
                             "the next recommended plan."
                         )
                         continue
@@ -2689,15 +2729,19 @@ def run_arena_auto(
                         lineup_key_from_ids(team.heroes, team.pet, resolved_banner)
                         != best.attacker_lineup_key
                     ):
-                        plan_pet = best.pet_id if best.pet_id is not None else "-"
+                        plan_pet = (
+                            id_label("pet", best.pet_id) if best.pet_id is not None else "-"
+                        )
                         plan_banner = (
-                            best.banner_id if best.banner_id is not None else "-"
+                            id_label("banner", best.banner_id)
+                            if best.banner_id is not None
+                            else "-"
                         )
                         print(
                             f"{Emojis.WARNING}skip plan for rank {entry.place} - "
                             f"{_format_user_id(entry.user_id, entry.name)}: "
                             f"resolved team ({_format_team(team)}) does not match "
-                            f"the plan lineup (heroes {best.heroes_summary}, "
+                            f"the plan lineup (heroes {_format_heroes_summary(best.heroes_summary)}, "
                             f"pet {plan_pet}, banner {plan_banner}); "
                             "trying the next recommended plan."
                         )
@@ -2763,21 +2807,23 @@ def run_arena_auto(
             "win": None,
         }
 
+        plan_pet = id_label("pet", team.pet) if team.pet is not None else "-"
+        plan_banner = id_label("banner", team.banner) if team.banner is not None else "-"
         print(
-            f"{Emojis.INFO}Plan: {plan.heroes_summary} pet {team.pet or '-'} "
-            f"banner {team.banner or '-'} — {plan.wins}/{plan.battles} "
+            f"{Emojis.INFO}Plan: {_format_heroes_summary(plan.heroes_summary)} "
+            f"pet {plan_pet} banner {plan_banner} — {plan.wins}/{plan.battles} "
             f"({plan.win_rate:.0%}), tier={plan.tier}"
         )
         if missing:
             print(
                 f"{Emojis.WARNING}The observed plan has no favor for hero(es) "
-                f"{missing}; those heroes will attack without favor."
+                f"{_format_id_list('hero', missing)}; those heroes will attack without favor."
             )
         print(
             f"{Emojis.INFO}Favor: "
             + (
                 ", ".join(
-                    f"{hero_id}={patron_id}"
+                    f"{id_label('hero', hero_id)}={id_label('pet', patron_id)}"
                     for hero_id, patron_id in sorted(team.favor.items())
                 )
                 or "-"
@@ -3288,7 +3334,7 @@ def _run_snapshot_target_watch(
     print(f"  {Emojis.INFO}Attack team: {_format_team(team)}")
     if missing:
         print(
-            f"  {Emojis.WARNING}Preset has no favor for hero(es) {missing}; "
+            f"  {Emojis.WARNING}Preset has no favor for hero(es) {_format_id_list('hero', missing)}; "
             "those heroes will attack without favor."
         )
     print(
@@ -3300,7 +3346,7 @@ def _run_snapshot_target_watch(
         "current rank's max attackable width (out-of-band)."
     )
     for entry in targets:
-        heroes = ",".join(str(hero) for hero in entry.heroes) or "?"
+        heroes = _format_hero_ids(entry.heroes, sep=",") or "?"
         print(
             f"  {Emojis.INFO}snapshot rank {entry.place} - "
             f"{_format_user_id(entry.user_id, entry.name)}, defense {heroes}"
@@ -3328,7 +3374,7 @@ def _run_snapshot_target_watch(
                     "top 50 (rank cannot be verified)"
                 )
                 continue
-            heroes = ",".join(str(hero) for hero in live.heroes) or "?"
+            heroes = _format_hero_ids(live.heroes, sep=",") or "?"
             if live.place >= poll.own_place:
                 print(
                     f"  {Emojis.INFO}{label}: rank {live.place} "
@@ -3578,19 +3624,20 @@ def run_arena_target_watch(
     print(f"  {Emojis.INFO}Attack team ({team_name}): {_format_team(team)}")
     if missing:
         print(
-            f"  {Emojis.WARNING}Preset has no favor for hero(es) {missing}; "
+            f"  {Emojis.WARNING}Preset has no favor for hero(es) {_format_id_list('hero', missing)}; "
             "those heroes will attack without favor."
         )
     print(
         f"  {Emojis.INFO}Excluded {len(excluded_ids)} own/guild account id(s)"
     )
+    target_labels = [_format_hero_ids([hero]) for hero in sorted(target_heroes)]
     print(
         f"  {Emojis.INFO}Watching {len(targets)} target(s) captured with "
-        f"defense {sorted(target_heroes)}; a target must be at least {min_gap} "
+        f"defense [{', '.join(target_labels)}]; a target must be at least {min_gap} "
         f"rank(s) above you (your rank - target rank >= {min_gap})"
     )
     for entry in targets:
-        heroes = ",".join(str(hero) for hero in entry.heroes) or "?"
+        heroes = _format_hero_ids(entry.heroes, sep=",") or "?"
         print(
             f"  {Emojis.INFO}rank {entry.place} - "
             f"{_format_user_id(entry.user_id, entry.name)}, defense {heroes}"
@@ -3623,7 +3670,7 @@ def run_arena_target_watch(
                     "candidate list"
                 )
                 continue
-            heroes = ",".join(str(hero) for hero in live.heroes) or "?"
+            heroes = _format_hero_ids(live.heroes, sep=",") or "?"
             if live.place >= poll.status.place:
                 print(
                     f"  {Emojis.INFO}{label}: rank {live.place} "
@@ -3937,7 +3984,7 @@ def run_arena_team_set(
     save_arena_preset(account, safe_name, team, mode)
     print(f"{Emojis.SUCCESS}Saved Arena team preset '{safe_name}': {_format_team(team)}")
     if missing:
-        print(f"{Emojis.WARNING}No favor entry for heroes: {', '.join(map(str, missing))}")
+        print(f"{Emojis.WARNING}No favor entry for heroes: {_format_hero_ids(missing)}")
     if default:
         set_default_team_name(account, safe_name, mode)
         print(

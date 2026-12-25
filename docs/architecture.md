@@ -20,6 +20,10 @@ flowchart LR
     RUN --> CMD
     CMD --> CLIENT["core/client.py<br/>HWClient"]
     CMD --> SESSION["core/session_manager.py"]
+    CMD --> LIB["core/library.py<br/>Library ID 名称解決"]
+    RUN --> LIB
+    LIB --> LCACHE[("data/library.json<br/>ローカルキャッシュ（Turso 同期対象外）")]
+    CLI -->|"library sync/status"| LIB
     RUN --> SESSION
     CLIENT --> SIGN["core/signing.py"]
     CLIENT --> SESSION
@@ -44,20 +48,21 @@ flowchart LR
 | モジュール | 責務 | 主な依存先 |
 | :--- | :--- | :--- |
 | [main.py][main] | CLI ツリーの定義（`_build_parser`）、共通オプションの正規化、`init_db()`、`args.func` へのディスパッチ、単一アカウント向けハンドラ、`multi`（`cmd_multi`）のモード分岐と `run_logs` 記録 | `commands/*`, `runner.py`, `battle/engine.py`, `core/*` |
-| [runner.py][runner] | `multi` の実行基盤。アカウントごとの routine をスレッドプールで並列実行し、要約表・キャンセル・認証再取得を担う | `commands/*`, `battle/engine.py`, `core/client.py`, `core/session_manager.py`, `core/battle_log.py` |
-| [commands/*][commands] | 機能単位の実装。`HWClient` を受け取り、RPC の組み立てと表示を行う。CLI と `multi` の双方から呼ばれる | `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, 機能別の `core/*`（`shop` / `inventory` / `consumables` / `hwa_log` / `utils`）, `core/database.py`（一部）, `runner.py`（`is_cancelled` の遅延 import により commands ↔ runner は相互依存） |
+| [runner.py][runner] | `multi` の実行基盤。アカウントごとの routine をスレッドプールで並列実行し、要約表・キャンセル・認証再取得を担う | `commands/*`, `battle/engine.py`, `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, `core/library.py` |
+| [commands/*][commands] | 機能単位の実装。`HWClient` を受け取り、RPC の組み立てと表示を行う。CLI と `multi` の双方から呼ばれる | `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, `core/library.py`, 機能別の `core/*`（`shop` / `inventory` / `consumables` / `hwa_log` / `utils`）, `core/database.py`（一部）, `runner.py`（`is_cancelled` の遅延 import により commands ↔ runner は相互依存） |
 | [core/client.py][client] | `HWClient.call`（payload の前処理・リトライ・署名付き送信）、`sleep()`（レート制限）、`ResponseStatus` / `Emojis` / `HWAuthError`、アカウント解決 | `core/signing.py`, `core/session_manager.py` |
 | [core/signing.py][signing] | 送信するバイト列に対するリクエスト署名の計算 | なし |
 | [core/session_manager.py][session_manager] | アカウント単位のヘッダー・設定の保存と読み出し。署名ヘッダーの除去など境界の正規化 | `core/repository.py`, `core/signing.py` |
 | [core/repository.py][repository] | DB アクセス（アカウント設定・Asgard チーム）と一時エラーの再試行 | `core/database.py` |
-| [core/database.py][database] | ORM モデル、engine / session factory の遅延初期化、スキーマ版と migration、Turso との同期 | SQLAlchemy, pyturso |
+| [core/database.py][database] | ORM モデル、engine / session factory の遅延初期化、スキーマ版と migration、Turso との同期 | `core/utils.py`（`PKG_ROOT`）, SQLAlchemy, pyturso |
 | [core/auth.py][auth] | `curl` からのヘッダー抽出、セッション情報の更新、プレイヤー情報の取得 | `core/client.py`, `core/session_manager.py` |
 | [core/battle_log.py][battle_log] | 戦闘ログ・チーム構成の取り込み、正規化、照合統計 | `core/database.py` |
 | [core/hwa_log.py][hwa_log] | HWAssistant スナップショットの取り込み | `core/battle_log.py`, `core/database.py` |
 | [core/run_log.py][run_log] | 実行履歴（`run_logs`）の記録・一覧 | `core/database.py` |
 | [core/shop.py][shop] / [core/inventory.py][inventory] | ショップ・在庫の取得と解釈の共通ヘルパー | `core/client.py`（`core/inventory.py` は `core/consumables.py` にも依存） |
-| [core/consumables.py][consumables] | consumable の libId → `(名前, メソッド)` 定義レジストリ | なし |
-| [core/utils.py][utils] | 表示幅・色・タイムゾーンなどの表示ユーティリティ | なし |
+| [core/consumables.py][consumables] | consumable の libId → `(名前, メソッド)` 定義レジストリ（名称は `core/library.py` のマスタ優先、レジストリへフォールバック） | `core/library.py`（遅延 import） |
+| [core/library.py][library] | Library ID マスタ（lib / locale JSON）の取得、`data/library.json` キャッシュ、ID→名称解決 | `core/utils.py`（`PKG_ROOT`）, `requests`（HTTP 取得） |
+| [core/utils.py][utils] | 表示幅・色・タイムゾーンなどの表示ユーティリティ、パッケージルート解決（`find_pkg_root` / `PKG_ROOT`） | なし |
 | [core/reload_schedule.py][reload_schedule] | Userscript に返すリロード時刻の計算 | なし |
 | [battle/engine.py][battle_engine] | 戦闘の推定・シミュレーション（ToE の live 対戦用ブリッジ / Invasion の progress 計算 / Playwright エンジンを含む） | `runner.py`（`is_cancelled` の遅延 import により engine ↔ runner は相互依存）。`main.py` / `runner.py` から定数・エンジン取得の import は engine への一方向 |
 | [commands/auth_server.py][auth_server] + [`src/userscripts/`][userscripts] | ブラウザ側で認証ヘッダーを捕捉して DB に渡す経路と、ToE / Invasion のジョブキュー | `core/auth.py`, `core/database.py`, `core/reload_schedule.py` |
@@ -67,7 +72,7 @@ flowchart LR
 ### 単一コマンド
 
 1. `main()` が `_build_parser()` で CLI ツリーを構築し、`parse_args` のあと `_normalize_parsed_args` で共通オプションを補う。
-2. `init_db()` がスキーマ版を確認し、必要なら migration と Turso 同期を行う。`completion` は DB に触れず、`sync` は版の強制検査を外して復旧経路として動く。
+2. `init_db()` がスキーマ版を確認し、必要なら migration と Turso 同期を行う。`completion` と `library` は DB に触れず、`sync` は版の強制検査を外して復旧経路として動く。
 3. `args.func`（`main.py` の `cmd_*`。多くはここから `commands/*` を呼ぶ）が処理する。
 
 ### API 呼び出し
@@ -91,6 +96,7 @@ flowchart LR
 | 実行履歴 | `run_logs` | `core/run_log.py` |
 | 戦闘ログ・チーム構成 | `battle_records` / `battle_comparisons` / `team_configs` / `team_config_heroes` | `core/battle_log.py` |
 | スキーマ版 | `schema_meta` | `core/database.py` |
+| Library ID 名称マスタ | `data/library.json`（Turso 同期対象外のローカルキャッシュ） | `core/library.py`（`hw-genie library sync`） |
 
 DB の構成、正とレプリカの関係、同期と migration は [DB スキーマ](./db/schema.html) を参照してください。`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL` による Turso Sync レプリカ構成では、`TURSO_WRITE_REMOTE=true` で書きを隔離ライターレプリカ（`<stem>.write.db`、例: `data/hw_genie.write.db`）へ分離できます（ローカル `DATABASE_URL` + `TURSO_SYNC_URL` かつ `TURSO_READ_REMOTE` 無効時のみ）。`TURSO_READ_REMOTE=true` では読み書きとも隔離レプリカ（`<stem>.remote.db`、checkout ごとに pull）を使い、リモート URL 形式の `DATABASE_URL` でも読み書きとも同じ隔離レプリカ `<stem>.remote.db` を共有します（これらの構成では `TURSO_WRITE_REMOTE` は効果を持たず、リモート URL では `TURSO_SYNC_URL` も無視されます。README「Turso Sync レプリカの利用」を参照）。
 
@@ -138,6 +144,7 @@ DB の構成、正とレプリカの関係、同期と migration は [DB スキ�
 [shop]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/shop.py
 [inventory]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/inventory.py
 [consumables]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/consumables.py
+[library]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/library.py
 [utils]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/utils.py
 [reload_schedule]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/reload_schedule.py
 [battle_engine]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/battle/engine.py

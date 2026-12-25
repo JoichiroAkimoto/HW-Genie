@@ -16,6 +16,7 @@ from pathlib import Path
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, NotRequired, TypedDict, TypeVar, cast
 import urllib.parse
+from hw_genie.core.utils import PKG_ROOT
 from sqlalchemy import create_engine
 from sqlalchemy import event
 from sqlalchemy.engine import Connection, Dialect, Engine, URL
@@ -884,38 +885,6 @@ class BattleComparison(Base):
         ),
     )
 
-
-# プロジェクトルートの絶対パスを基点に DB パスを確定させる。
-# 開発環境では src/python/hw_genie/core/database.py、コンテナでは
-# /app/hw_genie/core/database.py のようにネスト深さが異なるため、固定の
-# ".." 数ではなく「hw_genie パッケージを直接含むディレクトリ」を探索する。
-def _find_pkg_root(start: str) -> str:
-    current = os.path.dirname(os.path.abspath(start))
-    # プロジェクトルートを特定する。
-    # 1) .git がある階層（開発環境のリポジトリルート）を優先。
-    # 2) .git が無い環境（コンテナ等）は、hw_genie パッケージを直接含む階層
-    #    (/app 等) をルートとする。
-    # 開発環境(src/python/hw_genie/...)でもコンテナ(/app/hw_genie/...)でも
-    # data/ や .env の位置が正しく解決される。
-    while True:
-        # git worktree では .git がディレクトリではなく「gitdir: ...」への
-        # ポインタを持つファイルになるため、ディレクトリ/ファイル両方を
-        # 検出できる exists で判定する。
-        if os.path.exists(os.path.join(current, ".git")):
-            return current
-        parent = os.path.dirname(current)
-        if parent == current:
-            # ルートまで到達しても .git が無い場合は、hw_genie パッケージの
-            # 親ディレクトリ（/app など）を返す。
-            # start = .../hw_genie/core/database.py -> 3階層上がパッケージの親。
-            pkg_parent = os.path.dirname(
-                os.path.dirname(os.path.dirname(os.path.abspath(start)))
-            )
-            return pkg_parent
-        current = parent
-
-
-PKG_ROOT = _find_pkg_root(__file__)
 
 # .env は import 時には読み込まず、初回の DB 設定構築時に ensure_env_loaded() で読む。
 env_path = os.path.join(PKG_ROOT, ".env")

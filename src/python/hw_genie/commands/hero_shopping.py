@@ -9,6 +9,7 @@ from hw_genie.core.client import (
     HWClient,
     ResponseStatus,
 )
+from hw_genie.core.library import resolve_name
 from hw_genie.core.shop import ShopNotFoundError, ShopReadError, fetch_shops, get_shop_slots, is_bought
 
 logger = logging.getLogger(__name__)
@@ -82,7 +83,11 @@ def format_reward_desc(reward_dict: dict[str, Any]) -> str:
     for item_type, item_data in reward_dict.items():
         if isinstance(item_data, dict):
             for item_id, amount in item_data.items():
-                descriptions.append(f"{item_type}:{item_id} (x{amount})")
+                name = resolve_name(item_type, item_id)
+                if name:
+                    descriptions.append(f"{name} (x{amount})")
+                else:
+                    descriptions.append(f"{item_type}:{item_id} (x{amount})")
         else:
             descriptions.append(f"{item_type}:{item_data}")
     return ", ".join(descriptions)
@@ -225,6 +230,8 @@ def run_hero_shopping(
     else:
         total_souls_bought = 0
         skipped_shops_due_to_funds = set()
+        bought_breakdown: dict[str, int] = {}
+        has_resolved_names = False
         cancelled = False
         for i, item in enumerate(buy_queue):
             if _is_cancelled():
@@ -250,7 +257,7 @@ def run_hero_shopping(
                 if verbose:
                     print(f"  Result: {Emojis.SUCCESS}Success", flush=True)
                 results.append(ShopResult(action=item.label, status=ResponseStatus.SUCCESS))
-                # ヒーローソウルの個数を集計
+                # ヒーローソウルの個数を集計し、名称解決済みの購入内訳も集める
                 for item_type, item_data in item.reward.items():
                     if item_type == "fragmentHero":
                         if isinstance(item_data, dict):
@@ -258,6 +265,21 @@ def run_hero_shopping(
                                 total_souls_bought += int(amount)
                         else:
                             total_souls_bought += int(item_data)
+                    entries = item_data.items() if isinstance(item_data, dict) else ((None, item_data),)
+                    for item_id, amount in entries:
+                        try:
+                            qty = int(amount)
+                        except (TypeError, ValueError):
+                            continue
+                        if item_id is None:
+                            label = item_type
+                            resolved = None
+                        else:
+                            resolved = resolve_name(item_type, item_id)
+                            label = resolved or f"{item_type}:{item_id}"
+                        if resolved:
+                            has_resolved_names = True
+                        bought_breakdown[label] = bought_breakdown.get(label, 0) + qty
             else:
                 error_name = res.error_name or "unknown"
                 if verbose:
@@ -281,9 +303,14 @@ def run_hero_shopping(
             bought = sum(1 for r in results if r.status == ResponseStatus.SUCCESS)
             failed = sum(1 for r in results if r.status != ResponseStatus.SUCCESS)
             cancelled_note = " (cancelled)" if cancelled else ""
+            names_note = ""
+            if has_resolved_names and bought_breakdown:
+                names_note = " | " + ", ".join(
+                    f"{name} x{qty}" for name, qty in sorted(bought_breakdown.items())
+                )
             print(
                 f"{Emojis.FINISH}Shopping: {bought} bought, {failed} failed "
-                f"({total_souls_bought} hero soul(s)){cancelled_note}",
+                f"({total_souls_bought} hero soul(s)){cancelled_note}{names_note}",
                 flush=True,
             )
 

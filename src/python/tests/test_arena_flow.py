@@ -1903,6 +1903,26 @@ def test_cmd_arena_attack_warns_when_saved_team_missing(monkeypatch, capsys):
     assert "saved Arena team" in capsys.readouterr().err
 
 
+def test_cmd_arena_attack_missing_favor_warning_uses_library_names(monkeypatch, capsys):
+    from hw_genie.core.library import save_library
+
+    save_library(
+        {"hero": {"2": "Galahad", "3": "Keira"}}, locale="en", source={}
+    )
+    main_mod, arena_mod, _session_calls = _patch_attack_handler(monkeypatch)
+    monkeypatch.setattr(
+        arena_mod,
+        "resolve_team",
+        lambda **kwargs: (_team(), [2, 3]),
+    )
+    monkeypatch.setattr(arena_mod, "run_arena_attack", lambda *args, **kwargs: None)
+
+    main_mod.cmd_arena_attack(_attack_args(heroes=[1, 2, 3, 4, 5]))
+
+    err = capsys.readouterr().err
+    assert "No favor entry for heroes: 2 (Galahad), 3 (Keira)" in err
+
+
 def test_cmd_arena_attack_unknown_preset_fails_before_status(monkeypatch):
     main_mod, arena_mod, _session_calls = _patch_attack_handler(monkeypatch)
     called: dict = {}
@@ -2586,3 +2606,30 @@ def test_resolve_team_name_without_presets_guides_team_set():
     _register_account()
     with pytest.raises(ArenaError, match="arena team set"):
         resolve_team_name("Alice", None)
+
+def test_arena_team_set_missing_favor_warning_uses_library_names(capsys):
+    from hw_genie.commands.arena import run_arena_team_set
+    from hw_genie.core.library import save_library
+
+    save_library(
+        {
+            "hero": {
+                "1": "Aurora",
+                "2": "Galahad",
+                "3": "Keira",
+                "4": "Thea",
+                "5": "Astrid",
+            }
+        },
+        locale="en",
+        source={},
+    )
+    _register_account()
+
+    run_arena_team_set("Alice", "atk1", heroes=[1, 2, 3, 4, 5])
+
+    out = capsys.readouterr().out
+    assert (
+        "No favor entry for heroes: 1 (Aurora), 2 (Galahad), "
+        "3 (Keira), 4 (Thea), 5 (Astrid)"
+    ) in out
