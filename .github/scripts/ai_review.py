@@ -88,6 +88,20 @@ OPENROUTER_FALLBACK_BUDGET = float(
 )
 # 1 試行の上限。2 試行＋リトライ待機でもジョブ残時間内に収まるようにする。
 OPENCODE_TIMEOUT = float(os.environ.get("OPENCODE_TIMEOUT", "240") or 240)
+_GEMINI_TIMEOUT_DEFAULT_SECONDS = 120.0
+_GEMINI_TIMEOUT_MIN_SECONDS = 0.001
+
+
+def _parse_gemini_timeout(raw: str | None) -> float:
+    """GEMINI_TIMEOUT 環境変数をミリ秒換算が 0 以下にならない正の秒数へ解釈する。"""
+    if raw is None or not raw.strip():
+        return _GEMINI_TIMEOUT_DEFAULT_SECONDS
+    return max(_GEMINI_TIMEOUT_MIN_SECONDS, float(raw))
+
+
+# Gemini 1 リクエストの HTTP タイムアウト上限（秒）。応答不能時にモデル連鎖が
+# ジョブ予算を食い潰さないよう、クライアントと連鎖内の残時間判定の両方で使う。
+GEMINI_TIMEOUT = _parse_gemini_timeout(os.environ.get("GEMINI_TIMEOUT"))
 OPENCODE_RETRY_DELAY = 2.0
 # 初回失敗時の再試行でプロンプトを縮小する最低ライン（これ以下は縮小しない）。
 OPENCODE_SHRINK_MIN_CHARS = 1000
@@ -323,6 +337,19 @@ def load_model_config():
         # Fallback basic config（models.json が読めなくても既定モデルと
         # Gemini / OpenCode フォールバック連鎖が成立するよう連鎖内の全モデルを定義する）
         return {
+            "helium": {
+                "name": "gemini-helium",
+                "aliases": [
+                    "gemini-helium",
+                    "helium",
+                    "gemini-4-helium",
+                ],
+                "input_cost_per_1m": 1.50,
+                "output_cost_per_1m": 7.50,
+                "max_diff_chars": 400000,
+                "provider": "gemini",
+                "thinking_level": "HIGH",
+            },
             "hydrogen": {
                 "name": "gemini-4-hydrogen",
                 "aliases": [
@@ -393,11 +420,11 @@ def load_model_config():
 
 # 既定は AI Studio の Gemini チェーン。以降のフォールバックは
 # OPENCODE_FALLBACK_MODEL_KEYS に定義された順に試す。
-DEFAULT_MODEL_KEY = "hydrogen"
+DEFAULT_MODEL_KEY = "helium"
 # Gemini チェーン全滅後に試す OpenCode モデル（models.json のキーで順序を定義）。
 OPENCODE_FALLBACK_MODEL_KEYS = ("opencode-go-deepseek-flash", "opencode-deepseek-free")
 
-GEMINI_FALLBACK_CHAIN = ("hydrogen", "flash-lite", "flash")
+GEMINI_FALLBACK_CHAIN = ("helium", "hydrogen", "flash-lite", "flash")
 
 
 def resolve_model(model_key: str, model_config: dict) -> tuple[dict, str]:
@@ -519,12 +546,43 @@ def _gemini_model_chain(model_key: str, model_config: dict) -> list[tuple[str, d
     return chain or [(model_key, info, name)]
 
 
+class GeminiChainBudgetExceeded(TimeoutError):
+    """後続フォールバックの予算を守るため Gemini 連鎖を試行前に打ち切った例外。"""
+
+    def __init__(self, last_error: Exception | None = None) -> None:
+        message = "insufficient time budget for Gemini chain"
+        if last_error is not None:
+            message += f" (last error: {last_error})"
+        super().__init__(message)
+        self.last_error = last_error
+
+
+def _has_gemini_attempt_budget(
+    start_time: datetime.datetime | None, reserve_seconds: float
+) -> bool:
+    """Gemini 1 試行分の残時間があり、後続予算を侵食しないか判定する。"""
+    if start_time is None:
+        return True
+    left = _time_left_seconds(start_time)
+    needed = reserve_seconds + GEMINI_TIMEOUT
+    if left >= needed:
+        return True
+    print(
+        "::warning::Gemini 予算不足: 残り時間が不足しているため残りのモデル/キーを"
+        f"試行しません ({left:.0f}s left, need {needed:.0f}s)."
+    )
+    return False
+
+
 def _generate_with_model_chain(
     chain: list[tuple[str, dict, str]],
     gemini_keys: list[str],
     prompt: str,
     system_instruction: str,
     thinking_effort: str | None,
+    *,
+    start_time: datetime.datetime | None = None,
+    reserve_seconds: float = 0.0,
 ) -> tuple[object | None, str | None, dict | None, types.ThinkingConfig | None, Exception | None]:
     """Gemini モデル連鎖を順に試し、最初の成功結果を返す。
 
@@ -533,10 +591,18 @@ def _generate_with_model_chain(
     ここでは例外の種類を問わず（400/401/403 を含む）すべて「このモデル/キーは
     失敗したので次へ」として扱う。これによりキーローテーションとプロバイダ
     フォールバックの耐性を保つ（モデル単位の 4xx は連鎖を早く使い切るだけ）。
+
+    ``start_time`` を渡すと、各試行の開始前に残時間が ``reserve_seconds`` と
+    ``GEMINI_TIMEOUT`` の合計以上あるか確認し、下回る場合は後続フォールバックと
+    コメント投稿の予算を守るため ``GeminiChainBudgetExceeded`` で連鎖を打ち切る。
+    HTTP クライアントにも ``GEMINI_TIMEOUT`` を設定し、1 リクエストがジョブ残時間を
+    超えて待たないようにする。
+
     Returns: (response, used_model_name, used_model_info, used_thinking_config, last_exc)
     """
     last_exc: Exception | None = None
     failed_attempts = 0
+
     for chain_index, (chain_key, chain_info, chain_name) in enumerate(chain):
         thinking_config = _build_thinking_config(chain_info, thinking_effort)
         config_kwargs = {"system_instruction": system_instruction}
@@ -546,8 +612,13 @@ def _generate_with_model_chain(
         if chain_index > 0:
             print(f"Falling back to Gemini model: {chain_key} ({chain_name})")
         for idx, gemini_key in enumerate(gemini_keys):
+            if not _has_gemini_attempt_budget(start_time, reserve_seconds):
+                return None, None, None, None, GeminiChainBudgetExceeded(last_exc)
             try:
-                client = genai.Client(api_key=gemini_key)
+                client = genai.Client(
+                    api_key=gemini_key,
+                    http_options=types.HttpOptions(timeout=int(GEMINI_TIMEOUT * 1000)),
+                )
                 resp = client.models.generate_content(
                     model=chain_name, contents=prompt, config=config
                 )
@@ -1436,6 +1507,25 @@ def _opencode_budget(openrouter_keys: list[str]) -> float:
     if openrouter_keys:
         reserve += max(1, len(openrouter_keys)) * OPENROUTER_TIMEOUT
     return OPENCODE_ATTEMPT_BUDGET + reserve
+
+
+def _gemini_chain_reserve_seconds(
+    *,
+    opencode_fallback_possible: bool,
+    openrouter_fallback_possible: bool,
+    opencode_budget: float,
+    openrouter_min_budget: float,
+) -> float:
+    """Gemini 連鎖の後に残すべき後続フォールバック＋コメント投稿の予算（秒）。
+
+    Gemini 連鎖は OpenCode フォールバック → OpenRouter フォールバックの順に
+    後続へ委ねるため、先に試すフォールバックのゲート予算を優先して残す。
+    """
+    if opencode_fallback_possible:
+        return opencode_budget
+    if openrouter_fallback_possible:
+        return openrouter_min_budget
+    return POST_FALLBACK_MARGIN_SECONDS
 
 
 def _budget_allows(start_time: datetime.datetime, needed: float) -> bool:
@@ -2569,6 +2659,7 @@ def main():
         # OpenCode の 2 試行に加え、後続の OpenRouter 最低試行とコメント投稿の
         # 予備時間も残しておく（ジョブ打ち切りでレビューを失わないため）。
         or_min_request = max(1, len(openrouter_keys)) * OPENROUTER_TIMEOUT
+        or_min_budget = or_min_request + POST_FALLBACK_MARGIN_SECONDS
         opencode_budget = _opencode_budget(openrouter_keys)
 
         if is_opencode_primary and not _budget_allows(start_time, opencode_budget):
@@ -2644,27 +2735,44 @@ def main():
             else:
                 last_exc = or_exc
 
-        if (
-            use_gemini_chain
-            and gemini_keys
-            and gemini_chain
-            and _budget_allows(start_time, POST_FALLBACK_MARGIN_SECONDS + 60)
-        ):
-            rebuild_prompt_for(model_info)
-            # 1) Gemini: Hydrogen -> Flash-Lite -> Flash の順に試す
-            (
-                response,
-                used_model_name,
-                used_model_info,
-                used_thinking_config,
-                chain_exc,
-            ) = _generate_with_model_chain(
-                gemini_chain,
-                gemini_keys,
-                prompt,
-                system_instruction,
-                thinking_effort,
-            )
+        # Gemini 連鎖には、後続で実際に使うフォールバックとコメント投稿の予算を
+        # 残す。後段のゲートと同じ条件・予算値を共有する。
+        can_fallback_to_opencode = (
+            allow_opencode_fallback
+            and not opencode_requested
+            and not openrouter_primary_requested
+        )
+        can_fallback_to_openrouter = (
+            bool(openrouter_keys) and not openrouter_primary_requested
+        )
+        gemini_chain_reserve = _gemini_chain_reserve_seconds(
+            opencode_fallback_possible=can_fallback_to_opencode,
+            openrouter_fallback_possible=can_fallback_to_openrouter,
+            opencode_budget=opencode_budget,
+            openrouter_min_budget=or_min_budget,
+        )
+
+        if use_gemini_chain and gemini_keys and gemini_chain:
+            if _has_gemini_attempt_budget(start_time, gemini_chain_reserve):
+                rebuild_prompt_for(model_info)
+                # 1) Gemini: Helium -> Hydrogen -> Flash-Lite -> Flash の順に試す
+                (
+                    response,
+                    used_model_name,
+                    used_model_info,
+                    used_thinking_config,
+                    chain_exc,
+                ) = _generate_with_model_chain(
+                    gemini_chain,
+                    gemini_keys,
+                    prompt,
+                    system_instruction,
+                    thinking_effort,
+                    start_time=start_time,
+                    reserve_seconds=gemini_chain_reserve,
+                )
+            else:
+                chain_exc = GeminiChainBudgetExceeded()
             if response is not None:
                 model_name = used_model_name
                 resolved_model_name = used_model_name
@@ -2673,14 +2781,15 @@ def main():
             elif chain_exc is not None:
                 last_exc = chain_exc
                 gemini_failed = True
-                fallback_notes.append("Gemini チェーン全滅")
+                if isinstance(chain_exc, GeminiChainBudgetExceeded):
+                    fallback_notes.append("Gemini 予算不足")
+                else:
+                    fallback_notes.append("Gemini チェーン全滅")
 
         # 2) Gemini チェーンが全滅した後、定義済みの OpenCode モデルを順に試す。
         use_opencode_fallback = (
-            not opencode_requested
-            and not openrouter_primary_requested
+            can_fallback_to_opencode
             and response is None
-            and allow_opencode_fallback
             and (gemini_failed or not gemini_keys)
         )
         for fallback_index, fallback_key in enumerate(OPENCODE_FALLBACK_MODEL_KEYS):
@@ -2691,7 +2800,7 @@ def main():
             needed = (
                 opencode_budget
                 if fallback_index == 0
-                else OPENCODE_TIMEOUT + or_min_request + POST_FALLBACK_MARGIN_SECONDS
+                else OPENCODE_TIMEOUT + or_min_budget
             )
             if not _budget_allows(start_time, needed):
                 fallback_notes.append("OpenCode 予算不足 → OpenRouter")
@@ -2728,11 +2837,10 @@ def main():
 
         # 3) 最後に OpenRouter の無料モデルへフォールバック
         if (
-            not openrouter_primary_requested
+            can_fallback_to_openrouter
             and response is None
-            and openrouter_keys
             # 最低 1 リクエスト分だけ要求し、2 パス目は budget_tight で削る。
-            and _budget_allows(start_time, or_min_request + POST_FALLBACK_MARGIN_SECONDS)
+            and _budget_allows(start_time, or_min_budget)
         ):
             fallback_models = _get_openrouter_fallback_models()
             # 残時間に応じてパス数・モデル数・リトライ回数を削る（15 分打ち切りで

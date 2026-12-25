@@ -27,6 +27,20 @@
     "fallback": true,
     "thinking_level": "HIGH"
   },
+  "helium": {
+    "name": "gemini-helium",
+    "aliases": [
+      "gemini-helium",
+      "helium",
+      "gemini-4-helium"
+    ],
+    "input_cost_per_1m": 1.50,
+    "output_cost_per_1m": 7.50,
+    "max_diff_chars": 400000,
+    "provider": "gemini",
+    "fallback": true,
+    "thinking_level": "HIGH"
+  },
   "hydrogen": {
     "name": "gemini-4-hydrogen",
     "aliases": [

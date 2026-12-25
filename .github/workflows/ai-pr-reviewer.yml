@@ -30,11 +30,12 @@ on:
           - opencode/hy4-flash-free
           - opencode-go/hy4-flash-free
           - opencode-go/deepseek-v4.1-flash
+          - helium
           - hydrogen
           - flash-lite
           - flash
           - openrouter/free
-        default: 'hydrogen'
+        default: 'helium'
 
 permissions:
   contents: read
@@ -216,7 +217,7 @@ jobs:
           # workflow_dispatch: Actions UI から手動実行
           PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number || github.event.issue.number }}
           ADDITIONAL_CONTEXT: ${{ inputs.additional_context }}
-          MODEL_KEY: ${{ inputs.model || 'hydrogen' }}
+          MODEL_KEY: ${{ inputs.model || 'helium' }}
         run: |
           python .github/scripts/ai_review.py
 
