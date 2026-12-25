@@ -625,8 +625,12 @@ def sync_library(
     if (lib_file is not None) and (lib_index_url is not None or locales_index_url is not None):
         raise LibraryError("use either index URLs or files, not both")
 
+    saved = _load_cached_source()
+    saved_locale = saved.get("locale")
+    effective_locale = locale or saved_locale or "en"
+
     if lib_file is not None and locale_file is not None:
-        return sync_library_from_files(lib_file, locale_file, locale=locale or "en")
+        return sync_library_from_files(lib_file, locale_file, locale=effective_locale)
 
     if lib_index_url is not None or locales_index_url is not None:
         if not lib_index_url or not locales_index_url:
@@ -636,24 +640,27 @@ def sync_library(
         return sync_library_from_index(
             lib_index_url,
             locales_index_url,
-            locale=locale or "en",
+            locale=effective_locale,
             fetch=fetch,
         )
 
-    saved = _load_cached_source()
-    saved_locale = locale or saved.get("locale") or "en"
     if saved.get("lib_index_url") and saved.get("locales_index_url"):
         return sync_library_from_index(
             saved["lib_index_url"],
             saved["locales_index_url"],
-            locale=saved_locale,
+            locale=effective_locale,
             fetch=fetch,
         )
     if saved.get("lib_file") and saved.get("locale_file"):
+        if locale is not None and saved_locale is not None and locale != saved_locale:
+            raise LibraryError(
+                "changing --locale for a saved local file source requires "
+                "--lib-file and --locale-file"
+            )
         return sync_library_from_files(
             saved["lib_file"],
             saved["locale_file"],
-            locale=saved_locale,
+            locale=effective_locale,
         )
     raise LibraryError(
         "No library source is configured. Pass --lib-index-url and --locales-index-url "

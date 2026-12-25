@@ -484,3 +484,58 @@ def test_container_layout_resolves_cache_path(tmp_path, monkeypatch):
 
     monkeypatch.setattr(library, "PKG_ROOT", str(app))
     assert library.cache_path() == app / "data" / "library.json"
+
+
+def test_resync_with_new_index_urls_keeps_saved_locale():
+    lib_raw = _gzip_json(_sample_lib())
+    locale_raw = _gzip_json(_sample_locale())
+    lib_index_url = "https://cdn.example.test/wb/lib/index.lib.deadbeef.json.gz"
+    locales_index_url = "https://cdn.example.test/wb/locales/index.locales.cafebabe.json.gz"
+    lib_index = {
+        "lib.json.gz": {
+            "path": "lib.0001.json.gz",
+            "size": len(lib_raw),
+            "md5": hashlib.md5(lib_raw).hexdigest(),
+        }
+    }
+    ja_index = {
+        "ja.json.gz": {
+            "path": "ja.0002.json.gz",
+            "size": len(locale_raw),
+            "md5": hashlib.md5(locale_raw).hexdigest(),
+        }
+    }
+    resources = {
+        lib_index_url: _gzip_json(lib_index),
+        locales_index_url: _gzip_json(ja_index),
+        "https://cdn.example.test/wb/lib/lib.0001.json.gz": lib_raw,
+        "https://cdn.example.test/wb/locales/ja.0002.json.gz": locale_raw,
+    }
+    save_library(
+        build_names(_sample_lib(), _sample_locale()),
+        locale="ja",
+        source={
+            "lib_index_url": "https://old.example.test/lib/index.json.gz",
+            "locales_index_url": "https://old.example.test/locales/index.json.gz",
+            "locale": "ja",
+        },
+    )
+
+    info = sync_library(
+        lib_index_url=lib_index_url,
+        locales_index_url=locales_index_url,
+        fetch=lambda url: resources[url],
+    )
+    assert info.locale == "ja"
+    assert info.name("hero", 17) == "Mojo"
+
+
+def test_resync_saved_files_rejects_locale_change_without_files():
+    _seed_cache()
+    save_library(
+        build_names(_sample_lib(), _sample_locale()),
+        locale="en",
+        source={"lib_file": "/tmp/lib.json", "locale_file": "/tmp/en.json", "locale": "en"},
+    )
+    with pytest.raises(LibraryError, match="requires --lib-file and --locale-file"):
+        sync_library(locale="ja")
