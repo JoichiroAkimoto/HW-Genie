@@ -11,6 +11,9 @@ x-db-env: &db-env
   TURSO_SYNC_URL: ${TURSO_SYNC_URL:-}
   TURSO_AUTH_TOKEN: ${TURSO_AUTH_TOKEN:-}
   TURSO_SYNC_INTERVAL: ${TURSO_SYNC_INTERVAL:-}
+  TURSO_SYNC_ON_CONNECT: ${TURSO_SYNC_ON_CONNECT:-}
+  TURSO_READ_REMOTE: ${TURSO_READ_REMOTE:-}
+  TURSO_WRITE_REMOTE: ${TURSO_WRITE_REMOTE:-}
 
 services:
   auth-server:
@@ -42,28 +45,34 @@ services:
       # ソース変更は再ビルド不要。反映には `docker compose restart auth-server` を実行する。
       - ./src/python/hw_genie:/app/hw_genie:z
 
-  # Bulk runner: runs a routine for ALL accounts inside a single container
-  # process (parallel thread pool). Reuses the same image/build as auth-server,
-  # so the DB (and optional Turso Sync replica) is already present.
+  # Generic one-shot runner for any hw-genie subcommand. Reuses the same
+  # image/build as auth-server, so the DB (and optional Turso Sync replica) is
+  # already present.
   #
-  # Examples (run with the service's profile enabled, or `docker compose run`):
-  #   docker compose --profile bulk up -d daily
-  #   docker compose run --rm daily --parallel 4 account1 account2
-  #   docker compose run --rm full
+  # Examples:
+  #   docker compose run --rm cli hw-genie multi daily --parallel 4 account1 account2
+  #   docker compose run --rm cli hw-genie multi full
+  #   docker compose run --rm cli hw-genie multi quests --dry-run
+  #   docker compose run --rm cli hw-genie auth --list
   #
-  # The service `command` already supplies `multi daily` / `multi full`, so
-  # pass only ACCOUNT ALIASES and/or --parallel. Do NOT re-pass `multi daily`.
+  # Arguments after the service name replace the service command, so include
+  # `hw-genie ...`. Without arguments, cli runs `hw-genie --help`.
   # HW_MAX_PARALLEL caps concurrency (0/unset = unbounded).
-  daily:
+  #
+  # cli is in the `bulk` profile: normal `docker compose up -d` only starts
+  # auth-server. `docker compose --profile bulk up` starts cli, which prints
+  # `hw-genie --help` and exits immediately; use `docker compose run --rm cli
+  # hw-genie <args...>` for actual commands. cli shares the same image as
+  # auth-server, so `docker compose pull` updates the image used by both
+  # auth-server and the next `docker compose run --rm cli`.
+  cli:
     build: .
     image: ghcr.io/joichiroakimoto/hw-genie:latest
     pull_policy: missing
     environment:
       <<: *db-env
-      # 長時間稼働のためバックグラウンド sync で replica を新鮮に保つ
-      # （短命なホスト CLI では設定しないこと: プロセスの間だけ
-      # 定期 pull/push スレッドが動く）。
-      TURSO_SYNC_INTERVAL: "30"
+      # cli は短命なワンショット実行を想定するためバックグラウンド同期は無効にする
+      TURSO_SYNC_INTERVAL: ""
       HW_MAX_PARALLEL: ${HW_MAX_PARALLEL:-}
       # run_logs の実行環境識別子（user@host）。compose はホストのシェル環境変数を
       # 展開するため、WSL・Mac・Linux（USER / HOSTNAME）とネイティブ Windows
@@ -73,30 +82,9 @@ services:
       HWGENIE_USER_UNIX: ${USER:-}
       HWGENIE_MACHINE: ${COMPUTERNAME:-}
       HWGENIE_MACHINE_UNIX: ${HOSTNAME:-}
+      HWGENIE_HOST: ${HWGENIE_HOST:-}
     volumes:
       - ./data:/app/data:z
       - ./src/python/hw_genie:/app/hw_genie:z
-    command: ["hw-genie", "multi", "daily"]
     profiles: ["bulk"]
-
-  full:
-    build: .
-    image: ghcr.io/joichiroakimoto/hw-genie:latest
-    pull_policy: missing
-    environment:
-      <<: *db-env
-      TURSO_SYNC_INTERVAL: "30"
-      HW_MAX_PARALLEL: ${HW_MAX_PARALLEL:-}
-      # run_logs の実行環境識別子（user@host）。compose はホストのシェル環境変数を
-      # 展開するため、WSL・Mac・Linux（USER / HOSTNAME）とネイティブ Windows
-      # （USERNAME / COMPUTERNAME）の両方を渡す。どちらかが空でも Python 側が
-      # フォールバックする。.env の HWGENIE_HOST で明示上書きも可能。
-      HWGENIE_USER: ${USERNAME:-}
-      HWGENIE_USER_UNIX: ${USER:-}
-      HWGENIE_MACHINE: ${COMPUTERNAME:-}
-      HWGENIE_MACHINE_UNIX: ${HOSTNAME:-}
-    volumes:
-      - ./data:/app/data:z
-      - ./src/python/hw_genie:/app/hw_genie:z
-    command: ["hw-genie", "multi", "full"]
-    profiles: ["bulk"]
+    command: ["hw-genie", "--help"]

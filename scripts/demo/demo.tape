@@ -1,26 +1,25 @@
 # HW-Genie README demo GIF source.
 # Re-records docs/assets/hw-genie-demo.gif from canned output (no real API calls).
 #
-# Usage: 必ずリポジトリルートから実行すること（相対パスがルート基準のため）。
-#   vhs scripts/demo/demo.tape
+# Usage: リポジトリルートで Nix のデモ環境から実行する（相対パスがルート基準のため）。
+#   nix develop .#demo -c scripts/demo/record.sh
 #
-# Requires:
-#   - vhs 0.11.0+ (`brew install vhs` — 依存で ffmpeg/ttyd も導入)
-#   - zsh + zsh-autosuggestions (補完) のみを読み込み（ユーザ環境は読まない）
-#   - gifsicle (`brew install gifsicle`) — 生成後の圧縮に使用
-#   - 再生成後は docs/assets/hw-genie-demo.gif をコミット（自動で gifsicle 圧縮）
+# The demo devShell pins vhs / gifsicle / ffmpeg / zsh / zsh-autosuggestions,
+# Hack Nerd Font, and Noto Color Emoji v2.038 (CBDT/CBLC; VHS 2.0 renders color
+# emoji only from bitmap tables), and exports the fontconfig / autosuggestions
+# paths. record.sh isolates HOME/XDG/FONTCONFIG_FILE around the VHS run.
 #
 # Notes:
 #   - 実API/DBは叩かない（scripts/demo/mock_uv.sh がダミー出力を再生）。
-#   - フォントは Menlo を優先し無ければ JetBrains Mono / monospace にフォールバック。
-#   - Sleep 値は mock 内部の say 合計(~13s) + TypingSpeed を考慮して設定。
+#   - フォントは Hack Nerd Font（カラー絵文字は Noto Color Emoji v2.038 にフォールバック）。
+#   - Sleep 値は mock 内部の say 合計(~12s) + TypingSpeed を考慮して設定。
 #   - --iterations 等の実行例は本GIFでは簡潔さのため daily の固定出力に絞っている。
 #   - 圧縮: vhs 生成後に `gifsicle -O3 --lossy=30 --colors 128` で約 30-40% 削減
 
 Output docs/assets/hw-genie-demo.gif
 
 Set Shell zsh
-Set FontFamily "Menlo, JetBrains Mono, monospace"
+Set FontFamily "Hack Nerd Font"
 Set FontSize 16
 Set Width 1100
 Set Height 750
@@ -39,7 +38,7 @@ Type 'MOCK_BIN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/hwg-vhs-XXXXXX") || { echo "mock
 Enter
 Type 'trap "rm -rf $MOCK_BIN_DIR" EXIT'
 Enter
-Type 'if command -v brew >/dev/null 2>&1 && [[ -f "$(brew --prefix 2>/dev/null)/share/zsh-autosuggestions/zsh-autosuggestions.zsh" ]]; then source "$(brew --prefix 2>/dev/null)/share/zsh-autosuggestions/zsh-autosuggestions.zsh"; elif [[ -f /opt/homebrew/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then source /opt/homebrew/share/zsh-autosuggestions/zsh-autosuggestions.zsh; elif [[ -f /usr/local/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then source /usr/local/share/zsh-autosuggestions/zsh-autosuggestions.zsh; fi'
+Type 'source "$HW_GENIE_DEMO_ZSH_AUTOSUGGESTIONS"'
 Enter
 Type 'export PS1="%F{green}➜%f %F{cyan}~/dev/HW-Genie%f $ "'
 Enter
