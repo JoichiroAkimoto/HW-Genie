@@ -40,9 +40,10 @@ def run_daily_raid(
     Defaults match the single-account ``daily`` command: the fixed daily hero
     missions with no stamina recovery, daily-only shops, one exchange at the
     end and one final status fetch/print. ``full`` passes the default hero
-    mission list, recovery enabled and ``TARGET_SHOP_IDS`` for the merged shop,
-    while multi callers disable ``exchange``/``status_check`` to run them once
-    after quests and at the end of the pipeline.
+    mission list, recovery enabled and ``TARGET_SHOP_IDS`` for the merged shop.
+    With ``exchange=False``/``status_check=False``, multi callers fetch the
+    status once after the shop and reuse it for the quest guild boundary guard
+    and the summary; soul stones are exchanged once after quests.
 
     A stamina-deficient hero raid skips only the item raid; the merged shop,
     exchange and final status still run. Cooperative cancellation stops the
