@@ -545,3 +545,45 @@ def test_cmd_toe_run_live_failure_raises_cli_error(monkeypatch):
     )
     with pytest.raises(HWCliError, match="toe live run failed"):
         cli.cmd_toe_run(args)
+
+def test_run_live_tier_team_line_resolves_library_names_and_fallback(
+    monkeypatch, capsys
+):
+    from hw_genie.core.library import save_library
+
+    save_library({"hero": {"4003": "A", "4023": "B"}}, locale="en", source={})
+    statuses = [
+        {"status": "battle", "tier": 5, "canRaid": False, "rivals": {"1": {"attackScore": 0}}},
+        {"status": "battle", "tier": 5, "canRaid": False, "rivals": {"1": {"attackScore": 250}}},
+        {"status": "peace_time", "tier": 5, "rivals": {}},
+    ]
+    calls = {"i": 0}
+
+    def fake_status(client):
+        i = min(calls["i"], len(statuses) - 1)
+        calls["i"] += 1
+        return statuses[i]
+
+    monkeypatch.setattr(toe_live, "_status", fake_status)
+    monkeypatch.setattr(
+        toe_live,
+        "_resolve_team_rotation",
+        lambda client, titans: [[4003, 4023, 4024, 4004, 4000]],
+    )
+    monkeypatch.setattr(toe_live, "_complete_tier", lambda client, summary, tier=None: True)
+    monkeypatch.setattr(toe_live, "_farm_daily_reward", lambda client, summary: True)
+    monkeypatch.setattr(toe_live, "LiveJobClient", _FakeLiveClient)
+    _FakeLiveClient.calls = []
+
+    toe_live.run_live_tier(
+        object(),
+        auth_server_url="http://127.0.0.1:8765",
+        user_id="12345678",
+        threshold=250,
+    )
+
+    out = capsys.readouterr().out
+    assert (
+        "  - rival 1 team [4003 (A), 4023 (B), 4024, 4004, 4000]: "
+        "starting live battle"
+    ) in out

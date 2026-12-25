@@ -211,28 +211,34 @@ def parse_heroes(payload: Any) -> tuple[HeroSkillState, ...]:
             raise SkillReadError(f"heroGetAll hero id is unreadable ({raw_id!r})")
         level = _as_int(data.get("level"))
         if level is None or level <= 0:
-            raise SkillReadError(f"hero {hero_id} level is unreadable")
+            raise SkillReadError(f"hero {_hero_label(hero_id)} level is unreadable")
         color = _as_int(data.get("color"))
         if color is None or color < 0:
-            raise SkillReadError(f"hero {hero_id} color is unreadable")
+            raise SkillReadError(f"hero {_hero_label(hero_id)} color is unreadable")
         raw_skills = data.get("skills")
         if not isinstance(raw_skills, dict):
-            raise SkillReadError(f"hero {hero_id} skills is not an object")
+            raise SkillReadError(f"hero {_hero_label(hero_id)} skills is not an object")
 
         normal_skills: list[tuple[int, int]] = []
         for raw_skill_id, raw_level in raw_skills.items():
             skill_id = _as_int(raw_skill_id)
             if skill_id is None or skill_id < 0:
-                raise SkillReadError(f"hero {hero_id} has unreadable skill id {raw_skill_id!r}")
+                raise SkillReadError(
+                    f"hero {_hero_label(hero_id)} has unreadable skill id {raw_skill_id!r}"
+                )
             if skill_id >= ASCENSION_SKILL_ID_FLOOR:
                 continue
             skill_level = _as_int(raw_level)
             if skill_level is None or skill_level < 0:
-                raise SkillReadError(f"hero {hero_id} skill {skill_id} level is unreadable")
+                raise SkillReadError(
+                    f"hero {_hero_label(hero_id)} skill {_skill_label(skill_id)} "
+                    "level is unreadable"
+                )
             normal_skills.append((skill_id, skill_level))
         if len(normal_skills) != MAX_SKILL_TIERS:
             raise SkillReadError(
-                f"hero {hero_id} has {len(normal_skills)} normal skills (expected {MAX_SKILL_TIERS})"
+                f"hero {_hero_label(hero_id)} has {len(normal_skills)} normal skills "
+                f"(expected {MAX_SKILL_TIERS})"
             )
         skills = tuple(
             SkillLevel(skill_id=skill_id, tier=index, level=skill_level, max_level=level)

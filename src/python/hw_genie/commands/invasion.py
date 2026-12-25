@@ -56,6 +56,14 @@ def _format_team_ids(team: tuple[int, ...] | list[int]) -> str:
     return ",".join(id_label("hero", unit_id) for unit_id in team)
 
 
+def _format_fragment_levels(levels: dict[Any, Any]) -> str:
+    if not levels:
+        return "-"
+    return ", ".join(
+        f"{id_label('hero', unit_id)}: Lv{level}" for unit_id, level in levels.items()
+    )
+
+
 #: ストールコインの coin ID。
 EVENT_COIN_ID = 1080
 #: ショップ更新の消費コイン。
@@ -1691,8 +1699,9 @@ def _run_invasion_impl(
             is not None
         ]
         team_text = _format_team_ids(result.team) if result.team else "-"
+        fragments_text = _format_fragment_levels(levels)
         print(
-            f"{Emojis.INFO}{prefix}Fragments: {levels} | team: {team_text} | "
+            f"{Emojis.INFO}{prefix}Fragments: {fragments_text} | team: {team_text} | "
             f"shop: {shop_id} | "
             f"stall coins: {coin} | "
             f"desired shop slots: {desired or 'none'}",

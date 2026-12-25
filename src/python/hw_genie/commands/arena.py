@@ -2327,7 +2327,7 @@ def run_arena_plan(
         [display_width("tier"), *(display_width(str(row[5].tier)) for row in table_rows)]
     )
     header = (
-        f"  {'#':>2}  {pad('heroes', hero_width)} {pad('pet', pet_width)} "
+        f"    {'#':>2}  {pad('heroes', hero_width)} {pad('pet', pet_width)} "
         f"{pad('bnr', banner_width)} {'n':>3} {'w':>3} {'rate':>5} {'wilson':>6}  "
         f"{pad('tier', tier_width)} last seen"
     )

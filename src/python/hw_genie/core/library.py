@@ -135,6 +135,12 @@ def _read_limited_file(path: Path) -> bytes:
     return data
 
 
+def _is_missing_path_error(exc: BaseException) -> bool:
+    if isinstance(exc, FileNotFoundError):
+        return True
+    return isinstance(exc, LibraryError) and isinstance(exc.__cause__, FileNotFoundError)
+
+
 def load_library(path: Path | None = None) -> LibraryInfo | None:
     """ライブラリキャッシュを読み込む（未作成・破損時は ``None``）。"""
     global _cache_key, _cache_info, _cache_loaded
@@ -164,6 +170,8 @@ def load_library(path: Path | None = None) -> LibraryInfo | None:
         try:
             raw = json.loads(_read_limited_file(target).decode("utf-8"))
         except (LibraryError, OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError) as exc:
+            if _is_missing_path_error(exc):
+                return None
             logger.warning("library cache could not be read (%s); ignoring", exc)
             _cache_key = key
             _cache_info = None
@@ -586,6 +594,8 @@ def _load_cached_source() -> dict[str, str]:
     try:
         raw = json.loads(_read_limited_file(target).decode("utf-8"))
     except (LibraryError, OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError) as exc:
+        if _is_missing_path_error(exc):
+            return {}
         logger.warning("library cache source could not be read (%s); ignoring", exc)
         return {}
     if not isinstance(raw, dict):

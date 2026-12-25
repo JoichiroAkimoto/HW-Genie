@@ -22,7 +22,7 @@ flowchart LR
     CMD --> SESSION["core/session_manager.py"]
     CMD --> LIB["core/library.py<br/>Library ID 名称解決"]
     RUN --> LIB
-    LIB --> LCACHE[("data/library.json<br/>ローカルキャッシュ（Turso 非同期）")]
+    LIB --> LCACHE[("data/library.json<br/>ローカルキャッシュ（Turso 同期対象外）")]
     CLI -->|"library sync/status"| LIB
     RUN --> SESSION
     CLIENT --> SIGN["core/signing.py"]

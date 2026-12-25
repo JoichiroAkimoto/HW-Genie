@@ -941,3 +941,57 @@ def test_load_library_read_oserror_warns_once(monkeypatch, caplog):
         if "library cache could not be read" in record.message
     ]
     assert len(warnings) == 1
+
+def test_first_sync_with_explicit_sources_is_silent_about_missing_cache(tmp_path, caplog):
+    lib_path = tmp_path / "lib.json"
+    locale_path = tmp_path / "en.json"
+    lib_path.write_text(json.dumps(_sample_lib()), encoding="utf-8")
+    locale_path.write_text(json.dumps(_sample_locale()), encoding="utf-8")
+
+    with caplog.at_level("WARNING"):
+        with pytest.raises(LibraryError, match="No library source"):
+            sync_library()
+        info = sync_library(lib_file=str(lib_path), locale_file=str(locale_path))
+
+    assert info.name("hero", 17) == "Mojo"
+    assert not [
+        record
+        for record in caplog.records
+        if "library cache source could not be read" in record.message
+    ]
+
+
+def test_load_library_missing_file_race_is_silent(monkeypatch, caplog):
+    path = library.cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"version": 1, "names": {}}', encoding="utf-8")
+    original_open = library.Path.open
+
+    def missing_open(self, *args, **kwargs):
+        if self == path:
+            raise FileNotFoundError("disappeared")
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(library.Path, "open", missing_open)
+    with caplog.at_level("WARNING"):
+        assert load_library() is None
+    assert caplog.records == []
+
+
+def test_failed_local_file_sync_keeps_existing_cache_bytes(tmp_path):
+    _seed_cache()
+    path = library.cache_path()
+    before = path.read_bytes()
+    lib_path = tmp_path / "lib.json"
+    locale_path = tmp_path / "en.json"
+    lib_path.write_text("{broken", encoding="utf-8")
+    locale_path.write_text(json.dumps(_sample_locale()), encoding="utf-8")
+
+    with pytest.raises(LibraryError, match="failed to parse"):
+        sync_library_from_files(lib_path, locale_path)
+    assert path.read_bytes() == before
+
+    with pytest.raises(LibraryError, match="failed to read"):
+        sync_library_from_files(tmp_path / "missing-lib.json", locale_path)
+    assert path.read_bytes() == before
+    assert load_library().name("hero", 17) == "Mojo"

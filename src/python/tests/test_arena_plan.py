@@ -579,7 +579,7 @@ def test_run_arena_plan_shows_library_names_and_keeps_recommended_ids(
                 "3": "Keira",
                 "4": "Thea",
                 "5": "Astrid",
-                "11": "Def11",
+                "11": "オーロラ",
                 "12": "Def12",
                 "13": "Def13",
                 "14": "Def14",
@@ -604,10 +604,23 @@ def test_run_arena_plan_shows_library_names_and_keeps_recommended_ids(
 
     out = capsys.readouterr().out
     assert (
-        "Defender lineup: 11 (Def11),12 (Def12),13 (Def13),14 (Def14),15 (Def15) "
+        "Defender lineup: 11 (オーロラ),12 (Def12),13 (Def13),14 (Def14),15 (Def15) "
         "pet 6002 (Fenris) banner 1 (Banner One)"
     ) in out
     assert "1 (Aurora),2 (Galahad),3 (Keira),4 (Thea),5 (Astrid)" in out
+    from hw_genie.core.utils import display_width
+
+    header_line = next(
+        line for line in out.splitlines() if "heroes" in line and "last seen" in line
+    )
+    row_line = next(
+        line for line in out.splitlines() if "1 (Aurora)" in line and "last seen" not in line
+    )
+    assert display_width(header_line.split("heroes")[0]) == 8
+    assert display_width(row_line.split("1 (Aurora)")[0]) == 8
+    assert display_width(header_line.split("pet")[0]) == display_width(
+        row_line.split("6001 (Oliver)")[0]
+    )
     rec_line = next(line for line in out.splitlines() if "Recommended:" in line)
     assert "--heroes 1 2 3 4 5" in rec_line
     assert "--pet 6001" in rec_line and "--banner 2" in rec_line

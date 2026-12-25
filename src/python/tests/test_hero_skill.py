@@ -1988,3 +1988,53 @@ def test_print_status_aligns_fullwidth_hero_and_skill_names(mock_client, capsys)
     tier_positions = [display_width(line.split(" (tier ")[0]) for line in lines]
     assert len(set(lv_positions)) == 1
     assert len(set(tier_positions)) == 1
+
+def test_parse_heroes_error_messages_use_library_names():
+    from hw_genie.core.library import save_library
+
+    save_library(
+        {"hero": {"1": "Aurora"}, "skill": {"10": "Skill Ten"}},
+        locale="en",
+        source={},
+    )
+    with pytest.raises(SkillReadError, match=r"hero 1 \(Aurora\) level is unreadable"):
+        parse_heroes(_heroes_payload(_raw_hero(1, level=0)))
+    with pytest.raises(
+        SkillReadError,
+        match=r"hero 1 \(Aurora\) skill 10 \(Skill Ten\) level is unreadable",
+    ):
+        parse_heroes(
+            _heroes_payload(_raw_hero(1, skills={10: "bad", 11: 1, 12: 1, 13: 1}))
+        )
+
+
+def test_run_skill_up_dry_run_summary_and_multi_note_use_library_names(
+    mock_client, capsys
+):
+    from hw_genie.core.library import save_library
+    from hw_genie.runner import summarize_skill
+
+    save_library(
+        {"hero": {"1": "Aurora"}, "skill": {"10": "全幅スキル"}},
+        locale="ja",
+        source={},
+    )
+    client, mock_call = mock_client
+    heroes = _heroes_payload(_hero(1, skills={10: 127, 11: 130, 12: 130, 13: 130}))
+    mock_call.return_value = _res(_state_detail(heroes, points=11, gold=1000))
+
+    result = run_skill_up(client, account_alias="Alice", dry_run=True)
+
+    assert result.summary == "1 (Aurora):10 (全幅スキル) +3"
+    capsys.readouterr()
+    assert summarize_skill([("Alice", (result, None))], dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert "1 (Aurora):10 (全幅スキル) +3" in out
+
+    save_library({}, locale="en", source={})
+    mock_call.return_value = _res(_state_detail(heroes, points=11, gold=1000))
+    fallback = run_skill_up(client, account_alias="Alice", dry_run=True)
+    assert fallback.summary == "1:10 +3"
+    capsys.readouterr()
+    assert summarize_skill([("Alice", (fallback, None))], dry_run=True) == 0
+    assert "1:10 +3" in capsys.readouterr().out
