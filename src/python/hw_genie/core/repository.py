@@ -1,7 +1,7 @@
 import copy
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, TypedDict, TypeVar, cast
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -290,6 +290,42 @@ class SessionRepository:
         retry_on_wal_contention(
             lambda: self._update_config_locked(account, data), logger=logger
         )
+
+    def update_player_statuses(
+        self, statuses: Mapping[str, Mapping[str, Any]], *, updated_at: str
+    ) -> None:
+        """Update player status fields and timestamps in one transaction.
+
+        ``headers`` is neither read nor written, so existing headers (including
+        legacy ``x-auth-signature`` values) are left untouched. Player fields,
+        ``status`` and ``last_updated`` are overwritten with the supplied
+        values. Unknown aliases are skipped.
+        """
+        if not statuses:
+            return
+
+        def _attempt() -> None:
+            with _wal_io_lock:
+                with get_write_session_local()() as db:
+                    try:
+                        updated = False
+                        for account, player in statuses.items():
+                            account_rec = _find_account_by_alias(db, account)
+                            if account_rec is None:
+                                continue
+                            account_rec.update_from_dict(player)
+                            self._upsert_config(db, account_rec.id, "status", "success")
+                            self._upsert_config(
+                                db, account_rec.id, "last_updated", updated_at
+                            )
+                            updated = True
+                        if updated:
+                            db.commit()
+                    except Exception:
+                        db.rollback()
+                        raise
+
+        retry_on_wal_contention(_attempt, logger=logger)
 
     def update_config_merged(
         self, account: str, key: str, merge: Callable[[Any | None], Any]

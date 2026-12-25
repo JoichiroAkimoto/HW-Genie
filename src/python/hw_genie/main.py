@@ -288,7 +288,7 @@ def cmd_auth(args: argparse.Namespace) -> None:
         )
 
         tz_label = display_timezone_name()
-        updated_col = f"Last auth ({tz_label})"
+        updated_col = f"Last update ({tz_label})"
 
         # 固定列（Memo は端末幅の残りを取る最終列）。
         fixed_headers = [
@@ -2300,6 +2300,35 @@ def _multi_rerun_line(argv: list[str] | None, mode: str, failed_accounts: list[s
     return shlex.join(["hw-genie", *stripped, *separator, *failed_accounts])
 
 
+def _persist_multi_player_statuses(
+    results: dict[str, tuple[object | None, BaseException | None]],
+) -> None:
+    """Persist valid player statuses collected by multi daily/full in one write."""
+    from datetime import datetime, timezone
+
+    from hw_genie.core.session_manager import SessionManager
+
+    statuses: dict[str, dict[str, Any]] = {}
+    for account, (result, error) in results.items():
+        if error is not None or not isinstance(result, DailyRunResult):
+            continue
+        status = result.status
+        if not isinstance(status, PlayerStatus) or not status.is_valid:
+            continue
+        statuses[account] = status.to_dict()
+    if not statuses:
+        return
+    try:
+        SessionManager.update_player_statuses(
+            statuses, datetime.now(timezone.utc).isoformat()
+        )
+    except Exception as exc:  # best-effort: never fail the run for cache persistence
+        print(
+            f"Warning: failed to save player statuses: {str(exc) or type(exc).__name__}",
+            file=sys.stderr,
+        )
+
+
 def cmd_multi(args: argparse.Namespace) -> None:
     """Run a routine against all accounts inside a single process (parallel)."""
     import signal
@@ -2788,6 +2817,8 @@ def cmd_multi(args: argparse.Namespace) -> None:
                                     f"{pruned.before.date().isoformat()}",
                                     flush=True,
                                 )
+                if mode in ("daily", "full"):
+                    _persist_multi_player_statuses(results)
                 if mode == "quests":
                     failed = summarize_quests(results.items(), dry_run=dry_run)
                 elif mode == "asgard-shop":

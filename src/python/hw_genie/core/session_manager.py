@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import Any
 from .repository import SessionRepository, AccountData
 from .signing import SIGNATURE_HEADER
@@ -80,6 +81,16 @@ class SessionManager:
         if len(cleaned) == len(headers):
             return data
         return {**data, "headers": cleaned}
+
+    @classmethod
+    def update_player_statuses(
+        cls, statuses: Mapping[str, Mapping[str, Any]], updated_at: str
+    ) -> None:
+        """Persist fetched player statuses in one transaction (headers untouched)."""
+        cls.repo.update_player_statuses(
+            {account.strip(): dict(player) for account, player in statuses.items()},
+            updated_at=updated_at,
+        )
 
     @classmethod
     def get_last_mission_id(cls, account: str = "default") -> int | None:

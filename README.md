@@ -354,7 +354,7 @@ uv run hw-genie multi full
   ```
   別ディレクトリから呼ぶ場合は `-f <repo>/docker-compose.yml` を指定します（例: `hwgenie() { docker compose -f /path/to/HW-Genie/docker-compose.yml run --rm cli hw-genie "$@"; }`）。
 - Compose の環境変数は、`.env` の値をコンテナへ渡すには `docker-compose.yml` 側で `${VAR}` 補間が必要です。DB 接続系の共通環境変数（`auth-server` も使用）は `x-db-env`、`cli` 固有の環境変数（`HW_MAX_PARALLEL` / `HWGENIE_*` 等）は `cli.environment` に追加してください。`${VAR}` 補間しない固定値はそのままコンテナへ渡ります。`cli` は `TURSO_SYNC_INTERVAL` を無効化しています。コンテナ内から認証サーバーへ接続するコマンド（`multi toe` の `--engine hybrid` / `--engine live` や `multi invasion` の `--engine hybrid` 等）は `--auth-server-url http://auth-server:8765` を指定します。
-- `multi daily` / `multi full` はステータス取得を1回に集約し（クエストのギルド日付境界判定にも再利用）、ソウルストーン換金もクエスト後に1回だけ実行します。`full` は `DEFAULT_HERO_MISSION_IDS`（54件）のヒーローレイドを1回実行し、ヒーローソウル・ソウルショップ非ヒーロー・ペットポーション・タウン固定枠を1回のショップでまとめて購入します。
+- `multi daily` / `multi full` はステータス取得を1回に集約し（クエストのギルド日付境界判定にも再利用）、ソウルストーン換金もクエスト後に1回だけ実行します。クエスト・換金前に取得した有効なステータスは終了時に全アカウント分をまとめて DB へ保存し、`auth --list` の表示にも反映されます（ステータス取得に失敗したアカウント、無効なステータスのアカウント、またはルーチンが失敗・中断したアカウント（途中キャンセルを含む）は旧値のままで、`Last update` は保存時刻。保存に失敗してもルーチン自体は成功扱い）。`full` は `DEFAULT_HERO_MISSION_IDS`（54件）のヒーローレイドを1回実行し、ヒーローソウル・ソウルショップ非ヒーロー・ペットポーション・タウン固定枠を1回のショップでまとめて購入します。
 - その他の単機能モード: `multi quests`（デイリークエスト自動完了のみ。daily / full は実行後に各アカウントの `quest_defaults.enabled` クエストと `guild_glyph_defaults.enabled` のグリフ強化を自動実行します）、`multi asgard-shop`（Osh / Maestro 週を自動判定）、`multi asgard-raid`（登録済みチームを slot 順に実行し週次ランキング報酬を受取。攻撃回数を消費するため **`--yes` 必須**）、`multi arena-watch`（保存済み候補を監視し out-of-band のときだけ攻撃。既定 dry-run、`--execute` 時は **`--yes` 必須**）、`multi seers-game`、`multi fats-wish`、`multi invasion`、`multi power-tournament`、`multi consumable`、`multi battle`、`multi toe`、`multi challenge`（各アカウントから実メッセージを送るため **`--yes` 必須**）、`multi gift-up` / `multi gift-reset` / `multi skill-up`（書き込みは **`--yes` 必須**）。各モードのオプション・exit 条件は該当スキル（[quest-status](.agents/skills/quest-status/SKILL.md)、[asgard-shop](.agents/skills/asgard-shop/SKILL.md)、[asgard-raid](.agents/skills/asgard-raid/SKILL.md)、[arena](.agents/skills/arena/SKILL.md)、[seers-game](.agents/skills/seers-game/SKILL.md)、[fats-wish](.agents/skills/fats-wish/SKILL.md)、[invasion](.agents/skills/invasion/SKILL.md)、[power-tournament](.agents/skills/power-tournament/SKILL.md)、[consumable](.agents/skills/consumable/SKILL.md)、[titan-arena](.agents/skills/titan-arena/SKILL.md)、[challenge](.agents/skills/challenge/SKILL.md)、[element-gift](.agents/skills/element-gift/SKILL.md)、[hero-skill](.agents/skills/hero-skill/SKILL.md)）を参照してください。
 - `multi <mode> --dry-run`: 対応は `quests` / `consumable` / `seers-game` / `fats-wish` / `invasion` / `power-tournament` / `gift-up` / `gift-reset` / `skill-up` / `challenge` / `asgard-raid` / `arena-watch` のみ。`daily` / `full` / `asgard-shop` / `toe` / `battle` では exit 2。
 - 呼び出し形式: `hw-genie multi <mode> [accounts...] [mode-options] [--parallel N] [--debug]`（例: `hw-genie multi toe --engine live --parallel 1 Alice`、`hw-genie multi daily Alice --iterations 5`）。`<mode>` は必須で17モードのいずれか、モード固有オプションはモードより後ろに置きます。`--parallel` / `--debug` はモードの前後どちらに置いても構いません（正規形はモード後）。ロングオプションは完全な綴りで記述します（省略形は受け付けません）。モード省略（裸の `multi`）、モード固有オプションの前置、および他のモードのオプションは起動前にエラー（exit 2）になります。
@@ -420,7 +420,7 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 
 | 変数 | 既定値 | 説明 |
 | --- | --- | --- |
-| `HWGENIE_TZ` | `UTC` | `auth --list` の `Last auth` 列の表示タイムゾーン（IANA 名、例: `Asia/Tokyo`）。DB には常に UTC で保存され、表示時のみ変換されます。 |
+| `HWGENIE_TZ` | `UTC` | `auth --list` の `Last update` 列の表示タイムゾーン（IANA 名、例: `Asia/Tokyo`）。DB には常に UTC で保存され、表示時のみ変換されます。 |
 | `HW_LOG_KEEP_DAYS` | `7` | DB 上の実行ログ（`run_logs` テーブル）の保持日数。`hw-genie multi <mode>` 実行が記録のたびに古い行を削除します。`0` で削除を無効化。 |
 
 ### 認証方法
@@ -432,7 +432,7 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 
 ```bash
 uv run hw-genie auth --curl 'PASTE_CURL_COMMAND_HERE'
-uv run hw-genie auth --list          # 認証情報の保存時（auth / auth --list --fresh / auth-server のキャプチャ等）に最後に保存したキャッシュを表示（multi daily 等の通常ルーティンでは更新されない）
+uv run hw-genie auth --list          # 認証情報の保存時（auth / auth --list --fresh / auth-server のキャプチャ等）または multi daily/full のステータス保存時のキャッシュを表示
 uv run hw-genie auth --list --fresh  # 最新ステータスを取得して DB を更新してから表示（全アカウント並列。-a で単一指定可）
 ```
 

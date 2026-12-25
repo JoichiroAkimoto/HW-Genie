@@ -493,8 +493,8 @@ def test_cmd_auth_list_without_fresh_skips_refresh(capsys):
     assert "Bob" in capsys.readouterr().out
 
 
-def test_cmd_auth_list_labels_updated_column_as_last_auth(capsys, monkeypatch):
-    """--list の保存時刻列は認証情報の保存時点であることを見出しで示す。"""
+def test_cmd_auth_list_labels_updated_column_as_last_update(capsys, monkeypatch):
+    """--list の保存時刻列は認証情報またはステータスの保存時点であることを見出しで示す。"""
     import re
 
     monkeypatch.setenv("HWGENIE_TZ", "Asia/Tokyo")
@@ -507,7 +507,7 @@ def test_cmd_auth_list_labels_updated_column_as_last_auth(capsys, monkeypatch):
         line for line in out.splitlines() if ansi.sub("", line).lstrip().startswith("Name")
     )
     cells = [cell.strip() for cell in ansi.sub("", header).split(" | ")]
-    assert "Last auth (Asia/Tokyo)" in cells
+    assert "Last update (Asia/Tokyo)" in cells
     assert "Updated (" not in ansi.sub("", out)
 
 
