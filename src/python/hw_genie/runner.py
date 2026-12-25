@@ -1939,7 +1939,12 @@ def summarize_skill(
     truncated_notes: list[tuple[str, str]] = []
     for account, (res, err) in results:
         if err is None and isinstance(res, SkillRunResult):
-            raw_note = (res.details[-1] if res.details else res.error) or "-"
+            raw_note = (
+                (res.details[-1] if res.details else None)
+                or res.error
+                or res.summary
+                or "-"
+            )
             full_note = " ".join(str(raw_note).split()) or "-"
             note = truncate_display(full_note, _SKILL_NOTE_MAX_WIDTH)
             if note != full_note:

@@ -31,6 +31,7 @@ from hw_genie.core.client import (
     Messages,
     ResponseStatus,
 )
+from hw_genie.core.library import resolve_name
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,8 @@ class SkillRunResult:
     failed: int = 0
     error: str | None = None
     details: list[str] = field(default_factory=list)
+    #: 成功/計画時の短い対象要約（multi サマリーの Note 用）。
+    summary: str | None = None
 
     @property
     def is_failure(self) -> bool:
@@ -363,6 +366,18 @@ def format_skill_points(points: int) -> str:
     return f"{points} (natural cap {SKILL_POINTS_MAX})"
 
 
+def _hero_label(hero_id: int) -> str:
+    """ヒーロー名がキャッシュにあれば ``ID (名前)``、なければ ID を返す。"""
+    name = resolve_name("hero", hero_id)
+    return f"{hero_id} ({name})" if name else str(hero_id)
+
+
+def _skill_label(skill_id: int) -> str:
+    """スキル名がキャッシュにあれば ``ID (名前)``、なければ ID を返す。"""
+    name = resolve_name("skill", skill_id)
+    return f"{skill_id} ({name})" if name else str(skill_id)
+
+
 def _snapshot_json(snapshot: SkillSnapshot, account: str) -> dict[str, Any]:
     return {
         "account": account,
@@ -420,7 +435,8 @@ def print_status(client: HWClient, account: str, raw: bool = False) -> None:
         print("  unmaxed skills (plan order):")
         for hero, skill in candidates:
             print(
-                f"    hero {hero.hero_id:<4} lv {hero.level} skill {skill.skill_id:<5} "
+                f"    hero {_hero_label(hero.hero_id):<4} lv {hero.level} "
+                f"skill {_skill_label(skill.skill_id):<5} "
                 f"(tier {skill.tier}) {skill.level}/{skill.max_level} "
                 f"(-{skill.deficit})"
             )
@@ -467,7 +483,7 @@ def _format_change_map(changes: dict[tuple[int, int], int]) -> str:
     if not changes:
         return "none"
     return ", ".join(
-        f"hero {hero_id} skill {skill_id} {delta:+d}"
+        f"hero {_hero_label(hero_id)} skill {_skill_label(skill_id)} {delta:+d}"
         for (hero_id, skill_id), delta in sorted(changes.items())
     )
 
@@ -570,7 +586,8 @@ def run_skill_up(
     )
     for action in actions:
         print(
-            f"    hero {action.hero_id:<4} skill {action.skill_id:<5} "
+            f"    hero {_hero_label(action.hero_id):<4} "
+            f"skill {_skill_label(action.skill_id):<5} "
             f"(tier {action.tier}) {action.from_level} -> {action.to_level} "
             f"(+{action.levels})"
         )
@@ -580,6 +597,10 @@ def run_skill_up(
         result.heroes = planned_heroes
         result.points_after = max(0, snapshot.points - planned)
         result.deficit_after = initial_deficit - planned
+        result.summary = ", ".join(
+            f"{_hero_label(action.hero_id)}:{_skill_label(action.skill_id)} +{action.levels}"
+            for action in actions
+        )
         print(f"  {Emojis.INFO}dry-run: nothing executed.")
         return result
 
@@ -610,14 +631,14 @@ def run_skill_up(
                 auth_error = exc
                 result.failed += 1
                 detail = (
-                    f"hero {action.hero_id} skill {action.skill_id} "
+                    f"hero {_hero_label(action.hero_id)} skill {_skill_label(action.skill_id)} "
                     f"(tier {action.tier}) partial: {applied_here}/{action.levels} (auth error)"
                 )
                 result.details.append(detail)
                 result.error = detail
                 print(
-                    f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {action.hero_id} "
-                    f"skill {action.skill_id} (tier {action.tier}): "
+                    f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {_hero_label(action.hero_id)} "
+                    f"skill {_skill_label(action.skill_id)} (tier {action.tier}): "
                     f"partial: {applied_here}/{action.levels} level(s) applied; auth error; stopping."
                 )
                 failed_now = True
@@ -634,28 +655,28 @@ def run_skill_up(
                 auth_error = HWAuthError(Messages.AUTH_ERROR)
                 result.failed += 1
                 detail = (
-                    f"hero {action.hero_id} skill {action.skill_id} "
+                    f"hero {_hero_label(action.hero_id)} skill {_skill_label(action.skill_id)} "
                     f"(tier {action.tier}) partial: {applied_here}/{action.levels} (auth error)"
                 )
                 result.details.append(detail)
-                result.error = f"hero {action.hero_id} skill {action.skill_id}: {error_name}"
+                result.error = f"hero {_hero_label(action.hero_id)} skill {_skill_label(action.skill_id)}: {error_name}"
                 print(
-                    f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {action.hero_id} "
-                    f"skill {action.skill_id} (tier {action.tier}): "
+                    f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {_hero_label(action.hero_id)} "
+                    f"skill {_skill_label(action.skill_id)} (tier {action.tier}): "
                     f"partial: {applied_here}/{action.levels} level(s) applied; auth error; stopping."
                 )
                 failed_now = True
                 break
             result.failed += 1
             detail = (
-                f"hero {action.hero_id} skill {action.skill_id} (tier {action.tier}) "
+                f"hero {_hero_label(action.hero_id)} skill {_skill_label(action.skill_id)} (tier {action.tier}) "
                 f"partial: {applied_here}/{action.levels} ({error_name})"
             )
             result.details.append(detail)
-            result.error = f"hero {action.hero_id} skill {action.skill_id}: {error_name}"
+            result.error = f"hero {_hero_label(action.hero_id)} skill {_skill_label(action.skill_id)}: {error_name}"
             print(
-                f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {action.hero_id} "
-                f"skill {action.skill_id} (tier {action.tier}): "
+                f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {_hero_label(action.hero_id)} "
+                f"skill {_skill_label(action.skill_id)} (tier {action.tier}): "
                 f"{applied_here}/{action.levels} level(s) applied ({error_name}); stopping."
             )
             failed_now = True
@@ -664,14 +685,18 @@ def run_skill_up(
             stopped_early = True
             break
         print(
-            f"  {Emojis.SUCCESS}[{index}/{len(actions)}] hero {action.hero_id} "
-            f"skill {action.skill_id} (tier {action.tier}): +{action.levels} level(s) "
+            f"  {Emojis.SUCCESS}[{index}/{len(actions)}] hero {_hero_label(action.hero_id)} "
+            f"skill {_skill_label(action.skill_id)} (tier {action.tier}): +{action.levels} level(s) "
             f"({action.from_level} -> {action.to_level})"
         )
 
     result.upgrades = sum(confirmed_changes.values())
     result.targets = len(confirmed_changes)
     result.heroes = len({hero_id for hero_id, _skill_id in confirmed_changes})
+    result.summary = ", ".join(
+        f"{_hero_label(hero_id)}:{_skill_label(skill_id)} +{delta}"
+        for (hero_id, skill_id), delta in sorted(confirmed_changes.items())
+    )
 
     final_snapshot: SkillSnapshot | None = None
     final_auth_error: HWAuthError | None = None

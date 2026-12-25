@@ -21,7 +21,7 @@ description: HW-Genie の Library ID（アイテム・ヒーロー・スキル�
    uv run hw-genie library status
    uv run hw-genie library status --json
    ```
-4. **表示への反映**: `inventory` / `inventory --all`、クエスト報酬（`quests` 等の `format_reward`）、ショッピング購入ログ、consumable 表示はキャッシュから名称を解決します。未登録・未取得 ID は `libId N` 等の ID 表示にフォールバックします。
+4. **表示への反映**: `inventory` / `inventory --all`、クエスト報酬（`quests` 等の `format_reward`）、ショッピング購入ログ（`multi daily` のコンパクト集計を含む）、`skill status` / `skill up` / `multi skill-up` のヒーロー・スキル表示、consumable 表示はキャッシュから名称を解決します。未登録・未取得 ID は `libId N` 等の ID 表示にフォールバックします。
    ```bash
    uv run hw-genie inventory -a <アカウント名> --all
    ```

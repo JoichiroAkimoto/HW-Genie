@@ -1892,3 +1892,46 @@ def test_cmd_skill_passes_resolved_alias_when_account_is_omitted(monkeypatch):
     )
     main.cmd_skill(_skill_cmd_args("up", account=None))
     assert captured["up_alias"] == "Alice"
+
+
+def test_run_skill_up_prints_hero_and_skill_names_when_library_is_cached(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.core.library import build_names, save_library
+
+    save_library(
+        build_names(
+            {
+                "hero": {"1": {"id": 1}},
+                "skill": {
+                    "10": {"id": 10},
+                    "11": {"id": 11},
+                    "12": {"id": 12},
+                    "13": {"id": 13},
+                },
+            },
+            {
+                "LIB_HERO_NAME_1": "Mojo",
+                "LIB_SKILL_10": "Tornado",
+            },
+        ),
+        locale="en",
+        source={},
+    )
+    client, mock_call = mock_client
+    heroes = _heroes_payload(_hero(1, skills={10: 129, 11: 130, 12: 130, 13: 130}))
+    after = _heroes_payload(_hero(1, skills={10: 130, 11: 130, 12: 130, 13: 130}))
+    mock_call.side_effect = [
+        _res(_state_detail(heroes, points=1, gold=100)),
+        _upgrade_ok(),
+        _res(_state_detail(after, points=0, gold=70)),
+    ]
+
+    result = run_skill_up(client, account_alias="Alice", confirm=True)
+
+    assert not result.is_failure
+    out = capsys.readouterr().out
+    assert "hero 1 (Mojo)" in out
+    assert "skill 10 (Tornado)" in out
+    assert "✅ [1/1] hero 1 (Mojo) skill 10 (Tornado)" in out
+    assert result.summary == "1 (Mojo):10 (Tornado) +1"
