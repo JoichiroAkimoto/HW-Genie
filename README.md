@@ -464,10 +464,13 @@ uv run hw-genie auth --list --fresh  # 最新ステータスを取得して DB �
 
 ### 検証
 
-開発環境の不足（Python / uv / Python 3.15.3 / 実行依存 / 開発依存 / `ci` 依存グループ / DB 設定 / DB パスの権限等）は `make doctor`、コード変更後の必須検証は `make verify` で確認できます。`make doctor` は uv が未導入でも起動でき（プロジェクトの `.venv` があればその Python、なければ `python3 scripts/dev_doctor.py` で実行）、uv と Python 3.15.3 の有無は内部で確認します。`make verify` は CI の Python Checks と同じコマンドで、`uv sync --locked --group ci`（ローカルは `.python-version` の 3.15 系、CI は `UV_PYTHON=3.15.3` で同期）のうえ、ruff check . / mypy / pytest を `uv run --locked --group ci`、version sync / CLI reference drift の検証を `uv run --isolated --python 3.15.3 --locked`（メインの `.venv` は置き換えない）で一括実行します。
+開発環境の不足（Python / uv / Python 3.15.3 / 実行依存 / 開発依存 / `ci` 依存グループ / DB 設定 / DB パスの権限等）は `make doctor`、コード変更後の最終検証は `make verify` で確認できます。`make doctor` は uv が未導入でも起動でき（プロジェクトの `.venv` があればその Python、なければ `python3 scripts/dev_doctor.py` で実行）、uv と Python 3.15.3 の有無は内部で確認します。`make verify` は CI の Python Checks と同じコマンドで、`uv sync --locked --group ci`（ローカルは `.python-version` の 3.15 系、CI は `UV_PYTHON=3.15.3` で同期）のうえ、ruff check . / mypy / pytest を `uv run --locked --group ci`、version sync / CLI reference drift の検証を `uv run --isolated --python 3.15.3 --locked`（メインの `.venv` は置き換えない）で一括実行します。
+
+レビューや修正の内側ループでは、軽量な `make verify-fast`（ruff + mypy）を使い、`PYTEST_TARGETS` で対象を絞った pytest も実行できます。コミット前・PR 前・共有コード変更後の最終確認では `make verify` を1回実行してください。
 
 ```bash
 make doctor
+make verify-fast PYTEST_TARGETS="src/python/tests/test_auth_refresh.py"
 make verify
 ```
 

@@ -66,7 +66,7 @@ uv run hw-genie db-check
 
 ## 開発ルール
 
-- **必須検証**: `make verify`（ruff / mypy / pytest は `--group ci`、version sync / CLI drift は `--isolated --python 3.15.3 --locked` で CI と同じ検証を一括実行）。並列時のみ失敗する場合は同じ対象を `uv run --locked --group ci pytest src/python/tests/ .github/scripts/tests/ -n 0` で直列実行して切り分ける。開発環境の不足は `make doctor`（uv が未導入でも起動でき、内部で uv / Python 3.15.3 / 実行・開発・ci 依存 / DB 設定を確認）で確認できる。新機能・修正には `src/python/tests` のテスト追加/更新も行う。
+- **必須検証**: `make verify`（ruff / mypy / pytest は `--group ci`、version sync / CLI drift は `--isolated --python 3.15.3 --locked` で CI と同じ検証を一括実行）。レビューや修正の内側ループでは `make verify-fast`（ruff + mypy、`PYTEST_TARGETS` で絞った pytest も指定可）を使い、コミット前・PR 前・共有コード変更後の最終確認で `make verify` を1回実行する。並列時のみ失敗する場合は同じ対象を `uv run --locked --group ci pytest src/python/tests/ .github/scripts/tests/ -n 0` で直列実行して切り分ける。開発環境の不足は `make doctor`（uv が未導入でも起動でき、内部で uv / Python 3.15.3 / 実行・開発・ci 依存 / DB 設定を確認）で確認できる。新機能・修正には `src/python/tests` のテスト追加/更新も行う。
 - **依存関係**: Source of Truth は実行依存が `src/python/pyproject.toml` の `dependencies`、開発依存がルート `pyproject.toml` の `dependency-groups`（グループの責務は同ファイルのコメントを参照）。追加は `uv add --project src/python <pkg>`。更新運用は README の「開発環境 > 依存関係の更新」、同期手順は「検証」を参照する。
 - **ドキュメント同期**: 仕様変更時は `.agents/skills/*/SKILL.md`、`README.md`、必要なら `AGENTS.md` / `docs/api` を同時更新する。DB 変更なら `docs/db/schema.md`、リリースなら `RELEASE_PROCESS.md`。
 - **DB スキーマ変更**: テーブル・カラム・索引を追加・変更したら `core/database.py` の `SCHEMA_VERSION` を +1 する。版は `schema_meta` テーブル（`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL` 設定時に Turso と同期）に保存され、既存 DB はこの値でマイグレーションの要否を判定するため、上げ忘れると変更が適用されない（詳細は [docs/db/schema.md](docs/db/schema.md#スキーマバージョン)）。

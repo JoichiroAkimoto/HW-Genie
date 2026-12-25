@@ -206,6 +206,11 @@ def test_makefile_verify_recipe_and_ci_workflow_contract():
         ".github/scripts/check_version_sync.py"
     ) in usage
     assert _makefile_recipe("lint") == ["uv run --locked --group ci ruff check ."]
+    assert _makefile_recipe("verify-fast") == [
+        "uv run --locked --group ci ruff check .",
+        "uv run --locked --group ci mypy",
+        '@if [ -n "$(PYTEST_TARGETS)" ]; then uv run --locked --group ci pytest $(PYTEST_TARGETS) -q; fi',
+    ]
     assert _makefile_recipe("format") == ["uv run --locked --group ci ruff format ."]
     assert _makefile_recipe("sync") == ["uv sync --locked"]
     assert _makefile_recipe("setup") == ["uv sync --locked --group ci"]
