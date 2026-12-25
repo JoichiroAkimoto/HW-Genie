@@ -56,7 +56,8 @@ flowchart LR
 | [core/hwa_log.py][hwa_log] | HWAssistant スナップショットの取り込み | `core/battle_log.py`, `core/database.py` |
 | [core/run_log.py][run_log] | 実行履歴（`run_logs`）の記録・一覧 | `core/database.py` |
 | [core/shop.py][shop] / [core/inventory.py][inventory] | ショップ・在庫の取得と解釈の共通ヘルパー | `core/client.py`（`core/inventory.py` は `core/consumables.py` にも依存） |
-| [core/consumables.py][consumables] | consumable の libId → `(名前, メソッド)` 定義レジストリ | なし |
+| [core/consumables.py][consumables] | consumable の libId → `(名前, メソッド)` 定義レジストリ（名称は `core/library.py` のマスタ優先、レジストリへフォールバック） | `core/library.py`（遅延 import） |
+| [core/library.py][library] | Library ID マスタ（lib / locale JSON）の取得、`data/library.json` キャッシュ、ID→名称解決 | `requests`（HTTP 取得） |
 | [core/utils.py][utils] | 表示幅・色・タイムゾーンなどの表示ユーティリティ | なし |
 | [core/reload_schedule.py][reload_schedule] | Userscript に返すリロード時刻の計算 | なし |
 | [battle/engine.py][battle_engine] | 戦闘の推定・シミュレーション（ToE の live 対戦用ブリッジ / Invasion の progress 計算 / Playwright エンジンを含む） | `runner.py`（`is_cancelled` の遅延 import により engine ↔ runner は相互依存）。`main.py` / `runner.py` から定数・エンジン取得の import は engine への一方向 |
@@ -91,6 +92,7 @@ flowchart LR
 | 実行履歴 | `run_logs` | `core/run_log.py` |
 | 戦闘ログ・チーム構成 | `battle_records` / `battle_comparisons` / `team_configs` / `team_config_heroes` | `core/battle_log.py` |
 | スキーマ版 | `schema_meta` | `core/database.py` |
+| Library ID 名称マスタ | `data/library.json`（ローカルキャッシュ、Turso 非同期） | `core/library.py`（`hw-genie library sync`） |
 
 DB の構成、正とレプリカの関係、同期と migration は [DB スキーマ](./db/schema.html) を参照してください。`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL` による Turso Sync レプリカ構成では、`TURSO_WRITE_REMOTE=true` で書きを隔離ライターレプリカ（`<stem>.write.db`、例: `data/hw_genie.write.db`）へ分離できます（ローカル `DATABASE_URL` + `TURSO_SYNC_URL` かつ `TURSO_READ_REMOTE` 無効時のみ）。`TURSO_READ_REMOTE=true` では読み書きとも隔離レプリカ（`<stem>.remote.db`、checkout ごとに pull）を使い、リモート URL 形式の `DATABASE_URL` でも読み書きとも同じ隔離レプリカ `<stem>.remote.db` を共有します（これらの構成では `TURSO_WRITE_REMOTE` は効果を持たず、リモート URL では `TURSO_SYNC_URL` も無視されます。README「Turso Sync レプリカの利用」を参照）。
 
@@ -138,6 +140,7 @@ DB の構成、正とレプリカの関係、同期と migration は [DB スキ�
 [shop]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/shop.py
 [inventory]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/inventory.py
 [consumables]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/consumables.py
+[library]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/library.py
 [utils]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/utils.py
 [reload_schedule]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/reload_schedule.py
 [battle_engine]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/battle/engine.py

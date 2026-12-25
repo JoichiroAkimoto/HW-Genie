@@ -31,6 +31,7 @@ positional arguments:
     auth-server         Start auth capture server
     raid                Raid operations
     shop                Shop operations
+    library             Game master data (Library ID names) cache
     inventory           Show inventory (consumable by default)
     consumable          Consumable operations
     asgard-shop         Asgard Guild Raid shop operations (Osh / Maestro weeks)
@@ -231,6 +232,87 @@ common options:
   --quiet               Suppress progress/step logs (result summaries and errors are still shown;
                         step logs printed inside routines are not suppressed; has no effect when
                         --debug is also given)
+```
+
+## `hw-genie library`
+
+```text
+usage: hw-genie library [-h] <subcommand>
+
+Manage the cached game master data used to resolve item, hero, and skill names. Choose sync to fetch
+lib/locale JSON via CDN index URLs or local files; status to inspect the cache.
+
+positional arguments:
+  <subcommand>  Library operation
+    sync        Fetch and cache Library ID names
+    status      Show Library ID cache status
+
+options:
+  -h, --help    show this help message and exit
+
+common options:
+  --debug       Enable debug logging
+  --quiet       Suppress progress/step logs (result summaries and errors are still shown; step logs
+                printed inside routines are not suppressed; has no effect when --debug is also
+                given)
+```
+
+## `hw-genie library sync`
+
+```text
+usage: hw-genie library sync [-h] [--lib-index-url LIB_INDEX_URL]
+                             [--locales-index-url LOCALES_INDEX_URL] [--locale LOCALE]
+                             [--lib-file LIB_FILE] [--locale-file LOCALE_FILE] [--json] [--debug]
+                             [--quiet]
+
+Fetch lib.json.gz and <locale>.json.gz via their CDN index URLs and cache normalized names in
+data/library.json. Index URLs come from window.NXFlashVars.index_url in the game page: lib_index and
+locales_index. With no source options, the source saved in the cache metadata is reused.
+
+options:
+  -h, --help            show this help message and exit
+  --lib-index-url LIB_INDEX_URL
+                        URL of index.lib.<hash>.json.gz
+  --locales-index-url LOCALES_INDEX_URL
+                        URL of index.locales.<hash>.json.gz
+  --locale LOCALE       Locale code to fetch (default: en)
+  --lib-file LIB_FILE   Local lib.json(.gz) path (offline import)
+  --locale-file LOCALE_FILE
+                        Local locale JSON(.gz) path (offline import)
+
+output:
+  --json                Print summary as JSON
+
+common options:
+  --debug               Enable debug logging
+  --quiet               Suppress progress/step logs (result summaries and errors are still shown;
+                        step logs printed inside routines are not suppressed; has no effect when
+                        --debug is also given)
+
+examples:
+  hw-genie library sync --lib-index-url <lib_index_url> --locales-index-url <locales_index_url>
+  --locale en
+  hw-genie library sync --lib-file data/lib.json.gz --locale-file data/en.json.gz
+  hw-genie library sync
+```
+
+## `hw-genie library status`
+
+```text
+usage: hw-genie library status [-h] [--json] [--debug] [--quiet]
+
+Show the cached Library ID names summary and source metadata. Read-only.
+
+options:
+  -h, --help  show this help message and exit
+
+output:
+  --json      Print status as JSON
+
+common options:
+  --debug     Enable debug logging
+  --quiet     Suppress progress/step logs (result summaries and errors are still shown; step logs
+              printed inside routines are not suppressed; has no effect when --debug is also given)
 ```
 
 ## `hw-genie inventory`

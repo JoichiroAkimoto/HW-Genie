@@ -28,6 +28,7 @@ import logging
 from typing import Any
 
 from hw_genie.core.client import Emojis, HWClient, ResponseStatus, _safe_int
+from hw_genie.core.library import label_for
 from hw_genie.core.consumables import (
     CONSUMABLE_USE_TARGETS,
     display_name,
@@ -373,7 +374,7 @@ def run_inventory(client: HWClient, show_all: bool = False, min_amount: int = 0)
             count = _safe_int(qty)
             if min_amount and count < min_amount:
                 continue
-            label = item_label(lib_id)
+            label = item_label(lib_id) if category == "consumable" else label_for(category, lib_id)
             rows.append((label, count))
         if not rows:
             print("  (none)")

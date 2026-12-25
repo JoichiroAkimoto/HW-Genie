@@ -29,6 +29,7 @@ from hw_genie.core.client import (
     ResponseStatus,
     resolve_account,
 )
+from hw_genie.core.library import resolve_name
 from hw_genie.core.session_manager import SessionManager
 from hw_genie.core.shop import ShopInventory, ShopNotFoundError, get_shop_slots, is_bought
 from hw_genie.core.utils import format_timestamp_for_display
@@ -523,14 +524,25 @@ def parse_quests(raw: Any) -> list[Quest]:
     return quests
 
 
+def _reward_item_label(category: str, raw_id: Any) -> str:
+    """報酬内の ID を名称（取得済みライブラリがあれば）へ解決する。"""
+    name = resolve_name(category, raw_id)
+    return name if name else str(raw_id)
+
+
 def format_reward(reward: Any) -> str:
-    """報酬 dict を簡潔な文字列（``starmoney 50`` / ``consumable[56×1] + gold 6400``）にする。"""
+    """報酬 dict を簡潔な文字列（``starmoney 50`` / ``consumable[56×1] + gold 6400``）にする。
+
+    ライブラリキャッシュがある場合は ID の代わりにアイテム・ヒーロー名を表示する。
+    """
     if not isinstance(reward, dict) or not reward:
         return "-"
     parts = []
     for key, value in reward.items():
         if isinstance(value, dict):
-            sub = ", ".join(f"{k}×{v}" for k, v in value.items())
+            sub = ", ".join(
+                f"{_reward_item_label(key, k)}×{v}" for k, v in value.items()
+            )
             parts.append(f"{key}[{sub}]")
         else:
             parts.append(f"{key} {value}")

@@ -9,6 +9,7 @@ from hw_genie.core.client import (
     HWClient,
     ResponseStatus,
 )
+from hw_genie.core.library import resolve_name
 from hw_genie.core.shop import ShopNotFoundError, ShopReadError, fetch_shops, get_shop_slots, is_bought
 
 logger = logging.getLogger(__name__)
@@ -82,7 +83,11 @@ def format_reward_desc(reward_dict: dict[str, Any]) -> str:
     for item_type, item_data in reward_dict.items():
         if isinstance(item_data, dict):
             for item_id, amount in item_data.items():
-                descriptions.append(f"{item_type}:{item_id} (x{amount})")
+                name = resolve_name(item_type, item_id)
+                if name:
+                    descriptions.append(f"{name} (x{amount})")
+                else:
+                    descriptions.append(f"{item_type}:{item_id} (x{amount})")
         else:
             descriptions.append(f"{item_type}:{item_data}")
     return ", ".join(descriptions)

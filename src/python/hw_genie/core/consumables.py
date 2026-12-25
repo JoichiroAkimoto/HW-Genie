@@ -346,7 +346,15 @@ def recursive_flag(lib_id: int) -> bool:
 
 
 def display_name(lib_id: int) -> str | None:
-    """登録済みアイテムの表示名を返す（未登録は ``None``）。"""
+    """表示名を返す（ライブラリキャッシュ優先、レジストリへフォールバック）。
+
+    マスタ未取得・未登録の場合は ``None``。
+    """
+    from hw_genie.core.library import resolve_name
+
+    master_name = resolve_name("consumable", lib_id)
+    if master_name:
+        return master_name
     info = CONSUMABLE_REGISTRY.get(lib_id)
     return info.name if info else None
 

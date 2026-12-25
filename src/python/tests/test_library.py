@@ -1,0 +1,279 @@
+"""ライブラリマスタ（Library ID 名称解決）の取得・キャッシュ・表示テスト。"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+from unittest.mock import MagicMock
+
+import pytest
+
+from hw_genie.commands import hero_shopping, quests
+from hw_genie.commands.consumables import run_inventory
+from hw_genie.core import library
+from hw_genie.core.consumables import display_name, item_label
+from hw_genie.core.library import (
+    LibraryError,
+    build_names,
+    label_for,
+    load_library,
+    resolve_name,
+    save_library,
+    sync_library,
+    sync_library_from_files,
+    sync_library_from_index,
+)
+
+
+def _sample_lib() -> dict:
+    return {
+        "hero": {"17": {"id": 17}},
+        "titan": {"4000": {"id": 4000}},
+        "pet": {"6000": {"id": 6000}},
+        "skill": {"82": {"id": 82}, "999": {"id": 999}},
+        "shop": {"1": {"id": 1, "name_localeKey": "", "desc_localeKey": ""}},
+        "mission": {"1": {"id": 1}},
+        "artifact": {"id": {"1001": {"id": 1001}}},
+        "titanArtifact": {"id": {"1001": {"id": 1001}}},
+        "banner": {"1": {"id": 1}},
+        "inventoryItem": {
+            "consumable": {
+                "17": {"id": 17, "nameLocaleId": None},
+                "513": {"id": 513, "nameLocaleId": "493"},
+            },
+            "gear": {"1": {"id": 1}},
+            "scroll": {"141": {"id": 141}},
+            "coin": {"1": {"id": 1, "name_localeKey": None}},
+            "petGear": {"1": {"id": 1}},
+            "ascensionGear": {"1": {"id": 1}},
+            "pseudo": {"1": {"id": 1, "constName": "STARMONEY"}},
+        },
+    }
+
+
+def _sample_locale() -> dict:
+    return {
+        "LIB_HERO_NAME_17": "Mojo",
+        "LIB_HERO_NAME_4000": "Sigurd",
+        "LIB_HERO_NAME_6000": "Fenris",
+        "LIB_SKILL_82": "Totem of Wrath",
+        "LIB_SHOP_NAME_1": "Town Shop",
+        "LIB_MISSION_NAME_1": "Ashen Road",
+        "LIB_CONSUMABLE_NAME_17": "Bottled Energy",
+        "LIB_CONSUMABLE_NAME_493": "Titan Upgrade Chest",
+        "LIB_GEAR_NAME_1": "Orcish Knuckles",
+        "LIB_SCROLL_NAME_141": "Screaming blade - Recipe",
+        "LIB_COIN_NAME_1": "Arena coin",
+        "LIB_PET_GEAR_NAME_1": "Small Duskstone",
+        "LIB_ASCENSION_GEAR_NAME_1": "Strength Crystal",
+        "LIB_PSEUDO_STARMONEY": "Emeralds",
+        "LIB_ARTIFACT_NAME_1001": "Weapon X",
+        "LIB_TITAN_ARTIFACT_NAME_1001": "Siungur's Aegis",
+        "LIB_BANNER_NAME_1": "War Flag of Fervor",
+    }
+
+
+def _seed_cache() -> library.LibraryInfo:
+    return save_library(
+        build_names(_sample_lib(), _sample_locale()),
+        locale="en",
+        source={"lib_index_url": "https://example.test/lib", "locales_index_url": "https://example.test/locales"},
+    )
+
+
+def _gzip_json(payload: dict) -> bytes:
+    return gzip.compress(json.dumps(payload).encode("utf-8"))
+
+
+def _index_payload(path: str, raw: bytes) -> dict:
+    return {
+        "target.json.gz": {
+            "path": path,
+            "size": len(raw),
+            "md5": hashlib.md5(raw).hexdigest(),
+        }
+    }
+
+
+# --- 名称解決 ---
+
+
+def test_build_names_resolves_ids_and_aliases():
+    info = _seed_cache()
+
+    assert info.name("hero", 17) == "Mojo"
+    assert info.name("hero", "4000") == "Sigurd"
+    assert info.name("fragmentHero", 6000) == "Fenris"
+    assert info.name("skill", 82) == "Totem of Wrath"
+    assert info.name("skill", 999) is None
+    assert info.name("shop", 1) == "Town Shop"
+    assert info.name("mission", 1) == "Ashen Road"
+    assert info.name("consumable", 17) == "Bottled Energy"
+    assert info.name("consumable", 513) == "Titan Upgrade Chest"
+    assert info.name("fragmentGear", 1) == "Orcish Knuckles"
+    assert info.name("scroll", 141) == "Screaming blade - Recipe"
+    assert info.name("coin", 1) == "Arena coin"
+    assert info.name("petGear", 1) == "Small Duskstone"
+    assert info.name("ascensionGear", 1) == "Strength Crystal"
+    assert info.name("pseudo", 1) == "Emeralds"
+    assert info.name("artifact", 1001) == "Weapon X"
+    assert info.name("fragmentTitanArtifact", 1001) == "Siungur's Aegis"
+    assert info.name("banner", 1) == "War Flag of Fervor"
+    assert label_for("consumable", 17) == "Bottled Energy (libId 17)"
+    assert label_for("consumable", 9999) == "libId 9999"
+
+
+def test_missing_cache_falls_back_without_error():
+    assert load_library() is None
+    assert resolve_name("consumable", 17) is None
+    assert label_for("gear", 1) == "libId 1"
+    assert display_name(215) == "Equipment Fragment Chest"
+    assert item_label(9999) == "libId 9999"
+
+
+# --- 取得・キャッシュ ---
+
+
+def test_sync_library_from_index_downloads_and_reuses_saved_source(monkeypatch):
+    lib_raw = _gzip_json(_sample_lib())
+    locale_raw = _gzip_json(_sample_locale())
+    lib_index_url = "https://cdn.example.test/wb/lib/index.lib.deadbeef.json.gz?js=1"
+    locales_index_url = "https://cdn.example.test/wb/locales/index.locales.cafebabe.json.gz?js=1"
+    lib_index = {"lib.json.gz": {"path": "lib.0001.json.gz", "size": len(lib_raw), "md5": hashlib.md5(lib_raw).hexdigest()}}
+    locales_index = {"en.json.gz": {"path": "en.0002.json.gz", "size": len(locale_raw), "md5": hashlib.md5(locale_raw).hexdigest()}}
+    resources = {
+        lib_index_url: _gzip_json(lib_index),
+        locales_index_url: _gzip_json(locales_index),
+        "https://cdn.example.test/wb/lib/lib.0001.json.gz?js=1": lib_raw,
+        "https://cdn.example.test/wb/locales/en.0002.json.gz?js=1": locale_raw,
+    }
+    calls: list[str] = []
+
+    def fake_fetch(url: str) -> bytes:
+        calls.append(url)
+        return resources[url]
+
+    info = sync_library_from_index(
+        lib_index_url,
+        locales_index_url,
+        locale="en",
+        fetch=fake_fetch,
+    )
+
+    assert info.name("consumable", 513) == "Titan Upgrade Chest"
+    assert info.source["lib_index_url"] == lib_index_url
+    assert len(calls) == 4
+
+    # 引数なしの再 sync は保存済み source を使う
+    calls.clear()
+    info2 = sync_library(fetch=fake_fetch)
+    assert info2.name("hero", 17) == "Mojo"
+    assert calls == [
+        lib_index_url,
+        "https://cdn.example.test/wb/lib/lib.0001.json.gz?js=1",
+        locales_index_url,
+        "https://cdn.example.test/wb/locales/en.0002.json.gz?js=1",
+    ]
+
+
+def test_sync_library_rejects_checksum_mismatch():
+    raw = _gzip_json(_sample_lib())
+    lib_index_url = "https://cdn.example.test/wb/lib/index.lib.1.json.gz"
+    locales_index_url = "https://cdn.example.test/wb/locales/index.locales.1.json.gz"
+    lib_index = {"lib.json.gz": {"path": "lib.json.gz", "size": len(raw), "md5": "0" * 32}}
+    locales_raw = _gzip_json(_sample_locale())
+    locales_index = {"en.json.gz": {"path": "en.json.gz", "size": len(locales_raw), "md5": hashlib.md5(locales_raw).hexdigest()}}
+    resources = {
+        lib_index_url: _gzip_json(lib_index),
+        locales_index_url: _gzip_json(locales_index),
+        "https://cdn.example.test/wb/lib/lib.json.gz": raw,
+    }
+
+    with pytest.raises(LibraryError, match="md5 mismatch"):
+        sync_library_from_index(lib_index_url, locales_index_url, fetch=lambda url: resources[url])
+
+
+def test_sync_library_from_local_files_and_corrupt_cache(tmp_path):
+    lib_path = tmp_path / "lib.json.gz"
+    locale_path = tmp_path / "en.json"
+    lib_path.write_bytes(_gzip_json(_sample_lib()))
+    locale_path.write_text(json.dumps(_sample_locale()), encoding="utf-8")
+
+    info = sync_library_from_files(lib_path, locale_path)
+    assert info.name("gear", 1) == "Orcish Knuckles"
+    assert info.source["lib_file"] == str(lib_path)
+
+    # 保存済みファイルソースの再利用
+    info2 = sync_library()
+    assert info2.name("hero", 17) == "Mojo"
+
+    # 壊れたキャッシュは無視してフォールバック
+    library.reset_cache()
+    (tmp_path / "library.json").write_text("{broken", encoding="utf-8")
+    assert load_library() is None
+    assert resolve_name("consumable", 17) is None
+
+
+def test_sync_library_requires_source_or_complete_pair():
+    with pytest.raises(LibraryError, match="No library source"):
+        sync_library()
+    with pytest.raises(LibraryError, match="together"):
+        sync_library(lib_index_url="https://example.test/lib")
+    with pytest.raises(LibraryError, match="together"):
+        sync_library(lib_file="a")
+
+
+# --- 既存表示との統合 ---
+
+
+def test_reward_formatters_show_master_names_with_id_fallback():
+    _seed_cache()
+
+    assert (
+        quests.format_reward(
+            {
+                "consumable": {"17": 1, "999": 2},
+                "fragmentHero": {"17": 1},
+                "starmoney": 50,
+            }
+        )
+        == "consumable[Bottled Energy×1, 999×2] + fragmentHero[Mojo×1] + starmoney 50"
+    )
+    assert (
+        hero_shopping.format_reward_desc({"fragmentHero": {"17": 1}, "coin": {"1": 30}})
+        == "Mojo (x1), Arena coin (x30)"
+    )
+    assert (
+        hero_shopping.format_reward_desc({"gear": {"999": 2}})
+        == "gear:999 (x2)"
+    )
+
+
+def test_display_name_prefers_master_and_falls_back_to_registry():
+    _seed_cache()
+    assert display_name(17) == "Bottled Energy"
+    assert display_name(9999) is None
+    assert item_label(215) == "Equipment Fragment Chest (libId 215)"
+
+
+def test_run_inventory_labels_categories_with_master_names(capsys):
+    _seed_cache()
+    client = MagicMock()
+    res = MagicMock()
+    res.is_success = True
+    res.detail = {
+        "response": {
+            "consumable": {"17": 3},
+            "gear": {"1": 5},
+            "scroll": {"141": 2},
+        }
+    }
+    client.call.return_value = res
+
+    run_inventory(client, show_all=True)
+
+    out = capsys.readouterr().out
+    assert "Bottled Energy (libId 17)" in out
+    assert "Orcish Knuckles (libId 1)" in out
+    assert "Screaming blade - Recipe (libId 141)" in out

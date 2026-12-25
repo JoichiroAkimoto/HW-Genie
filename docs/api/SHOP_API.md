@@ -112,7 +112,25 @@ POST https://heroes-wb.nextersglobal.com/api/
 | **1** | ゴールド | リソース ID |
 | **5** | ソウルコイン | ショップ通貨 |
 
-> **TODO**: 今後、`libGet` レスポンスをパースして全アイテム名のマスタデータを構築し、ID から名称へ自動変換できるようにする予定です。
+### 名称マスタの取得元
+ID の名称は RPC では返らず、ゲームクライアントが CDN から取得する
+`lib.json.gz`（ID・カテゴリ・`nameLocaleId` 等のメタデータ）と
+`<locale>.json.gz`（`LIB_*_NAME_*` の翻訳辞書）に分かれています。
+ゲームページの `window.NXFlashVars.index_url` に以下の index URL があります。
+
+| キー | 内容 |
+|------|------|
+| `lib_index` | `lib/index.lib.<hash>.json.gz`。エントリ `lib.json.gz` の `path` / `size` / `md5` を持つ |
+| `locales_index` | `locales/index.locales.<hash>.json.gz`。エントリ `<locale>.json.gz` の `path` / `size` / `md5` を持つ |
+
+代表的な locale キー: ヒーロー・タイタン・ペットは `LIB_HERO_NAME_<id>`、
+スキルは `LIB_SKILL_<id>`、アイテムは `LIB_CONSUMABLE_NAME_<id>` /
+`LIB_GEAR_NAME_<id>` / `LIB_SCROLL_NAME_<id>` / `LIB_COIN_NAME_<id>` など。
+`consumable` のように `nameLocaleId` が別 ID を指す場合はそちらを優先します。
+
+HW-Genie は `hw-genie library sync` で index 経由（またはローカルファイル）から
+名称だけを `data/library.json` に保存し、CLI 表示では API を呼ばずに参照します。
+未取得・未登録の ID は従来どおり ID 表示にフォールバックします。
 
 ---
 

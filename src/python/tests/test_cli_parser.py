@@ -830,7 +830,7 @@ def test_epilog_examples_parse(parser):
             tokens = shlex.split(_strip_trailing_comment(stripped))
             assert tokens and tokens[0] == "hw-genie"
             examples.append((sub.prog, tokens[1:]))
-    assert len(examples) == 101
+    assert len(examples) == 104
     failures = []
     for prog, argv in examples:
         try:
