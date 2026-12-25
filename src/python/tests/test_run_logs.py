@@ -254,11 +254,12 @@ def test_build_run_log_summary_asgard_failure():
 def test_build_run_log_summary_daily_status_unavailable():
     from hw_genie.core.client import PlayerStatus
     from hw_genie.main import _build_run_log_summary
+    from hw_genie.runner import DailyRunResult
 
     results = {
-        "Alice": (PlayerStatus(name="Alpha", level=130), None),
+        "Alice": (DailyRunResult(PlayerStatus(name="Alpha", level=130)), None),
         "Ace": (None, None),
-        "Bug": (PlayerStatus(name="Unknown", level=0), None),
+        "Bug": (DailyRunResult(PlayerStatus(name="Unknown", level=0)), None),
     }
     entries, error_summary = _build_run_log_summary("daily", results)
     assert entries[0]["ok"] is True

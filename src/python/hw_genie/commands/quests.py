@@ -22,6 +22,7 @@ from rich.text import Text
 
 from hw_genie.core.client import (
     ApiAction,
+    HWAuthError,
     HWClient,
     HWResponse,
     RESOURCE_EXHAUSTED_ERROR_NAMES,
@@ -39,6 +40,9 @@ def _is_cancelled() -> bool:
     from hw_genie.runner import is_cancelled
 
     return bool(is_cancelled())
+
+
+_UNSET_PLAYER_STATUS = object()
 
 
 # --- クエスト状態 ---
@@ -1193,6 +1197,7 @@ def run_quest_execute(
     confirm: bool = False,
     *,
     verbose: bool = True,
+    player_status: Any = _UNSET_PLAYER_STATUS,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[int]]:
     """未完了デイリー（state!=3 かつ QUEST_OPERATIONS 登録）を順に実行する。
 
@@ -1226,6 +1231,12 @@ def run_quest_execute(
       返り値と標準出力の両方に報告される。
     - 通常実行で ``verbose=False`` の場合は進捗行を抑止し、1 行の集計と
       失敗詳細だけを出力する（``dry_run=True`` の計画表示は常に出力する）。
+
+    - **``player_status``**: ギルドレシピの日付境界判定に使う ``PlayerStatus``。
+      省略（センチネル）時はギルド境界ガードが必要な場面でのみ
+      ``client.fetch_player_status()`` を呼ぶ。明示的な ``PlayerStatus`` は
+      そのまま再利用し追加取得しない。明示的な ``None`` は取得をスキップし、
+      ギルド境界ガードを無効化して処理を継続する。
 
     Returns:
         ``(succeeded, failed, skipped)`` — 成功/失敗の各報告リストと、無効
@@ -1340,9 +1351,22 @@ def run_quest_execute(
     guild_boundary: int | None = None
     if guild_active and guild_enabled and not _is_cancelled():
         try:
-            player = client.fetch_player_status()
-            guild_boundary = _guild_cycle_boundary(player)
-        except Exception:  # noqa: BLE001
+            player = (
+                player_status
+                if player_status is not _UNSET_PLAYER_STATUS
+                else client.fetch_player_status()
+            )
+            guild_boundary = (
+                _guild_cycle_boundary(player) if player is not None else None
+            )
+        except HWAuthError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "Failed to fetch player status for quest guild guard for account '%s': %s",
+                account,
+                exc,
+            )
             guild_boundary = None
         guild_recipe_done_today = _guild_ran_recipe_today(guild_defaults, guild_boundary)
 

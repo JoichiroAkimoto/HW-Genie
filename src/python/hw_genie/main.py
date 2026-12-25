@@ -44,6 +44,7 @@ from hw_genie.commands.power_tournament import (
     MAX_TOP as POWER_TOURNAMENT_MAX_TOP,
 )
 from hw_genie.runner import (
+    DailyRunResult,
     _is_toe_interrupt_exc,
     _toe_real_errors,
     multi_headers_ready as _runner_headers_ready,
@@ -3058,10 +3059,11 @@ def _run_log_account_failure(
                 return str(error)
             return None
         return "arena-watch result unavailable"
-    # daily / full: 最終ステータスが取れない場合のみ失敗（summarize と同様）。
-    from hw_genie.core.client import PlayerStatus
-
-    if not isinstance(result, PlayerStatus) or not result.is_valid:
+    # daily / full: ステータスが取れない場合のみ失敗（summarize と同様）。
+    if not isinstance(result, DailyRunResult):
+        return "status unavailable"
+    status = result.status
+    if not isinstance(status, PlayerStatus) or not status.is_valid:
         return "status unavailable"
     return None
 

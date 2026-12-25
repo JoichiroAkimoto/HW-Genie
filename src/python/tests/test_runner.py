@@ -166,9 +166,10 @@ def test_run_all_accounts_empty(monkeypatch):
 
 def test_summarize_counts_failures(capsys):
     from hw_genie.core.client import PlayerStatus
+    from hw_genie.runner import DailyRunResult
 
     results = [
-        ("alpha", (PlayerStatus(name="Alpha", level=10, gold=100, gems=5, energy=80, arena_rank=3, grand_rank=2), None)),
+        ("alpha", (DailyRunResult(PlayerStatus(name="Alpha", level=10, gold=100, gems=5, energy=80, arena_rank=3, grand_rank=2)), None)),
         ("beta", (None, ValueError("x"))),
     ]
     failed = summarize(results)
@@ -181,10 +182,11 @@ def test_summarize_counts_failures(capsys):
 
 def test_summarize_counts_unknown_player_status_as_failed(capsys):
     from hw_genie.core.client import PlayerStatus
+    from hw_genie.runner import DailyRunResult
 
     results = [
-        ("alpha", (PlayerStatus(name="Alpha", level=10, gold=100, gems=5, energy=80, arena_rank=3, grand_rank=2), None)),
-        ("Bob", (PlayerStatus(name="Unknown", level=0, gold=0, gems=0, energy=0, arena_rank=0, grand_rank=0), None)),
+        ("alpha", (DailyRunResult(PlayerStatus(name="Alpha", level=10, gold=100, gems=5, energy=80, arena_rank=3, grand_rank=2)), None)),
+        ("Bob", (DailyRunResult(PlayerStatus(name="Unknown", level=0, gold=0, gems=0, energy=0, arena_rank=0, grand_rank=0)), None)),
     ]
     failed = summarize(results)
     out = capsys.readouterr().out
@@ -215,9 +217,10 @@ def test_summarize_heading_width_matches_table(capsys, monkeypatch):
     monkeypatch.delenv("FORCE_COLOR", raising=False)
     from hw_genie.core.client import PlayerStatus
     from hw_genie.core.utils import display_width
+    from hw_genie.runner import DailyRunResult
 
     results = [
-        ("alpha", (PlayerStatus(name="Alpha", level=130, gold=1000000, gems=5000, energy=80, arena_rank=3, grand_rank=2), None)),
+        ("alpha", (DailyRunResult(PlayerStatus(name="Alpha", level=130, gold=1000000, gems=5000, energy=80, arena_rank=3, grand_rank=2)), None)),
         ("beta", (None, ValueError("x"))),
     ]
     summarize(results)
@@ -467,17 +470,24 @@ def test_quests_routine_forwards_dry_run(monkeypatch):
 def test_daily_routine_runs_quest_completion(monkeypatch):
     """daily_routine completes enabled quests without failing the run."""
     from hw_genie import runner
+    from hw_genie.core.client import PlayerStatus
 
     calls = {}
+    status = PlayerStatus(
+        name="Alpha", level=130, gold=1000, gems=10, energy=80, arena_rank=3, grand_rank=2
+    )
     fake_client = type("C", (), {})()
     fake_client.exchange_stones = lambda: type("R", (), {"exchange_info": None})()
-    fake_client.fetch_player_status = lambda: "status_ok"
+    fake_client.fetch_player_status = lambda: status
 
     def fake_daily(client, **kwargs):
         return "ok"
 
-    def fake_quests(client, account_alias=None, dry_run=False, confirm=False, verbose=True):
+    def fake_quests(
+        client, account_alias=None, dry_run=False, confirm=False, verbose=True, player_status=None
+    ):
         calls["quests"] = (account_alias, dry_run, confirm, verbose)
+        calls["player_status"] = player_status
         # quest failures are reported by the command, not raised
         return ([], [{"account": account_alias, "quest_id": 1, "quest_name": "q", "step": "x", "error": "boom"}], [])
 
@@ -488,8 +498,13 @@ def test_daily_routine_runs_quest_completion(monkeypatch):
         lambda account="default": None,
     )
 
-    assert runner.daily_routine(fake_client, "acc") == "status_ok"
+    result = runner.daily_routine(fake_client, "acc")
+    assert result is not None
+    assert result.status == status
+    assert result.quests_succeeded == 0
+    assert result.quests_failed == 1
     assert calls["quests"] == ("acc", False, True, False)
+    assert calls["player_status"] is status
 
 
 def test_summarize_quests_counts_failures(capsys):
@@ -614,7 +629,9 @@ def test_cmd_multi_records_run_log_ok(monkeypatch):
 
     def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
         print("progress line")
-        return {"a": (PlayerStatus(name="Alpha", level=130), None)}
+        from hw_genie.runner import DailyRunResult
+
+        return {"a": (DailyRunResult(PlayerStatus(name="Alpha", level=130)), None)}
 
     monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
     monkeypatch.setattr("hw_genie.main.summarize", lambda items: 0)
@@ -669,13 +686,13 @@ def test_cmd_multi_records_run_log_business_failure(monkeypatch):
 @pytest.mark.usefixtures("bypass_multi_preflight")
 def test_cmd_multi_rerun_line_for_failed_account(monkeypatch, capsys):
     """失敗時は失敗アカウントと再実行コマンド（元オプション保持）を出す。"""
-    from hw_genie import main
+    from hw_genie import main, runner
     from hw_genie.core.client import PlayerStatus
 
     monkeypatch.setattr(
         "hw_genie.main.run_all_accounts",
         lambda routine, accounts=None, max_parallel=None, cooperative_wait=False: {
-            "Alice": (PlayerStatus(name="Alice", level=130), None),
+            "Alice": (runner.DailyRunResult(PlayerStatus(name="Alice", level=130)), None),
             "Bob": (None, RuntimeError("boom")),
         },
     )
@@ -763,7 +780,9 @@ def test_main_quiet_suppressed_unless_debug(monkeypatch, capsys):
 
     def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
         ToeProgressDashboard().update("Alice", "dashboard-marker", force=True)
-        return {"Alice": (PlayerStatus(name="Alice", level=130), None)}
+        from hw_genie.runner import DailyRunResult
+
+        return {"Alice": (DailyRunResult(PlayerStatus(name="Alice", level=130)), None)}
 
     monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
     monkeypatch.setattr("hw_genie.main.summarize", lambda items: 0)
@@ -844,7 +863,7 @@ def test_cmd_multi_quests_reads_dry_run_flag(monkeypatch):
 
     def fake_builder(dry_run=False):
         captured["dry_run"] = dry_run
-        return lambda c, a: ([], [])
+        return lambda c, a: ([], [], [])
 
     monkeypatch.setattr("hw_genie.runner.quests_routine", fake_builder)
     monkeypatch.setattr("hw_genie.main.run_all_accounts", lambda *a, **k: {})
@@ -890,9 +909,13 @@ def test_cmd_multi_quests_dry_run_runs_sequentially(monkeypatch):
 
 def test_daily_routine_invokes_run_daily_raid(monkeypatch):
     from hw_genie import runner
+    from hw_genie.core.client import PlayerStatus
 
     calls = {}
     events = []
+    status = PlayerStatus(
+        name="Alpha", level=130, gold=1000, gems=10, energy=80, arena_rank=3, grand_rank=2
+    )
 
     class FakeClient:
         def exchange_stones(self):
@@ -901,7 +924,7 @@ def test_daily_routine_invokes_run_daily_raid(monkeypatch):
 
         def fetch_player_status(self):
             events.append("status")
-            return "status_ok"
+            return status
 
     fake_client = FakeClient()
 
@@ -915,7 +938,8 @@ def test_daily_routine_invokes_run_daily_raid(monkeypatch):
 
     def fake_quests(*args, **kwargs):
         events.append("quests")
-        return ([], [])
+        calls["player_status"] = kwargs.get("player_status")
+        return ([{"quest_id": 1}], [{"quest_id": 2}], [3])
 
     monkeypatch.setattr("hw_genie.commands.daily_raid.run_daily_raid", fake_daily)
     monkeypatch.setattr("hw_genie.commands.quests.run_quest_execute", fake_quests)
@@ -923,9 +947,14 @@ def test_daily_routine_invokes_run_daily_raid(monkeypatch):
         "hw_genie.core.session_manager.SessionManager.build_item_raid_payload",
         lambda account="default": {"mission_id": 123, "calls": [{"args": {"id": 123}}]},
     )
-    # daily_routine returns the fetched PlayerStatus for the summary table,
-    # runs quests, then exchanges stones once and fetches status once.
-    assert runner.daily_routine(fake_client, "acc") == "status_ok"
+    # daily_routine fetches status once, reuses it for the quest guard and
+    # summary table, then exchanges stones once.
+    result = runner.daily_routine(fake_client, "acc")
+    assert result is not None
+    assert result.status == status
+    assert result.quests_succeeded == 1
+    assert result.quests_failed == 1
+    assert calls["player_status"] is status
     assert calls["client"] is fake_client
     assert calls["account"] == "acc"
     assert calls["item_payload"]["mission_id"] == 123
@@ -938,18 +967,19 @@ def test_daily_routine_invokes_run_daily_raid(monkeypatch):
         "status_check": False,
         "verbose": False,
     }
-    assert events == ["daily", "quests", "exchange", "status"]
+    assert events == ["daily", "status", "quests", "exchange"]
 
 
 def test_daily_routine_threads_item_max_iterations(monkeypatch):
     from hw_genie import runner
+    from hw_genie.core.client import PlayerStatus
 
     class FakeClient:
         def exchange_stones(self):
             return type("R", (), {"exchange_info": None})()
 
         def fetch_player_status(self):
-            return "status_ok"
+            return PlayerStatus(name="Alpha", level=130)
 
     captured = {}
 
@@ -959,7 +989,7 @@ def test_daily_routine_threads_item_max_iterations(monkeypatch):
 
     monkeypatch.setattr("hw_genie.commands.daily_raid.run_daily_raid", fake_daily)
     monkeypatch.setattr(
-        "hw_genie.commands.quests.run_quest_execute", lambda *a, **k: ([], [])
+        "hw_genie.commands.quests.run_quest_execute", lambda *a, **k: ([], [], [])
     )
     monkeypatch.setattr(
         "hw_genie.core.session_manager.SessionManager.build_item_raid_payload",
@@ -972,13 +1002,14 @@ def test_daily_routine_threads_item_max_iterations(monkeypatch):
 
 def test_full_routine_threads_item_max_iterations(monkeypatch):
     from hw_genie import runner
+    from hw_genie.core.client import PlayerStatus
 
     class FakeClient:
         def exchange_stones(self):
             return type("R", (), {"exchange_info": None})()
 
         def fetch_player_status(self):
-            return "status_ok"
+            return PlayerStatus(name="Alpha", level=130)
 
     calls = {}
 
@@ -989,7 +1020,7 @@ def test_full_routine_threads_item_max_iterations(monkeypatch):
 
     monkeypatch.setattr("hw_genie.commands.daily_raid.run_daily_raid", fake_daily)
     monkeypatch.setattr(
-        "hw_genie.commands.quests.run_quest_execute", lambda *a, **k: ([], [])
+        "hw_genie.commands.quests.run_quest_execute", lambda *a, **k: ([], [], [])
     )
     monkeypatch.setattr(
         "hw_genie.commands.hero_shopping.TARGET_SHOP_IDS", ["SHOP1"]
@@ -1006,6 +1037,7 @@ def test_full_routine_threads_item_max_iterations(monkeypatch):
 
 def test_daily_routine_skips_item_raid_without_mission_id(monkeypatch):
     from hw_genie import runner
+    from hw_genie.core.client import PlayerStatus
 
     calls = {}
 
@@ -1014,7 +1046,7 @@ def test_daily_routine_skips_item_raid_without_mission_id(monkeypatch):
             return type("R", (), {"exchange_info": None})()
 
         def fetch_player_status(self):
-            return "status_ok"
+            return PlayerStatus(name="Alpha", level=130)
 
     def fake_daily(client, item_payload=None, account_alias=None, item_max_iterations=9999, **kwargs):
         calls["item_payload"] = item_payload
@@ -1023,7 +1055,7 @@ def test_daily_routine_skips_item_raid_without_mission_id(monkeypatch):
     monkeypatch.setattr("hw_genie.commands.daily_raid.run_daily_raid", fake_daily)
     monkeypatch.setattr(
         "hw_genie.commands.quests.run_quest_execute",
-        lambda *a, **k: ([], []),
+        lambda *a, **k: ([], [], []),
     )
     monkeypatch.setattr(
         "hw_genie.core.session_manager.SessionManager.build_item_raid_payload",
@@ -1054,13 +1086,17 @@ def test_build_item_raid_payload_shape(monkeypatch):
 
 
 def test_full_routine_single_hero_raid_shop_and_exchange(monkeypatch):
-    """full runs one hero raid, one merged shop, one exchange after quests, one status fetch."""
+    """full runs one hero raid, one merged shop, one status fetch, quests and one exchange."""
     from hw_genie import runner
     from hw_genie.commands.hero_raid import DEFAULT_HERO_MISSION_IDS
     from hw_genie.commands.hero_shopping import PET_POTION_SLOT_ID  # noqa: F401 - import check
     from hw_genie.commands.hero_shopping import TARGET_SHOP_IDS
+    from hw_genie.core.client import PlayerStatus
 
     events = []
+    status = PlayerStatus(
+        name="Alpha", level=130, gold=1000, gems=10, energy=80, arena_rank=3, grand_rank=2
+    )
 
     class FakeClient:
         def exchange_stones(self):
@@ -1069,7 +1105,7 @@ def test_full_routine_single_hero_raid_shop_and_exchange(monkeypatch):
 
         def fetch_player_status(self):
             events.append("status")
-            return "status_ok"
+            return status
 
         def sleep(self):
             pass
@@ -1105,8 +1141,14 @@ def test_full_routine_single_hero_raid_shop_and_exchange(monkeypatch):
 
     def fake_quests(client, **kwargs):
         events.append("quests")
-        assert kwargs == {"account_alias": "acc", "dry_run": False, "confirm": True, "verbose": False}
-        return ([], [])
+        assert kwargs == {
+            "account_alias": "acc",
+            "dry_run": False,
+            "confirm": True,
+            "verbose": False,
+            "player_status": status,
+        }
+        return ([{"quest_id": 1}], [], [])
 
     monkeypatch.setattr("hw_genie.commands.daily_raid.run_hero_raid", fake_hero_raid)
     monkeypatch.setattr("hw_genie.commands.daily_raid.run_item_raid", fake_item_raid)
@@ -1117,8 +1159,12 @@ def test_full_routine_single_hero_raid_shop_and_exchange(monkeypatch):
         lambda account="default": {"mission_id": 123, "calls": [{"args": {"id": 123}}]},
     )
 
-    assert runner.full_routine(fake_client, "acc") == "status_ok"
-    assert events == ["hero", "item", "shop", "quests", "exchange", "status"]
+    result = runner.full_routine(fake_client, "acc")
+    assert result is not None
+    assert result.status == status
+    assert result.quests_succeeded == 1
+    assert result.quests_failed == 0
+    assert events == ["hero", "item", "shop", "status", "quests", "exchange"]
 
 
 @pytest.mark.usefixtures("bypass_multi_preflight")
@@ -1467,8 +1513,8 @@ def test_main_ensures_env_loaded_before_setup_logging(monkeypatch):
 def test_render_summary_table_widths_are_dynamic_and_have_no_lv():
     """The summary table sizes columns to content and never shows Lv (UX fix)."""
     rows = [
-        ["Alice", "76/190", "11", "17", "900.8M", "570.1K"],
-        ["AVeryLongTestAccountName", "38/190", "53", "8", "2.3B", "180.2K"],
+        ["Alice", "76/190", "11", "17", "900.8M", "570.1K", "2/0"],
+        ["AVeryLongTestAccountName", "38/190", "53", "8", "2.3B", "180.2K", "1/1"],
     ]
     table = _render_summary_table(rows)
 
@@ -1480,11 +1526,11 @@ def test_render_summary_table_widths_are_dynamic_and_have_no_lv():
 
     # Widths are dynamic: a longer account name yields a wider table than a
     # short one (not a fixed 64-char box).
-    narrow = _render_summary_table([["Test", "82/190", "4", "3", "28.8B", "502.0K"]])
+    narrow = _render_summary_table([["Test", "82/190", "4", "3", "28.8B", "502.0K", "0/0"]])
     assert len(table.splitlines()[0]) > len(narrow.splitlines()[0])
 
     # Header labels present (emoji-prefixed, self-labeling).
-    for label in ("Account", "⚡Energy", "🏆Arena", "👑GA", "💰Gold", "💎Gems"):
+    for label in ("Account", "⚡️Energy", "🏆Arena", "👑GA", "💰Gold", "💎Gems", "Quest ✅/❌"):
         assert label in table
 
 
@@ -1497,14 +1543,14 @@ def test_render_summary_table_is_display_aligned_with_emoji(monkeypatch):
     """
     monkeypatch.delenv("FORCE_COLOR", raising=False)
     rows = [
-        ["Alice", "76/190", "11", "17", "900.8M", "570.1K"],
-        ["Test Account", "38/190", "53", "8", "2.3B", "180.2K"],
+        ["Alice", "76/190", "11", "17", "900.8M", "570.1K", "2/0"],
+        ["Test Account", "38/190", "53", "8", "2.3B", "180.2K", "1/1"],
     ]
     lines = _render_summary_table(rows).splitlines()
     widths = {_display_width(line) for line in lines}
     # All lines (===, header, ---, body rows, ===) render to one width.
     assert len(widths) == 1
-    # The header carries 5 double-width emoji (⚡🏆👑💰💎), so its display
+    # The header carries double-width emoji (⚡️🏆👑💰💎✅❌), so its display
     # width must exceed the raw code-point length.
     header = lines[1]
     assert _display_width(header) > len(header)
@@ -1514,8 +1560,8 @@ def test_render_summary_table_colors_when_supported(monkeypatch):
     """TTY ではヘッダー・アカウント・順位・エネルギー超過が色付けされる。"""
     monkeypatch.setattr("hw_genie.core.utils.supports_color", lambda stream=None: True)
     table = _render_summary_table([
-        ["Alice", "76/190", "1", "8", "900.8M", "570.1K"],
-        ["Test Account", "200/190", "53", "3", "2.3B", "180.2K"],
+        ["Alice", "76/190", "1", "8", "900.8M", "570.1K", "0/0"],
+        ["Test Account", "200/190", "53", "3", "2.3B", "180.2K", "0/0"],
     ])
     assert "\033[1;36m" in table  # ヘッダー
     assert "\033[1m" in table  # 1行目アカウント名太字
@@ -1527,12 +1573,82 @@ def test_render_summary_table_colors_when_supported(monkeypatch):
     assert "\033[2;32m" not in table
 
 
+def test_render_summary_table_quest_cell_colors(monkeypatch):
+    """Quest cells: red on failures, green on successes only, red precedence when both; zebra rows dim otherwise, non-zebra plain otherwise."""
+    monkeypatch.setattr("hw_genie.core.utils.supports_color", lambda stream=None: True)
+    table = _render_summary_table([
+        ["Alice", "76/190", "53", "17", "100", "5", "2/0"],
+        ["Bob", "76/190", "53", "17", "100", "5", "2/0"],
+        ["Carol", "76/190", "53", "17", "100", "5", "0/3"],
+        ["Dave", "76/190", "53", "17", "100", "5", "0/3"],
+        ["Eve", "76/190", "53", "17", "100", "5", "-/-"],
+        ["Frank", "76/190", "53", "17", "100", "5", "0/0"],
+        ["Grace", "76/190", "53", "17", "100", "5", "2/1"],
+        ["Hank", "76/190", "53", "17", "100", "5", "-/-"],
+    ])
+    lines = table.splitlines()
+    alice_cell = lines[3].split(" | ")[-1]
+    bob_cell = lines[4].split(" | ")[-1]
+    carol_cell = lines[5].split(" | ")[-1]
+    dave_cell = lines[6].split(" | ")[-1]
+    eve_cell = lines[7].split(" | ")[-1]
+    frank_cell = lines[8].split(" | ")[-1]
+    grace_cell = lines[9].split(" | ")[-1]
+    hank_cell = lines[10].split(" | ")[-1]
+
+    # Non-zebra row: successes only -> green, not dimmed.
+    assert "\033[32m" in alice_cell
+    assert "\033[31m" not in alice_cell
+    assert "\033[2m" not in alice_cell
+
+    # Zebra row: successes only -> green, not dimmed or double-dimmed.
+    assert "\033[32m" in bob_cell
+    assert "\033[31m" not in bob_cell
+    assert "\033[2m" not in bob_cell
+    assert "\033[2;32m" not in bob_cell
+
+    # Non-zebra row: failures -> red, not dimmed.
+    assert "\033[31m" in carol_cell
+    assert "\033[32m" not in carol_cell
+    assert "\033[2m" not in carol_cell
+
+    # Zebra row: failures -> red and not double-dimmed.
+    assert "\033[31m" in dave_cell
+    assert "\033[32m" not in dave_cell
+    assert "\033[2;31m" not in dave_cell
+    assert "\033[2m" not in dave_cell
+
+    # Non-zebra placeholder is plain.
+    assert "-/-" in eve_cell
+    assert "\033[" not in eve_cell
+
+    # Zebra zero-count cell -> dim only.
+    assert "0/0" in frank_cell
+    assert "\033[2m" in frank_cell
+    assert "\033[31m" not in frank_cell
+    assert "\033[32m" not in frank_cell
+
+    # Both success and failure -> red takes precedence.
+    assert "\033[31m" in grace_cell
+    assert "\033[32m" not in grace_cell
+    assert "\033[2m" not in grace_cell
+
+    # Zebra placeholder -> dim only.
+    assert "-/-" in hank_cell
+    assert "\033[2m" in hank_cell
+    assert "\033[31m" not in hank_cell
+    assert "\033[32m" not in hank_cell
+
+    assert "\033[2;31m" not in table
+    assert "\033[2;32m" not in table
+
+
 def test_render_summary_table_zebra_dims_even_rows(monkeypatch):
     """偶数番目の行は全体 dim され、行の区別がつく。"""
     monkeypatch.setattr("hw_genie.core.utils.supports_color", lambda stream=None: True)
     table = _render_summary_table([
-        ["Alice", "76/190", "11", "17", "900.8M", "570.1K"],
-        ["Test Account", "38/190", "53", "8", "2.3B", "180.2K"],
+        ["Alice", "76/190", "11", "17", "900.8M", "570.1K", "2/0"],
+        ["Test Account", "38/190", "53", "8", "2.3B", "180.2K", "1/1"],
     ]).splitlines()
     assert table[3].startswith("\033[1m") and not table[3].startswith("\033[1;2m")
     assert table[4].startswith("\033[1;2m")
@@ -1541,7 +1657,7 @@ def test_render_summary_table_zebra_dims_even_rows(monkeypatch):
 def test_render_summary_table_no_red_when_energy_within_cap(monkeypatch):
     """上限内の Energy は赤にならない。"""
     monkeypatch.setattr("hw_genie.core.utils.supports_color", lambda stream=None: True)
-    table = _render_summary_table([["Alice", "76/190", "11", "17", "900.8M", "570.1K"]])
+    table = _render_summary_table([["Alice", "76/190", "11", "17", "900.8M", "570.1K", "2/0"]])
     assert "\033[31m" not in table
 
 
@@ -4296,3 +4412,190 @@ def test_daily_routine_cancelled_during_raid_skips_remaining_steps(monkeypatch):
         assert runner.daily_routine(FakeClient(), "acc") is None
     finally:
         runner.reset_cancel()
+
+
+def test_summarize_shows_quest_success_failure_counts(capsys, monkeypatch):
+    """daily/full summary includes quest success/failure counts."""
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    from hw_genie import runner
+    from hw_genie.core.client import PlayerStatus
+
+    status = PlayerStatus(
+        name="Alpha", level=130, gold=1000, gems=10, energy=80, arena_rank=3, grand_rank=2
+    )
+    results = [
+        ("Alice", (runner.DailyRunResult(status, quests_succeeded=2, quests_failed=1), None)),
+        ("Bob", (runner.DailyRunResult(status), None)),
+    ]
+    failed = runner.summarize(results)
+    out = capsys.readouterr().out
+    assert failed == 0
+    assert "Quest ✅/❌" in out
+    alice_cells = [c.strip() for c in next(
+        line for line in out.splitlines() if line.startswith("Alice")
+    ).split("|")]
+    assert alice_cells[-1] == "2/1"
+    bob_cells = [c.strip() for c in next(
+        line for line in out.splitlines() if line.startswith("Bob")
+    ).split("|")]
+    assert bob_cells[-1] == "0/0"
+
+
+def test_quest_counts_three_tuple():
+    from hw_genie.runner import _quest_counts
+
+    assert _quest_counts((["a", "b"], ["c"], ["d"])) == (2, 1)
+    assert _quest_counts((["a"], ["b", "c"], [])) == (1, 2)
+    assert _quest_counts(([], [], [])) == (0, 0)
+
+
+def test_quest_counts_rejects_invalid_shapes():
+    from hw_genie.runner import _quest_counts
+
+    for invalid in (
+        "not-a-tuple",
+        None,
+        {"succeeded": [], "failed": []},
+        (["a"], ["b"]),
+        [["a"], ["b"], []],
+        ([], [], [], []),
+    ):
+        with pytest.raises(ValueError):
+            _quest_counts(invalid)
+    for invalid in (
+        (None, "abc", []),
+        (object(), 5, []),
+        (["a", "b"], None, []),
+        (["a"], ["b"], "bad"),
+    ):
+        with pytest.raises(TypeError):
+            _quest_counts(invalid)
+
+
+def test_summarize_rejects_plain_player_status():
+    from hw_genie.core.client import PlayerStatus
+    from hw_genie.runner import _status_cells
+
+    status = PlayerStatus(
+        name="Alpha", level=130, gold=1000, gems=10, energy=80, arena_rank=3, grand_rank=2
+    )
+    assert _status_cells("Alice", status) is None
+
+
+@pytest.mark.parametrize("routine_name", ["daily_routine", "full_routine"])
+def test_daily_pipeline_fetch_status_failure_keeps_counts_in_result(
+    monkeypatch, capsys, caplog, routine_name
+):
+    """fetch_player_status failure retains counts in DailyRunResult; summary reports status unavailable."""
+    from hw_genie import main, runner
+
+    class FakeClient:
+        def exchange_stones(self):
+            return type("R", (), {"exchange_info": None})()
+
+        def fetch_player_status(self):
+            raise RuntimeError("status endpoint down")
+
+    quest_calls: list[dict] = []
+
+    def fake_quests(*args, **kwargs):
+        quest_calls.append(kwargs)
+        return ([{"id": 1}], [{"id": 2}, {"id": 3}], [])
+
+    monkeypatch.setattr("hw_genie.commands.daily_raid.run_daily_raid", lambda *a, **k: "ok")
+    monkeypatch.setattr("hw_genie.commands.quests.run_quest_execute", fake_quests)
+    monkeypatch.setattr(
+        "hw_genie.core.session_manager.SessionManager.build_item_raid_payload",
+        lambda account="default": None,
+    )
+
+    with caplog.at_level(logging.ERROR, logger="hw_genie.runner"):
+        result = getattr(runner, routine_name)(FakeClient(), "acc")
+    assert isinstance(result, runner.DailyRunResult)
+    assert result.status is None
+    assert result.quests_succeeded == 1
+    assert result.quests_failed == 2
+    assert len(quest_calls) == 1
+    assert "player_status" in quest_calls[0]
+    assert quest_calls[0]["player_status"] is None
+    error_records = [
+        record
+        for record in caplog.records
+        if record.name == "hw_genie.runner"
+        and record.levelno == logging.ERROR
+        and record.getMessage()
+        == "Failed to fetch status for account 'acc': status endpoint down"
+    ]
+    assert len(error_records) == 1
+
+    failed = runner.summarize([("acc", (result, None))])
+    out = capsys.readouterr().out
+    assert failed == 1
+    assert "acc (status unavailable)" in out
+    assert main._run_log_account_failure("daily", result, None) == "status unavailable"
+    assert main._run_log_account_failure("full", result, None) == "status unavailable"
+
+
+def test_run_log_account_failure_handles_daily_run_result():
+    from hw_genie import main, runner
+    from hw_genie.core.client import PlayerStatus
+
+    status = PlayerStatus(
+        name="Alpha", level=130, gold=1000, gems=10, energy=80, arena_rank=3, grand_rank=2
+    )
+    invalid = PlayerStatus()
+    assert main._run_log_account_failure(
+        "daily", runner.DailyRunResult(status, quests_succeeded=2, quests_failed=1), None
+    ) is None
+    assert main._run_log_account_failure(
+        "full", runner.DailyRunResult(None, quests_succeeded=2, quests_failed=1), None
+    ) == "status unavailable"
+    assert main._run_log_account_failure(
+        "daily", runner.DailyRunResult(invalid, quests_succeeded=1, quests_failed=0), None
+    ) == "status unavailable"
+    assert main._run_log_account_failure("daily", status, None) == "status unavailable"
+    assert main._run_log_account_failure("full", status, None) == "status unavailable"
+    assert main._run_log_account_failure("daily", invalid, None) == "status unavailable"
+
+
+@pytest.mark.parametrize("routine_name", ["daily_routine", "full_routine"])
+def test_daily_pipeline_status_fetch_auth_error_propagates(monkeypatch, routine_name):
+    """HWAuthError from fetch_player_status propagates instead of being swallowed."""
+    from pytest import raises
+    from hw_genie import runner
+    from hw_genie.core.client import HWAuthError
+
+    class FakeClient:
+        def exchange_stones(self):
+            return type("R", (), {"exchange_info": None})()
+
+        def fetch_player_status(self):
+            raise HWAuthError("Session expired")
+
+    monkeypatch.setattr("hw_genie.commands.daily_raid.run_daily_raid", lambda *a, **k: "ok")
+    monkeypatch.setattr(
+        "hw_genie.core.session_manager.SessionManager.build_item_raid_payload",
+        lambda account="default": None,
+    )
+
+    with raises(HWAuthError):
+        getattr(runner, routine_name)(FakeClient(), "acc")
+
+
+def test_quest_cell_counts_parsing():
+    from hw_genie.runner import _quest_cell_counts
+
+    assert _quest_cell_counts("2/0") == (2, 0)
+    assert _quest_cell_counts("0/3") == (0, 3)
+    assert _quest_cell_counts("2/1") == (2, 1)
+    assert _quest_cell_counts("-/-") is None
+    assert _quest_cell_counts("-") is None
+    assert _quest_cell_counts("x/1") is None
+    assert _quest_cell_counts("1/") is None
+
+
+def test_render_summary_table_energy_header_uses_emoji_variation_selector():
+    from hw_genie.runner import _SUMMARY_HEADERS
+
+    assert "⚡️Energy" in _SUMMARY_HEADERS
+    assert "\u26a1\ufe0fEnergy" in _SUMMARY_HEADERS

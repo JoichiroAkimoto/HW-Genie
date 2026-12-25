@@ -24,6 +24,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Sequence
 
 from hw_genie.battle.engine import DEFAULT_AUTH_SERVER_URL
@@ -31,6 +32,7 @@ from hw_genie.core.client import (
     Emojis,
     HWAuthError,
     HWClient,
+    PlayerStatus,
     get_header,
     load_session_headers,
 )
@@ -646,6 +648,28 @@ def run_all_accounts(
 # --- Convenience routines usable with run_all_accounts / run_for_account ---
 
 
+@dataclass(frozen=True)
+class DailyRunResult:
+    """Result of one multi daily/full worker (status fetched after daily raid/shop + quest counts)."""
+
+    status: PlayerStatus | None
+    quests_succeeded: int = 0
+    quests_failed: int = 0
+
+
+def _quest_counts(result: object) -> tuple[int, int]:
+    """Extract ``(succeeded, failed)`` counts from a quest execution result."""
+    if not isinstance(result, tuple) or len(result) != 3:
+        raise ValueError(
+            "quest execution result must be a (succeeded, failed, skipped) 3-tuple"
+        )
+    for value in result:
+        if not isinstance(value, (list, tuple)):
+            raise TypeError("quest execution result elements must be lists or tuples")
+    succeeded, failed, _ = result
+    return len(succeeded), len(failed)
+
+
 def _run_daily_pipeline(
     client: HWClient,
     account: str,
@@ -654,14 +678,18 @@ def _run_daily_pipeline(
     hero_mission_ids: Sequence[int] | None = None,
     hero_allow_recovery: bool = False,
     hero_shop_ids: "list[ShopId] | None" = None,
-) -> object:
-    """Run daily steps in compact multi-account mode and return final status.
+) -> DailyRunResult | None:
+    """Run daily steps in compact multi-account mode and return a :class:`DailyRunResult`.
 
-    The status is fetched once at the end (for the consolidated summary table)
-    instead of inside each raid/shop step, and soul stones are exchanged once
-    after quests. The item-raid payload comes from the stored mission id
+    The status is fetched once after the daily raid/shop and reused for the
+    quest guild-boundary guard and the consolidated summary table, with no
+    status fetch inside individual steps. Quests then run, and soul stones are
+    exchanged once at the end.
+    The item-raid payload comes from the stored mission id
     (``SessionManager.build_item_raid_payload``); quest failures are printed
-    by the command without failing the routine.
+    by the command without failing the routine. The returned
+    :class:`DailyRunResult` carries the status and quest success/failure counts
+    for the summary table.
     """
     from hw_genie.commands.daily_raid import run_daily_raid
     from hw_genie.commands.hero_raid import exchange_soul_stones
@@ -684,25 +712,42 @@ def _run_daily_pipeline(
     )
     if is_cancelled():
         return None
+    status: PlayerStatus | None
+    try:
+        status = client.fetch_player_status()
+    except HWAuthError:
+        raise
+    except Exception as exc:  # best-effort, never abort summary
+        logger.error("Failed to fetch status for account '%s': %s", account, exc)
+        status = None
+    if is_cancelled():
+        return None
     # Quest auto-completion: non-interactive (confirm=True), gated per account
     # by quest_defaults enabled flags. Failures are printed by the command, not
-    # raised, so a quest hiccup never fails the whole daily run.
-    run_quest_execute(client, account_alias=account, dry_run=False, confirm=True, verbose=False)
+    # raised, so a quest hiccup never fails the whole daily run. The status
+    # fetched above is reused for the guild recipe cycle guard.
+    quest_result = run_quest_execute(
+        client,
+        account_alias=account,
+        dry_run=False,
+        confirm=True,
+        verbose=False,
+        player_status=status,
+    )
+    quests_succeeded, quests_failed = _quest_counts(quest_result)
     if is_cancelled():
         return None
     exchange_soul_stones(client, verbose=False)
     if is_cancelled():
         return None
-    try:
-        return client.fetch_player_status()
-    except Exception:  # pragma: no cover - best-effort, never abort summary
-        logger.error("Failed to fetch final status for account '%s'.", account)
-        return None
+    return DailyRunResult(
+        status=status, quests_succeeded=quests_succeeded, quests_failed=quests_failed
+    )
 
 
 def daily_routine(
     client: HWClient, account: str, item_max_iterations: int = 9999
-) -> object:
+) -> DailyRunResult | None:
     """Run the full daily routine for ``account`` in compact multi mode."""
     return _run_daily_pipeline(client, account, item_max_iterations)
 
@@ -1013,7 +1058,7 @@ def arena_watch_routine(
 
 def full_routine(
     client: HWClient, account: str, item_max_iterations: int = 9999
-) -> object:
+) -> DailyRunResult | None:
     """Run the full routine (all default hero missions + item raid + shop + quests)."""
     from hw_genie.commands.hero_raid import DEFAULT_HERO_MISSION_IDS
     from hw_genie.commands.hero_shopping import TARGET_SHOP_IDS
@@ -1467,23 +1512,31 @@ def gift_reset_routine(
 
 def _status_cells(account: str, result: object) -> list[str] | None:
     """Return the column cells for one account, or None if status is unavailable."""
-    from hw_genie.core.client import PlayerStatus
     from hw_genie.core.utils import format_number_with_suffix
 
-    if not isinstance(result, PlayerStatus) or not result.is_valid:
+    if not isinstance(result, DailyRunResult):
+        return None
+    status = result.status
+    if not isinstance(status, PlayerStatus) or not status.is_valid:
         return None
     return [
         account,
-        result.energy_text,
-        str(result.arena_rank),
-        str(result.grand_rank),
-        format_number_with_suffix(result.gold),
-        format_number_with_suffix(result.gems),
+        status.energy_text,
+        str(status.arena_rank),
+        str(status.grand_rank),
+        format_number_with_suffix(status.gold),
+        format_number_with_suffix(status.gems),
+        f"{result.quests_succeeded}/{result.quests_failed}",
     ]
 
 
 # Column headers (emoji-prefixed so each column is self-labeling and compact).
-_SUMMARY_HEADERS = ["Account", "⚡Energy", "🏆Arena", "👑GA", "💰Gold", "💎Gems"]
+_SUMMARY_HEADERS = ["Account", "⚡️Energy", "🏆Arena", "👑GA", "💰Gold", "💎Gems", "Quest ✅/❌"]
+_SUMMARY_COL_ACCOUNT = _SUMMARY_HEADERS.index("Account")
+_SUMMARY_COL_ENERGY = _SUMMARY_HEADERS.index("⚡️Energy")
+_SUMMARY_COL_ARENA = _SUMMARY_HEADERS.index("🏆Arena")
+_SUMMARY_COL_GRAND = _SUMMARY_HEADERS.index("👑GA")
+_SUMMARY_COL_QUEST = _SUMMARY_HEADERS.index("Quest ✅/❌")
 
 # Display-width-aware padding shared with ``auth --list`` (utils.py). The old
 # fixed emoji set (_WIDE_CHARS, all EAW-wide) is replaced by the East Asian
@@ -1508,6 +1561,18 @@ def _cell_int(cell: str) -> int | None:
         return int(cell)
     except ValueError:
         return None
+
+
+def _quest_cell_counts(cell: str) -> tuple[int, int] | None:
+    """Parse a ``succeeded/failed`` quest cell; None when malformed."""
+    ok_text, sep, fail_text = cell.partition("/")
+    if not sep:
+        return None
+    ok_count = _cell_int(ok_text.strip())
+    fail_count = _cell_int(fail_text.strip())
+    if ok_count is None or fail_count is None:
+        return None
+    return ok_count, fail_count
 
 
 def _cell_lines(cell: str) -> list[str]:
@@ -1593,18 +1658,25 @@ def _render_table(
 
 def _player_cell_styler(i: int, cell: str, padded: str, dim: bool) -> str:
     """Cell styling for the player-status summary table."""
-    if i == 0:
+    if i == _SUMMARY_COL_ACCOUNT:
         return style(padded, bold=True, dim=dim)
-    if i == 1:
+    if i == _SUMMARY_COL_ENERGY:
         return (
             style(padded, fg="red")
             if _energy_over_max(cell)
             else style(padded, dim=dim)
         )
-    if i in (2, 3):
+    if i in (_SUMMARY_COL_ARENA, _SUMMARY_COL_GRAND):
         color = rank_color(_cell_int(cell))
         # 色付きセルはゼブラでも dim しない（色を保つ）
         return style(padded, fg=color, dim=dim and not color)
+    if i == _SUMMARY_COL_QUEST:
+        counts = _quest_cell_counts(cell)
+        if counts is not None:
+            if counts[1] > 0:
+                return style(padded, fg="red")
+            if counts[0] > 0:
+                return style(padded, fg="green")
     return style(padded, dim=dim)
 
 
@@ -3048,6 +3120,7 @@ __all__ = [
     "_toe_real_errors",
     "daily_routine",
     "full_routine",
+    "DailyRunResult",
     "battle_import_routine",
     "quests_routine",
     "asgard_shop_routine",

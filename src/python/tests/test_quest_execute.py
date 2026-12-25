@@ -5,6 +5,7 @@
 - 実行可否は quest_defaults[quest_id]["enabled"] で制御される（初期状態は無効）。
 """
 
+import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -2636,3 +2637,111 @@ def test_quest_execute_cancelled_during_step_skips_claim_and_later_rpcs():
     ]
     client.quest_get_all.assert_called_once()
     client.quest_farm.assert_not_called()
+
+
+def test_guild_guard_reuses_provided_player_status_without_fetch(capsys):
+    """Provided player_status is used for the guild cycle guard without an extra fetch."""
+    boundary = 1786287600 - 86400
+    status = PlayerStatus(next_day_ts=1786287600)
+    client = _make_client([_active_guild(20000111)], player=PlayerStatus())
+    set_quest_guild_defaults("Alex", "enabled", True)
+    set_quest_guild_defaults("Alex", "last_recipe_at", boundary + 100)
+
+    client.quest_operation = MagicMock()
+    succeeded, failed, _ = run_quest_execute(
+        client, account_alias="Alex", confirm=True, player_status=status
+    )
+    out = capsys.readouterr().out
+
+    assert succeeded == []
+    assert failed == []
+    assert "recipe already run today" in out
+    client.fetch_player_status.assert_not_called()
+    client.quest_operation.assert_not_called()
+
+
+def test_explicit_none_player_status_disables_guild_guard_without_fetch(capsys, monkeypatch):
+    """player_status=None skips fetch_player_status and disables the guild boundary guard."""
+    boundary = 1786287600 - 86400
+    client = _make_client(
+        [_active_guild(20000111)],
+        player=PlayerStatus(next_day_ts=1786287600),
+    )
+    set_quest_guild_defaults("Alex", "enabled", True)
+    set_quest_guild_defaults("Alex", "last_recipe_at", boundary + 100)
+    client.quest_operation = MagicMock(
+        side_effect=lambda action, args: _ok_response({"quests": [{"id": 20000111, "state": 1}]})
+    )
+    res_first = _ok_response({"response": [_active_guild(20000111)]})
+    res_after = _ok_response({"response": [_claimable_guild(20000111)]})
+    client.quest_get_all = MagicMock(side_effect=[res_first, res_after])
+    boundary_mock = MagicMock(side_effect=AssertionError("must not be called"))
+    monkeypatch.setattr("hw_genie.commands.quests._guild_cycle_boundary", boundary_mock)
+
+    succeeded, failed, skipped = run_quest_execute(
+        client, account_alias="Alex", confirm=True, player_status=None
+    )
+    out = capsys.readouterr().out
+
+    assert failed == []
+    assert skipped == []
+    assert len(succeeded) == 1
+    assert succeeded[0]["quest_id"] == 20000111
+    assert "recipe already run today" not in out
+    ops = [c.args[0] for c in client.quest_operation.call_args_list]
+    assert ops == [
+        ApiAction.HERO_TITAN_GIFT_LEVEL_UP,
+        ApiAction.HERO_TITAN_GIFT_LEVEL_UP,
+        ApiAction.HERO_TITAN_GIFT_DROP,
+    ]
+    client.fetch_player_status.assert_not_called()
+    boundary_mock.assert_not_called()
+
+
+def test_guild_guard_fallback_fetch_propagates_auth_error():
+    """Fallback fetch_player_status in the guild guard propagates HWAuthError."""
+    from hw_genie.core.client import HWAuthError
+
+    client = _make_client([_active_guild(20000111)])
+    set_quest_guild_defaults("Alex", "enabled", True)
+    client.fetch_player_status = MagicMock(side_effect=HWAuthError("Session expired"))
+
+    with pytest.raises(HWAuthError):
+        run_quest_execute(client, account_alias="Alex", confirm=True)
+
+
+def test_guild_guard_fallback_fetch_failure_logs_and_disables_guard(
+    capsys, caplog
+):
+    """Non-auth fetch failure in the guild guard is logged and disables the guard."""
+    client = _make_client(
+        [_active_guild(20000111)],
+        player=PlayerStatus(next_day_ts=1786287600),
+    )
+    set_quest_guild_defaults("Alex", "enabled", True)
+    set_quest_guild_defaults("Alex", "last_recipe_at", 1786287600 - 86400 + 100)
+    client.fetch_player_status = MagicMock(side_effect=RuntimeError("status unavailable"))
+    client.quest_operation = MagicMock(
+        side_effect=lambda action, args: _ok_response({"quests": [{"id": 20000111, "state": 1}]})
+    )
+    res_first = _ok_response({"response": [_active_guild(20000111)]})
+    res_after = _ok_response({"response": [_claimable_guild(20000111)]})
+    client.quest_get_all = MagicMock(side_effect=[res_first, res_after])
+
+    with caplog.at_level(logging.ERROR, logger="hw_genie.commands.quests"):
+        succeeded, failed, skipped = run_quest_execute(
+            client, account_alias="Alex", confirm=True
+        )
+    out = capsys.readouterr().out
+
+    client.fetch_player_status.assert_called_once()
+    assert failed == []
+    assert skipped == []
+    assert len(succeeded) == 1
+    assert succeeded[0]["quest_id"] == 20000111
+    assert "recipe already run today" not in out
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "Alex" in message and "status unavailable" in message
+        for message in messages
+    )
