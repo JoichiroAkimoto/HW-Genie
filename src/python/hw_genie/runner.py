@@ -36,6 +36,7 @@ from hw_genie.core.client import (
     get_header,
     load_session_headers,
 )
+from hw_genie.core.library import format_reward_key
 from hw_genie.core.session_manager import SessionManager
 from hw_genie.core.utils import (
     display_width,
@@ -2404,7 +2405,8 @@ def _reward_note_lines(
     column widens to at most that item's display width.
     """
     items = [
-        f"{key} x{amount}" for key, amount in sorted(rewards.items())
+        f"{format_reward_key(key)} x{amount}"
+        for key, amount in sorted(rewards.items())
     ]
     if not items:
         return []
@@ -2501,7 +2503,8 @@ def summarize_seers_game(
         print(_render_seers_table(rows))
     if totals:
         totals_str = ", ".join(
-            f"{key} x{amount}" for key, amount in sorted(totals.items())
+            f"{format_reward_key(key)} x{amount}"
+            for key, amount in sorted(totals.items())
         )
         print(f"🎁 Total rewards: {totals_str}")
     if failed:
@@ -2586,7 +2589,8 @@ def summarize_fats_wish(
         print(_render_fats_wish_table(rows))
     if totals:
         totals_str = ", ".join(
-            f"{key} x{amount}" for key, amount in sorted(totals.items())
+            f"{format_reward_key(key)} x{amount}"
+            for key, amount in sorted(totals.items())
         )
         print(f"🎁 Total rewards: {totals_str}")
     if failed:
@@ -2722,7 +2726,8 @@ def summarize_invasion(
         print(_render_invasion_table(rows))
     if totals:
         totals_str = ", ".join(
-            f"{key} x{amount}" for key, amount in sorted(totals.items())
+            f"{format_reward_key(key)} x{amount}"
+            for key, amount in sorted(totals.items())
         )
         print(f"🎁 Total rewards: {totals_str}")
     if interrupted:

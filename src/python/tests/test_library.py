@@ -16,6 +16,7 @@ from hw_genie.core.consumables import display_name, item_label
 from hw_genie.core.library import (
     LibraryError,
     build_names,
+    format_reward_key,
     label_for,
     load_library,
     resolve_name,
@@ -115,6 +116,9 @@ def test_build_names_resolves_ids_and_aliases():
     assert info.name("banner", 1) == "War Flag of Fervor"
     assert label_for("consumable", 17) == "Bottled Energy (libId 17)"
     assert label_for("consumable", 9999) == "libId 9999"
+    assert format_reward_key("consumable:513") == "Titan Upgrade Chest"
+    assert format_reward_key("consumable:9999") == "consumable:9999"
+    assert format_reward_key("gold") == "gold"
 
 
 def test_missing_cache_falls_back_without_error():
@@ -539,3 +543,14 @@ def test_resync_saved_files_rejects_locale_change_without_files():
     )
     with pytest.raises(LibraryError, match="requires --lib-file and --locale-file"):
         sync_library(locale="ja")
+
+
+def test_runner_and_fats_wish_reward_labels_resolve_cached_names():
+    from hw_genie.commands.fats_wish import _format_reward_dict
+    from hw_genie.runner import _reward_note_lines
+
+    _seed_cache()
+    note = "\n".join(_reward_note_lines({"consumable:513": 2, "coin:1": 3}))
+    assert "Titan Upgrade Chest x2" in note
+    assert "Arena coin x3" in note
+    assert _format_reward_dict({"consumable:513": 2}) == "Titan Upgrade Chest x2"

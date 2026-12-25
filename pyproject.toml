@@ -76,6 +76,7 @@ files = [
     "src/python/hw_genie/core/database.py",
     "src/python/hw_genie/core/hwa_log.py",
     "src/python/hw_genie/core/inventory.py",
+    "src/python/hw_genie/core/library.py",
     "src/python/hw_genie/core/reload_schedule.py",
     "src/python/hw_genie/core/repository.py",
     "src/python/hw_genie/core/run_log.py",

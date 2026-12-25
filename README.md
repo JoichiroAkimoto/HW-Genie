@@ -131,7 +131,23 @@ ToE の実戦（`--engine hybrid` / `--engine live`）と Invasion のボス戦�
 - Invasion の `--engine hybrid` には `configGetter` 対応の Dev 版 1.0.40 以降が必要です。Invasion は `--engine playwright` も選択できますが、別途 Playwright 環境が必要です。
 - `--dry-run` や状態取得など API のみで完結する操作は通常版でも動作します。
 
-### 4. 動作確認と最初の実行
+### 4. Library マスタを同期（推奨）
+
+アイテム名・ヒーロー名・スキル名を CLI 表示に出すため、ゲームマスタの名称キャッシュを作成します。ゲームページのブラウザ DevTools で `window.NXFlashVars.index_url` を確認し、`lib_index` と `locales_index` の URL を指定して同期します（キャッシュは `data/library.json`、Turso には同期しません）。
+
+```bash
+uv run hw-genie library sync \
+  --lib-index-url '<NXFlashVars.index_url.lib_index>' \
+  --locales-index-url '<NXFlashVars.index_url.locales_index>' \
+  --locale en
+uv run hw-genie library status
+```
+
+- Docker Compose の場合は `docker compose run --rm cli hw-genie library sync ...` で同じ操作ができ、`./data` にキャッシュが保存されます。
+- ゲーム更新で index hash が変わった場合は新しい URL で再実行してください。未同期でも ID 表示で動作します。
+- 取得元は `data/library.json` に保存されるため、URL が有効な間は `uv run hw-genie library sync` だけで再同期できます。
+
+### 5. 動作確認と最初の実行
 
 ```bash
 uv run hw-genie --help
@@ -315,6 +331,11 @@ docker compose run --rm cli hw-genie multi full
 # その他のサブコマンド
 docker compose run --rm cli hw-genie multi quests --dry-run
 docker compose run --rm cli hw-genie auth --list
+docker compose run --rm cli hw-genie library sync \
+  --lib-index-url '<NXFlashVars.index_url.lib_index>' \
+  --locales-index-url '<NXFlashVars.index_url.locales_index>' \
+  --locale en
+docker compose run --rm cli hw-genie library status
 docker compose run --rm cli hw-genie multi seers-game --dry-run
 
 # ホスト上で直接実行する場合

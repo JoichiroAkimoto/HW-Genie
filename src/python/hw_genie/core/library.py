@@ -208,6 +208,15 @@ def label_for(category: str, item_id: int | str, *, library: LibraryInfo | None 
     return f"{name} (libId {item_id})" if name else f"libId {item_id}"
 
 
+def format_reward_key(key: str) -> str:
+    """``category:id`` 形式の報酬キーを名称へ解決する（未解決はキーのまま）。"""
+    category, sep, raw_id = key.partition(":")
+    if not sep:
+        return key
+    name = resolve_name(category, raw_id.strip())
+    return name if name else key
+
+
 def _decode_payload(data: bytes, label: str) -> bytes:
     """gzip 圧縮されていれば上限付きで展開する（未圧縮 JSON も許容）。"""
     decoded = data
