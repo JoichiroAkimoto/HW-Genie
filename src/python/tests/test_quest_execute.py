@@ -2659,7 +2659,7 @@ def test_guild_guard_reuses_provided_player_status_without_fetch(capsys):
     client.quest_operation.assert_not_called()
 
 
-def test_explicit_none_player_status_disables_guild_guard_without_fetch(capsys):
+def test_explicit_none_player_status_disables_guild_guard_without_fetch(capsys, monkeypatch):
     """player_status=None skips fetch_player_status and disables the guild boundary guard."""
     boundary = 1786287600 - 86400
     client = _make_client(
@@ -2674,6 +2674,8 @@ def test_explicit_none_player_status_disables_guild_guard_without_fetch(capsys):
     res_first = _ok_response({"response": [_active_guild(20000111)]})
     res_after = _ok_response({"response": [_claimable_guild(20000111)]})
     client.quest_get_all = MagicMock(side_effect=[res_first, res_after])
+    boundary_mock = MagicMock(side_effect=AssertionError("must not be called"))
+    monkeypatch.setattr("hw_genie.commands.quests._guild_cycle_boundary", boundary_mock)
 
     succeeded, failed, skipped = run_quest_execute(
         client, account_alias="Alex", confirm=True, player_status=None
@@ -2692,3 +2694,4 @@ def test_explicit_none_player_status_disables_guild_guard_without_fetch(capsys):
         ApiAction.HERO_TITAN_GIFT_DROP,
     ]
     client.fetch_player_status.assert_not_called()
+    boundary_mock.assert_not_called()

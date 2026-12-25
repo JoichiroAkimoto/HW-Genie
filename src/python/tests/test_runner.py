@@ -1574,14 +1574,16 @@ def test_render_summary_table_colors_when_supported(monkeypatch):
 
 
 def test_render_summary_table_quest_cell_colors(monkeypatch):
-    """Quest (ok/fail) cell is red on failures, green on successes only, else dim."""
+    """Quest cells: red on failures, green on successes only, red precedence when both; zebra rows dim otherwise, non-zebra plain otherwise."""
     monkeypatch.setattr("hw_genie.core.utils.supports_color", lambda stream=None: True)
     table = _render_summary_table([
         ["Alice", "76/190", "53", "17", "100", "5", "2/0"],
-        ["Bob", "76/190", "53", "17", "100", "5", "0/3"],
-        ["Carol", "76/190", "53", "17", "100", "5", "-/-"],
-        ["Dave", "76/190", "53", "17", "100", "5", "0/0"],
-        ["Eve", "76/190", "53", "17", "100", "5", "2/1"],
+        ["Bob", "76/190", "53", "17", "100", "5", "2/0"],
+        ["Carol", "76/190", "53", "17", "100", "5", "0/3"],
+        ["Dave", "76/190", "53", "17", "100", "5", "0/3"],
+        ["Eve", "76/190", "53", "17", "100", "5", "-/-"],
+        ["Frank", "76/190", "53", "17", "100", "5", "0/0"],
+        ["Grace", "76/190", "53", "17", "100", "5", "2/1"],
     ])
     lines = table.splitlines()
     alice_cell = lines[3].split(" | ")[-1]
@@ -1589,24 +1591,43 @@ def test_render_summary_table_quest_cell_colors(monkeypatch):
     carol_cell = lines[5].split(" | ")[-1]
     dave_cell = lines[6].split(" | ")[-1]
     eve_cell = lines[7].split(" | ")[-1]
+    frank_cell = lines[8].split(" | ")[-1]
+    grace_cell = lines[9].split(" | ")[-1]
 
     # Non-zebra row: successes only -> green, not dimmed.
     assert "\033[32m" in alice_cell
-    assert "\033[2;" not in alice_cell
+    assert "\033[31m" not in alice_cell
+    assert "\033[2m" not in alice_cell
+
+    # Zebra row: successes only -> green, not dimmed or double-dimmed.
+    assert "\033[32m" in bob_cell
+    assert "\033[31m" not in bob_cell
+    assert "\033[2m" not in bob_cell
+    assert "\033[2;32m" not in bob_cell
+
+    # Non-zebra row: failures -> red, not dimmed.
+    assert "\033[31m" in carol_cell
+    assert "\033[32m" not in carol_cell
+    assert "\033[2m" not in carol_cell
 
     # Zebra row: failures -> red and not double-dimmed.
-    assert "\033[31m" in bob_cell
-    assert "\033[2;31m" not in bob_cell
-    assert "\033[2m" not in bob_cell
-
-    # Placeholder is dim only on zebra/non-zebra as appropriate.
-    assert "\033[" not in carol_cell
-    assert "\033[2m" in dave_cell
-    assert "\033[31m" not in dave_cell
+    assert "\033[31m" in dave_cell
     assert "\033[32m" not in dave_cell
+    assert "\033[2;31m" not in dave_cell
+    assert "\033[2m" not in dave_cell
+
+    # Non-zebra placeholder is plain.
+    assert "\033[" not in eve_cell
+
+    # Zebra placeholder -> dim only.
+    assert "\033[2m" in frank_cell
+    assert "\033[31m" not in frank_cell
+    assert "\033[32m" not in frank_cell
 
     # Both success and failure -> red takes precedence.
-    assert "\033[31m" in eve_cell
+    assert "\033[31m" in grace_cell
+    assert "\033[32m" not in grace_cell
+    assert "\033[2m" not in grace_cell
 
     assert "\033[2;31m" not in table
     assert "\033[2;32m" not in table
@@ -4384,7 +4405,7 @@ def test_daily_routine_cancelled_during_raid_skips_remaining_steps(monkeypatch):
 
 
 def test_summarize_shows_quest_success_failure_counts(capsys, monkeypatch):
-    """daily/full summary includes quest success/failure columns."""
+    """daily/full summary includes quest success/failure counts."""
     monkeypatch.delenv("FORCE_COLOR", raising=False)
     from hw_genie import runner
     from hw_genie.core.client import PlayerStatus
@@ -4453,7 +4474,7 @@ def test_summarize_rejects_plain_player_status():
 
 @pytest.mark.parametrize("routine_name", ["daily_routine", "full_routine"])
 def test_daily_pipeline_fetch_status_failure_keeps_counts_in_result(
-    monkeypatch, capsys, routine_name
+    monkeypatch, capsys, caplog, routine_name
 ):
     """fetch_player_status failure retains counts in DailyRunResult; summary reports status unavailable."""
     from hw_genie import main, runner
@@ -4478,7 +4499,8 @@ def test_daily_pipeline_fetch_status_failure_keeps_counts_in_result(
         lambda account="default": None,
     )
 
-    result = getattr(runner, routine_name)(FakeClient(), "acc")
+    with caplog.at_level(logging.ERROR, logger="hw_genie.runner"):
+        result = getattr(runner, routine_name)(FakeClient(), "acc")
     assert isinstance(result, runner.DailyRunResult)
     assert result.status is None
     assert result.quests_succeeded == 1
@@ -4486,6 +4508,15 @@ def test_daily_pipeline_fetch_status_failure_keeps_counts_in_result(
     assert len(quest_calls) == 1
     assert "player_status" in quest_calls[0]
     assert quest_calls[0]["player_status"] is None
+    error_records = [
+        record
+        for record in caplog.records
+        if record.name == "hw_genie.runner"
+        and record.levelno == logging.ERROR
+        and record.getMessage()
+        == "Failed to fetch status for account 'acc': status endpoint down"
+    ]
+    assert len(error_records) == 1
 
     failed = runner.summarize([("acc", (result, None))])
     out = capsys.readouterr().out
@@ -4517,7 +4548,8 @@ def test_run_log_account_failure_handles_daily_run_result():
     assert main._run_log_account_failure("daily", invalid, None) == "status unavailable"
 
 
-def test_daily_pipeline_status_fetch_auth_error_propagates(monkeypatch):
+@pytest.mark.parametrize("routine_name", ["daily_routine", "full_routine"])
+def test_daily_pipeline_status_fetch_auth_error_propagates(monkeypatch, routine_name):
     """HWAuthError from fetch_player_status propagates instead of being swallowed."""
     from pytest import raises
     from hw_genie import runner
@@ -4537,7 +4569,7 @@ def test_daily_pipeline_status_fetch_auth_error_propagates(monkeypatch):
     )
 
     with raises(HWAuthError):
-        runner.daily_routine(FakeClient(), "acc")
+        getattr(runner, routine_name)(FakeClient(), "acc")
 
 
 def test_quest_cell_counts_parsing():
