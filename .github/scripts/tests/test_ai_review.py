@@ -1,6 +1,7 @@
 """ai_review.py のヘルパー関数（リトライ・PR コメント取得・ファイル全文取得・メタデータ抽出・モデル解決）のテスト。"""
 
 import base64
+import datetime
 import html
 import json
 import os
@@ -10,6 +11,7 @@ from contextlib import ExitStack
 from unittest import mock
 
 import pytest
+import yaml
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -294,8 +296,12 @@ def test_resolve_model_helium_alias():
     info, name = resolve_model("helium", config)
     assert name == "gemini-helium"
     assert info["thinking_level"] == "HIGH"
-    # "gemini-4-helium" エイリアスも同じ正式名へ正規化される
-    assert resolve_model("gemini-4-helium", config)[1] == "gemini-helium"
+    # 旧来の略記エイリアスも公式 ID へ正規化され、provider 設定を保持する
+    for alias in ("gemini-helium", "gemini-4-helium"):
+        alias_info, alias_name = resolve_model(alias, config)
+        assert alias_name == "gemini-helium"
+        assert alias_info["provider"] == "gemini"
+        assert alias_info["thinking_level"] == "HIGH"
 
 
 def _prod_model_config():
@@ -319,13 +325,24 @@ def test_default_model_key_is_helium():
 
 
 def test_workflow_default_model_matches_python_constant():
-    """workflow と Python で既定モデル文字列が二重管理されていないことを担保する。"""
+    """workflow と Python で既定モデル・Gemini 連鎖順が二重管理されていないことを担保する。"""
     path = os.path.join(os.path.dirname(__file__), "..", "..", "workflows", "ai-pr-reviewer.yml")
     with open(path, encoding="utf-8") as f:
-        workflow = f.read()
+        workflow_text = f.read()
+        workflow = yaml.safe_load(workflow_text)
     key = ai_review.DEFAULT_MODEL_KEY
-    assert f"default: '{key}'" in workflow
-    assert f"inputs.model || '{key}'" in workflow
+    workflow_on = workflow.get("on", workflow.get(True))
+    model_input = workflow_on["workflow_dispatch"]["inputs"]["model"]
+    assert model_input["default"] == key
+    assert f"inputs.model || '{key}'" in workflow_text
+    options = model_input["options"]
+    chain = ai_review.GEMINI_FALLBACK_CHAIN
+    assert chain[0] == key
+    positions = []
+    for model_key in chain:
+        assert model_key in options
+        positions.append(options.index(model_key))
+    assert positions == sorted(positions)
 
 
 # 旧モデル ID は workflow に残さない（deny-list の第1要素で接頭辞も検出できる）。
@@ -420,8 +437,9 @@ def test_gemini_model_chain_starts_at_selected_model():
     ]
 
 
-def test_gemini_model_chain_resolves_helium_alias():
-    chain = ai_review._gemini_model_chain("gemini-4-helium", _prod_model_config())
+@pytest.mark.parametrize("model_key", ["helium", "gemini-helium", "gemini-4-helium"])
+def test_gemini_model_chain_resolves_helium_aliases(model_key):
+    chain = ai_review._gemini_model_chain(model_key, _prod_model_config())
     assert [name for _, _, name in chain] == [
         "gemini-helium",
         "gemini-4-hydrogen",
@@ -478,7 +496,7 @@ def test_generate_with_model_chain_falls_back(monkeypatch):
             return _FakeResponse("ok")
 
     class FakeClient:
-        def __init__(self, api_key):
+        def __init__(self, api_key, http_options=None):
             self.models = FakeModels()
 
     monkeypatch.setattr(ai_review.genai, "Client", FakeClient)
@@ -509,7 +527,7 @@ def test_generate_with_model_chain_rotates_keys(monkeypatch):
             return _FakeResponse("ok")
 
     class FakeClient:
-        def __init__(self, api_key):
+        def __init__(self, api_key, http_options=None):
             self.models = FakeModels()
 
     monkeypatch.setattr(ai_review.genai, "Client", FakeClient)
@@ -538,7 +556,7 @@ def test_generate_with_model_chain_returns_last_exc(monkeypatch):
             raise Exception("404 NOT_FOUND")
 
     class FakeClient:
-        def __init__(self, api_key):
+        def __init__(self, api_key, http_options=None):
             self.models = FakeModels()
 
     monkeypatch.setattr(ai_review.genai, "Client", FakeClient)
@@ -552,6 +570,196 @@ def test_generate_with_model_chain_returns_last_exc(monkeypatch):
     assert thinking is None
     assert exc is not None
     assert "404" in str(exc)
+
+
+def test_generate_with_model_chain_sets_http_timeout(monkeypatch):
+    """GEMINI_TIMEOUT の上書きが HTTP タイムアウトと境界判定の両方に使われる。"""
+    seen_http_options = []
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            return _FakeResponse("ok")
+
+    class FakeClient:
+        def __init__(self, api_key, http_options=None):
+            seen_http_options.append(http_options)
+            self.models = FakeModels()
+
+    monkeypatch.setattr(ai_review.genai, "Client", FakeClient)
+    monkeypatch.setattr(ai_review, "GEMINI_TIMEOUT", 90.0)
+    # reserve 50 + timeout 90 = 140 ちょうどなので試行が許可される
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _start: 140.0)
+    chain = [("helium", {"name": "gemini-helium", "thinking_level": "HIGH"}, "gemini-helium")]
+    resp, name, _info, _thinking, exc = ai_review._generate_with_model_chain(
+        chain,
+        ["k1"],
+        "prompt",
+        "system",
+        None,
+        start_time=datetime.datetime.now(),
+        reserve_seconds=50.0,
+    )
+    assert resp is not None
+    assert name == "gemini-helium"
+    assert exc is None
+    assert len(seen_http_options) == 1
+    assert seen_http_options[0] is not None
+    assert seen_http_options[0].timeout == 90000
+
+
+@pytest.mark.parametrize(
+    ("left", "expected_calls"),
+    [(110.0, ["gemini-helium"]), (109.9, [])],
+)
+def test_generate_with_model_chain_budget_boundary(monkeypatch, left, expected_calls):
+    """予備＋タイムアウトちょうどは許可し、わずかでも下回れば打ち切る。"""
+    calls = []
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            calls.append(model)
+            return _FakeResponse("ok")
+
+    class FakeClient:
+        def __init__(self, api_key, http_options=None):
+            self.models = FakeModels()
+
+    monkeypatch.setattr(ai_review.genai, "Client", FakeClient)
+    monkeypatch.setattr(ai_review, "GEMINI_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _start: left)
+    chain = [("helium", {"name": "gemini-helium", "thinking_level": "HIGH"}, "gemini-helium")]
+    resp, name, info, thinking, exc = ai_review._generate_with_model_chain(
+        chain,
+        ["k1"],
+        "prompt",
+        "system",
+        None,
+        start_time=datetime.datetime.now(),
+        reserve_seconds=50.0,
+    )
+    assert calls == expected_calls
+    if expected_calls:
+        assert resp is not None
+        assert name == "gemini-helium"
+        assert info is not None
+        assert thinking is not None
+        assert exc is None
+    else:
+        assert resp is None
+        assert name is None
+        assert info is None
+        assert thinking is None
+        assert isinstance(exc, ai_review.GeminiChainBudgetExceeded)
+
+
+def test_generate_with_model_chain_skips_attempt_without_budget(monkeypatch):
+    """残時間が予備＋1 試行分に満たない場合は API を呼ばず連鎖を打ち切る。"""
+    calls = []
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            calls.append(model)
+            return _FakeResponse("ok")
+
+    class FakeClient:
+        def __init__(self, api_key, http_options=None):
+            self.models = FakeModels()
+
+    monkeypatch.setattr(ai_review.genai, "Client", FakeClient)
+    monkeypatch.setattr(ai_review, "GEMINI_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _start: 100.0)
+    chain = [("helium", {"name": "gemini-helium", "thinking_level": "HIGH"}, "gemini-helium")]
+    resp, name, info, thinking, exc = ai_review._generate_with_model_chain(
+        chain,
+        ["k1"],
+        "prompt",
+        "system",
+        None,
+        start_time=datetime.datetime.now(),
+        reserve_seconds=50.0,
+    )
+    assert calls == []
+    assert resp is None
+    assert name is None
+    assert info is None
+    assert thinking is None
+    assert isinstance(exc, ai_review.GeminiChainBudgetExceeded)
+    assert exc.last_error is None
+
+
+def test_generate_with_model_chain_stops_mid_chain_when_budget_drops(monkeypatch):
+    """1 回目の失敗後に予算が尽きたら残りのキーを試さず予算例外を返す。"""
+    calls = []
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            calls.append(model)
+            raise Exception("429 RESOURCE_EXHAUSTED")
+
+    class FakeClient:
+        def __init__(self, api_key, http_options=None):
+            self.models = FakeModels()
+
+    monkeypatch.setattr(ai_review.genai, "Client", FakeClient)
+    monkeypatch.setattr(ai_review, "GEMINI_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", mock.Mock(side_effect=[200.0, 100.0]))
+    chain = [("helium", {"name": "gemini-helium", "thinking_level": "HIGH"}, "gemini-helium")]
+    resp, name, info, thinking, exc = ai_review._generate_with_model_chain(
+        chain,
+        ["k1", "k2"],
+        "prompt",
+        "system",
+        None,
+        start_time=datetime.datetime.now(),
+        reserve_seconds=50.0,
+    )
+    assert calls == ["gemini-helium"]
+    assert resp is None
+    assert name is None
+    assert info is None
+    assert thinking is None
+    assert isinstance(exc, ai_review.GeminiChainBudgetExceeded)
+    assert isinstance(exc.last_error, Exception)
+    assert "429" in str(exc)
+
+
+def test_generate_with_model_chain_stops_before_next_model_when_budget_drops(monkeypatch):
+    """1 モデル目の失敗後に予算が尽きたら次のモデルへ移らず打ち切る。"""
+    calls = []
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            calls.append(model)
+            raise Exception("429 RESOURCE_EXHAUSTED")
+
+    class FakeClient:
+        def __init__(self, api_key, http_options=None):
+            self.models = FakeModels()
+
+    monkeypatch.setattr(ai_review.genai, "Client", FakeClient)
+    monkeypatch.setattr(ai_review, "GEMINI_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", mock.Mock(side_effect=[200.0, 100.0]))
+    chain = [
+        ("helium", {"name": "gemini-helium", "thinking_level": "HIGH"}, "gemini-helium"),
+        ("hydrogen", {"name": "gemini-4-hydrogen", "thinking_level": "HIGH"}, "gemini-4-hydrogen"),
+    ]
+    resp, name, info, thinking, exc = ai_review._generate_with_model_chain(
+        chain,
+        ["k1"],
+        "prompt",
+        "system",
+        None,
+        start_time=datetime.datetime.now(),
+        reserve_seconds=50.0,
+    )
+    assert calls == ["gemini-helium"]
+    assert resp is None
+    assert name is None
+    assert info is None
+    assert thinking is None
+    assert isinstance(exc, ai_review.GeminiChainBudgetExceeded)
+    assert isinstance(exc.last_error, Exception)
+    assert "429" in str(exc)
 
 
 def test_generate_with_retry_succeeds_first_try():
@@ -2604,6 +2812,7 @@ def _run_main_opencode(
     opencode_key="secret",
     opencode_error=None,
     gemini_error=None,
+    openrouter_keys=("or-key",),
 ):
     """OpenCode プライマリを main() レベルで再現する。"""
     _set_review_env(monkeypatch, tmp_path)
@@ -2629,7 +2838,9 @@ def _run_main_opencode(
     with ExitStack() as stack:
         stack.enter_context(mock.patch.object(ai_review, "_collect_gemini_keys", return_value=["key"]))
         stack.enter_context(
-            mock.patch.object(ai_review, "_collect_openrouter_keys", return_value=["or-key"])
+            mock.patch.object(
+                ai_review, "_collect_openrouter_keys", return_value=list(openrouter_keys)
+            )
         )
         stack.enter_context(
             mock.patch.object(ai_review.subprocess, "check_output", return_value=diff.encode())
@@ -2713,6 +2924,9 @@ def test_main_opencode_failure_falls_back_to_gemini(tmp_path, monkeypatch):
     )
     assert oc.call_count == 1
     assert gc.call_count == 1
+    assert gc.call_args.kwargs["reserve_seconds"] == (
+        ai_review.OPENROUTER_TIMEOUT + ai_review.POST_FALLBACK_MARGIN_SECONDS
+    )
     assert orp.call_count == 0
     assert "Gemini 本文" in review
     assert "OpenCode 失敗 → Gemini チェーン" in review
@@ -2739,11 +2953,16 @@ def test_main_insufficient_budget_skips_all_providers(tmp_path, monkeypatch):
     """残時間が無ければ全 provider を飛ばし、失敗レビューを投稿して失敗終了する。"""
     monkeypatch.setattr(ai_review, "JOB_TIMEOUT_SECONDS", 1.0)
     with pytest.raises(SystemExit) as excinfo:
-        _run_main_opencode(tmp_path, monkeypatch)
+        _run_main_opencode(
+            tmp_path,
+            monkeypatch,
+            gemini_error=ai_review.GeminiChainBudgetExceeded(),
+        )
     assert excinfo.value.code == 1
     failure_text = (tmp_path / "review.md").read_text(encoding="utf-8")
     assert "生成に失敗しました" in failure_text
     assert "OpenCode 予算不足" in failure_text
+    assert "Gemini 予算不足" in failure_text
 
 
 def test_main_opencode_without_key_falls_back_to_helium(tmp_path, monkeypatch):
@@ -2751,6 +2970,22 @@ def test_main_opencode_without_key_falls_back_to_helium(tmp_path, monkeypatch):
     assert oc.call_count == 0
     assert gc.call_count == 1
     assert gc.call_args.args[0][0][0] == "helium"
+    assert gc.call_args.kwargs["reserve_seconds"] == (
+        ai_review.OPENROUTER_TIMEOUT + ai_review.POST_FALLBACK_MARGIN_SECONDS
+    )
+    assert "Gemini 本文" in review
+
+
+def test_main_opencode_without_key_or_openrouter_reserves_post_margin_only(
+    tmp_path, monkeypatch
+):
+    oc, gc, orp, review = _run_main_opencode(
+        tmp_path, monkeypatch, opencode_key=None, openrouter_keys=()
+    )
+    assert oc.call_count == 0
+    assert gc.call_count == 1
+    assert gc.call_args.kwargs["reserve_seconds"] == ai_review.POST_FALLBACK_MARGIN_SECONDS
+    assert orp.call_count == 0
     assert "Gemini 本文" in review
 
 
@@ -2850,6 +3085,7 @@ def _run_main_default_priority(
     existing_comment=None,
     existing_failure=None,
     openrouter_keys=None,
+    real_gemini_chain=False,
 ):
     """既定（Gemini -> Go DeepSeek -> 無料 DeepSeek -> OpenRouter）の連鎖を再現する。"""
     _set_review_env(monkeypatch, tmp_path)
@@ -2895,9 +3131,14 @@ def _run_main_default_priority(
             )
         )
         stack.enter_context(mock.patch.object(ai_review, "_fetch_file_contents", return_value=""))
-        gc = stack.enter_context(
-            mock.patch.object(ai_review, "_generate_with_model_chain", return_value=gemini_result)
-        )
+        if real_gemini_chain:
+            gc = None
+        else:
+            gc = stack.enter_context(
+                mock.patch.object(
+                    ai_review, "_generate_with_model_chain", return_value=gemini_result
+                )
+            )
         oc = stack.enter_context(
             mock.patch.object(ai_review, "_generate_with_opencode", side_effect=fake_opencode)
         )
@@ -3257,6 +3498,30 @@ def test_opencode_budget_reserves_post_and_openrouter_margin():
     )
 
 
+@pytest.mark.parametrize(
+    ("opencode_possible", "openrouter_possible", "expected"),
+    [
+        (True, True, 500.0),
+        (True, False, 500.0),
+        (False, True, 70.0),
+        (False, False, ai_review.POST_FALLBACK_MARGIN_SECONDS),
+    ],
+)
+def test_gemini_chain_reserve_seconds_prefers_available_fallback(
+    opencode_possible, openrouter_possible, expected
+):
+    """連鎖後に残す予算は OpenCode 優先、次に OpenRouter、無ければ投稿予備のみ。"""
+    assert (
+        ai_review._gemini_chain_reserve_seconds(
+            opencode_fallback_possible=opencode_possible,
+            openrouter_fallback_possible=openrouter_possible,
+            opencode_budget=500.0,
+            openrouter_min_budget=70.0,
+        )
+        == expected
+    )
+
+
 def test_openrouter_budget_counts_all_models(tmp_path, monkeypatch):
     """3 モデル分の予算が無い場合は安全網ルーター 1 件に削る。"""
     monkeypatch.setattr(ai_review, "_time_left_seconds", lambda start: 330.0)
@@ -3532,9 +3797,34 @@ def test_execution_metadata_shrunk_retry_label():
 def test_default_priority_gemini_success_skips_other_providers(tmp_path, monkeypatch):
     gc, oc, orp, review = _run_main_default_priority(tmp_path, monkeypatch)
     assert gc.call_count == 1
+    assert gc.call_args.kwargs["reserve_seconds"] == ai_review._opencode_budget(["or-key"])
     assert oc.call_count == 0
     assert orp.call_count == 0
     assert "Gemini 本文" in review
+
+
+def test_default_priority_gemini_budget_exhausted_skips_to_opencode(
+    tmp_path, monkeypatch
+):
+    """OpenCode 予算が残っていれば Gemini は API を呼ばず予算不足で打ち切り OpenCode へ進む。"""
+    monkeypatch.setattr(ai_review, "GEMINI_TIMEOUT", 60.0)
+    monkeypatch.setattr(
+        ai_review, "_time_left_seconds", lambda _start: ai_review._opencode_budget(["or-key"])
+    )
+    monkeypatch.setattr(
+        ai_review.genai,
+        "Client",
+        mock.Mock(side_effect=AssertionError("Gemini API must not be called")),
+    )
+    gc, oc, orp, review = _run_main_default_priority(
+        tmp_path, monkeypatch, real_gemini_chain=True
+    )
+    assert gc is None
+    assert oc.call_count == 1
+    assert orp.call_count == 0
+    assert "OpenCode 本文" in review
+    assert "Gemini 予算不足" in review
+    assert "Gemini チェーン全滅" not in review
 
 
 def _run_main_openrouter_primary(tmp_path, monkeypatch):
