@@ -50,7 +50,7 @@ flowchart LR
 | [core/signing.py][signing] | 送信するバイト列に対するリクエスト署名の計算 | なし |
 | [core/session_manager.py][session_manager] | アカウント単位のヘッダー・設定の保存と読み出し。署名ヘッダーの除去など境界の正規化 | `core/repository.py`, `core/signing.py` |
 | [core/repository.py][repository] | DB アクセス（アカウント設定・Asgard チーム）と一時エラーの再試行 | `core/database.py` |
-| [core/database.py][database] | ORM モデル、engine / session factory の遅延初期化、スキーマ版と migration、Turso との同期 | SQLAlchemy, pyturso |
+| [core/database.py][database] | ORM モデル、engine / session factory の遅延初期化、スキーマ版と migration、Turso との同期 | `core/utils.py`（`PKG_ROOT`）, SQLAlchemy, pyturso |
 | [core/auth.py][auth] | `curl` からのヘッダー抽出、セッション情報の更新、プレイヤー情報の取得 | `core/client.py`, `core/session_manager.py` |
 | [core/battle_log.py][battle_log] | 戦闘ログ・チーム構成の取り込み、正規化、照合統計 | `core/database.py` |
 | [core/hwa_log.py][hwa_log] | HWAssistant スナップショットの取り込み | `core/battle_log.py`, `core/database.py` |

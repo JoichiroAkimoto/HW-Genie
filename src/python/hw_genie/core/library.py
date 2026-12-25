@@ -98,10 +98,8 @@ CATEGORY_ALIASES: dict[str, str] = {
 
 # 在庫カテゴリごとの locale キーの接頭辞（フォールバック用）
 _INVENTORY_PREFIXES: dict[str, str] = {
-    "consumable": "LIB_CONSUMABLE_NAME_",
     "gear": "LIB_GEAR_NAME_",
     "scroll": "LIB_SCROLL_NAME_",
-    "coin": "LIB_COIN_NAME_",
     "petGear": "LIB_PET_GEAR_NAME_",
     "ascensionGear": "LIB_ASCENSION_GEAR_NAME_",
 }
@@ -281,10 +279,15 @@ def _http_get(url: str) -> bytes:
         raise LibraryError(f"failed to fetch {url}: {exc}") from exc
 
 
-def _resource_url(index_url: str, path: str) -> str:
+def _validate_index_url(index_url: str) -> None:
     parsed = urlsplit(index_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise LibraryError(f"invalid index URL: {index_url!r}")
+
+
+def _resource_url(index_url: str, path: str) -> str:
+    _validate_index_url(index_url)
+    parsed = urlsplit(index_url)
     relative = urlsplit(path)
     if relative.scheme or relative.netloc:
         raise LibraryError(f"invalid resource path (absolute URL not allowed): {path!r}")
@@ -327,6 +330,7 @@ def _fetch_indexed_resource(
     *,
     fetch: Callable[[str], bytes],
 ) -> dict[str, Any]:
+    _validate_index_url(index_url)
     index = _parse_json_object(fetch(index_url), f"index {index_url}")
     entry = _entry_for(index, index_keys, index_url)
     path = entry.get("path")
@@ -543,6 +547,8 @@ def sync_library_from_index(
     fetch: Callable[[str], bytes] = _http_get,
 ) -> LibraryInfo:
     """lib / locales の index URL からマスタを取得してキャッシュする。"""
+    _validate_index_url(lib_index_url)
+    _validate_index_url(locales_index_url)
     lib_data = _fetch_indexed_resource(
         lib_index_url,
         ("lib.json.gz", "lib.json"),
@@ -565,6 +571,17 @@ def sync_library_from_index(
     )
 
 
+def _read_limited_file(path: Path) -> bytes:
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(MAX_PAYLOAD_BYTES + 1)
+    except OSError as exc:
+        raise LibraryError(f"failed to read {path}: {exc}") from exc
+    if len(data) > MAX_PAYLOAD_BYTES:
+        raise LibraryError(f"{path}: payload exceeds {MAX_PAYLOAD_BYTES} bytes")
+    return data
+
+
 def sync_library_from_files(
     lib_file: str | Path,
     locale_file: str | Path,
@@ -574,14 +591,8 @@ def sync_library_from_files(
     """ローカルに保存済みの lib / locale JSON（.gz 可）からキャッシュを作る。"""
     lib_path = Path(lib_file).expanduser().resolve()
     locale_path = Path(locale_file).expanduser().resolve()
-    try:
-        lib_raw = lib_path.read_bytes()
-    except OSError as exc:
-        raise LibraryError(f"failed to read {lib_path}: {exc}") from exc
-    try:
-        locale_raw = locale_path.read_bytes()
-    except OSError as exc:
-        raise LibraryError(f"failed to read {locale_path}: {exc}") from exc
+    lib_raw = _read_limited_file(lib_path)
+    locale_raw = _read_limited_file(locale_path)
     lib_data = _parse_json_object(lib_raw, str(lib_path))
     locale_data = _parse_json_object(locale_raw, str(locale_path))
     names = build_names(lib_data, locale_data)

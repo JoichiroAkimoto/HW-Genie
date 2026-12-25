@@ -333,6 +333,23 @@ def test_resource_url_rejects_unsafe_paths(index_url, path, message):
         library._resource_url(index_url, path)
 
 
+@pytest.mark.parametrize("bad_index_url", ["ftp://cdn.example.test/lib/index.json.gz", "https:///lib/index.json.gz", "not-a-url"])
+def test_sync_library_rejects_invalid_index_url_before_fetch(bad_index_url):
+    called: list[str] = []
+
+    def fake_fetch(url: str) -> bytes:
+        called.append(url)
+        raise AssertionError(f"fetch should not be called: {url}")
+
+    with pytest.raises(LibraryError, match="invalid index URL"):
+        sync_library_from_index(
+            bad_index_url,
+            "https://cdn.example.test/wb/locales/index.locales.1.json.gz",
+            fetch=fake_fetch,
+        )
+    assert called == []
+
+
 def test_resource_url_preserves_index_query():
     url = library._resource_url(
         "https://cdn.example.test/wb/lib/index.lib.deadbeef.json.gz?js=1",
@@ -396,6 +413,17 @@ def test_http_get_rejects_stream_over_limit(monkeypatch):
     )
     with pytest.raises(LibraryError, match="response exceeds 10 bytes"):
         library._http_get("https://cdn.example.test/lib/index.json.gz")
+
+
+def test_sync_library_from_files_rejects_oversized_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(library, "MAX_PAYLOAD_BYTES", 10)
+    lib_path = tmp_path / "lib.json"
+    locale_path = tmp_path / "en.json"
+    lib_path.write_bytes(b"x" * 11)
+    locale_path.write_text("{}", encoding="utf-8")
+
+    with pytest.raises(LibraryError, match="payload exceeds 10 bytes"):
+        sync_library_from_files(lib_path, locale_path)
 
 
 def test_save_library_wraps_errors_and_keeps_existing_cache(tmp_path, monkeypatch):
