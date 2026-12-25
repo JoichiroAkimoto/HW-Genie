@@ -7,6 +7,7 @@ import os
 import sys
 from datetime import datetime, timedelta, timezone
 from types import ModuleType, SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -33,7 +34,7 @@ from hw_genie.core.battle_log import (
     query_matchups,
     query_plans,
 )
-from hw_genie.core.client import ResponseStatus
+from hw_genie.core.client import HWClient, ResponseStatus
 from hw_genie.core.database import (
     BattleComparison,
     BattleRecord,
@@ -999,7 +1000,7 @@ def test_run_battle_prune_json_dry_run_and_execute(capsys):
     _create_account()
     old = _replay(battle_id="prune-old")
     old["startTime"] = str(int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()))
-    run_battle_import(FakeClient(_detail(old)), "Alice", battle_type="arena")
+    run_battle_import(cast(HWClient, FakeClient(_detail(old))), "Alice", battle_type="arena")
     capsys.readouterr()
 
     cutoff = datetime(2030, 1, 1, tzinfo=timezone.utc)
@@ -1026,7 +1027,7 @@ def test_run_battle_prune_prints_summary(capsys):
     _create_account()
     old = _replay(battle_id="prune-text")
     old["startTime"] = str(int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()))
-    run_battle_import(FakeClient(_detail(old)), "Alice", battle_type="arena")
+    run_battle_import(cast(HWClient, FakeClient(_detail(old))), "Alice", battle_type="arena")
     capsys.readouterr()
 
     cutoff = datetime(2030, 1, 1, tzinfo=timezone.utc)
@@ -1043,7 +1044,7 @@ def _seed_battle_for_prune(battle_id: str = "prune-cli") -> None:
     old["startTime"] = str(
         int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
     )
-    run_battle_import(FakeClient(_detail(old)), "Alice", battle_type="arena")
+    run_battle_import(cast(HWClient, FakeClient(_detail(old))), "Alice", battle_type="arena")
 
 
 def _prune_args(**overrides) -> SimpleNamespace:

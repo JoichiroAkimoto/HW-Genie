@@ -85,6 +85,7 @@ files = [
     "src/python/hw_genie/core/utils.py",
     "src/python/hw_genie/main.py",
     "src/python/hw_genie/runner.py",
+    "src/python/tests",
 ]
 check_untyped_defs = true
 disallow_untyped_defs = true
@@ -93,6 +94,16 @@ disallow_untyped_defs = true
 # py.typed 未同梱のサードパーティモジュール（型スタブが存在しないため無視する）。
 module = ["ijson"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# テストは pytest fixture やモックで未注釈のヘルパーを多用するため、
+# 全 def の注釈必須化と未注釈 def の本体検査はテスト配下に限って緩和する。
+# 注釈付きのテストヘルパー・モジュールレベルコードは引き続き検査する。
+# annotation-unchecked は check_untyped_defs=false に伴う案内 note のため抑止する。
+module = ["tests", "tests.*"]
+disallow_untyped_defs = false
+check_untyped_defs = false
+disable_error_code = ["annotation-unchecked"]
 
 [dependency-groups]
 dev = [

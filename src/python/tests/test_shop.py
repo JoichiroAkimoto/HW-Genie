@@ -21,7 +21,7 @@ from hw_genie.core.shop import (
 
 def _make_client(responses) -> HWClient:
     client = HWClient(headers={"x-auth-token": "test"})
-    client.call = MagicMock(side_effect=responses)
+    setattr(client, "call", MagicMock(side_effect=responses))
     return client
 
 

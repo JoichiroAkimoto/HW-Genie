@@ -14,3 +14,20 @@ def test_package_license_file_matches_repo_root():
     assert (REPO_ROOT / "src" / "python" / "LICENSE").read_bytes() == (
         REPO_ROOT / "LICENSE"
     ).read_bytes()
+
+
+def test_mypy_gate_includes_tests_with_relaxed_untyped_policy():
+    import tomllib
+
+    config = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    mypy = config["tool"]["mypy"]
+    assert "src/python/tests" in mypy["files"]
+    tests_overrides = [
+        override
+        for override in mypy.get("overrides", [])
+        if "tests.*" in override.get("module", [])
+    ]
+    assert len(tests_overrides) == 1
+    override = tests_overrides[0]
+    assert override["disallow_untyped_defs"] is False
+    assert override["check_untyped_defs"] is False

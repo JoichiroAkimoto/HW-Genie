@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -20,7 +21,7 @@ from hw_genie.core.client import ApiAction, HWResponse, ResponseStatus
 
 
 def _plan(**overrides) -> PlanCandidate:
-    values = {
+    values: dict[str, Any] = {
         "attacker_lineup_key": "k",
         "heroes_summary": "1,2,3,4,5",
         "pet_id": 6001,

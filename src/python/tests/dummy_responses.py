@@ -17,7 +17,7 @@ MISSION_RAID_LIMIT_REACHED = {
 # --- Error & Malformed Responses ---
 AUTH_ERROR_RESPONSE = {"error": {"name": "auth"}}
 INVALID_SESSION_RESPONSE = {"error": {"name": "InvalidSession"}}
-EMPTY_RESULTS = {"results": []}
+EMPTY_RESULTS: dict[str, list[object]] = {"results": []}
 MALFORMED_RESPONSE = {"results": [{"ident": "body"}]}
 INCOMPLETE_DATA_RESPONSE = {"results": [{"ident": "body", "result": {"response": {}}}]}
 
