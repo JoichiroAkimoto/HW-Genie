@@ -361,6 +361,28 @@ def test_workflow_timeout_and_python_budget_share_one_variable():
     assert ai_review.JOB_TIMEOUT_SECONDS == expected
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, 120.0),
+        ("", 120.0),
+        ("  ", 120.0),
+        ("90", 90.0),
+        ("0", 0.001),
+        ("-5", 0.001),
+        ("0.0001", 0.001),
+    ],
+)
+def test_parse_gemini_timeout_enforces_minimum(raw, expected):
+    """GEMINI_TIMEOUT は未設定なら既定値、0 以下や 1ms 未満は下限へ丸める。"""
+    parsed = ai_review._parse_gemini_timeout(raw)
+    assert parsed == expected
+    assert int(parsed * 1000) >= 1
+    assert ai_review.GEMINI_TIMEOUT == ai_review._parse_gemini_timeout(
+        os.environ.get("GEMINI_TIMEOUT")
+    )
+
+
 def test_workflow_verifies_cli_install():
     """固定バージョン／チェックサムを指定した導入結果を検証する。"""
     path = os.path.join(os.path.dirname(__file__), "..", "..", "workflows", "ai-pr-reviewer.yml")
@@ -605,6 +627,32 @@ def test_generate_with_model_chain_sets_http_timeout(monkeypatch):
     assert len(seen_http_options) == 1
     assert seen_http_options[0] is not None
     assert seen_http_options[0].timeout == 90000
+
+
+def test_generate_with_model_chain_http_timeout_has_positive_minimum(monkeypatch):
+    """環境変数の下限丸め後も HTTP タイムアウトが 1ms 以上になる。"""
+    seen_http_options = []
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            return _FakeResponse("ok")
+
+    class FakeClient:
+        def __init__(self, api_key, http_options=None):
+            seen_http_options.append(http_options)
+            self.models = FakeModels()
+
+    monkeypatch.setattr(ai_review.genai, "Client", FakeClient)
+    monkeypatch.setattr(ai_review, "GEMINI_TIMEOUT", ai_review._parse_gemini_timeout("-5"))
+    chain = [("helium", {"name": "gemini-helium", "thinking_level": "HIGH"}, "gemini-helium")]
+    resp, _name, _info, _thinking, exc = ai_review._generate_with_model_chain(
+        chain, ["k1"], "prompt", "system", None
+    )
+    assert resp is not None
+    assert exc is None
+    assert len(seen_http_options) == 1
+    assert seen_http_options[0] is not None
+    assert seen_http_options[0].timeout >= 1
 
 
 @pytest.mark.parametrize(
@@ -3816,12 +3864,17 @@ def test_default_priority_gemini_budget_exhausted_skips_to_opencode(
         "Client",
         mock.Mock(side_effect=AssertionError("Gemini API must not be called")),
     )
-    gc, oc, orp, review = _run_main_default_priority(
-        tmp_path, monkeypatch, real_gemini_chain=True
-    )
+    with mock.patch.object(
+        ai_review, "_build_review_prompt", wraps=ai_review._build_review_prompt
+    ) as build_prompt:
+        gc, oc, orp, review = _run_main_default_priority(
+            tmp_path, monkeypatch, real_gemini_chain=True
+        )
     assert gc is None
     assert oc.call_count == 1
     assert orp.call_count == 0
+    # 初回構築 + OpenCode フォールバック時の再構築のみ（Gemini 予算不足時の再構築は無し）
+    assert build_prompt.call_count == 2
     assert "OpenCode 本文" in review
     assert "Gemini 予算不足" in review
     assert "Gemini チェーン全滅" not in review

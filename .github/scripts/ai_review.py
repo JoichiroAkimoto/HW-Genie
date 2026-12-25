@@ -88,9 +88,20 @@ OPENROUTER_FALLBACK_BUDGET = float(
 )
 # 1 試行の上限。2 試行＋リトライ待機でもジョブ残時間内に収まるようにする。
 OPENCODE_TIMEOUT = float(os.environ.get("OPENCODE_TIMEOUT", "240") or 240)
+_GEMINI_TIMEOUT_DEFAULT_SECONDS = 120.0
+_GEMINI_TIMEOUT_MIN_SECONDS = 0.001
+
+
+def _parse_gemini_timeout(raw: str | None) -> float:
+    """GEMINI_TIMEOUT 環境変数をミリ秒換算が 0 以下にならない正の秒数へ解釈する。"""
+    if raw is None or not raw.strip():
+        return _GEMINI_TIMEOUT_DEFAULT_SECONDS
+    return max(_GEMINI_TIMEOUT_MIN_SECONDS, float(raw))
+
+
 # Gemini 1 リクエストの HTTP タイムアウト上限（秒）。応答不能時にモデル連鎖が
 # ジョブ予算を食い潰さないよう、クライアントと連鎖内の残時間判定の両方で使う。
-GEMINI_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT", "120") or 120)
+GEMINI_TIMEOUT = _parse_gemini_timeout(os.environ.get("GEMINI_TIMEOUT"))
 OPENCODE_RETRY_DELAY = 2.0
 # 初回失敗時の再試行でプロンプトを縮小する最低ライン（これ以下は縮小しない）。
 OPENCODE_SHRINK_MIN_CHARS = 1000
@@ -546,6 +557,23 @@ class GeminiChainBudgetExceeded(TimeoutError):
         self.last_error = last_error
 
 
+def _has_gemini_attempt_budget(
+    start_time: datetime.datetime | None, reserve_seconds: float
+) -> bool:
+    """Gemini 1 試行分の残時間があり、後続予算を侵食しないか判定する。"""
+    if start_time is None:
+        return True
+    left = _time_left_seconds(start_time)
+    needed = reserve_seconds + GEMINI_TIMEOUT
+    if left >= needed:
+        return True
+    print(
+        "::warning::Gemini 予算不足: 残り時間が不足しているため残りのモデル/キーを"
+        f"試行しません ({left:.0f}s left, need {needed:.0f}s)."
+    )
+    return False
+
+
 def _generate_with_model_chain(
     chain: list[tuple[str, dict, str]],
     gemini_keys: list[str],
@@ -575,18 +603,6 @@ def _generate_with_model_chain(
     last_exc: Exception | None = None
     failed_attempts = 0
 
-    def has_attempt_budget() -> bool:
-        if start_time is None:
-            return True
-        left = _time_left_seconds(start_time)
-        if left >= reserve_seconds + GEMINI_TIMEOUT:
-            return True
-        print(
-            "::warning::Gemini 予算不足: 残り時間が不足しているため残りのモデル/キーを"
-            f"試行しません ({left:.0f}s left, need {reserve_seconds + GEMINI_TIMEOUT:.0f}s)."
-        )
-        return False
-
     for chain_index, (chain_key, chain_info, chain_name) in enumerate(chain):
         thinking_config = _build_thinking_config(chain_info, thinking_effort)
         config_kwargs = {"system_instruction": system_instruction}
@@ -596,7 +612,7 @@ def _generate_with_model_chain(
         if chain_index > 0:
             print(f"Falling back to Gemini model: {chain_key} ({chain_name})")
         for idx, gemini_key in enumerate(gemini_keys):
-            if not has_attempt_budget():
+            if not _has_gemini_attempt_budget(start_time, reserve_seconds):
                 return None, None, None, None, GeminiChainBudgetExceeded(last_exc)
             try:
                 client = genai.Client(
@@ -2737,23 +2753,26 @@ def main():
         )
 
         if use_gemini_chain and gemini_keys and gemini_chain:
-            rebuild_prompt_for(model_info)
-            # 1) Gemini: Helium -> Hydrogen -> Flash-Lite -> Flash の順に試す
-            (
-                response,
-                used_model_name,
-                used_model_info,
-                used_thinking_config,
-                chain_exc,
-            ) = _generate_with_model_chain(
-                gemini_chain,
-                gemini_keys,
-                prompt,
-                system_instruction,
-                thinking_effort,
-                start_time=start_time,
-                reserve_seconds=gemini_chain_reserve,
-            )
+            if _has_gemini_attempt_budget(start_time, gemini_chain_reserve):
+                rebuild_prompt_for(model_info)
+                # 1) Gemini: Helium -> Hydrogen -> Flash-Lite -> Flash の順に試す
+                (
+                    response,
+                    used_model_name,
+                    used_model_info,
+                    used_thinking_config,
+                    chain_exc,
+                ) = _generate_with_model_chain(
+                    gemini_chain,
+                    gemini_keys,
+                    prompt,
+                    system_instruction,
+                    thinking_effort,
+                    start_time=start_time,
+                    reserve_seconds=gemini_chain_reserve,
+                )
+            else:
+                chain_exc = GeminiChainBudgetExceeded()
             if response is not None:
                 model_name = used_model_name
                 resolved_model_name = used_model_name
