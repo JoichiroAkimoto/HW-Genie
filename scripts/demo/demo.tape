@@ -4,9 +4,10 @@
 # Usage: リポジトリルートで Nix のデモ環境から実行する（相対パスがルート基準のため）。
 #   nix develop .#demo -c scripts/demo/record.sh
 #
-# The demo shell pins vhs / gifsicle / ffmpeg / zsh / zsh-autosuggestions,
+# The demo devShell pins vhs / gifsicle / ffmpeg / zsh / zsh-autosuggestions,
 # Hack Nerd Font, and Noto Color Emoji v2.038 (CBDT/CBLC; VHS 2.0 renders color
-# emoji only from bitmap tables), and isolates the fontconfig/VHS cache.
+# emoji only from bitmap tables), and exports the fontconfig / autosuggestions
+# paths. record.sh isolates HOME/XDG/FONTCONFIG_FILE around the VHS run.
 #
 # Notes:
 #   - 実API/DBは叩かない（scripts/demo/mock_uv.sh がダミー出力を再生）。
@@ -37,7 +38,7 @@ Type 'MOCK_BIN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/hwg-vhs-XXXXXX") || { echo "mock
 Enter
 Type 'trap "rm -rf $MOCK_BIN_DIR" EXIT'
 Enter
-Type 'if [[ -n "${HW_GENIE_DEMO_ZSH_AUTOSUGGESTIONS:-}" && -f "$HW_GENIE_DEMO_ZSH_AUTOSUGGESTIONS" ]]; then source "$HW_GENIE_DEMO_ZSH_AUTOSUGGESTIONS"; elif command -v brew >/dev/null 2>&1 && [[ -f "$(brew --prefix 2>/dev/null)/share/zsh-autosuggestions/zsh-autosuggestions.zsh" ]]; then source "$(brew --prefix 2>/dev/null)/share/zsh-autosuggestions/zsh-autosuggestions.zsh"; elif [[ -f /opt/homebrew/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then source /opt/homebrew/share/zsh-autosuggestions/zsh-autosuggestions.zsh; elif [[ -f /usr/local/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then source /usr/local/share/zsh-autosuggestions/zsh-autosuggestions.zsh; elif [[ -f /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then source /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh; fi'
+Type 'source "$HW_GENIE_DEMO_ZSH_AUTOSUGGESTIONS"'
 Enter
 Type 'export PS1="%F{green}➜%f %F{cyan}~/dev/HW-Genie%f $ "'
 Enter

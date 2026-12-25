@@ -4,7 +4,7 @@
 
 ## 生成物
 
-- `docs/assets/hw-genie-demo.gif` — `vhs` で生成された GIF（約 1.2 MB 圧縮後、1100×750（テープの `Set Width 1100` / `Set Height 750` と GIF 実測の論理画面が一致）, 123 フレーム, 約 34 秒, Dracula テーマ）
+- `docs/assets/hw-genie-demo.gif` — `vhs` で生成された GIF（約 1.2 MB 圧縮後、1100×750（テープの `Set Width 1100` / `Set Height 750` と GIF 実測の論理画面が一致）, 124 フレーム, 33.64 秒, Dracula テーマ）
 - ソース: `scripts/demo/demo.tape`（VHS テープ）+ `scripts/demo/mock_uv.sh`（`uv` シム）+ `scripts/demo/record.sh`（再生成スクリプト）
 
 > **Git LFS 見送りの根拠**: GIF は単発・約 1.2 MB（圧縮後）のみ。今後の追加予定はなく、リポジトリ肥大化の牽引にはなりません。LFS 導入の複雑さに見合わないため通常の Git 管理としています（`.gitattributes` で `*.gif binary linguist-generated` を付与）。
@@ -13,7 +13,7 @@
 
 再生成はリポジトリルートの Nix デモシェルで行います（`flake.nix` の `devShells.demo`）。
 
-- `vhs` / `gifsicle` / `ffmpeg` / `fontconfig`
+- `vhs` / `gifsicle` / `ffmpeg` / `fontconfig` / `coreutils`（`mktemp` / `mv` / `chmod` / `ls` / `sleep`）
 - `zsh` + `zsh-autosuggestions`（ghost 補完）
 - **Hack Nerd Font**（本文フォント）
 - **Noto Color Emoji v2.038**（CBDT/CBLC ビットマップ。VHS 2.0 は sbix / CBLC+CBDT のカラー絵文字のみ描画でき、COLRv1 や SVGinOT はカラーにならないため、あえて旧バージョンを固定しています）
@@ -28,7 +28,7 @@
 nix develop .#demo -c scripts/demo/record.sh
 ```
 
-`record.sh` が `vhs scripts/demo/demo.tape` の実行と `gifsicle -O3 --lossy=30 --colors 128` 圧縮、生成物 (`docs/assets/hw-genie-demo.gif`) の更新まで行います（BSD mktemp は末尾が XXXXXX である必要があるため `.gif` は付けません）。
+`record.sh` が `demo.tape` の `Output` を一時ディレクトリ内の GIF に差し替えて `vhs` を実行し、`gifsicle -O3 --lossy=30 --colors 128` 圧縮と `chmod 644` の後に `docs/assets/hw-genie-demo.gif` へ `mv` します（失敗時は追跡ファイルを書き換えず一時ディレクトリを削除。BSD mktemp は末尾が XXXXXX である必要があるため `.gif` は付けません）。
 
 テープ内の `Sleep` 値は `mock_uv.sh` の `say` 合計（約 12 秒）+ `TypingSpeed 60ms` を考慮して設定しています。クリーンアップはテープ末尾で `rm -rf "$MOCK_BIN_DIR"` を実行し、`trap` でも EXIT 時に削除します。`auth` と `daily` の間は `clear` せず改行で間を空け、両方の出力が連続して見えるようにしています。
 

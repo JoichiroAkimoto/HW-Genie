@@ -4,8 +4,9 @@
 # Bash 3.2+ required (macOS default bash). Not POSIX sh compatible (uses bashisms).
 # NOTE: All output (shop, auth, daily) is canned and may diverge from the real CLI if upstream changes.
 #
-# Usage (from repo root):
-#   vhs scripts/demo/demo.tape
+# Usage:
+#   This is the demo `uv` shim invoked by scripts/demo/demo.tape.
+#   Regenerate the GIF with: nix develop .#demo -c scripts/demo/record.sh
 # Requires: bash, sleep (coreutils)
 
 set -euo pipefail
@@ -71,7 +72,7 @@ daily:*|daily:)
   say $'\n🔹 --- Purchasing Target Items ---' 0.3
   say '[1/5] Purchasing [Soul] Slot:2 -> consumable:12 (x3)...' 0.25
   say '  Result: ✅ Success' 0.16
-  say '[2/5] Purchasing [Soul] Slot:3 -> gear:125 ...' 0.25
+  say '[2/5] Purchasing [Soul] Slot:3 -> gear:125...' 0.25
   say '  Result: ✅ Success' 0.16
   say '[3/5] Purchasing [Soul] Slot:4 -> fragmentScroll:200 (x10)...' 0.25
   say '  Result: ✅ Success' 0.16
