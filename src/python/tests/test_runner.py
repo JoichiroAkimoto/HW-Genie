@@ -4430,6 +4430,7 @@ def test_quest_counts_rejects_invalid_shapes():
         None,
         {"succeeded": [], "failed": []},
         (["a"], ["b"]),
+        [["a"], ["b"], []],
         ([], [], [], []),
     ):
         with pytest.raises(ValueError):
@@ -4468,7 +4469,10 @@ def test_daily_pipeline_fetch_status_failure_keeps_counts_in_result(
         def fetch_player_status(self):
             raise RuntimeError("status endpoint down")
 
+    quest_calls: list[dict] = []
+
     def fake_quests(*args, **kwargs):
+        quest_calls.append(kwargs)
         return ([{"id": 1}], [{"id": 2}, {"id": 3}], [])
 
     monkeypatch.setattr("hw_genie.commands.daily_raid.run_daily_raid", lambda *a, **k: "ok")
@@ -4483,6 +4487,9 @@ def test_daily_pipeline_fetch_status_failure_keeps_counts_in_result(
     assert result.status is None
     assert result.quests_succeeded == 1
     assert result.quests_failed == 2
+    assert len(quest_calls) == 1
+    assert "player_status" in quest_calls[0]
+    assert quest_calls[0]["player_status"] is None
 
     failed = runner.summarize([("acc", (result, None))])
     out = capsys.readouterr().out

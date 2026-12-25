@@ -650,7 +650,7 @@ def run_all_accounts(
 
 @dataclass(frozen=True)
 class DailyRunResult:
-    """Result of one multi daily/full worker (final status + quest counts)."""
+    """Result of one multi daily/full worker (status fetched after daily raid/shop + quest counts)."""
 
     status: PlayerStatus | None
     quests_succeeded: int = 0
@@ -679,16 +679,17 @@ def _run_daily_pipeline(
     hero_allow_recovery: bool = False,
     hero_shop_ids: "list[ShopId] | None" = None,
 ) -> DailyRunResult | None:
-    """Run daily steps in compact multi-account mode and return final status with quest counts.
+    """Run daily steps in compact multi-account mode and return the status fetched after daily raid/shop with quest counts.
 
     The status is fetched once after the daily raid/shop and reused for the
     quest guild-cycle guard and the consolidated summary table instead of
-    fetching it inside each step. Soul stones are exchanged once after quests.
+    fetching it inside each step. Quests run next, then soul stones are
+    exchanged once at the end.
     The item-raid payload comes from the stored mission id
     (``SessionManager.build_item_raid_payload``); quest failures are printed
     by the command without failing the routine. The returned
-    :class:`DailyRunResult` carries the final status plus quest success/failure
-    counts for the summary table.
+    :class:`DailyRunResult` carries the status fetched after daily raid/shop
+    plus quest success/failure counts for the summary table.
     """
     from hw_genie.commands.daily_raid import run_daily_raid
     from hw_genie.commands.hero_raid import exchange_soul_stones

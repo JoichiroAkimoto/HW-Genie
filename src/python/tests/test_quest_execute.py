@@ -2657,3 +2657,38 @@ def test_guild_guard_reuses_provided_player_status_without_fetch(capsys):
     assert "recipe already run today" in out
     client.fetch_player_status.assert_not_called()
     client.quest_operation.assert_not_called()
+
+
+def test_explicit_none_player_status_disables_guild_guard_without_fetch(capsys):
+    """player_status=None skips fetch_player_status and disables the guild boundary guard."""
+    boundary = 1786287600 - 86400
+    client = _make_client(
+        [_active_guild(20000111)],
+        player=PlayerStatus(next_day_ts=1786287600),
+    )
+    set_quest_guild_defaults("Alex", "enabled", True)
+    set_quest_guild_defaults("Alex", "last_recipe_at", boundary + 100)
+    client.quest_operation = MagicMock(
+        side_effect=lambda action, args: _ok_response({"quests": [{"id": 20000111, "state": 1}]})
+    )
+    res_first = _ok_response({"response": [_active_guild(20000111)]})
+    res_after = _ok_response({"response": [_claimable_guild(20000111)]})
+    client.quest_get_all = MagicMock(side_effect=[res_first, res_after])
+
+    succeeded, failed, skipped = run_quest_execute(
+        client, account_alias="Alex", confirm=True, player_status=None
+    )
+    out = capsys.readouterr().out
+
+    assert failed == []
+    assert skipped == []
+    assert len(succeeded) == 1
+    assert succeeded[0]["quest_id"] == 20000111
+    assert "recipe already run today" not in out
+    ops = [c.args[0] for c in client.quest_operation.call_args_list]
+    assert ops == [
+        ApiAction.HERO_TITAN_GIFT_LEVEL_UP,
+        ApiAction.HERO_TITAN_GIFT_LEVEL_UP,
+        ApiAction.HERO_TITAN_GIFT_DROP,
+    ]
+    client.fetch_player_status.assert_not_called()
