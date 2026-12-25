@@ -681,9 +681,10 @@ def _run_daily_pipeline(
 ) -> DailyRunResult | None:
     """Run daily steps in compact multi-account mode and return final status with quest counts.
 
-    The status is fetched once at the end (for the consolidated summary table)
-    instead of inside each raid/shop step, and soul stones are exchanged once
-    after quests. The item-raid payload comes from the stored mission id
+    The status is fetched once after the daily raid/shop and reused for the
+    quest guild-cycle guard and the consolidated summary table instead of
+    fetching it inside each step. Soul stones are exchanged once after quests.
+    The item-raid payload comes from the stored mission id
     (``SessionManager.build_item_raid_payload``); quest failures are printed
     by the command without failing the routine. The returned
     :class:`DailyRunResult` carries the final status plus quest success/failure
@@ -710,11 +711,25 @@ def _run_daily_pipeline(
     )
     if is_cancelled():
         return None
+    status: PlayerStatus | None
+    try:
+        status = client.fetch_player_status()
+    except Exception:  # best-effort, never abort summary
+        logger.error("Failed to fetch status for account '%s'.", account)
+        status = None
+    if is_cancelled():
+        return None
     # Quest auto-completion: non-interactive (confirm=True), gated per account
     # by quest_defaults enabled flags. Failures are printed by the command, not
-    # raised, so a quest hiccup never fails the whole daily run.
+    # raised, so a quest hiccup never fails the whole daily run. The status
+    # fetched above is reused for the guild recipe cycle guard.
     quest_result = run_quest_execute(
-        client, account_alias=account, dry_run=False, confirm=True, verbose=False
+        client,
+        account_alias=account,
+        dry_run=False,
+        confirm=True,
+        verbose=False,
+        player_status=status,
     )
     quests_succeeded, quests_failed = _quest_counts(quest_result)
     if is_cancelled():
@@ -722,12 +737,6 @@ def _run_daily_pipeline(
     exchange_soul_stones(client, verbose=False)
     if is_cancelled():
         return None
-    status: PlayerStatus | None
-    try:
-        status = client.fetch_player_status()
-    except Exception:
-        logger.error("Failed to fetch final status for account '%s'.", account)
-        status = None
     return DailyRunResult(
         status=status, quests_succeeded=quests_succeeded, quests_failed=quests_failed
     )

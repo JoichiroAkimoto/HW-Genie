@@ -41,6 +41,9 @@ def _is_cancelled() -> bool:
     return bool(is_cancelled())
 
 
+_UNSET_PLAYER_STATUS = object()
+
+
 # --- クエスト状態 ---
 # 1 = 進行中, 2 = 条件達成済み・報酬受取可能（questFarm で受領できる）,
 # 3 = 報酬受領済み（questGetAll には通常現れず、questFarm 応答の quests 配列で見られる）
@@ -1193,6 +1196,7 @@ def run_quest_execute(
     confirm: bool = False,
     *,
     verbose: bool = True,
+    player_status: Any = _UNSET_PLAYER_STATUS,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[int]]:
     """未完了デイリー（state!=3 かつ QUEST_OPERATIONS 登録）を順に実行する。
 
@@ -1340,7 +1344,11 @@ def run_quest_execute(
     guild_boundary: int | None = None
     if guild_active and guild_enabled and not _is_cancelled():
         try:
-            player = client.fetch_player_status()
+            player = (
+                player_status
+                if player_status is not _UNSET_PLAYER_STATUS
+                else client.fetch_player_status()
+            )
             guild_boundary = _guild_cycle_boundary(player)
         except Exception:  # noqa: BLE001
             guild_boundary = None

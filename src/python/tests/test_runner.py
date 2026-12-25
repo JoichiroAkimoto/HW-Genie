@@ -483,8 +483,11 @@ def test_daily_routine_runs_quest_completion(monkeypatch):
     def fake_daily(client, **kwargs):
         return "ok"
 
-    def fake_quests(client, account_alias=None, dry_run=False, confirm=False, verbose=True):
+    def fake_quests(
+        client, account_alias=None, dry_run=False, confirm=False, verbose=True, player_status=None
+    ):
         calls["quests"] = (account_alias, dry_run, confirm, verbose)
+        calls["player_status"] = player_status
         # quest failures are reported by the command, not raised
         return ([], [{"account": account_alias, "quest_id": 1, "quest_name": "q", "step": "x", "error": "boom"}], [])
 
@@ -501,6 +504,7 @@ def test_daily_routine_runs_quest_completion(monkeypatch):
     assert result.quests_succeeded == 0
     assert result.quests_failed == 1
     assert calls["quests"] == ("acc", False, True, False)
+    assert calls["player_status"] is status
 
 
 def test_summarize_quests_counts_failures(capsys):
@@ -934,6 +938,7 @@ def test_daily_routine_invokes_run_daily_raid(monkeypatch):
 
     def fake_quests(*args, **kwargs):
         events.append("quests")
+        calls["player_status"] = kwargs.get("player_status")
         return ([{"quest_id": 1}], [{"quest_id": 2}], [3])
 
     monkeypatch.setattr("hw_genie.commands.daily_raid.run_daily_raid", fake_daily)
@@ -942,13 +947,14 @@ def test_daily_routine_invokes_run_daily_raid(monkeypatch):
         "hw_genie.core.session_manager.SessionManager.build_item_raid_payload",
         lambda account="default": {"mission_id": 123, "calls": [{"args": {"id": 123}}]},
     )
-    # daily_routine returns the fetched PlayerStatus + quest counts for the
-    # summary table, runs quests, then exchanges stones once and fetches status once.
+    # daily_routine fetches status once, reuses it for the quest guard and
+    # summary table, then exchanges stones once.
     result = runner.daily_routine(fake_client, "acc")
     assert result is not None
     assert result.status == status
     assert result.quests_succeeded == 1
     assert result.quests_failed == 1
+    assert calls["player_status"] is status
     assert calls["client"] is fake_client
     assert calls["account"] == "acc"
     assert calls["item_payload"]["mission_id"] == 123
@@ -961,7 +967,7 @@ def test_daily_routine_invokes_run_daily_raid(monkeypatch):
         "status_check": False,
         "verbose": False,
     }
-    assert events == ["daily", "quests", "exchange", "status"]
+    assert events == ["daily", "status", "quests", "exchange"]
 
 
 def test_daily_routine_threads_item_max_iterations(monkeypatch):
@@ -1080,7 +1086,7 @@ def test_build_item_raid_payload_shape(monkeypatch):
 
 
 def test_full_routine_single_hero_raid_shop_and_exchange(monkeypatch):
-    """full runs one hero raid, one merged shop, one exchange after quests, one status fetch."""
+    """full runs one hero raid, one merged shop, one status fetch, quests and one exchange."""
     from hw_genie import runner
     from hw_genie.commands.hero_raid import DEFAULT_HERO_MISSION_IDS
     from hw_genie.commands.hero_shopping import PET_POTION_SLOT_ID  # noqa: F401 - import check
@@ -1135,7 +1141,13 @@ def test_full_routine_single_hero_raid_shop_and_exchange(monkeypatch):
 
     def fake_quests(client, **kwargs):
         events.append("quests")
-        assert kwargs == {"account_alias": "acc", "dry_run": False, "confirm": True, "verbose": False}
+        assert kwargs == {
+            "account_alias": "acc",
+            "dry_run": False,
+            "confirm": True,
+            "verbose": False,
+            "player_status": status,
+        }
         return ([{"quest_id": 1}], [], [])
 
     monkeypatch.setattr("hw_genie.commands.daily_raid.run_hero_raid", fake_hero_raid)
@@ -1152,7 +1164,7 @@ def test_full_routine_single_hero_raid_shop_and_exchange(monkeypatch):
     assert result.status == status
     assert result.quests_succeeded == 1
     assert result.quests_failed == 0
-    assert events == ["hero", "item", "shop", "quests", "exchange", "status"]
+    assert events == ["hero", "item", "shop", "status", "quests", "exchange"]
 
 
 @pytest.mark.usefixtures("bypass_multi_preflight")

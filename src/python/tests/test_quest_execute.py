@@ -2636,3 +2636,24 @@ def test_quest_execute_cancelled_during_step_skips_claim_and_later_rpcs():
     ]
     client.quest_get_all.assert_called_once()
     client.quest_farm.assert_not_called()
+
+
+def test_guild_guard_reuses_provided_player_status_without_fetch(capsys):
+    """Provided player_status is used for the guild cycle guard without an extra fetch."""
+    boundary = 1786287600 - 86400
+    status = PlayerStatus(next_day_ts=1786287600)
+    client = _make_client([_active_guild(20000111)], player=PlayerStatus())
+    set_quest_guild_defaults("Alex", "enabled", True)
+    set_quest_guild_defaults("Alex", "last_recipe_at", boundary + 100)
+
+    client.quest_operation = MagicMock()
+    succeeded, failed, _ = run_quest_execute(
+        client, account_alias="Alex", confirm=True, player_status=status
+    )
+    out = capsys.readouterr().out
+
+    assert succeeded == []
+    assert failed == []
+    assert "recipe already run today" in out
+    client.fetch_player_status.assert_not_called()
+    client.quest_operation.assert_not_called()
