@@ -1513,8 +1513,8 @@ def test_main_ensures_env_loaded_before_setup_logging(monkeypatch):
 def test_render_summary_table_widths_are_dynamic_and_have_no_lv():
     """The summary table sizes columns to content and never shows Lv (UX fix)."""
     rows = [
-        ["Alice", "76/190", "11", "17", "900.8M", "570.1K", "2", "0"],
-        ["AVeryLongTestAccountName", "38/190", "53", "8", "2.3B", "180.2K", "1", "1"],
+        ["Alice", "76/190", "11", "17", "900.8M", "570.1K", "2/0"],
+        ["AVeryLongTestAccountName", "38/190", "53", "8", "2.3B", "180.2K", "1/1"],
     ]
     table = _render_summary_table(rows)
 
@@ -1526,11 +1526,11 @@ def test_render_summary_table_widths_are_dynamic_and_have_no_lv():
 
     # Widths are dynamic: a longer account name yields a wider table than a
     # short one (not a fixed 64-char box).
-    narrow = _render_summary_table([["Test", "82/190", "4", "3", "28.8B", "502.0K", "0", "0"]])
+    narrow = _render_summary_table([["Test", "82/190", "4", "3", "28.8B", "502.0K", "0/0"]])
     assert len(table.splitlines()[0]) > len(narrow.splitlines()[0])
 
     # Header labels present (emoji-prefixed, self-labeling).
-    for label in ("Account", "⚡Energy", "🏆Arena", "👑GA", "💰Gold", "💎Gems", "✅Quest", "❌Quest"):
+    for label in ("Account", "⚡️Energy", "🏆Arena", "👑GA", "💰Gold", "💎Gems", "Quest ✅/❌"):
         assert label in table
 
 
@@ -1543,14 +1543,14 @@ def test_render_summary_table_is_display_aligned_with_emoji(monkeypatch):
     """
     monkeypatch.delenv("FORCE_COLOR", raising=False)
     rows = [
-        ["Alice", "76/190", "11", "17", "900.8M", "570.1K", "2", "0"],
-        ["Test Account", "38/190", "53", "8", "2.3B", "180.2K", "1", "1"],
+        ["Alice", "76/190", "11", "17", "900.8M", "570.1K", "2/0"],
+        ["Test Account", "38/190", "53", "8", "2.3B", "180.2K", "1/1"],
     ]
     lines = _render_summary_table(rows).splitlines()
     widths = {_display_width(line) for line in lines}
     # All lines (===, header, ---, body rows, ===) render to one width.
     assert len(widths) == 1
-    # The header carries double-width emoji (⚡🏆👑💰💎✅❌), so its display
+    # The header carries double-width emoji (⚡️🏆👑💰💎✅❌), so its display
     # width must exceed the raw code-point length.
     header = lines[1]
     assert _display_width(header) > len(header)
@@ -1560,8 +1560,8 @@ def test_render_summary_table_colors_when_supported(monkeypatch):
     """TTY ではヘッダー・アカウント・順位・エネルギー超過が色付けされる。"""
     monkeypatch.setattr("hw_genie.core.utils.supports_color", lambda stream=None: True)
     table = _render_summary_table([
-        ["Alice", "76/190", "1", "8", "900.8M", "570.1K", "0", "0"],
-        ["Test Account", "200/190", "53", "3", "2.3B", "180.2K", "0", "0"],
+        ["Alice", "76/190", "1", "8", "900.8M", "570.1K", "0/0"],
+        ["Test Account", "200/190", "53", "3", "2.3B", "180.2K", "0/0"],
     ])
     assert "\033[1;36m" in table  # ヘッダー
     assert "\033[1m" in table  # 1行目アカウント名太字
@@ -1574,42 +1574,39 @@ def test_render_summary_table_colors_when_supported(monkeypatch):
 
 
 def test_render_summary_table_quest_cell_colors(monkeypatch):
-    """Quest counts are green/red only when non-zero, and never zebra-dimmed."""
+    """Quest (ok/fail) cell is red on failures, green on successes only, else dim."""
     monkeypatch.setattr("hw_genie.core.utils.supports_color", lambda stream=None: True)
     table = _render_summary_table([
-        ["Alice", "76/190", "53", "17", "100", "5", "2", "0"],
-        ["Bob", "76/190", "53", "17", "100", "5", "0", "3"],
-        ["Carol", "76/190", "53", "17", "100", "5", "-", "-"],
-        ["Dave", "76/190", "53", "17", "100", "5", "-", "0"],
+        ["Alice", "76/190", "53", "17", "100", "5", "2/0"],
+        ["Bob", "76/190", "53", "17", "100", "5", "0/3"],
+        ["Carol", "76/190", "53", "17", "100", "5", "-/-"],
+        ["Dave", "76/190", "53", "17", "100", "5", "0/0"],
+        ["Eve", "76/190", "53", "17", "100", "5", "2/1"],
     ])
     lines = table.splitlines()
-    alice_cells = lines[3].split(" | ")
-    bob_cells = lines[4].split(" | ")
-    carol_cells = lines[5].split(" | ")
-    dave_cells = lines[6].split(" | ")
+    alice_cell = lines[3].split(" | ")[-1]
+    bob_cell = lines[4].split(" | ")[-1]
+    carol_cell = lines[5].split(" | ")[-1]
+    dave_cell = lines[6].split(" | ")[-1]
+    eve_cell = lines[7].split(" | ")[-1]
 
-    # Non-zebra row: non-zero success green, zero failure uncolored.
-    assert "\033[32m" in alice_cells[-2]
-    assert "\033[2;" not in alice_cells[-2]
-    assert "\033[" not in alice_cells[-1]
+    # Non-zebra row: successes only -> green, not dimmed.
+    assert "\033[32m" in alice_cell
+    assert "\033[2;" not in alice_cell
 
-    # Zebra row: zero success dim only; non-zero failure red, not double-dimmed.
-    assert "\033[2m" in bob_cells[-2]
-    assert "\033[31m" not in bob_cells[-2]
-    assert "\033[32m" not in bob_cells[-2]
-    assert "\033[31m" in bob_cells[-1]
-    assert "\033[2;31m" not in bob_cells[-1]
-    assert "\033[2m" not in bob_cells[-1]
+    # Zebra row: failures -> red and not double-dimmed.
+    assert "\033[31m" in bob_cell
+    assert "\033[2;31m" not in bob_cell
+    assert "\033[2m" not in bob_cell
 
-    # Non-zebra row: placeholders are uncolored.
-    assert "\033[" not in carol_cells[-2]
-    assert "\033[" not in carol_cells[-1]
+    # Placeholder is dim only on zebra/non-zebra as appropriate.
+    assert "\033[" not in carol_cell
+    assert "\033[2m" in dave_cell
+    assert "\033[31m" not in dave_cell
+    assert "\033[32m" not in dave_cell
 
-    # Zebra row: placeholders and zero are dim only, never colored.
-    assert "\033[2m" in dave_cells[-2]
-    assert "\033[2m" in dave_cells[-1]
-    assert "\033[31m" not in dave_cells[-2] + dave_cells[-1]
-    assert "\033[32m" not in dave_cells[-2] + dave_cells[-1]
+    # Both success and failure -> red takes precedence.
+    assert "\033[31m" in eve_cell
 
     assert "\033[2;31m" not in table
     assert "\033[2;32m" not in table
@@ -1619,8 +1616,8 @@ def test_render_summary_table_zebra_dims_even_rows(monkeypatch):
     """偶数番目の行は全体 dim され、行の区別がつく。"""
     monkeypatch.setattr("hw_genie.core.utils.supports_color", lambda stream=None: True)
     table = _render_summary_table([
-        ["Alice", "76/190", "11", "17", "900.8M", "570.1K", "2", "0"],
-        ["Test Account", "38/190", "53", "8", "2.3B", "180.2K", "1", "1"],
+        ["Alice", "76/190", "11", "17", "900.8M", "570.1K", "2/0"],
+        ["Test Account", "38/190", "53", "8", "2.3B", "180.2K", "1/1"],
     ]).splitlines()
     assert table[3].startswith("\033[1m") and not table[3].startswith("\033[1;2m")
     assert table[4].startswith("\033[1;2m")
@@ -1629,7 +1626,7 @@ def test_render_summary_table_zebra_dims_even_rows(monkeypatch):
 def test_render_summary_table_no_red_when_energy_within_cap(monkeypatch):
     """上限内の Energy は赤にならない。"""
     monkeypatch.setattr("hw_genie.core.utils.supports_color", lambda stream=None: True)
-    table = _render_summary_table([["Alice", "76/190", "11", "17", "900.8M", "570.1K", "2", "0"]])
+    table = _render_summary_table([["Alice", "76/190", "11", "17", "900.8M", "570.1K", "2/0"]])
     assert "\033[31m" not in table
 
 
@@ -4402,16 +4399,15 @@ def test_summarize_shows_quest_success_failure_counts(capsys, monkeypatch):
     failed = runner.summarize(results)
     out = capsys.readouterr().out
     assert failed == 0
-    assert "✅Quest" in out
-    assert "❌Quest" in out
+    assert "Quest ✅/❌" in out
     alice_cells = [c.strip() for c in next(
         line for line in out.splitlines() if line.startswith("Alice")
     ).split("|")]
-    assert alice_cells[-2:] == ["2", "1"]
+    assert alice_cells[-1] == "2/1"
     bob_cells = [c.strip() for c in next(
         line for line in out.splitlines() if line.startswith("Bob")
     ).split("|")]
-    assert bob_cells[-2:] == ["0", "0"]
+    assert bob_cells[-1] == "0/0"
 
 
 def test_quest_counts_three_tuple():
@@ -4542,3 +4538,22 @@ def test_daily_pipeline_status_fetch_auth_error_propagates(monkeypatch):
 
     with raises(HWAuthError):
         runner.daily_routine(FakeClient(), "acc")
+
+
+def test_quest_cell_counts_parsing():
+    from hw_genie.runner import _quest_cell_counts
+
+    assert _quest_cell_counts("2/0") == (2, 0)
+    assert _quest_cell_counts("0/3") == (0, 3)
+    assert _quest_cell_counts("2/1") == (2, 1)
+    assert _quest_cell_counts("-/-") is None
+    assert _quest_cell_counts("-") is None
+    assert _quest_cell_counts("x/1") is None
+    assert _quest_cell_counts("1/") is None
+
+
+def test_render_summary_table_energy_header_uses_emoji_variation_selector():
+    from hw_genie.runner import _SUMMARY_HEADERS
+
+    assert "⚡️Energy" in _SUMMARY_HEADERS
+    assert "\u26a1\ufe0fEnergy" in _SUMMARY_HEADERS

@@ -1526,13 +1526,12 @@ def _status_cells(account: str, result: object) -> list[str] | None:
         str(status.grand_rank),
         format_number_with_suffix(status.gold),
         format_number_with_suffix(status.gems),
-        str(result.quests_succeeded),
-        str(result.quests_failed),
+        f"{result.quests_succeeded}/{result.quests_failed}",
     ]
 
 
 # Column headers (emoji-prefixed so each column is self-labeling and compact).
-_SUMMARY_HEADERS = ["Account", "⚡Energy", "🏆Arena", "👑GA", "💰Gold", "💎Gems", "✅Quest", "❌Quest"]
+_SUMMARY_HEADERS = ["Account", "⚡️Energy", "🏆Arena", "👑GA", "💰Gold", "💎Gems", "Quest ✅/❌"]
 
 # Display-width-aware padding shared with ``auth --list`` (utils.py). The old
 # fixed emoji set (_WIDE_CHARS, all EAW-wide) is replaced by the East Asian
@@ -1557,6 +1556,18 @@ def _cell_int(cell: str) -> int | None:
         return int(cell)
     except ValueError:
         return None
+
+
+def _quest_cell_counts(cell: str) -> tuple[int, int] | None:
+    """Parse a ``succeeded/failed`` quest cell; None when malformed."""
+    ok_text, sep, fail_text = cell.partition("/")
+    if not sep:
+        return None
+    ok_count = _cell_int(ok_text.strip())
+    fail_count = _cell_int(fail_text.strip())
+    if ok_count is None or fail_count is None:
+        return None
+    return ok_count, fail_count
 
 
 def _cell_lines(cell: str) -> list[str]:
@@ -1654,10 +1665,13 @@ def _player_cell_styler(i: int, cell: str, padded: str, dim: bool) -> str:
         color = rank_color(_cell_int(cell))
         # 色付きセルはゼブラでも dim しない（色を保つ）
         return style(padded, fg=color, dim=dim and not color)
-    if i == 6 and _cell_int(cell):
-        return style(padded, fg="green")
-    if i == 7 and _cell_int(cell):
-        return style(padded, fg="red")
+    if i == 6:
+        counts = _quest_cell_counts(cell)
+        if counts is not None:
+            if counts[1] > 0:
+                return style(padded, fg="red")
+            if counts[0] > 0:
+                return style(padded, fg="green")
     return style(padded, dim=dim)
 
 

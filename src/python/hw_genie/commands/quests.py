@@ -1355,7 +1355,9 @@ def run_quest_execute(
                 if player_status is not _UNSET_PLAYER_STATUS
                 else client.fetch_player_status()
             )
-            guild_boundary = _guild_cycle_boundary(player)
+            guild_boundary = (
+                _guild_cycle_boundary(player) if player is not None else None
+            )
         except Exception:  # noqa: BLE001
             guild_boundary = None
         guild_recipe_done_today = _guild_ran_recipe_today(guild_defaults, guild_boundary)
