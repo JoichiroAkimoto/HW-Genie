@@ -22,6 +22,7 @@ from rich.text import Text
 
 from hw_genie.core.client import (
     ApiAction,
+    HWAuthError,
     HWClient,
     HWResponse,
     RESOURCE_EXHAUSTED_ERROR_NAMES,
@@ -1358,6 +1359,8 @@ def run_quest_execute(
             guild_boundary = (
                 _guild_cycle_boundary(player) if player is not None else None
             )
+        except HWAuthError:
+            raise
         except Exception:  # noqa: BLE001
             guild_boundary = None
         guild_recipe_done_today = _guild_ran_recipe_today(guild_defaults, guild_boundary)

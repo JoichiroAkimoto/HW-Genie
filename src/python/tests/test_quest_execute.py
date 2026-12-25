@@ -2695,3 +2695,15 @@ def test_explicit_none_player_status_disables_guild_guard_without_fetch(capsys, 
     ]
     client.fetch_player_status.assert_not_called()
     boundary_mock.assert_not_called()
+
+
+def test_guild_guard_fallback_fetch_propagates_auth_error():
+    """Fallback fetch_player_status in the guild guard propagates HWAuthError."""
+    from hw_genie.core.client import HWAuthError
+
+    client = _make_client([_active_guild(20000111)])
+    set_quest_guild_defaults("Alex", "enabled", True)
+    client.fetch_player_status = MagicMock(side_effect=HWAuthError("Session expired"))
+
+    with pytest.raises(HWAuthError):
+        run_quest_execute(client, account_alias="Alex", confirm=True)

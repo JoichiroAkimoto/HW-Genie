@@ -1532,6 +1532,11 @@ def _status_cells(account: str, result: object) -> list[str] | None:
 
 # Column headers (emoji-prefixed so each column is self-labeling and compact).
 _SUMMARY_HEADERS = ["Account", "⚡️Energy", "🏆Arena", "👑GA", "💰Gold", "💎Gems", "Quest ✅/❌"]
+_SUMMARY_COL_ACCOUNT = _SUMMARY_HEADERS.index("Account")
+_SUMMARY_COL_ENERGY = _SUMMARY_HEADERS.index("⚡️Energy")
+_SUMMARY_COL_ARENA = _SUMMARY_HEADERS.index("🏆Arena")
+_SUMMARY_COL_GRAND = _SUMMARY_HEADERS.index("👑GA")
+_SUMMARY_COL_QUEST = _SUMMARY_HEADERS.index("Quest ✅/❌")
 
 # Display-width-aware padding shared with ``auth --list`` (utils.py). The old
 # fixed emoji set (_WIDE_CHARS, all EAW-wide) is replaced by the East Asian
@@ -1653,19 +1658,19 @@ def _render_table(
 
 def _player_cell_styler(i: int, cell: str, padded: str, dim: bool) -> str:
     """Cell styling for the player-status summary table."""
-    if i == 0:
+    if i == _SUMMARY_COL_ACCOUNT:
         return style(padded, bold=True, dim=dim)
-    if i == 1:
+    if i == _SUMMARY_COL_ENERGY:
         return (
             style(padded, fg="red")
             if _energy_over_max(cell)
             else style(padded, dim=dim)
         )
-    if i in (2, 3):
+    if i in (_SUMMARY_COL_ARENA, _SUMMARY_COL_GRAND):
         color = rank_color(_cell_int(cell))
         # 色付きセルはゼブラでも dim しない（色を保つ）
         return style(padded, fg=color, dim=dim and not color)
-    if i == 6:
+    if i == _SUMMARY_COL_QUEST:
         counts = _quest_cell_counts(cell)
         if counts is not None:
             if counts[1] > 0:
