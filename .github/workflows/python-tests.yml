@@ -6,12 +6,18 @@ on:
     paths:
       - 'src/python/**'
       - 'pyproject.toml'
+      - 'uv.lock'
+      - '.python-version'
       - '.github/scripts/**'
-      - 'docs/assets/**'
-      - 'docs/cli.md'
+      - 'scripts/**'
+      - 'Makefile'
+      - '.env.example'
+      - '.agents/skills/**'
+      - 'docs/**'
       - 'README.md'
       - 'AGENTS.md'
-      - '.github/workflows/python-tests.yml'
+      - 'LICENSE'
+      - '.github/workflows/**'
   pull_request:
     branches: [ main ]
     # パスフィルタは意図的に付けない。branch protection の必須チェック `test` が
@@ -34,8 +40,7 @@ jobs:
     - uses: actions/checkout@v7
 
     - name: Install uv
-      # NOTE: setup-uv v8/v9 系はメジャータグ（v8/v9）が切られていないため
-      # 完全版タグ v9.0.0 を指定する（@v9 だと resolve エラーになる）
+      # setup-uv は完全版タグを固定して参照する。
       uses: astral-sh/setup-uv@v10.4.2
       with:
         enable-cache: true
@@ -44,20 +49,5 @@ jobs:
     - name: Set up Python
       run: uv python install 3.15.3
 
-    - name: Install dependencies
-      run: uv sync --locked --group ci
-
-    - name: Lint with ruff
-      run: uv run --locked ruff check src/python .github/scripts
-
-    - name: Type check with mypy
-      run: uv run --locked mypy
-
-    - name: Check pyproject version sync
-      run: uv run --locked --python 3.15.3 python .github/scripts/check_version_sync.py
-
-    - name: Check CLI reference drift
-      run: uv run --locked --python 3.15.3 python .github/scripts/generate_cli_reference.py --check
-
-    - name: Test with pytest
-      run: uv run --locked pytest src/python/tests/ .github/scripts/tests/ -n auto --dist load
+    - name: Verify (same command as local `make verify`)
+      run: make verify
