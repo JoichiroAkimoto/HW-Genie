@@ -3680,22 +3680,28 @@ def test_openrouter_attempts_handles_zero_timeout(monkeypatch):
     ],
 )
 def test_openrouter_attempts_includes_backoff(
-    budget, key_count, pass_count, model_count, expected
+    monkeypatch, budget, key_count, pass_count, model_count, expected
 ):
     """429 バックオフを含めた見積もりで試行回数が抑えられる（具体値で assert）。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60)
+    monkeypatch.setattr(ai_review, "RETRY_MAX_DELAY_429", 120)
     assert ai_review._openrouter_attempts(budget, key_count, pass_count, model_count) == expected
 
 
-def test_openrouter_attempts_backoff_boundary_exact_divide():
+def test_openrouter_attempts_backoff_boundary_exact_divide(monkeypatch):
     """ちょうど割り切れる予算ではその商が返り、1 未満なら 1 に丸める。"""
-    per_round = ai_review.OPENROUTER_TIMEOUT + ai_review.RETRY_MAX_DELAY_429 + 5
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60)
+    monkeypatch.setattr(ai_review, "RETRY_MAX_DELAY_429", 120)
+    per_round = 185
     budget = per_round * 2
     assert ai_review._openrouter_attempts(budget, 1, 1, 1) == 2
     assert ai_review._openrouter_attempts(per_round - 1, 1, 1, 1) == 1
 
 
-def test_openrouter_attempts_key_count_scaling():
+def test_openrouter_attempts_key_count_scaling(monkeypatch):
     """キー数を増やすと 1 試行あたりの見積もりが増え、試行回数が減る。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60)
+    monkeypatch.setattr(ai_review, "RETRY_MAX_DELAY_429", 120)
     one_key = ai_review._openrouter_attempts(1000, 1, 1, 1)
     three_keys = ai_review._openrouter_attempts(1000, 3, 1, 1)
     assert one_key == 5
@@ -3844,6 +3850,9 @@ def test_prefer_last_error_unit():
     wrapped = ai_review._prefer_last_error(ai_review.OpenRouterBudgetExceeded(None), prior)
     assert isinstance(wrapped, ai_review.OpenRouterBudgetExceeded)
     assert wrapped.last_error is prior
+    wrapped_oc = ai_review._prefer_last_error(ai_review.OpenCodeBudgetExceeded(None), prior)
+    assert isinstance(wrapped_oc, ai_review.OpenCodeBudgetExceeded)
+    assert wrapped_oc.last_error is prior
     # 通常エラーはそのまま返す。
     normal = RuntimeError("x")
     assert ai_review._prefer_last_error(normal, prior) is normal

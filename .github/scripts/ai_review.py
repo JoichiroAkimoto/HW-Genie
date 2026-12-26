@@ -969,14 +969,14 @@ def _openrouter_request_reserve(api_keys: list[str]) -> float:
 def _prefer_last_error(incoming: Exception | None, prior: Exception | None) -> Exception | None:
     """予算打ち切り例外が通常エラーを未保持なら、保持済みエラーを優先して包み直す。
 
+    ``OpenRouterBudgetExceeded`` と ``OpenCodeBudgetExceeded`` の両方に対応し、
+    未保持の打ち切りは各クラスのコンストラクタで ``prior`` を包み直す。
     入力が ``None`` の場合と予算例外でない場合はそのまま返す。
     """
-    if (
-        isinstance(incoming, OpenRouterBudgetExceeded)
-        and incoming.last_error is None
-        and prior is not None
-    ):
+    if isinstance(incoming, OpenRouterBudgetExceeded) and incoming.last_error is None and prior is not None:
         return OpenRouterBudgetExceeded(prior)
+    if isinstance(incoming, OpenCodeBudgetExceeded) and incoming.last_error is None and prior is not None:
+        return OpenCodeBudgetExceeded(prior)
     return incoming
 
 
@@ -2824,7 +2824,7 @@ def main():
                     is_truncated = True
                 print(f"OpenCode succeeded with model {model_name}")
             except Exception as oe:  # noqa: BLE001
-                last_exc = oe
+                last_exc = _prefer_last_error(oe, last_exc)
                 opencode_failed = True
                 if isinstance(oe, OpenCodeBudgetExceeded):
                     fallback_notes.append(
@@ -2982,7 +2982,7 @@ def main():
                     is_truncated = True
                 print(f"OpenCode fallback succeeded with model {model_name}")
             except Exception as oe:  # noqa: BLE001
-                last_exc = oe
+                last_exc = _prefer_last_error(oe, last_exc)
                 if isinstance(oe, OpenCodeBudgetExceeded):
                     fallback_notes.append(
                         "OpenCode 予算不足 → "
