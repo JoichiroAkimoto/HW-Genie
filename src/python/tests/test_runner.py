@@ -159,6 +159,28 @@ def test_run_all_accounts_parallel_and_isolated(monkeypatch, fake_accounts):
     assert set(calls) == {"alpha", "beta", "gamma"}
 
 
+def test_run_all_accounts_single_worker_logs_sequential(
+    monkeypatch, fake_accounts, caplog
+):
+    monkeypatch.setattr(
+        "hw_genie.runner.load_session_headers",
+        lambda acc: {"x-auth-token": acc},
+    )
+    monkeypatch.setattr("hw_genie.runner.HWClient", lambda h: MagicMock())
+
+    with caplog.at_level(logging.INFO, logger="hw_genie.runner"):
+        run_all_accounts(lambda c, a: None, accounts=fake_accounts, max_parallel=1)
+
+    assert "Running routine for 3 account(s) (sequential)" in caplog.text
+    assert "(parallel, max" not in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="hw_genie.runner"):
+        run_all_accounts(lambda c, a: None, accounts=fake_accounts, max_parallel=2)
+
+    assert "Running routine for 3 account(s) (parallel, max 2)" in caplog.text
+
+
 def test_run_all_accounts_empty(monkeypatch):
     monkeypatch.setattr("hw_genie.runner.SessionManager.list_accounts", lambda: [])
     assert run_all_accounts(lambda c, a: None) == {}
@@ -359,26 +381,480 @@ def test_cmd_multi_asgard_raid_dry_run_without_yes(monkeypatch):
     assert captured["cooperative_wait"] is True
 
 
+@pytest.mark.parametrize(
+    "parallel, dry_run, expected_max_parallel",
+    [
+        (None, False, 1),
+        (None, True, 1),
+        (1, False, 1),
+        (1, True, 1),
+        (4, False, 4),
+        (4, True, 1),
+    ],
+)
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_asgard_raid_defaults_to_sequential_but_honors_parallel(
+    monkeypatch, parallel, dry_run, expected_max_parallel
+):
+    """main passes max_parallel=1 by default (ignoring env), honors explicit --parallel, and forces 1 for --dry-run."""
+    from hw_genie import main
+    from hw_genie.commands.asgard_raid import AsgardRaidRunResult
+
+    captured = {}
+    monkeypatch.setenv("HW_MAX_PARALLEL", "8")
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        captured["max_parallel"] = max_parallel
+        return {
+            "a": (
+                AsgardRaidRunResult(boss="maestro", dry_run=dry_run, teams=[]),
+                None,
+            )
+        }
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.runner.summarize_asgard_raid", lambda items, dry_run=False: 0)
+
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "asgard-raid",
+            "accounts": ["a"],
+            "parallel": parallel,
+            "debug": False,
+            "dry_run": dry_run,
+            "yes": True,
+        },
+    )()
+
+    main.cmd_multi(args)
+
+    assert captured["max_parallel"] == expected_max_parallel
+    from hw_genie.runner import resolve_max_parallel
+
+    assert resolve_max_parallel(captured["max_parallel"], 4) == expected_max_parallel
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_asgard_raid_explicit_parallel_ignores_low_env(monkeypatch):
+    from hw_genie import main
+    from hw_genie.commands.asgard_raid import AsgardRaidRunResult
+    from hw_genie.runner import resolve_max_parallel
+
+    monkeypatch.setenv("HW_MAX_PARALLEL", "1")
+    captured = {}
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        captured["max_parallel"] = max_parallel
+        return {"a": (AsgardRaidRunResult(boss="maestro", dry_run=False, teams=[]), None)}
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.runner.summarize_asgard_raid", lambda items, dry_run=False: 0)
+
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "asgard-raid",
+            "accounts": ["a"],
+            "parallel": 2,
+            "debug": False,
+            "dry_run": False,
+            "yes": True,
+        },
+    )()
+
+    main.cmd_multi(args)
+
+    assert captured["max_parallel"] == 2
+    assert resolve_max_parallel(captured["max_parallel"], 4) == 2
+
+
+@pytest.mark.parametrize("parallel", [0, -1])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_cmd_multi_asgard_raid_rejects_non_positive_parallel(
+    monkeypatch, capsys, parallel, dry_run
+):
+    from hw_genie import main
+
+    called = []
+
+    def fake_run(*args, **kwargs):
+        called.append(True)
+        return {}
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "asgard-raid",
+            "accounts": ["a"],
+            "parallel": parallel,
+            "debug": False,
+            "dry_run": dry_run,
+            "yes": True,
+        },
+    )()
+
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+
+    assert exc.value.code == 2
+    assert "must be 1 or more" in capsys.readouterr().err
+    assert not called
+
+
+def test_cmd_multi_asgard_raid_invalid_parallel_precedes_yes_requirement(
+    monkeypatch, capsys
+):
+    from hw_genie import main
+
+    called = []
+
+    def fake_run(*args, **kwargs):
+        called.append(True)
+        return {}
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "asgard-raid",
+            "accounts": ["a"],
+            "parallel": 0,
+            "debug": False,
+            "dry_run": False,
+            "yes": False,
+        },
+    )()
+
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "must be 1 or more" in err
+    assert "Add --yes" not in err
+    assert not called
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_asgard_raid_parser_default_is_sequential(monkeypatch):
+    from hw_genie import main
+    from hw_genie.commands.asgard_raid import AsgardRaidRunResult
+
+    parser = main._build_parser()
+    args = parser.parse_args(["multi", "asgard-raid", "--yes", "a"])
+    main._normalize_parsed_args(args)
+    monkeypatch.setenv("HW_MAX_PARALLEL", "8")
+    captured = {}
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        captured["max_parallel"] = max_parallel
+        return {"a": (AsgardRaidRunResult(boss="maestro", dry_run=False, teams=[]), None)}
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.runner.summarize_asgard_raid", lambda items, dry_run=False: 0)
+
+    main.cmd_multi(args)
+
+    assert args.parallel is None
+    assert captured["max_parallel"] == 1
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["multi", "--parallel", "0", "asgard-raid", "--yes", "a"],
+        ["multi", "asgard-raid", "--parallel", "0", "--yes", "a"],
+        ["multi", "--parallel", "-1", "asgard-raid", "--yes", "a"],
+        ["multi", "asgard-raid", "--parallel", "-1", "--dry-run", "a"],
+        ["multi", "--parallel", "0", "asgard-raid", "--dry-run", "a"],
+        ["multi", "asgard-raid", "--parallel", "0", "--dry-run", "a"],
+        ["multi", "-p", "0", "asgard-raid", "--yes", "a"],
+        ["multi", "asgard-raid", "-p", "-1", "--dry-run", "a"],
+        ["multi", "--parallel=-1", "asgard-raid", "--yes", "a"],
+        ["multi", "-p0", "asgard-raid", "--yes", "a"],
+        ["multi", "-p-1", "asgard-raid", "--yes", "a"],
+        ["multi", "asgard-raid", "-p0", "--yes", "a"],
+        ["multi", "asgard-raid", "-p-1", "--yes", "a"],
+    ],
+)
+def test_cmd_multi_asgard_raid_parser_parallel_zero_exits_2(
+    monkeypatch, capsys, argv
+):
+    from hw_genie import main
+
+    parser = main._build_parser()
+    args = parser.parse_args(argv)
+    main._normalize_parsed_args(args)
+    called = []
+
+    def fake_run(*args, **kwargs):
+        called.append(True)
+        return {}
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+
+    assert exc.value.code == 2
+    assert "must be 1 or more" in capsys.readouterr().err
+    assert not called
+
+
+@pytest.mark.parametrize(
+    "argv, expected_parallel",
+    [
+        (["multi", "--parallel", "2", "asgard-raid", "--yes", "a"], 2),
+        (["multi", "asgard-raid", "--parallel", "2", "--yes", "a"], 2),
+        (["multi", "-p", "2", "asgard-raid", "--yes", "a"], 2),
+        (["multi", "asgard-raid", "-p", "2", "--yes", "a"], 2),
+        (["multi", "--parallel=2", "asgard-raid", "--yes", "a"], 2),
+        (["multi", "-p2", "asgard-raid", "--yes", "a"], 2),
+        (["multi", "asgard-raid", "--parallel=2", "--yes", "a"], 2),
+        (["multi", "asgard-raid", "-p2", "--yes", "a"], 2),
+        (["multi", "--parallel", "1", "asgard-raid", "--yes", "a"], 1),
+        (["multi", "asgard-raid", "--parallel", "1", "--yes", "a"], 1),
+        (["multi", "-p", "1", "asgard-raid", "--yes", "a"], 1),
+        (["multi", "asgard-raid", "-p", "1", "--yes", "a"], 1),
+    ],
+)
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_asgard_raid_parser_parallel_positions(
+    monkeypatch, argv, expected_parallel
+):
+    from hw_genie import main
+    from hw_genie.commands.asgard_raid import AsgardRaidRunResult
+
+    parser = main._build_parser()
+    args = parser.parse_args(argv)
+    main._normalize_parsed_args(args)
+    captured = {}
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        captured["max_parallel"] = max_parallel
+        return {"a": (AsgardRaidRunResult(boss="maestro", dry_run=False, teams=[]), None)}
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.runner.summarize_asgard_raid", lambda items, dry_run=False: 0)
+
+    main.cmd_multi(args)
+
+    assert args.parallel == expected_parallel
+    assert captured["max_parallel"] == expected_parallel
+
+
+@pytest.mark.parametrize("value", ["1", "2"])
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_asgard_raid_parser_dry_run_parallel_forced_to_one(
+    monkeypatch, value
+):
+    from hw_genie import main
+    from hw_genie.commands.asgard_raid import AsgardRaidRunResult
+
+    parser = main._build_parser()
+    args = parser.parse_args(
+        ["multi", "asgard-raid", "--parallel", value, "--dry-run", "a"]
+    )
+    main._normalize_parsed_args(args)
+    captured = {}
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        captured["max_parallel"] = max_parallel
+        return {
+            "a": (
+                AsgardRaidRunResult(boss="maestro", dry_run=True, teams=[]),
+                None,
+            )
+        }
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.runner.summarize_asgard_raid", lambda items, dry_run=False: 0)
+
+    main.cmd_multi(args)
+
+    assert args.parallel == int(value)
+    assert captured["max_parallel"] == 1
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_daily_parallel_zero_not_rejected(monkeypatch):
+    from hw_genie import main
+    from hw_genie.runner import resolve_max_parallel
+
+    captured = {}
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        captured["max_parallel"] = max_parallel
+        return {"a": (None, RuntimeError("x"))}
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.main.summarize", lambda items: 1)
+
+    args = type(
+        "A",
+        (),
+        {"mode": "daily", "accounts": ["a"], "parallel": 0, "debug": False},
+    )()
+
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+
+    assert exc.value.code == 1
+    assert captured["max_parallel"] == 0
+    assert resolve_max_parallel(0, 4) == 4
+
+
 def test_run_log_asgard_raid_matches_summary_semantics():
     from hw_genie.commands.asgard_raid import (
+        ALL_ENABLED_TEAMS_SKIPPED_ERROR,
+        SKIP_REASON_ALREADY_USED,
+        SKIP_REASON_CANCELLED,
         AsgardRaidRunResult,
         AsgardRaidTeamResult,
     )
     from hw_genie.core.client import ResponseStatus
-    from hw_genie.main import _run_log_account_failure
+    from hw_genie.main import (
+        _build_run_log_summary,
+        _is_interrupted_account,
+        _run_log_account_failure,
+    )
+    from hw_genie.runner import _PendingInterruptError
 
     def team(**kwargs):
         return AsgardRaidTeamResult(
             slot=1, memo=None, enabled=True, status=ResponseStatus.SUCCESS, **kwargs
         )
 
-    ok = AsgardRaidRunResult(boss="maestro", dry_run=False, teams=[team(damage=10)])
-    assert _run_log_account_failure("asgard-raid", ok, None) is None
-    # afterInvalid=false is a warning only, never a failure
-    warn = AsgardRaidRunResult(
-        boss="maestro", dry_run=False, teams=[team(after_invalid=False)]
+    ok = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        teams=[team(damage=10)],
     )
-    assert _run_log_account_failure("asgard-raid", warn, None) is None
+    assert ok.interrupted is False
+    assert _run_log_account_failure("asgard-raid", ok, None) is None
+    pending_err = _PendingInterruptError()
+    assert _run_log_account_failure("asgard-raid", None, pending_err) is None
+    assert _is_interrupted_account("asgard-raid", None, pending_err) is True
+    entries, summary = _build_run_log_summary("asgard-raid", {"a": (None, pending_err)})
+    assert entries == [
+        {"account": "a", "ok": True, "error": None, "interrupted": True}
+    ]
+    assert summary is None
+    cancelled_skip = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_CANCELLED,
+                cancelled=True,
+            )
+        ],
+    )
+    assert cancelled_skip.interrupted is True
+    assert _run_log_account_failure("asgard-raid", cancelled_skip, None) is None
+    assert _is_interrupted_account("asgard-raid", cancelled_skip, None) is True
+    entries, summary = _build_run_log_summary(
+        "asgard-raid", {"a": (cancelled_skip, None)}
+    )
+    assert entries == [
+        {"account": "a", "ok": True, "error": None, "interrupted": True}
+    ]
+    assert summary is None
+    cancelled_retry = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.ERROR,
+                error="cancelled after unresolved end",
+                cancelled=True,
+            )
+        ],
+        error="slot 1: cancelled after unresolved end",
+    )
+    assert cancelled_retry.interrupted is True
+    assert cancelled_retry.failed_count == 1
+    assert (
+        _run_log_account_failure("asgard-raid", cancelled_retry, None)
+        == "slot 1: cancelled after unresolved end"
+    )
+    assert _is_interrupted_account("asgard-raid", cancelled_retry, None) is True
+    entries, summary = _build_run_log_summary(
+        "asgard-raid", {"a": (cancelled_retry, None)}
+    )
+    assert entries == [
+        {
+            "account": "a",
+            "ok": False,
+            "error": "slot 1: cancelled after unresolved end",
+            "interrupted": True,
+        }
+    ]
+    assert summary == (
+        "1 account(s) failed: a (slot 1: cancelled after unresolved end)"
+    )
+    all_skipped = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_ALREADY_USED,
+            )
+        ],
+        error=ALL_ENABLED_TEAMS_SKIPPED_ERROR,
+        all_enabled_not_available=True,
+    )
+    assert (
+        _run_log_account_failure("asgard-raid", all_skipped, None)
+        == ALL_ENABLED_TEAMS_SKIPPED_ERROR
+    )
+    assert _is_interrupted_account("asgard-raid", all_skipped, None) is False
+    entries, summary = _build_run_log_summary(
+        "asgard-raid", {"a": (all_skipped, None)}
+    )
+    assert entries == [
+        {
+            "account": "a",
+            "ok": False,
+            "error": ALL_ENABLED_TEAMS_SKIPPED_ERROR,
+            "interrupted": False,
+        }
+    ]
+    assert summary == (
+        f"1 account(s) failed: a ({ALL_ENABLED_TEAMS_SKIPPED_ERROR})"
+    )
+    for non_cooperative in (
+        RuntimeError("boom"),
+        KeyboardInterrupt("stop"),
+        InterruptedError("other"),
+        InterruptedError("not interrupted by user"),
+        InterruptedError(" INTERRUPTED BY USER "),
+    ):
+        assert (
+            _run_log_account_failure("asgard-raid", None, non_cooperative)
+            is not None
+        )
+        assert (
+            _is_interrupted_account("asgard-raid", None, non_cooperative) is False
+        )
+
     errored = AsgardRaidRunResult(
         boss="maestro",
         dry_run=False,
@@ -393,12 +869,585 @@ def test_run_log_asgard_raid_matches_summary_semantics():
         ],
     )
     assert _run_log_account_failure("asgard-raid", errored, None) == "1 team(s) failed"
+    assert _is_interrupted_account("asgard-raid", errored, None) is False
     run_error = AsgardRaidRunResult(boss="maestro", dry_run=False, error="boom")
     assert _run_log_account_failure("asgard-raid", run_error, None) == "boom"
     assert (
         _run_log_account_failure("asgard-raid", None, None)
         == "asgard-raid result unavailable"
     )
+
+
+def test_worker_interrupted_error_is_not_pending_marker_for_asgard_raid():
+    from hw_genie.main import (
+        _build_run_log_summary,
+        _is_interrupted_account,
+        _run_log_account_failure,
+    )
+    from hw_genie.runner import (
+        _PendingInterruptError,
+        _is_pending_interrupt_exc,
+    )
+
+    worker_err = InterruptedError("interrupted by user")
+    assert _is_pending_interrupt_exc(worker_err) is False
+    assert _is_interrupted_account("asgard-raid", None, worker_err) is False
+    assert (
+        _run_log_account_failure("asgard-raid", None, worker_err)
+        == "interrupted by user"
+    )
+    entries, summary = _build_run_log_summary(
+        "asgard-raid", {"a": (None, worker_err)}
+    )
+    assert entries == [
+        {
+            "account": "a",
+            "ok": False,
+            "error": "interrupted by user",
+            "interrupted": False,
+        }
+    ]
+    assert summary == "1 account(s) failed: a (interrupted by user)"
+
+    marker = _PendingInterruptError()
+    assert str(marker) == "interrupted by user"
+    assert _is_pending_interrupt_exc(marker) is True
+    assert _is_interrupted_account("asgard-raid", None, marker) is True
+    assert _run_log_account_failure("asgard-raid", None, marker) is None
+
+
+@pytest.mark.parametrize("mode", ["toe", "invasion"])
+def test_run_all_accounts_plain_interrupted_error_ok_for_toe_invasion(
+    monkeypatch, capsys, mode
+):
+    from hw_genie import runner
+    from hw_genie.main import (
+        _build_run_log_summary,
+        _is_interrupted_account,
+        _run_log_account_failure,
+    )
+
+    runner.reset_cancel()
+    try:
+        monkeypatch.setattr(
+            "hw_genie.runner.load_session_headers",
+            lambda acc: {"x-auth-token": "test"},
+        )
+        monkeypatch.setattr("hw_genie.runner.HWClient", lambda headers: MagicMock())
+
+        def routine(client, account):
+            raise InterruptedError("interrupted by user")
+
+        results = runner.run_all_accounts(
+            routine, accounts=["a"], max_parallel=1
+        )
+        res, err = results["a"]
+        assert res is None
+        assert isinstance(err, InterruptedError)
+        if mode == "toe":
+            failed = runner.summarize_toe([("a", results["a"])])
+        else:
+            failed = runner.summarize_invasion([("a", results["a"])])
+        assert failed == 0
+        out = capsys.readouterr().out
+        assert "interrupted" in out
+        assert _is_interrupted_account(mode, None, err) is True
+        assert _run_log_account_failure(mode, None, err) is None
+        entries, summary = _build_run_log_summary(mode, {"a": results["a"]})
+        assert entries == [
+            {"account": "a", "ok": True, "error": None, "interrupted": True}
+        ]
+        assert summary is None
+    finally:
+        runner.reset_cancel()
+
+
+@pytest.mark.parametrize("mode", ["toe", "invasion"])
+def test_run_all_accounts_worker_keyboard_interrupt_ok_for_toe_invasion(
+    monkeypatch, capsys, mode
+):
+    from hw_genie import runner
+    from hw_genie.main import (
+        _build_run_log_summary,
+        _is_interrupted_account,
+        _run_log_account_failure,
+    )
+
+    runner.reset_cancel()
+    try:
+        monkeypatch.setattr(
+            "hw_genie.runner.load_session_headers",
+            lambda acc: {"x-auth-token": "test"},
+        )
+        monkeypatch.setattr("hw_genie.runner.HWClient", lambda headers: MagicMock())
+
+        def routine(client, account):
+            raise KeyboardInterrupt("worker stop")
+
+        results = runner.run_all_accounts(
+            routine, accounts=["a"], max_parallel=1
+        )
+        res, err = results["a"]
+        assert res is None
+        assert isinstance(err, InterruptedError)
+        assert not isinstance(err, runner._PendingInterruptError)
+        if mode == "toe":
+            failed = runner.summarize_toe([("a", results["a"])])
+        else:
+            failed = runner.summarize_invasion([("a", results["a"])])
+        assert failed == 0
+        out = capsys.readouterr().out
+        assert "interrupted" in out
+        assert _is_interrupted_account(mode, None, err) is True
+        assert _run_log_account_failure(mode, None, err) is None
+        entries, summary = _build_run_log_summary(mode, {"a": results["a"]})
+        assert entries == [
+            {"account": "a", "ok": True, "error": None, "interrupted": True}
+        ]
+        assert summary is None
+    finally:
+        runner.reset_cancel()
+
+
+def test_record_future_result_cancelled_error_maps_to_pending_marker():
+    from concurrent.futures import CancelledError
+
+    from hw_genie import runner
+
+    class _FakeFuture:
+        def result(self):
+            raise CancelledError
+
+    results = {}
+    runner._record_future_result(_FakeFuture(), "a", results)
+    res, err = results["a"]
+    assert res is None
+    assert isinstance(err, runner._PendingInterruptError)
+    assert runner._is_pending_interrupt_exc(err) is True
+
+
+def test_run_all_accounts_worker_keyboard_interrupt_is_plain_interrupted_error(
+    monkeypatch, caplog
+):
+    from hw_genie import runner
+    from hw_genie.main import _is_interrupted_account, _run_log_account_failure
+
+    runner.reset_cancel()
+    try:
+        monkeypatch.setattr(
+            "hw_genie.runner.load_session_headers",
+            lambda acc: {"x-auth-token": "test"},
+        )
+        monkeypatch.setattr("hw_genie.runner.HWClient", lambda headers: MagicMock())
+
+        def routine(client, account):
+            if account == "a":
+                raise KeyboardInterrupt("worker stop")
+            return f"ok-{account}"
+
+        results = runner.run_all_accounts(
+            routine, accounts=["a", "b"], max_parallel=1
+        )
+        assert runner.is_cancelled() is False
+        res_a, err_a = results["a"]
+        assert res_a is None
+        assert isinstance(err_a, InterruptedError)
+        assert not isinstance(err_a, runner._PendingInterruptError)
+        assert str(err_a) == "interrupted by user"
+        assert runner._is_pending_interrupt_exc(err_a) is False
+        assert _is_interrupted_account("asgard-raid", None, err_a) is False
+        assert (
+            _run_log_account_failure("asgard-raid", None, err_a)
+            == "interrupted by user"
+        )
+        assert results["b"] == ("ok-b", None)
+        record = next(
+            r
+            for r in caplog.records
+            if "worker raised KeyboardInterrupt" in r.getMessage()
+        )
+        assert "Account 'a'" in record.getMessage()
+        assert record.exc_info is not None
+        assert record.exc_info[0] is KeyboardInterrupt
+        assert record.exc_info[2] is not None
+    finally:
+        runner.reset_cancel()
+
+
+@pytest.mark.parametrize("mode", ["toe", "invasion"])
+def test_run_all_accounts_pending_interrupt_marker_ok_for_toe_invasion(
+    monkeypatch, capsys, mode
+):
+    from hw_genie import runner
+    from hw_genie.main import _build_run_log_summary
+
+    runner.reset_cancel()
+    try:
+        class _FakeFuture:
+            def __init__(self):
+                self._cancelled = False
+
+            def done(self):
+                return False
+
+            def cancelled(self):
+                return self._cancelled
+
+            def cancel(self):
+                self._cancelled = True
+                return True
+
+            def result(self):
+                raise AssertionError("pending future result must not be read")
+
+        fut = _FakeFuture()
+
+        class _FakePool:
+            def submit(self, fn, acc, routine):
+                return fut
+
+            def shutdown(self, wait=True, cancel_futures=False):
+                return None
+
+        monkeypatch.setattr(
+            runner, "ThreadPoolExecutor", lambda max_workers=None: _FakePool()
+        )
+        monkeypatch.setattr(
+            runner,
+            "as_completed",
+            lambda futures: (_ for _ in ()).throw(KeyboardInterrupt()),
+        )
+        results = runner.run_all_accounts(
+            lambda c, a: None,
+            accounts=["a"],
+            max_parallel=1,
+            cooperative_wait=True,
+        )
+        assert runner._is_pending_interrupt_exc(results["a"][1]) is True
+        if mode == "toe":
+            failed = runner.summarize_toe([("a", results["a"])])
+        else:
+            failed = runner.summarize_invasion([("a", results["a"])])
+        assert failed == 0
+        out = capsys.readouterr().out
+        assert "interrupted" in out
+        entries, summary = _build_run_log_summary(mode, {"a": results["a"]})
+        assert entries == [
+            {"account": "a", "ok": True, "error": None, "interrupted": True}
+        ]
+        assert summary is None
+    finally:
+        runner.reset_cancel()
+
+
+def test_run_all_accounts_main_thread_sigint_on_completed_future_cancels_pending(
+    monkeypatch,
+):
+    from hw_genie import runner
+
+    runner.reset_cancel()
+    try:
+        class _FakeFuture:
+            def __init__(self, *, done, result=None, raise_on_first_result=False):
+                self._done = done
+                self._result = result
+                self._raise_on_first_result = raise_on_first_result
+                self._result_calls = 0
+                self.cancel_called = False
+                self._cancelled = False
+
+            def done(self):
+                return self._done
+
+            def cancelled(self):
+                return self._cancelled
+
+            def cancel(self):
+                self.cancel_called = True
+                if not self._done:
+                    self._cancelled = True
+                    return True
+                return False
+
+            def exception(self):
+                return None
+
+            def result(self):
+                self._result_calls += 1
+                if self._raise_on_first_result and self._result_calls == 1:
+                    raise KeyboardInterrupt
+                return self._result
+
+        fut_a = _FakeFuture(
+            done=True,
+            result=("a", "ok-a", None),
+            raise_on_first_result=True,
+        )
+        fut_b = _FakeFuture(done=False)
+
+        shutdown_calls: list[tuple[bool, bool]] = []
+
+        class _FakePool:
+            def submit(self, fn, acc, routine):
+                return {"a": fut_a, "b": fut_b}[acc]
+
+            def shutdown(self, wait=True, cancel_futures=False):
+                shutdown_calls.append((wait, cancel_futures))
+
+        monkeypatch.setattr(
+            runner, "ThreadPoolExecutor", lambda max_workers=None: _FakePool()
+        )
+        monkeypatch.setattr(
+            runner,
+            "as_completed",
+            lambda futures: iter([fut_a]),
+        )
+        results = runner.run_all_accounts(
+            lambda c, a: None,
+            accounts=["a", "b"],
+            max_parallel=2,
+            cooperative_wait=False,
+        )
+        assert runner.is_cancelled() is True
+        assert fut_b.cancel_called is True
+        assert fut_b.cancelled() is True
+        assert results["a"] == ("ok-a", None)
+        assert results["b"][0] is None
+        assert isinstance(results["b"][1], runner._PendingInterruptError)
+        assert (False, True) in shutdown_calls
+    finally:
+        runner.reset_cancel()
+
+
+def test_run_all_accounts_incomplete_future_sigint_does_not_call_exception(
+    monkeypatch,
+):
+    from hw_genie import runner
+
+    runner.reset_cancel()
+    try:
+        class _FakeFuture:
+            def __init__(self):
+                self.cancel_called = False
+                self._cancelled = False
+                self.result_calls = 0
+
+            def done(self):
+                return False
+
+            def cancelled(self):
+                return self._cancelled
+
+            def cancel(self):
+                self.cancel_called = True
+                self._cancelled = True
+                return True
+
+            def exception(self):
+                raise AssertionError("exception() must not be called for incomplete future")
+
+            def result(self):
+                self.result_calls += 1
+                raise KeyboardInterrupt
+
+        fut = _FakeFuture()
+
+        shutdown_calls: list[tuple[bool, bool]] = []
+
+        class _FakePool:
+            def submit(self, fn, acc, routine):
+                return fut
+
+            def shutdown(self, wait=True, cancel_futures=False):
+                shutdown_calls.append((wait, cancel_futures))
+
+        monkeypatch.setattr(
+            runner, "ThreadPoolExecutor", lambda max_workers=None: _FakePool()
+        )
+        monkeypatch.setattr(
+            runner,
+            "as_completed",
+            lambda futures: iter([fut]),
+        )
+        results = runner.run_all_accounts(
+            lambda c, a: None, accounts=["a"], max_parallel=1
+        )
+        assert runner.is_cancelled() is True
+        assert fut.cancel_called is True
+        assert fut.result_calls == 1
+        assert results["a"][0] is None
+        assert isinstance(results["a"][1], runner._PendingInterruptError)
+        assert (False, True) in shutdown_calls
+    finally:
+        runner.reset_cancel()
+
+
+def test_run_all_accounts_done_future_worker_error_with_cancel_uses_cancel_handler(
+    monkeypatch,
+):
+    from hw_genie import runner
+
+    runner.reset_cancel()
+    try:
+        class _FakeFuture:
+            def __init__(self, *, done):
+                self._done = done
+                self._cancelled = False
+                self.cancel_called = False
+
+            def done(self):
+                return self._done
+
+            def cancelled(self):
+                return self._cancelled
+
+            def cancel(self):
+                self.cancel_called = True
+                if not self._done:
+                    self._cancelled = True
+                    return True
+                return False
+
+            def exception(self):
+                return KeyboardInterrupt("worker") if self._done else None
+
+            def result(self):
+                if self._done:
+                    runner.request_cancel()
+                    raise KeyboardInterrupt("worker")
+                return None
+
+        fut_a = _FakeFuture(done=True)
+        fut_b = _FakeFuture(done=False)
+
+        shutdown_calls: list[tuple[bool, bool]] = []
+
+        class _FakePool:
+            def submit(self, fn, acc, routine):
+                return {"a": fut_a, "b": fut_b}[acc]
+
+            def shutdown(self, wait=True, cancel_futures=False):
+                shutdown_calls.append((wait, cancel_futures))
+
+        monkeypatch.setattr(
+            runner, "ThreadPoolExecutor", lambda max_workers=None: _FakePool()
+        )
+        monkeypatch.setattr(
+            runner,
+            "as_completed",
+            lambda futures: iter([fut_a]),
+        )
+        results = runner.run_all_accounts(
+            lambda c, a: None,
+            accounts=["a", "b"],
+            max_parallel=2,
+            cooperative_wait=False,
+        )
+        assert runner.is_cancelled() is True
+        assert fut_b.cancel_called is True
+        assert fut_b.cancelled() is True
+        assert results["a"][0] is None
+        assert isinstance(results["a"][1], InterruptedError)
+        assert not isinstance(results["a"][1], runner._PendingInterruptError)
+        assert isinstance(results["b"][1], runner._PendingInterruptError)
+        assert (False, True) in shutdown_calls
+    finally:
+        runner.reset_cancel()
+
+
+def test_run_all_accounts_cooperative_wait_worker_keyboard_interrupt_is_plain(
+    monkeypatch, caplog
+):
+    from hw_genie import runner
+
+    runner.reset_cancel()
+    try:
+        class _FakeFuture:
+            def done(self):
+                return True
+
+            def cancelled(self):
+                return False
+
+            def cancel(self):
+                return False
+
+            def exception(self):
+                return KeyboardInterrupt("worker stop")
+
+            def result(self):
+                raise KeyboardInterrupt("worker stop")
+
+        fut = _FakeFuture()
+
+        class _FakePool:
+            def submit(self, fn, acc, routine):
+                return fut
+
+            def shutdown(self, wait=True, cancel_futures=False):
+                return None
+
+        monkeypatch.setattr(
+            runner, "ThreadPoolExecutor", lambda max_workers=None: _FakePool()
+        )
+        monkeypatch.setattr(
+            runner,
+            "as_completed",
+            lambda futures: (_ for _ in ()).throw(KeyboardInterrupt()),
+        )
+        results = runner.run_all_accounts(
+            lambda c, a: None,
+            accounts=["a"],
+            max_parallel=1,
+            cooperative_wait=True,
+        )
+        res, err = results["a"]
+        assert res is None
+        assert isinstance(err, InterruptedError)
+        assert not isinstance(err, runner._PendingInterruptError)
+        assert str(err) == "interrupted by user"
+        assert runner._is_pending_interrupt_exc(err) is False
+        record = next(
+            r
+            for r in caplog.records
+            if "worker raised KeyboardInterrupt" in r.getMessage()
+        )
+        assert "Account 'a'" in record.getMessage()
+        assert record.exc_info is not None
+        assert record.exc_info[0] is KeyboardInterrupt
+        assert record.exc_info[2] is not None
+    finally:
+        runner.reset_cancel()
+
+
+def test_summarize_asgard_raid_non_interrupt_error_fails(capsys):
+    from hw_genie.main import (
+        _build_run_log_summary,
+        _is_interrupted_account,
+    )
+    from hw_genie.runner import summarize_asgard_raid
+
+    failed = summarize_asgard_raid([("a", (None, RuntimeError("boom")))])
+    assert failed == 1
+    out = capsys.readouterr().out
+    assert "boom" in out
+
+    plain = InterruptedError("interrupted by user")
+    failed = summarize_asgard_raid([("a", (None, plain))])
+    assert failed == 1
+    out = capsys.readouterr().out
+    assert "interrupted by user" in out
+    assert _is_interrupted_account("asgard-raid", None, plain) is False
+    entries, summary = _build_run_log_summary("asgard-raid", {"a": (None, plain)})
+    assert entries == [
+        {
+            "account": "a",
+            "ok": False,
+            "error": "interrupted by user",
+            "interrupted": False,
+        }
+    ]
+    assert summary == "1 account(s) failed: a (interrupted by user)"
 
 
 @pytest.mark.usefixtures("bypass_multi_preflight")
@@ -855,6 +1904,37 @@ def test_cmd_multi_records_run_log_on_interrupt(monkeypatch):
     assert records["exit_code"] == 130
 
 
+@pytest.mark.parametrize("code", ["msg", None])
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_records_non_int_systemexit_as_exit_code_one(monkeypatch, code):
+    """Non-integer SystemExit codes record exit_code=1 in failed run logs."""
+    from hw_genie import main
+
+    records = {}
+
+    def fake_record(**kwargs):
+        records.update(kwargs)
+        return None
+
+    def exit_boom(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        raise SystemExit(code)
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", exit_boom)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", fake_record)
+
+    args = type(
+        "A",
+        (),
+        {"mode": "daily", "accounts": ["a"], "parallel": 1, "debug": False},
+    )()
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+
+    assert exc.value.code == code
+    assert records["status"] == "failed"
+    assert records["exit_code"] == 1
+
+
 @pytest.mark.usefixtures("bypass_multi_preflight")
 def test_cmd_multi_quests_reads_dry_run_flag(monkeypatch):
     """--dry-run is forwarded to quests_routine (getattr keeps old args safe)."""
@@ -905,6 +1985,128 @@ def test_cmd_multi_quests_dry_run_runs_sequentially(monkeypatch):
     args2 = type("A", (), {"mode": "quests", "accounts": [], "parallel": 4, "debug": False, "dry_run": False})()
     main.cmd_multi(args2)
     assert captured["max_parallels"] == [1, 4]
+
+
+@pytest.mark.parametrize(
+    ("mode", "dry_run", "parallel", "expected_max_parallel"),
+    [
+        ("consumable", True, 4, 1),
+        ("consumable", False, 4, 4),
+        ("seers-game", True, 4, 1),
+        ("seers-game", False, 4, 4),
+        ("fats-wish", True, 4, 1),
+        ("fats-wish", False, 4, 4),
+        ("invasion", True, 4, 1),
+        ("invasion", False, 4, 4),
+        ("power-tournament", True, 4, 1),
+        ("power-tournament", False, 4, 4),
+        ("gift-up", True, 4, 1),
+        ("gift-up", False, 4, 4),
+        ("gift-reset", True, 4, 1),
+        ("gift-reset", False, 4, 4),
+        ("skill-up", True, 4, 1),
+        ("skill-up", False, 4, 4),
+        ("challenge", True, 4, 1),
+        ("challenge", False, 4, 4),
+        ("arena-watch", True, 4, 4),
+        ("arena-watch", False, 4, 4),
+        ("arena-watch", True, None, None),
+        ("arena-watch", False, None, None),
+    ],
+)
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_mode_parallel_policy_for_dry_run_and_real(
+    monkeypatch, mode, dry_run, parallel, expected_max_parallel
+):
+    from hw_genie import main, runner
+
+    builder_by_mode = {
+        "consumable": "consumable_routine",
+        "seers-game": "seers_game_routine",
+        "fats-wish": "fats_wish_routine",
+        "invasion": "invasion_routine",
+        "power-tournament": "power_tournament_routine",
+        "gift-up": "gift_up_routine",
+        "gift-reset": "gift_reset_routine",
+        "skill-up": "skill_up_routine",
+        "challenge": "challenge_routine",
+        "arena-watch": "arena_watch_routine",
+    }
+    summarizer_by_mode = {
+        "consumable": "summarize_consumable",
+        "seers-game": "summarize_seers_game",
+        "fats-wish": "summarize_fats_wish",
+        "invasion": "summarize_invasion",
+        "power-tournament": "summarize_power_tournament",
+        "gift-up": "summarize_gift",
+        "gift-reset": "summarize_gift",
+        "skill-up": "summarize_skill",
+        "challenge": "summarize_challenge",
+        "arena-watch": "summarize_arena_watch",
+    }
+    monkeypatch.setattr(
+        f"hw_genie.runner.{builder_by_mode[mode]}",
+        lambda *a, **k: (lambda client, account: None),
+    )
+    monkeypatch.setattr(
+        f"hw_genie.runner.{summarizer_by_mode[mode]}",
+        lambda *a, **k: 0,
+    )
+    captured = {}
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        captured["max_parallel"] = max_parallel
+        return {}
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", lambda **k: None)
+    args = type(
+        "A",
+        (),
+        {
+            "mode": mode,
+            "accounts": ["a"],
+            "parallel": parallel,
+            "debug": False,
+            "dry_run": dry_run,
+            "yes": True,
+            "engine": "hybrid",
+            "auth_server_url": "http://127.0.0.1:8765",
+            "seeds": 2,
+            "threshold": 250,
+            "max_attempts": None,
+            "farm": False,
+            "max_wins": None,
+            "battle_delay": None,
+            "chapter_id": None,
+            "stop_before_last": False,
+            "surrender_before_last": False,
+            "top": 3,
+            "limit": None,
+            "max_power": None,
+            "pick": 2,
+            "max_games": None,
+            "lib": None,
+            "method": None,
+            "team": "atk1",
+            "target_heroes": None,
+            "interval": 60,
+            "max_polls": None,
+            "once": False,
+            "execute": False,
+            "capture": False,
+            "challenge_user_id": None,
+            "challenge_type": None,
+            "challenge_wait": 10,
+        },
+    )()
+
+    main.cmd_multi(args)
+
+    assert captured["max_parallel"] == expected_max_parallel
+    if mode == "arena-watch" and parallel is None:
+        monkeypatch.setenv("HW_MAX_PARALLEL", "7")
+        assert runner.resolve_max_parallel(captured["max_parallel"], 10) == 7
 
 
 def test_daily_routine_invokes_run_daily_raid(monkeypatch):
@@ -2566,7 +3768,7 @@ def test_run_log_toe_fully_cleared_is_ok():
 
 
 def test_run_all_accounts_partial_on_keyboard_interrupt(monkeypatch):
-    """KeyboardInterrupt mid-run returns partial with InterruptedError entries."""
+    """KeyboardInterrupt mid-run returns partial with pending-interrupt markers."""
     from hw_genie import runner
 
     runner.reset_cancel()
@@ -2617,7 +3819,8 @@ def test_run_all_accounts_partial_on_keyboard_interrupt(monkeypatch):
         assert list(results) == ["a", "b"]
         assert results["a"] == ("ok-a", None)
         assert results["b"][0] is None
-        assert isinstance(results["b"][1], InterruptedError)
+        assert isinstance(results["b"][1], runner._PendingInterruptError)
+        assert runner._is_pending_interrupt_exc(results["b"][1]) is True
     finally:
         runner.reset_cancel()
 
@@ -2671,9 +3874,15 @@ def test_run_all_accounts_cancels_pending_futures(monkeypatch):
             "as_completed",
             lambda futures: (_ for _ in ()).throw(KeyboardInterrupt()),
         )
-        runner.run_all_accounts(lambda c, a: None, accounts=["a", "b"], max_parallel=2)
+        results = runner.run_all_accounts(
+            lambda c, a: None, accounts=["a", "b"], max_parallel=2
+        )
         assert fut_b.cancel_called is True
         assert fut_a.cancel_called is False
+        assert results["a"] == ("ok-a", None)
+        assert results["b"][0] is None
+        assert isinstance(results["b"][1], runner._PendingInterruptError)
+        assert runner._is_pending_interrupt_exc(results["b"][1]) is True
     finally:
         runner.reset_cancel()
 
@@ -2751,7 +3960,7 @@ def test_run_all_accounts_waits_for_running_future_on_keyboard_interrupt(monkeyp
         # while executing, and the cooperative wait keeps its partial dict.
         assert fut_b._cancelled is False
         # Running worker's partial dict is preserved (not replaced by
-        # a dashes-only InterruptedError).
+        # a dashes-only pending-interrupt marker).
         assert results["b"][1] is None
         assert results["b"][0] is partial
         # Cooperative wait is announced once.
@@ -2879,7 +4088,8 @@ def test_run_all_accounts_prefix_keyboard_interrupt_waits_and_records(
             lambda c, a: None, accounts=["a"], max_parallel=1
         )
         assert results["a"][0] is None
-        assert isinstance(results["a"][1], InterruptedError)
+        assert isinstance(results["a"][1], runner._PendingInterruptError)
+        assert runner._is_pending_interrupt_exc(results["a"][1]) is True
         assert futures[1].waited is False
         assert shutdown_calls == [(False, True)]
     finally:
@@ -2931,6 +4141,7 @@ def test_run_all_accounts_prefix_keyboard_interrupt_systemexit_propagates(monkey
                 runner.daily_routine, accounts=["a"], max_parallel=1
             )
         assert exc.value.code == 130
+        assert runner.is_cancelled() is True
         assert (False, True) in shutdown_calls
         assert sys.stdout is original_stdout
     finally:
@@ -2938,7 +4149,7 @@ def test_run_all_accounts_prefix_keyboard_interrupt_systemexit_propagates(monkey
 
 
 def test_run_all_accounts_no_cooperative_wait_by_default(monkeypatch):
-    """Non-toe modes do not block on running workers after Ctrl+C."""
+    """Non-toe modes do not block on running workers after Ctrl+C and record pending-interrupt markers."""
     from hw_genie import runner
 
     runner.reset_cancel()
@@ -2982,7 +4193,8 @@ def test_run_all_accounts_no_cooperative_wait_by_default(monkeypatch):
             lambda c, a: None, accounts=["b"], max_parallel=1, cooperative_wait=False
         )
         assert results["b"][0] is None
-        assert isinstance(results["b"][1], InterruptedError)
+        assert isinstance(results["b"][1], runner._PendingInterruptError)
+        assert runner._is_pending_interrupt_exc(results["b"][1]) is True
     finally:
         runner.reset_cancel()
 
@@ -3027,7 +4239,66 @@ def test_run_all_accounts_systemexit_propagates_from_cooperative_wait(monkeypatc
                 lambda c, a: None, accounts=["a"], max_parallel=1, cooperative_wait=True
             )
         assert exc.value.code == 130
+        assert runner.is_cancelled() is True
         assert (False, True) in shutdown_calls
+    finally:
+        runner.reset_cancel()
+
+
+def test_run_all_accounts_main_keyboard_interrupt_during_cooperative_wait(
+    monkeypatch, caplog
+):
+    from hw_genie import runner
+
+    runner.reset_cancel()
+    try:
+        shutdown_calls: list[tuple[bool, bool]] = []
+
+        class _FakeFuture:
+            def done(self):
+                return False
+
+            def cancelled(self):
+                return False
+
+            def cancel(self):
+                return False
+
+            def exception(self):
+                raise AssertionError(
+                    "exception() must not be called for incomplete future"
+                )
+
+            def result(self):
+                raise KeyboardInterrupt
+
+        class _FakePool:
+            def submit(self, fn, acc, routine):
+                return _FakeFuture()
+
+            def shutdown(self, wait=True, cancel_futures=False):
+                shutdown_calls.append((wait, cancel_futures))
+
+        monkeypatch.setattr(
+            runner, "ThreadPoolExecutor", lambda max_workers=None: _FakePool()
+        )
+        monkeypatch.setattr(
+            runner,
+            "as_completed",
+            lambda futures: (_ for _ in ()).throw(KeyboardInterrupt()),
+        )
+
+        with pytest.raises(KeyboardInterrupt):
+            runner.run_all_accounts(
+                lambda c, a: None,
+                accounts=["a"],
+                max_parallel=1,
+                cooperative_wait=True,
+            )
+
+        assert runner.is_cancelled() is True
+        assert (False, True) in shutdown_calls
+        assert "worker raised KeyboardInterrupt" not in caplog.text
     finally:
         runner.reset_cancel()
 
@@ -3343,6 +4614,1288 @@ def test_cmd_multi_toe_pure_interrupt_exits_zero(monkeypatch):
         runner.reset_cancel()
 
 
+@pytest.mark.parametrize(
+    ("summary_args", "expected_detail"),
+    [(("summary boom",), "summary boom"), ((), "RuntimeError")],
+)
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_cooperative_cancel_summary_error_records_failed(
+    monkeypatch, capsys, summary_args, expected_detail
+):
+    from hw_genie import main, runner
+    from hw_genie.runner import _PendingInterruptError
+
+    runner.reset_cancel()
+    try:
+        records = {}
+        expected_error_summary = (
+            f"failed to build run log summary: {expected_detail}"
+        )
+
+        def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+            runner.request_cancel()
+            return {
+                "b": (None, InterruptedError("plain")),
+                "a": (None, _PendingInterruptError()),
+            }
+
+        def fail_summary(mode, results):
+            raise RuntimeError(*summary_args)
+
+        def fake_summarize(items):
+            print("summary marker")
+            return 0
+
+        def fake_record(**kwargs):
+            records.update(kwargs)
+
+        monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+        monkeypatch.setattr("hw_genie.main.summarize", fake_summarize)
+        monkeypatch.setattr("hw_genie.main._build_run_log_summary", fail_summary)
+        monkeypatch.setattr("hw_genie.core.run_log.record_run_log", fake_record)
+        args = type(
+            "A",
+            (),
+            {
+                "mode": "daily",
+                "accounts": ["a", "b"],
+                "parallel": 1,
+                "debug": False,
+                "dry_run": False,
+                "_cli_argv": ["multi", "daily", "a", "b"],
+            },
+        )()
+
+        with pytest.raises(SystemExit) as exc:
+            main.cmd_multi(args)
+
+        assert exc.value.code == 1
+        assert records["status"] == "failed"
+        assert records["exit_code"] == 1
+        assert records["accounts"] == [
+            {
+                "account": "a",
+                "ok": False,
+                "error": expected_error_summary,
+                "interrupted": True,
+            },
+            {
+                "account": "b",
+                "ok": False,
+                "error": expected_error_summary,
+                "interrupted": False,
+            },
+        ]
+        assert records["error_summary"] == expected_error_summary
+        assert records["log_text"] is not None
+        assert "summary marker" in records["log_text"]
+        assert "failed to build run log summary" not in records["log_text"]
+        captured = capsys.readouterr()
+        assert expected_error_summary in captured.err
+        assert "Failed account(s): a, b" in captured.out
+        assert "Rerun failed account(s): hw-genie multi daily a b" in captured.out
+    finally:
+        runner.reset_cancel()
+
+
+@pytest.mark.parametrize(
+    ("summary_args", "expected_detail"),
+    [(("summary boom",), "summary boom"), ((), "RuntimeError")],
+)
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_normal_summary_error_records_failed_entries(
+    monkeypatch, capsys, summary_args, expected_detail
+):
+    from hw_genie import main
+    from hw_genie.runner import _PendingInterruptError
+
+    records = {}
+    expected_error_summary = (
+        f"failed to build run log summary: {expected_detail}"
+    )
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        return {
+            "b": (None, InterruptedError("plain")),
+            "a": (None, _PendingInterruptError()),
+        }
+
+    def fail_summary(mode, results):
+        raise RuntimeError(*summary_args)
+
+    def fake_summarize(items):
+        print("summary marker")
+        return 0
+
+    def fake_record(**kwargs):
+        records.update(kwargs)
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.main.summarize", fake_summarize)
+    monkeypatch.setattr("hw_genie.main._build_run_log_summary", fail_summary)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", fake_record)
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "daily",
+            "accounts": ["a", "b"],
+            "parallel": 1,
+            "debug": False,
+            "dry_run": False,
+            "_cli_argv": ["multi", "daily", "a", "b"],
+        },
+    )()
+
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+
+    assert exc.value.code == 1
+    assert records["status"] == "failed"
+    assert records["exit_code"] == 1
+    assert records["accounts"] == [
+        {
+            "account": "a",
+            "ok": False,
+            "error": expected_error_summary,
+            "interrupted": True,
+        },
+        {
+            "account": "b",
+            "ok": False,
+            "error": expected_error_summary,
+            "interrupted": False,
+        },
+    ]
+    assert records["error_summary"] == expected_error_summary
+    assert records["log_text"] is not None
+    assert "summary marker" in records["log_text"]
+    assert expected_error_summary not in records["log_text"]
+    captured = capsys.readouterr()
+    assert expected_error_summary in captured.err
+    assert "Failed account(s): a, b" in captured.out
+    assert "Rerun failed account(s): hw-genie multi daily a b" in captured.out
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_outer_exception_summary_failure_records_entries(monkeypatch):
+    from hw_genie import main
+    from hw_genie.runner import _PendingInterruptError
+
+    records = {}
+
+    def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        return {
+            "b": (None, InterruptedError("plain")),
+            "a": (None, _PendingInterruptError()),
+        }
+
+    def summarize_boom(items):
+        raise RuntimeError("boom")
+
+    def summary_boom(mode, results):
+        raise RuntimeError("summary fail")
+
+    def fake_record(**kwargs):
+        records.update(kwargs)
+
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+    monkeypatch.setattr("hw_genie.main.summarize", summarize_boom)
+    monkeypatch.setattr("hw_genie.main._build_run_log_summary", summary_boom)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", fake_record)
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "daily",
+            "accounts": ["a", "b"],
+            "parallel": 1,
+            "debug": False,
+            "dry_run": False,
+        },
+    )()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        main.cmd_multi(args)
+
+    assert records["status"] == "failed"
+    assert records["exit_code"] == 1
+    assert records["accounts"] == [
+        {"account": "a", "ok": False, "error": "boom", "interrupted": True},
+        {"account": "b", "ok": False, "error": "boom", "interrupted": False},
+    ]
+    assert records["error_summary"] == "boom"
+    assert "Traceback" in records["log_text"]
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_outer_exception_preserves_requested_account_order(monkeypatch):
+    from hw_genie import main
+
+    records = {}
+
+    def preflight(accounts):
+        return ["a"], {"b": (None, RuntimeError("pre-failure"))}
+
+    def boom_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+        raise RuntimeError("boom")
+
+    def summary_boom(mode, results):
+        raise RuntimeError("summary fail")
+
+    def fake_record(**kwargs):
+        records.update(kwargs)
+
+    monkeypatch.setattr("hw_genie.main._preflight_multi_accounts", preflight)
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", boom_run)
+    monkeypatch.setattr("hw_genie.main._build_run_log_summary", summary_boom)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", fake_record)
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "daily",
+            "accounts": ["a", "b"],
+            "parallel": 1,
+            "debug": False,
+            "dry_run": False,
+        },
+    )()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        main.cmd_multi(args)
+
+    assert records["status"] == "failed"
+    assert records["exit_code"] == 1
+    assert records["accounts"] == [
+        {"account": "a", "ok": False, "error": "boom", "interrupted": False},
+        {"account": "b", "ok": False, "error": "boom", "interrupted": False},
+    ]
+    assert records["error_summary"] == "boom"
+
+
+@pytest.mark.parametrize(
+    "item_kind", ["none", "object", "bad_iterable", "broken_interrupted"]
+)
+def test_failure_account_entries_handles_unparseable_or_broken_result(item_kind):
+    from hw_genie import main
+
+    class _BadIterable:
+        def __iter__(self):
+            raise RuntimeError("broken tuple")
+
+    class _BrokenResult:
+        @property
+        def interrupted(self):
+            raise RuntimeError("broken result")
+
+    if item_kind == "none":
+        item = None
+    elif item_kind == "object":
+        item = object()
+    elif item_kind == "bad_iterable":
+        item = _BadIterable()
+    else:
+        item = (_BrokenResult(), None)
+    entries = main._failure_account_entries(
+        "asgard-raid",
+        {"a": item},
+        "failed to build run log summary: boom",
+    )
+
+    assert entries == [
+        {
+            "account": "a",
+            "ok": False,
+            "error": "failed to build run log summary: boom",
+            "interrupted": False,
+        }
+    ]
+
+
+def test_failure_account_entries_uses_requested_account_order():
+    from hw_genie import main
+
+    entries = main._failure_account_entries(
+        "daily",
+        {"a": (None, None), "b": (None, None)},
+        "failed to build run log summary: boom",
+        accounts=["b", "a"],
+    )
+
+    assert [entry["account"] for entry in entries] == ["b", "a"]
+
+
+def test_failure_account_entries_includes_missing_requested_accounts():
+    from hw_genie import main
+
+    entries = main._failure_account_entries(
+        "daily",
+        {"a": (None, None)},
+        "failed to build run log summary: boom",
+        accounts=["a", "b"],
+    )
+
+    assert entries == [
+        {
+            "account": "a",
+            "ok": False,
+            "error": "failed to build run log summary: boom",
+            "interrupted": False,
+        },
+        {
+            "account": "b",
+            "ok": False,
+            "error": "failed to build run log summary: boom",
+            "interrupted": False,
+        },
+    ]
+
+
+@pytest.mark.parametrize("mode", ["toe", "invasion"])
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_pending_marker_exits_zero(monkeypatch, capsys, mode):
+    from hw_genie import main, runner
+    from hw_genie.runner import _PendingInterruptError
+
+    runner.reset_cancel()
+    try:
+        records = {}
+
+        def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+            runner.request_cancel()
+            return {"a": (None, _PendingInterruptError())}
+
+        def fake_record(**kwargs):
+            records.update(kwargs)
+
+        monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+        monkeypatch.setattr("hw_genie.core.run_log.record_run_log", fake_record)
+        args = type(
+            "A",
+            (),
+            {
+                "mode": mode,
+                "accounts": ["a"],
+                "parallel": 1,
+                "debug": False,
+                "dry_run": False,
+                "engine": "hybrid",
+                "seeds": 2,
+                "threshold": 250,
+                "auth_server_url": "http://127.0.0.1:8765",
+                "max_attempts": None,
+            },
+        )()
+        main.cmd_multi(args)
+        assert records["status"] == "ok"
+        assert records["exit_code"] == 0
+        assert records["accounts"] == [
+            {"account": "a", "ok": True, "error": None, "interrupted": True}
+        ]
+        assert records["error_summary"] is None
+        out = capsys.readouterr().out
+        assert "interrupted" in out
+        assert "⏸ 1 interrupted" in out
+        assert "❌ 0 failed" in out
+        assert "Failed (" not in out
+    finally:
+        runner.reset_cancel()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "daily",
+        "full",
+        "quests",
+        "arena-watch",
+        "consumable",
+        "seers-game",
+        "fats-wish",
+        "power-tournament",
+        "gift-up",
+        "gift-reset",
+        "skill-up",
+        "challenge",
+        "battle",
+        "asgard-shop",
+    ],
+)
+def test_pending_interrupt_marker_fails_other_modes(mode, capsys):
+    from hw_genie import runner
+    from hw_genie.main import (
+        _build_run_log_summary,
+        _is_interrupted_account,
+        _run_log_account_failure,
+    )
+    from hw_genie.runner import _PendingInterruptError
+
+    marker = _PendingInterruptError()
+    assert _run_log_account_failure(mode, None, marker) == "interrupted by user"
+    assert _is_interrupted_account(mode, None, marker) is True
+    results = {"a": (None, marker)}
+    summarize_by_mode = {
+        "daily": lambda items: runner.summarize(items),
+        "full": lambda items: runner.summarize(items),
+        "quests": lambda items: runner.summarize_quests(items),
+        "arena-watch": lambda items: runner.summarize_arena_watch(items),
+        "consumable": lambda items: runner.summarize_consumable(items),
+        "seers-game": lambda items: runner.summarize_seers_game(items),
+        "fats-wish": lambda items: runner.summarize_fats_wish(items),
+        "power-tournament": lambda items: runner.summarize_power_tournament(items),
+        "gift-up": lambda items: runner.summarize_gift(items, mode="up"),
+        "gift-reset": lambda items: runner.summarize_gift(items, mode="reset"),
+        "skill-up": lambda items: runner.summarize_skill(items),
+        "challenge": lambda items: runner.summarize_challenge(items),
+        "battle": lambda items: runner.summarize_battle(items),
+        "asgard-shop": lambda items: runner.summarize_asgard_shop(items),
+    }
+    failed = summarize_by_mode[mode](results.items())
+    assert failed == 1
+    out = capsys.readouterr().out
+    assert "❌ Failed (1): a" in out
+    entries, summary = _build_run_log_summary(mode, results)
+    assert entries == [
+        {
+            "account": "a",
+            "ok": False,
+            "error": "interrupted by user",
+            "interrupted": True,
+        }
+    ]
+    assert summary == "1 account(s) failed: a (interrupted by user)"
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_other_mode_pending_marker_cancel_exits_one(monkeypatch, capsys):
+    from hw_genie import main, runner
+    from hw_genie.runner import _PendingInterruptError
+
+    runner.reset_cancel()
+    try:
+        records = {}
+
+        def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+            runner.request_cancel()
+            return {"a": (None, _PendingInterruptError())}
+
+        def fake_record(**kwargs):
+            records.update(kwargs)
+
+        monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+        monkeypatch.setattr("hw_genie.core.run_log.record_run_log", fake_record)
+        args = type(
+            "A",
+            (),
+            {
+                "mode": "daily",
+                "accounts": ["a"],
+                "parallel": 1,
+                "debug": False,
+                "dry_run": False,
+                "_cli_argv": ["multi", "daily", "a"],
+            },
+        )()
+
+        with pytest.raises(SystemExit) as exc:
+            main.cmd_multi(args)
+
+        assert exc.value.code == 1
+        assert records["status"] == "failed"
+        assert records["exit_code"] == 1
+        assert records["accounts"] == [
+            {
+                "account": "a",
+                "ok": False,
+                "error": "interrupted by user",
+                "interrupted": True,
+            }
+        ]
+        assert records["error_summary"] == (
+            "1 account(s) failed: a (interrupted by user)"
+        )
+        out = capsys.readouterr().out
+        assert "Failed account(s): a" in out
+        assert "Rerun failed account(s): hw-genie multi daily a" in out
+    finally:
+        runner.reset_cancel()
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_asgard_raid_pure_cancel_exits_zero(monkeypatch):
+    from hw_genie import main, runner
+    from hw_genie.commands.asgard_raid import (
+        SKIP_REASON_CANCELLED,
+        AsgardRaidRunResult,
+        AsgardRaidTeamResult,
+    )
+    from hw_genie.core.client import ResponseStatus
+
+    runner.reset_cancel()
+    try:
+        records = {}
+        result = AsgardRaidRunResult(
+            boss="maestro",
+            dry_run=False,
+            teams=[
+                AsgardRaidTeamResult(
+                    slot=1,
+                    memo=None,
+                    enabled=True,
+                    status=ResponseStatus.SKIPPED,
+                    skip_reason=SKIP_REASON_CANCELLED,
+                    cancelled=True,
+                )
+            ],
+        )
+
+        def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+            runner.request_cancel()
+            return {"a": (result, None)}
+
+        def fake_record(**kwargs):
+            records.update(kwargs)
+
+        monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+        monkeypatch.setattr("hw_genie.core.run_log.record_run_log", fake_record)
+        args = type(
+            "A",
+            (),
+            {
+                "mode": "asgard-raid",
+                "accounts": ["a"],
+                "parallel": None,
+                "debug": False,
+                "dry_run": False,
+                "yes": True,
+            },
+        )()
+
+        main.cmd_multi(args)
+
+        assert records["status"] == "ok"
+        assert records["exit_code"] == 0
+        assert records["accounts"] == [
+            {"account": "a", "ok": True, "error": None, "interrupted": True}
+        ]
+        assert records["error_summary"] is None
+    finally:
+        runner.reset_cancel()
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_asgard_raid_unresolved_cancel_exits_one(monkeypatch, capsys):
+    from hw_genie import main, runner
+    from hw_genie.commands.asgard_raid import (
+        AsgardRaidRunResult,
+        AsgardRaidTeamResult,
+    )
+    from hw_genie.core.client import ResponseStatus
+
+    runner.reset_cancel()
+    try:
+        records = {}
+        result = AsgardRaidRunResult(
+            boss="maestro",
+            dry_run=False,
+            teams=[
+                AsgardRaidTeamResult(
+                    slot=1,
+                    memo=None,
+                    enabled=True,
+                    status=ResponseStatus.ERROR,
+                    error="cancelled after unresolved end",
+                    cancelled=True,
+                )
+            ],
+            error="slot 1: cancelled after unresolved end",
+        )
+
+        def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+            runner.request_cancel()
+            return {"a": (result, None)}
+
+        def fake_record(**kwargs):
+            records.update(kwargs)
+
+        monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+        monkeypatch.setattr("hw_genie.core.run_log.record_run_log", fake_record)
+        args = type(
+            "A",
+            (),
+            {
+                "mode": "asgard-raid",
+                "accounts": ["a"],
+                "parallel": None,
+                "debug": False,
+                "dry_run": False,
+                "yes": True,
+                "_cli_argv": ["multi", "asgard-raid", "--yes", "a"],
+            },
+        )()
+
+        with pytest.raises(SystemExit) as exc:
+            main.cmd_multi(args)
+
+        assert exc.value.code == 1
+        assert records["status"] == "failed"
+        assert records["exit_code"] == 1
+        assert records["accounts"] == [
+            {
+                "account": "a",
+                "ok": False,
+                "error": "slot 1: cancelled after unresolved end",
+                "interrupted": True,
+            }
+        ]
+        assert records["error_summary"] == (
+            "1 account(s) failed: a (slot 1: cancelled after unresolved end)"
+        )
+        out = capsys.readouterr().out
+        assert "Failed account(s): a" in out
+        assert "Rerun failed account(s): hw-genie multi asgard-raid --yes a" in out
+    finally:
+        runner.reset_cancel()
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_asgard_raid_cancel_skip_with_real_failure_exits_one(
+    monkeypatch,
+):
+    from hw_genie import main, runner
+    from hw_genie.commands.asgard_raid import (
+        SKIP_REASON_CANCELLED,
+        AsgardRaidRunResult,
+        AsgardRaidTeamResult,
+    )
+    from hw_genie.core.client import ResponseStatus
+
+    runner.reset_cancel()
+    try:
+        records = {}
+        cancelled_result = AsgardRaidRunResult(
+            boss="maestro",
+            dry_run=False,
+            teams=[
+                AsgardRaidTeamResult(
+                    slot=1,
+                    memo=None,
+                    enabled=True,
+                    status=ResponseStatus.SKIPPED,
+                    skip_reason=SKIP_REASON_CANCELLED,
+                    cancelled=True,
+                )
+            ],
+        )
+
+        def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+            runner.request_cancel()
+            return {
+                "a": (cancelled_result, None),
+                "b": (None, RuntimeError("boom")),
+            }
+
+        def fake_record(**kwargs):
+            records.update(kwargs)
+
+        monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+        monkeypatch.setattr("hw_genie.core.run_log.record_run_log", fake_record)
+        args = type(
+            "A",
+            (),
+            {
+                "mode": "asgard-raid",
+                "accounts": ["a", "b"],
+                "parallel": None,
+                "debug": False,
+                "dry_run": False,
+                "yes": True,
+            },
+        )()
+
+        with pytest.raises(SystemExit) as exc:
+            main.cmd_multi(args)
+
+        assert exc.value.code == 1
+        assert records["status"] == "failed"
+        assert records["exit_code"] == 1
+        assert records["accounts"] == [
+            {"account": "a", "ok": True, "error": None, "interrupted": True},
+            {"account": "b", "ok": False, "error": "boom", "interrupted": False},
+        ]
+        assert records["error_summary"] == "1 account(s) failed: b (boom)"
+    finally:
+        runner.reset_cancel()
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_asgard_raid_pending_marker_exits_zero(monkeypatch, capsys):
+    from hw_genie import main, runner
+    from hw_genie.runner import _PendingInterruptError
+
+    runner.reset_cancel()
+    try:
+        records = {}
+
+        def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+            runner.request_cancel()
+            return {"a": (None, _PendingInterruptError())}
+
+        def fake_record(**kwargs):
+            records.update(kwargs)
+
+        monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+        monkeypatch.setattr("hw_genie.core.run_log.record_run_log", fake_record)
+        args = type(
+            "A",
+            (),
+            {
+                "mode": "asgard-raid",
+                "accounts": ["a"],
+                "parallel": None,
+                "debug": False,
+                "dry_run": False,
+                "yes": True,
+            },
+        )()
+
+        main.cmd_multi(args)
+
+        assert records["status"] == "ok"
+        assert records["exit_code"] == 0
+        assert records["accounts"] == [
+            {"account": "a", "ok": True, "error": None, "interrupted": True}
+        ]
+        assert records["error_summary"] is None
+        out = capsys.readouterr().out
+        assert "interrupted" in out
+        assert "0 failed" in out
+    finally:
+        runner.reset_cancel()
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_asgard_raid_dry_run_pending_marker_exits_zero(
+    monkeypatch, capsys
+):
+    from hw_genie import main, runner
+    from hw_genie.runner import _PendingInterruptError
+
+    runner.reset_cancel()
+    try:
+        records = {}
+
+        def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+            runner.request_cancel()
+            return {"a": (None, _PendingInterruptError())}
+
+        def fake_record(**kwargs):
+            records.update(kwargs)
+
+        monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+        monkeypatch.setattr("hw_genie.core.run_log.record_run_log", fake_record)
+        args = type(
+            "A",
+            (),
+            {
+                "mode": "asgard-raid",
+                "accounts": ["a"],
+                "parallel": None,
+                "debug": False,
+                "dry_run": True,
+                "yes": False,
+            },
+        )()
+
+        main.cmd_multi(args)
+
+        assert records["status"] == "ok"
+        assert records["exit_code"] == 0
+        assert records["accounts"] == [
+            {"account": "a", "ok": True, "error": None, "interrupted": True}
+        ]
+        assert records["error_summary"] is None
+        assert "dry-run; interrupted" in capsys.readouterr().out
+    finally:
+        runner.reset_cancel()
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_asgard_raid_plain_interrupted_error_exits_one(
+    monkeypatch, capsys
+):
+    from hw_genie import main, runner
+
+    runner.reset_cancel()
+    try:
+        records = {}
+
+        def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
+            runner.request_cancel()
+            return {"a": (None, InterruptedError("interrupted by user"))}
+
+        def fake_record(**kwargs):
+            records.update(kwargs)
+
+        monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
+        monkeypatch.setattr("hw_genie.core.run_log.record_run_log", fake_record)
+        args = type(
+            "A",
+            (),
+            {
+                "mode": "asgard-raid",
+                "accounts": ["a"],
+                "parallel": None,
+                "debug": False,
+                "dry_run": False,
+                "yes": True,
+                "_cli_argv": ["multi", "asgard-raid", "--yes", "a"],
+            },
+        )()
+
+        with pytest.raises(SystemExit) as exc:
+            main.cmd_multi(args)
+
+        assert exc.value.code == 1
+        assert records["status"] == "failed"
+        assert records["exit_code"] == 1
+        assert records["accounts"] == [
+            {
+                "account": "a",
+                "ok": False,
+                "error": "interrupted by user",
+                "interrupted": False,
+            }
+        ]
+        assert records["error_summary"] == (
+            "1 account(s) failed: a (interrupted by user)"
+        )
+        out = capsys.readouterr().out
+        assert "Failed account(s): a" in out
+    finally:
+        runner.reset_cancel()
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_asgard_raid_real_runner_dry_run_pending_cancel_ok(monkeypatch):
+    import threading
+
+    from hw_genie import main, runner
+    from hw_genie.commands.asgard_raid import (
+        SKIP_REASON_CANCELLED,
+        AsgardRaidRunResult,
+        AsgardRaidTeamResult,
+    )
+    from hw_genie.core.client import ResponseStatus
+
+    runner.reset_cancel()
+    try:
+        started = threading.Event()
+        result_a = AsgardRaidRunResult(
+            boss="maestro",
+            dry_run=True,
+            teams=[
+                AsgardRaidTeamResult(
+                    slot=1,
+                    memo=None,
+                    enabled=True,
+                    status=ResponseStatus.SKIPPED,
+                    skip_reason=SKIP_REASON_CANCELLED,
+                    cancelled=True,
+                )
+            ],
+        )
+
+        def routine(client, account):
+            assert account == "a"
+            started.set()
+            deadline = time.monotonic() + 10
+            while not runner.is_cancelled() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            return result_a
+
+        def interrupting_as_completed(futures):
+            assert started.wait(timeout=10)
+            raise KeyboardInterrupt
+
+        records = {}
+        monkeypatch.setattr(
+            "hw_genie.runner.asgard_raid_routine", lambda dry_run=False: routine
+        )
+        monkeypatch.setattr(
+            "hw_genie.runner.load_session_headers",
+            lambda acc: {"x-auth-token": "test"},
+        )
+        monkeypatch.setattr("hw_genie.runner.HWClient", lambda headers: MagicMock())
+        monkeypatch.setattr("hw_genie.runner.as_completed", interrupting_as_completed)
+        monkeypatch.setattr(
+            "hw_genie.core.run_log.record_run_log",
+            lambda **kwargs: records.update(kwargs),
+        )
+        args = type(
+            "A",
+            (),
+            {
+                "mode": "asgard-raid",
+                "accounts": ["a", "b"],
+                "parallel": 1,
+                "debug": False,
+                "dry_run": True,
+                "yes": False,
+            },
+        )()
+
+        main.cmd_multi(args)
+
+        assert records["status"] == "ok"
+        assert records["exit_code"] == 0
+        assert records["accounts"] == [
+            {"account": "a", "ok": True, "error": None, "interrupted": True},
+            {"account": "b", "ok": True, "error": None, "interrupted": True},
+        ]
+        assert records["error_summary"] is None
+    finally:
+        runner.reset_cancel()
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_asgard_raid_real_runner_pending_cancel_is_ok_but_unresolved_cancel_fails(
+    monkeypatch, capsys
+):
+    import threading
+
+    from hw_genie import main, runner
+    from hw_genie.commands.asgard_raid import (
+        AsgardRaidRunResult,
+        AsgardRaidTeamResult,
+    )
+    from hw_genie.core.client import ResponseStatus
+
+    runner.reset_cancel()
+    try:
+        started = threading.Event()
+        unresolved = AsgardRaidRunResult(
+            boss="maestro",
+            dry_run=False,
+            teams=[
+                AsgardRaidTeamResult(
+                    slot=1,
+                    memo=None,
+                    enabled=True,
+                    status=ResponseStatus.ERROR,
+                    error="cancelled after unresolved end",
+                    cancelled=True,
+                )
+            ],
+            error="slot 1: cancelled after unresolved end",
+        )
+
+        def routine(client, account):
+            started.set()
+            deadline = time.monotonic() + 10
+            while not runner.is_cancelled() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            return unresolved
+
+        def interrupting_as_completed(futures):
+            assert started.wait(timeout=10)
+            raise KeyboardInterrupt
+
+        records = {}
+        monkeypatch.setattr(
+            "hw_genie.runner.asgard_raid_routine", lambda dry_run=False: routine
+        )
+        monkeypatch.setattr(
+            "hw_genie.runner.load_session_headers",
+            lambda acc: {"x-auth-token": "test"},
+        )
+        monkeypatch.setattr("hw_genie.runner.HWClient", lambda headers: MagicMock())
+        monkeypatch.setattr("hw_genie.runner.as_completed", interrupting_as_completed)
+        monkeypatch.setattr(
+            "hw_genie.core.run_log.record_run_log",
+            lambda **kwargs: records.update(kwargs),
+        )
+        args = type(
+            "A",
+            (),
+            {
+                "mode": "asgard-raid",
+                "accounts": ["a", "b"],
+                "parallel": None,
+                "debug": False,
+                "dry_run": False,
+                "yes": True,
+            },
+        )()
+
+        with pytest.raises(SystemExit) as exc:
+            main.cmd_multi(args)
+
+        assert exc.value.code == 1
+        assert records["status"] == "failed"
+        assert records["exit_code"] == 1
+        assert records["accounts"] == [
+            {
+                "account": "a",
+                "ok": False,
+                "error": "slot 1: cancelled after unresolved end",
+                "interrupted": True,
+            },
+            {"account": "b", "ok": True, "error": None, "interrupted": True},
+        ]
+        assert records["error_summary"] == (
+            "1 account(s) failed: a (slot 1: cancelled after unresolved end)"
+        )
+        assert "Failed account(s): a" in capsys.readouterr().out
+    finally:
+        runner.reset_cancel()
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_asgard_raid_real_runner_parallel2_pending_cancel_is_ok_but_unresolved_cancel_fails(
+    monkeypatch,
+):
+    import threading
+
+    from hw_genie import main, runner
+    from hw_genie.commands.asgard_raid import (
+        SKIP_REASON_CANCELLED,
+        AsgardRaidRunResult,
+        AsgardRaidTeamResult,
+    )
+    from hw_genie.core.client import ResponseStatus
+
+    runner.reset_cancel()
+    try:
+        started = {acc: threading.Event() for acc in ("a", "b")}
+        cancelled_ok = AsgardRaidRunResult(
+            boss="maestro",
+            dry_run=False,
+            teams=[
+                AsgardRaidTeamResult(
+                    slot=1,
+                    memo=None,
+                    enabled=True,
+                    status=ResponseStatus.SKIPPED,
+                    skip_reason=SKIP_REASON_CANCELLED,
+                    cancelled=True,
+                )
+            ],
+        )
+        unresolved = AsgardRaidRunResult(
+            boss="maestro",
+            dry_run=False,
+            teams=[
+                AsgardRaidTeamResult(
+                    slot=1,
+                    memo=None,
+                    enabled=True,
+                    status=ResponseStatus.ERROR,
+                    error="cancelled after unresolved end",
+                    cancelled=True,
+                )
+            ],
+            error="slot 1: cancelled after unresolved end",
+        )
+
+        def routine(client, account):
+            started[account].set()
+            deadline = time.monotonic() + 10
+            while not runner.is_cancelled() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            return cancelled_ok if account == "a" else unresolved
+
+        def interrupting_as_completed(futures):
+            assert started["a"].wait(timeout=10)
+            assert started["b"].wait(timeout=10)
+            raise KeyboardInterrupt
+
+        records = {}
+        monkeypatch.setattr(
+            "hw_genie.runner.asgard_raid_routine", lambda dry_run=False: routine
+        )
+        monkeypatch.setattr(
+            "hw_genie.runner.load_session_headers",
+            lambda acc: {"x-auth-token": "test"},
+        )
+        monkeypatch.setattr("hw_genie.runner.HWClient", lambda headers: MagicMock())
+        monkeypatch.setattr("hw_genie.runner.as_completed", interrupting_as_completed)
+        monkeypatch.setattr(
+            "hw_genie.core.run_log.record_run_log",
+            lambda **kwargs: records.update(kwargs),
+        )
+        args = type(
+            "A",
+            (),
+            {
+                "mode": "asgard-raid",
+                "accounts": ["a", "b", "c"],
+                "parallel": 2,
+                "debug": False,
+                "dry_run": False,
+                "yes": True,
+            },
+        )()
+
+        with pytest.raises(SystemExit) as exc:
+            main.cmd_multi(args)
+
+        assert exc.value.code == 1
+        assert records["status"] == "failed"
+        assert records["exit_code"] == 1
+        assert records["accounts"] == [
+            {"account": "a", "ok": True, "error": None, "interrupted": True},
+            {
+                "account": "b",
+                "ok": False,
+                "error": "slot 1: cancelled after unresolved end",
+                "interrupted": True,
+            },
+            {"account": "c", "ok": True, "error": None, "interrupted": True},
+        ]
+        assert records["error_summary"] == (
+            "1 account(s) failed: b (slot 1: cancelled after unresolved end)"
+        )
+    finally:
+        runner.reset_cancel()
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_asgard_raid_real_runner_worker_keyboard_interrupt_exits_one(
+    monkeypatch,
+):
+    from hw_genie import main, runner
+
+    runner.reset_cancel()
+    try:
+        def routine(client, account):
+            raise KeyboardInterrupt
+
+        records = {}
+        monkeypatch.setattr(
+            "hw_genie.runner.asgard_raid_routine", lambda dry_run=False: routine
+        )
+        monkeypatch.setattr(
+            "hw_genie.runner.load_session_headers",
+            lambda acc: {"x-auth-token": "test"},
+        )
+        monkeypatch.setattr("hw_genie.runner.HWClient", lambda headers: MagicMock())
+        monkeypatch.setattr(
+            "hw_genie.core.run_log.record_run_log",
+            lambda **kwargs: records.update(kwargs),
+        )
+        args = type(
+            "A",
+            (),
+            {
+                "mode": "asgard-raid",
+                "accounts": ["a"],
+                "parallel": 1,
+                "debug": False,
+                "dry_run": False,
+                "yes": True,
+            },
+        )()
+
+        with pytest.raises(SystemExit) as exc:
+            main.cmd_multi(args)
+
+        assert exc.value.code == 1
+        assert records["status"] == "failed"
+        assert records["exit_code"] == 1
+        assert records["accounts"] == [
+            {
+                "account": "a",
+                "ok": False,
+                "error": "interrupted by user",
+                "interrupted": False,
+            }
+        ]
+    finally:
+        runner.reset_cancel()
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_asgard_raid_real_runner_parallel2_worker_keyboard_interrupt(
+    monkeypatch,
+):
+    from hw_genie import main, runner
+    from hw_genie.commands.asgard_raid import (
+        AsgardRaidRunResult,
+        AsgardRaidTeamResult,
+    )
+    from hw_genie.core.client import ResponseStatus
+
+    runner.reset_cancel()
+    try:
+        success = AsgardRaidRunResult(
+            boss="maestro",
+            dry_run=False,
+            teams=[
+                AsgardRaidTeamResult(
+                    slot=1,
+                    memo=None,
+                    enabled=True,
+                    status=ResponseStatus.SUCCESS,
+                    damage=10,
+                )
+            ],
+        )
+
+        def routine(client, account):
+            if account == "a":
+                raise KeyboardInterrupt
+            return success
+
+        records = {}
+        monkeypatch.setattr(
+            "hw_genie.runner.asgard_raid_routine", lambda dry_run=False: routine
+        )
+        monkeypatch.setattr(
+            "hw_genie.runner.load_session_headers",
+            lambda acc: {"x-auth-token": "test"},
+        )
+        monkeypatch.setattr("hw_genie.runner.HWClient", lambda headers: MagicMock())
+        monkeypatch.setattr(
+            "hw_genie.core.run_log.record_run_log",
+            lambda **kwargs: records.update(kwargs),
+        )
+        args = type(
+            "A",
+            (),
+            {
+                "mode": "asgard-raid",
+                "accounts": ["a", "b"],
+                "parallel": 2,
+                "debug": False,
+                "dry_run": False,
+                "yes": True,
+            },
+        )()
+
+        with pytest.raises(SystemExit) as exc:
+            main.cmd_multi(args)
+
+        assert exc.value.code == 1
+        assert records["status"] == "failed"
+        assert records["exit_code"] == 1
+        assert records["accounts"] == [
+            {
+                "account": "a",
+                "ok": False,
+                "error": "interrupted by user",
+                "interrupted": False,
+            },
+            {"account": "b", "ok": True, "error": None, "interrupted": False},
+        ]
+        assert records["error_summary"] == (
+            "1 account(s) failed: a (interrupted by user)"
+        )
+    finally:
+        runner.reset_cancel()
+
+
 @pytest.mark.usefixtures("bypass_multi_preflight")
 def test_cmd_multi_toe_interrupt_with_real_failures_exits_1(monkeypatch):
     """Cancel with real failures alongside still exits 1 (not 130)."""
@@ -3373,13 +5926,15 @@ def test_cmd_multi_toe_interrupt_with_real_failures_exits_1(monkeypatch):
 
 
 def test_run_all_accounts_systemexit_propagates(monkeypatch):
-    """2nd-press SystemExit during result fetch must not be stored as a result."""
+    """SystemExit during normal result fetch shuts down the pool and propagates."""
     import pytest
 
     from hw_genie import runner
 
     runner.reset_cancel()
     try:
+        shutdown_calls: list[tuple[bool, bool]] = []
+
         class _FakeFuture:
             def done(self):
                 return True
@@ -3398,17 +5953,110 @@ def test_run_all_accounts_systemexit_propagates(monkeypatch):
                 return _FakeFuture()
 
             def shutdown(self, wait=True, cancel_futures=False):
-                return None
+                shutdown_calls.append((wait, cancel_futures))
 
         monkeypatch.setattr(runner, "ThreadPoolExecutor", lambda max_workers=None: _FakePool())
         monkeypatch.setattr(
             runner,
             "as_completed",
-            lambda futures: (_ for _ in ()).throw(KeyboardInterrupt()),
+            lambda futures: iter(futures),
         )
         with pytest.raises(SystemExit) as exc:
             runner.run_all_accounts(lambda c, a: None, accounts=["a"], max_parallel=1)
         assert exc.value.code == 130
+        assert runner.is_cancelled() is True
+        assert shutdown_calls == [(False, True)]
+    finally:
+        runner.reset_cancel()
+
+
+def test_record_future_result_systemexit_requests_cancel(monkeypatch):
+    from hw_genie import runner
+
+    runner.reset_cancel()
+    try:
+        class _Future:
+            def result(self):
+                raise SystemExit(130)
+
+        pool = MagicMock()
+        with pytest.raises(SystemExit) as exc:
+            runner._record_future_result(_Future(), "a", {}, pool)
+
+        assert exc.value.code == 130
+        assert runner.is_cancelled() is True
+        pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+    finally:
+        runner.reset_cancel()
+
+
+def test_record_future_result_main_keyboard_interrupt_pool_none_reraises(
+    monkeypatch,
+):
+    from hw_genie import runner
+
+    runner.reset_cancel()
+    try:
+        class _Future:
+            def done(self):
+                return False
+
+            def cancelled(self):
+                return False
+
+            def result(self):
+                raise KeyboardInterrupt
+
+        results = {}
+        with pytest.raises(KeyboardInterrupt):
+            runner._record_future_result(_Future(), "a", results, pool=None)
+
+        assert runner.is_cancelled() is True
+        assert results == {}
+    finally:
+        runner.reset_cancel()
+
+
+def test_run_all_accounts_systemexit_stops_cooperative_worker(monkeypatch):
+    import threading
+
+    from hw_genie import runner
+
+    runner.reset_cancel()
+    started = threading.Event()
+    worker_done = threading.Event()
+    rpc_calls: list[str] = []
+    try:
+        def routine(client, acc):
+            if acc == "a":
+                started.wait(10)
+                raise SystemExit(130)
+            rpc_calls.append("before-cancel")
+            started.set()
+            deadline = time.monotonic() + 10
+            while not runner.is_cancelled() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            rpc_calls.append(
+                "stopped-without-next-rpc"
+                if runner.is_cancelled()
+                else "would-send-next-rpc"
+            )
+            worker_done.set()
+            return "stopped"
+
+        def fake_run_for_account(acc, rout):
+            return acc, rout(None, acc), None
+
+        monkeypatch.setattr(runner, "run_for_account", fake_run_for_account)
+        with pytest.raises(SystemExit) as exc:
+            runner.run_all_accounts(
+                routine, accounts=["a", "b"], max_parallel=2
+            )
+
+        assert exc.value.code == 130
+        assert runner.is_cancelled() is True
+        assert worker_done.wait(10)
+        assert rpc_calls == ["before-cancel", "stopped-without-next-rpc"]
     finally:
         runner.reset_cancel()
 
@@ -3956,6 +6604,7 @@ def test_cmd_multi_arena_watch_allows_omitted_team(monkeypatch):
 
     def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
         captured["keywords"] = dict(routine.keywords)
+        captured["max_parallel"] = max_parallel
         return {}
 
     monkeypatch.setattr("hw_genie.main.run_all_accounts", fake_run)
@@ -3967,7 +6616,7 @@ def test_cmd_multi_arena_watch_allows_omitted_team(monkeypatch):
         {
             "mode": "arena-watch",
             "accounts": ["Alice"],
-            "parallel": 1,
+            "parallel": 3,
             "debug": False,
             "dry_run": True,
             "yes": False,
@@ -3983,6 +6632,7 @@ def test_cmd_multi_arena_watch_allows_omitted_team(monkeypatch):
     main.cmd_multi(args)
 
     assert captured["keywords"]["team_name"] is None
+    assert captured["max_parallel"] == 3
 
 
 def _battle_args(**overrides):

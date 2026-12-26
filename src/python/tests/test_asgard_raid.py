@@ -6,12 +6,19 @@ from unittest.mock import MagicMock
 import pytest
 
 from hw_genie.commands.asgard_raid import (
+    ALL_ENABLED_TEAMS_SKIPPED_ERROR,
     DAMAGE_REWARD_THRESHOLDS,
     REWARD_KIND_BOSS,
     REWARD_KIND_DAMAGE,
     REWARD_KIND_STANDING,
     REWARD_STANDING_CLAN,
     REWARD_STANDING_USER,
+    SKIP_REASON_ALREADY_USED,
+    SKIP_REASON_CANCELLED,
+    SKIP_REASON_DISABLED,
+    SKIP_REASON_NO_ATTEMPTS,
+    SKIP_REASON_UNKNOWN,
+    UNRESOLVED_END_RETRIES,
     AsgardPendingRewards,
     AsgardRaidError,
     AsgardRaidRunResult,
@@ -38,7 +45,7 @@ from hw_genie.commands.asgard_raid import (
 )
 from hw_genie.core.client import HWAuthError, ResponseStatus
 from hw_genie.core.session_manager import SessionManager
-from hw_genie.runner import summarize_asgard_raid
+from hw_genie.runner import _PendingInterruptError, summarize_asgard_raid
 
 # start / end / reward calls are spaced with client.sleep(); keep tests fast.
 pytestmark = pytest.mark.usefixtures("mock_sleep")
@@ -49,6 +56,19 @@ def _register_alice(player_id: str = "11111111") -> None:
         "Alice",
         {"headers": {"x-auth-token": "test"}, "player": {"id": player_id, "name": "Alice"}},
     )
+
+
+def _setup_single_slot(mock_client):
+    """Register Alice with one slot-1 team and return the mocked client."""
+    client, mock_call = mock_client
+    _register_alice()
+    set_asgard_raid_team("Alice", _team(slot=1))
+    return client, mock_call
+
+
+@pytest.fixture
+def single_slot(mock_client):
+    return _setup_single_slot(mock_client)
 
 
 def _team(
@@ -99,6 +119,18 @@ def _info(
     return {"response": response}
 
 
+def _info_missing_attempts(**kwargs) -> dict:
+    info = _info(**kwargs)
+    del info["response"]["bossAttempts"]
+    return info
+
+
+def _info_invalid_attempts(**kwargs) -> dict:
+    info = _info(**kwargs)
+    info["response"]["bossAttempts"] = "bad"
+    return info
+
+
 def _ok(detail: dict) -> MagicMock:
     res = MagicMock()
     res.is_success = True
@@ -122,16 +154,211 @@ def _start_detail() -> dict:
 
 
 def _end_detail(
-    damage: int = 35_790_884, replay: str = "r1", after_invalid: bool = True
+    damage: int = 35_790_884,
+    replay: str = "r1",
+    after_invalid: bool | None = True,
 ) -> dict:
     result = {"win": False, "stars": 0, "damage": {"1": damage, "2": 0}}
-    if after_invalid:
-        result["afterInvalid"] = True
+    if after_invalid is not None:
+        result["afterInvalid"] = after_invalid
     return {"response": {"result": result, "replay": replay}}
 
 
 def _reward_ok() -> MagicMock:
     return _ok({"response": {}})
+
+
+def _stub_claim_reward(client, action, args, *, kind, target):
+    return AsgardRewardResult(kind, target, ResponseStatus.SUCCESS)
+
+
+def _patch_claim_reward(monkeypatch) -> MagicMock:
+    stub = MagicMock(wraps=_stub_claim_reward)
+    monkeypatch.setattr("hw_genie.commands.asgard_raid._claim_reward", stub)
+    return stub
+
+
+def _assert_battle_calls_no_retry(mock_call) -> None:
+    for call in mock_call.call_args_list:
+        if not call.args or not call.args[0].get("calls"):
+            continue
+        if call.args[0]["calls"][0]["name"] not in (
+            "clanRaid_startBossBattle",
+            "clanRaid_endBossBattle",
+        ):
+            continue
+        assert call.kwargs == {"max_retries": 0}
+
+
+def _patch_cancel_on_terminal_check(monkeypatch) -> dict[str, object]:
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    state: dict[str, object] = {"cancelled": False}
+    real_cancel = asgard_raid._cancelled_unresolved_result
+
+    def cancel(team, result, *, started_with_battle, detail=None):
+        if detail is not None:
+            state["cancelled"] = True
+        return real_cancel(
+            team,
+            result,
+            started_with_battle=started_with_battle,
+            detail=detail,
+        )
+
+    monkeypatch.setattr(asgard_raid, "_cancelled_unresolved_result", cancel)
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+    return state
+
+
+def _patch_cancel_after_retry_decision(
+    monkeypatch, *, nth: int = 1
+) -> dict[str, object]:
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    state: dict[str, object] = {"cancelled": False, "retries": 0}
+    real_verify = asgard_raid._verify_unresolved_end
+
+    def verify(*args, **kwargs):
+        team_result = real_verify(*args, **kwargs)
+        if team_result is None:
+            state["retries"] = int(state["retries"]) + 1
+            if state["retries"] == nth:
+                state["cancelled"] = True
+        return team_result
+
+    monkeypatch.setattr(asgard_raid, "_verify_unresolved_end", verify)
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+    return state
+
+
+def _patch_cancel_when_skip_result(
+    monkeypatch, reason: str
+) -> dict[str, object]:
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    state: dict[str, object] = {"cancelled": False}
+    real_team_result = asgard_raid._team_result
+
+    def team_result(*args, **kwargs):
+        res = real_team_result(*args, **kwargs)
+        if (
+            not state["cancelled"]
+            and res.status == ResponseStatus.SKIPPED
+            and res.skip_reason == reason
+        ):
+            state["cancelled"] = True
+        return res
+
+    monkeypatch.setattr(asgard_raid, "_team_result", team_result)
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+    return state
+
+
+def _patch_cancel_on_verification_sleep(monkeypatch, client) -> dict[str, object]:
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    state: dict[str, object] = {"cancelled": False, "in_verify": False}
+    real_verify = asgard_raid._verify_unresolved_end
+
+    def verify(*args, **kwargs):
+        state["in_verify"] = True
+        try:
+            return real_verify(*args, **kwargs)
+        finally:
+            state["in_verify"] = False
+
+    monkeypatch.setattr(asgard_raid, "_verify_unresolved_end", verify)
+
+    def cancel_during_verification_sleep() -> None:
+        if state["in_verify"]:
+            state["cancelled"] = True
+
+    _install_sleep_probe(
+        monkeypatch, client, on_sleep=cancel_during_verification_sleep
+    )
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+    return state
+
+
+def _patch_cancel_after_next_start_sleep(
+    monkeypatch, client
+) -> dict[str, object]:
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    state: dict[str, object] = {"cancelled": False}
+    real_sleep = asgard_raid._sleep_before_next_start
+
+    def sleep_before_next_start(target_client):
+        real_sleep(target_client)
+        state["cancelled"] = True
+
+    client.sleep = MagicMock()
+    monkeypatch.setattr(
+        asgard_raid, "_sleep_before_next_start", sleep_before_next_start
+    )
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+    return state
+
+
+def _patch_cancel_on_retry_start(monkeypatch) -> dict[str, object]:
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    state: dict[str, object] = {
+        "cancelled": False,
+        "next_start_is_retry": False,
+    }
+    real_verify = asgard_raid._verify_unresolved_end
+
+    def verify(*args, **kwargs):
+        team_result = real_verify(*args, **kwargs)
+        if team_result is None:
+            state["next_start_is_retry"] = True
+        return team_result
+
+    monkeypatch.setattr(asgard_raid, "_verify_unresolved_end", verify)
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+    return state
+
+
+def _patch_cancel_on_final_verification_fetch(
+    monkeypatch,
+) -> dict[str, object]:
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    state: dict[str, object] = {"cancelled": False, "attempt_index": None}
+    real_verify = asgard_raid._verify_unresolved_end
+
+    def verify(*args, **kwargs):
+        state["attempt_index"] = kwargs.get("attempt_index")
+        return real_verify(*args, **kwargs)
+
+    monkeypatch.setattr(asgard_raid, "_verify_unresolved_end", verify)
+    real_fetch = asgard_raid._fetch_boss_attempts
+
+    def fetch(client, *, slot):
+        info = real_fetch(client, slot=slot)
+        if state["attempt_index"] == UNRESOLVED_END_RETRIES:
+            state["cancelled"] = True
+        return info
+
+    monkeypatch.setattr(asgard_raid, "_fetch_boss_attempts", fetch)
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+    return state
 
 
 def _battle_entry(
@@ -163,6 +390,41 @@ def _battle_entry(
         "attackers": attackers,
         "result": {"damage": {"1": damage, "2": 0}},
     }
+
+
+def _install_sleep_probe(
+    monkeypatch, client, mock_call=None, *, on_sleep=None
+) -> tuple[list[tuple[int, str]], list[None]]:
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    events: list[tuple[int, str]] = []
+    inter_slot_calls: list[None] = []
+    real_sleep_before_next = asgard_raid._sleep_before_next_start
+
+    def fake_sleep() -> None:
+        if on_sleep is not None:
+            on_sleep()
+        if mock_call is None:
+            return
+        calls = mock_call.call_args_list
+        events.append(
+            (
+                mock_call.call_count,
+                calls[-1].args[0]["calls"][0]["name"] if calls else "",
+            )
+        )
+
+    def spy_sleep_before_next(target_client) -> None:
+        before = client.sleep.call_count
+        real_sleep_before_next(target_client)
+        if client.sleep.call_count > before:
+            inter_slot_calls.append(None)
+
+    client.sleep = MagicMock(side_effect=fake_sleep)
+    monkeypatch.setattr(
+        asgard_raid, "_sleep_before_next_start", spy_sleep_before_next
+    )
+    return events, inter_slot_calls
 
 
 # --- validation -----------------------------------------------------------
@@ -299,14 +561,15 @@ def test_parse_end_detail_sums_damage_and_reads_replay():
     )
 
 
-def test_parse_end_detail_tolerates_string_damage_and_int_replay():
-    detail = {
-        "response": {
-            "result": {"win": True, "stars": 3, "damage": {"1": "123", "2": 0}},
-            "replay": 456,
-        }
-    }
-    # result.afterInvalid missing -> False (damage may be unreliable)
+@pytest.mark.parametrize("after_invalid_value", ["missing", False])
+def test_parse_end_detail_tolerates_string_damage_and_missing_or_false_after_invalid(
+    after_invalid_value,
+):
+    result = {"win": True, "stars": 3, "damage": {"1": "123", "2": 0}}
+    if after_invalid_value != "missing":
+        result["afterInvalid"] = after_invalid_value
+    detail = {"response": {"result": result, "replay": 456}}
+    # Missing or explicit False afterInvalid -> unconfirmed; retried or errored.
     assert parse_end_detail(detail) == (123, True, 3, "456", False)
 
 
@@ -819,9 +1082,7 @@ def test_detect_pending_rewards_warns_on_non_numeric_keys(caplog):
 
 
 def test_run_claims_pre_run_rewards_when_refresh_fails(mock_client, capsys):
-    client, mock_call = mock_client
-    _register_alice()
-    set_asgard_raid_team("Alice", _team(slot=1))
+    client, mock_call = _setup_single_slot(mock_client)
     initial = _info(
         attempts=5,
         damage=15_000,
@@ -856,12 +1117,11 @@ def test_run_claims_pre_run_rewards_when_refresh_fails(mock_client, capsys):
     )
     out = capsys.readouterr().out
     assert "Could not refresh raid info" in out
+    _assert_battle_calls_no_retry(mock_call)
 
 
 def test_run_keeps_pre_run_targets_when_refresh_is_partial(mock_client):
-    client, mock_call = mock_client
-    _register_alice()
-    set_asgard_raid_team("Alice", _team(slot=1))
+    client, mock_call = _setup_single_slot(mock_client)
     initial = _info(
         attempts=5,
         damage=15_000,
@@ -892,12 +1152,11 @@ def test_run_keeps_pre_run_targets_when_refresh_is_partial(mock_client):
         "bossReward:65",
         "damageReward:15000",
     ]
+    _assert_battle_calls_no_retry(mock_call)
 
 
 def test_run_claims_pending_boss_rewards_after_refresh(mock_client, capsys):
-    client, mock_call = mock_client
-    _register_alice()
-    set_asgard_raid_team("Alice", _team(slot=1))
+    client, mock_call = _setup_single_slot(mock_client)
     refresh = _info(
         attempts=4,
         damage=200_000,
@@ -952,14 +1211,13 @@ def test_run_claims_pending_boss_rewards_after_refresh(mock_client, capsys):
     out = capsys.readouterr().out
     assert "boss victory rewards: 2 claimed" in out
     assert "boss damage rewards: 4 claimed" in out
+    _assert_battle_calls_no_retry(mock_call)
 
 
 def test_run_dry_run_shows_unclaimed_boss_rewards_without_claiming(
     mock_client, capsys
 ):
-    client, mock_call = mock_client
-    _register_alice()
-    set_asgard_raid_team("Alice", _team(slot=1))
+    client, mock_call = _setup_single_slot(mock_client)
     mock_call.side_effect = [
         _ok(
             _info(
@@ -984,6 +1242,7 @@ def test_run_dry_run_shows_unclaimed_boss_rewards_without_claiming(
     assert "unclaimed boss rewards (level): 65" in out
     assert "unclaimed damage rewards (damage): 40000, 75000, 120000, 180000" in out
     assert "Dry-run: these rewards are not claimed." in out
+    _assert_battle_calls_no_retry(mock_call)
 
 
 def test_run_unknown_week_still_claims_pending_boss_rewards(mock_client):
@@ -1021,15 +1280,14 @@ def test_run_unknown_week_still_claims_pending_boss_rewards(mock_client):
     ]
     assert result.claim_targets.boss_levels == (65,)
     assert mock_call.call_count == 5
+    _assert_battle_calls_no_retry(mock_call)
 
 
 # --- run flow -------------------------------------------------------------
 
 
 def test_run_starts_and_auto_ends_each_enabled_team(mock_client):
-    client, mock_call = mock_client
-    _register_alice()
-    set_asgard_raid_team("Alice", _team(slot=1))
+    client, mock_call = _setup_single_slot(mock_client)
     set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
     mock_call.side_effect = [
         _ok(_info(attempts=5, damage=0)),
@@ -1074,16 +1332,908 @@ def test_run_starts_and_auto_ends_each_enabled_team(mock_client):
     assert mock_call.call_args_list[1].kwargs == {"max_retries": 0}
     assert mock_call.call_args_list[2].kwargs == {"max_retries": 0}
     assert mock_call.call_args_list[5].kwargs == {"max_retries": 0}
+    _assert_battle_calls_no_retry(mock_call)
 
 
-def test_run_warns_when_end_was_not_auto_simulated(mock_client, capsys):
-    client, mock_call = mock_client
-    _register_alice()
-    set_asgard_raid_team("Alice", _team(slot=1))
+@pytest.mark.parametrize("after_invalid_value", [False, None])
+def test_run_retries_unresolved_end_when_attempt_not_consumed(
+    mock_client, capsys, monkeypatch, after_invalid_value
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    _patch_claim_reward(monkeypatch)
     mock_call.side_effect = [
         _ok(_info(attempts=5)),
         _ok(_start_detail()),
-        _ok(_end_detail(10, "r1", after_invalid=False)),
+        _ok(_end_detail(0, "", after_invalid=after_invalid_value)),
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10, "r1")),
+        _ok(_info(attempts=4, damage=10)),
+    ]
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    out = capsys.readouterr().out
+    assert "attempt not consumed" in out
+    assert f"retrying (1/{UNRESOLVED_END_RETRIES})" in out
+    # Sleep after the unresolved end (before verification getInfo) and the
+    # post-loop pre-reward sleep only; no sleep between getInfo and retry start.
+    assert sleep_events == [
+        (3, "clanRaid_endBossBattle"),
+        (6, "clanRaid_endBossBattle"),
+    ]
+    assert inter_slot_calls == []
+    assert result.teams[0].status == ResponseStatus.SUCCESS
+    assert result.teams[0].damage == 10
+    assert result.failed_count == 0
+    assert result.error is None
+    assert result.attempts_after == 4
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 2
+    assert calls.count("clanRaid_endBossBattle") == 2
+    assert calls.count("clanRaid_getInfo") == 3
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_retries_unresolved_end_twice_until_success(
+    mock_client, capsys, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10, "r1")),
+        _ok(_info(attempts=4, damage=10)),
+    ]
+    sleep_events, _ = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    out = capsys.readouterr().out
+    assert sleep_events == [
+        (3, "clanRaid_endBossBattle"),
+        (6, "clanRaid_endBossBattle"),
+        (9, "clanRaid_endBossBattle"),
+    ]
+    assert f"retrying (1/{UNRESOLVED_END_RETRIES})" in out
+    assert f"retrying (2/{UNRESOLVED_END_RETRIES})" in out
+    assert result.teams[0].status == ResponseStatus.SUCCESS
+    assert result.teams[0].damage == 10
+    assert result.failed_count == 0
+    assert result.error is None
+    assert result.attempts_after == 4
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == UNRESOLVED_END_RETRIES + 1
+    assert calls.count("clanRaid_endBossBattle") == UNRESOLVED_END_RETRIES + 1
+    assert calls.count("clanRaid_getInfo") == UNRESOLVED_END_RETRIES + 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+@pytest.mark.parametrize(
+    (
+        "responses_factory",
+        "detail",
+        "attempts_after",
+        "start_count",
+        "end_count",
+        "get_info_count",
+        "damage_after",
+        "expected_log",
+    ),
+    [
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok(_start_detail()),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=5)),
+                _ok(_start_detail()),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=5)),
+                _ok(_start_detail()),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=5)),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=5, damage=12)),
+            ],
+            "end not auto-simulated (retries exhausted)",
+            5,
+            3,
+            3,
+            5,
+            12,
+            None,
+        ),
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok(_start_detail()),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=4)),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=4, damage=12)),
+            ],
+            "end not auto-simulated (attempt consumed)",
+            4,
+            1,
+            1,
+            3,
+            12,
+            None,
+        ),
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok(_start_detail()),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _err("NotAvailable"),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=5, damage=12)),
+            ],
+            "end not auto-simulated (bossAttempts could not be verified)",
+            5,
+            1,
+            1,
+            3,
+            12,
+            "asgard-raid slot 1: could not verify bossAttempts",
+        ),
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok(_start_detail()),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info_missing_attempts(attempts=5)),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=5, damage=12)),
+            ],
+            "end not auto-simulated (bossAttempts could not be verified)",
+            5,
+            1,
+            1,
+            3,
+            12,
+            None,
+        ),
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok(_start_detail()),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info_invalid_attempts(attempts=5)),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=5, damage=12)),
+            ],
+            "end not auto-simulated (bossAttempts could not be verified)",
+            5,
+            1,
+            1,
+            3,
+            12,
+            None,
+        ),
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok(_start_detail()),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=6)),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=6)),
+            ],
+            "end not auto-simulated (bossAttempts=6, expected=5)",
+            6,
+            1,
+            1,
+            3,
+            None,
+            None,
+        ),
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok({"response": {}}),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info_invalid_attempts(attempts=5)),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=5)),
+            ],
+            "end not auto-simulated "
+            "(bossAttempts could not be verified; start response missing battle)",
+            5,
+            1,
+            1,
+            3,
+            None,
+            None,
+        ),
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok({"response": {}}),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=5)),
+                _err("NotAvailable"),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=5)),
+            ],
+            "end not auto-simulated "
+            "(retry start NotAvailable; start response missing battle)",
+            5,
+            2,
+            1,
+            3,
+            None,
+            None,
+        ),
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok({"response": {}}),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=5)),
+                _err("InvalidTeam"),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=5)),
+            ],
+            "end not auto-simulated "
+            "(retry start failed: InvalidTeam; start response missing battle)",
+            5,
+            2,
+            1,
+            3,
+            None,
+            None,
+        ),
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok({"response": {}}),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=5)),
+                _ok({"response": {}}),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=5)),
+                _ok({"response": {}}),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=5)),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=5)),
+            ],
+            "end not auto-simulated "
+            "(retries exhausted; start response missing battle)",
+            5,
+            3,
+            3,
+            5,
+            None,
+            None,
+        ),
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok({"response": {}}),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _err("NotAvailable"),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=5)),
+            ],
+            "end not auto-simulated "
+            "(bossAttempts could not be verified; start response missing battle)",
+            5,
+            1,
+            1,
+            3,
+            None,
+            None,
+        ),
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok({"response": {}}),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=6)),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=6)),
+            ],
+            "end not auto-simulated "
+            "(bossAttempts=6, expected=5; start response missing battle)",
+            6,
+            1,
+            1,
+            3,
+            None,
+            None,
+        ),
+    ],
+)
+def test_run_unresolved_end_terminal_errors(
+    single_slot,
+    capsys,
+    caplog,
+    responses_factory,
+    detail,
+    attempts_after,
+    start_count,
+    end_count,
+    get_info_count,
+    damage_after,
+    expected_log,
+):
+    caplog.set_level(logging.WARNING, logger="hw_genie.commands.asgard_raid")
+    client, mock_call = single_slot
+    mock_call.side_effect = responses_factory()
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    out = capsys.readouterr().out
+    assert detail in out
+    if expected_log is not None:
+        assert expected_log in caplog.text
+    assert result.teams[0].status == ResponseStatus.ERROR
+    assert result.teams[0].error == detail
+    assert result.teams[0].cancelled is False
+    assert result.error == f"slot 1: {detail}"
+    assert result.interrupted is False
+    assert result.failed_count == 1
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.attempts_after == attempts_after
+    if damage_after is not None:
+        assert result.damage_after == damage_after
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == start_count
+    assert calls.count("clanRaid_endBossBattle") == end_count
+    assert calls.count("clanRaid_getInfo") == get_info_count
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_skips_not_available_start_and_continues(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=1)),
+        _err("NotAvailable"),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=0, damage=10)),
+    ]
+    sleep_events, _ = _install_sleep_probe(monkeypatch, client, mock_call)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    out = capsys.readouterr().out
+    assert "start unavailable (NotAvailable); skipping" in out
+    assert "skipped (already used)" in out
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.teams[0].skip_reason == SKIP_REASON_ALREADY_USED
+    assert result.total_damage == 10
+    assert result.failed_count == 0
+    assert result.error is None
+    assert result.attempts_after == 0
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 2
+    assert sleep_events == [
+        (2, "clanRaid_startBossBattle"),
+        (4, "clanRaid_endBossBattle"),
+        (4, "clanRaid_endBossBattle"),
+        (5, "clanRaid_farmRatingReward"),
+    ]
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_errors_when_all_enabled_starts_are_not_available(mock_client, capsys):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _err("NotAvailable"),
+        _err("NotAvailable"),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5)),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    out = capsys.readouterr().out
+    assert "all enabled teams were skipped (start NotAvailable)" in out
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SKIPPED,
+    ]
+    assert all(
+        team.skip_reason == SKIP_REASON_ALREADY_USED for team in result.teams
+    )
+    assert result.error == ALL_ENABLED_TEAMS_SKIPPED_ERROR
+    assert result.all_enabled_not_available is True
+    assert result.failed_count == 0
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.attempts_after == 5
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_getInfo") == 2
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 1
+    summary_out = capsys.readouterr().out
+    assert ALL_ENABLED_TEAMS_SKIPPED_ERROR in summary_out
+    assert "skipped already used" not in summary_out
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_success_then_not_available_is_ok_with_skip_note(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _err("NotAvailable"),
+        _ok(_info(attempts=4, damage=10)),
+    ]
+    sleep_events, _ = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+    capsys.readouterr()
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SKIPPED,
+    ]
+    assert result.teams[1].skip_reason == SKIP_REASON_ALREADY_USED
+    assert result.error is None
+    assert result.all_enabled_not_available is False
+    assert result.failed_count == 0
+    assert result.attempts_after == 4
+    assert stub.call_count == 2
+    assert client.sleep.call_count == 2
+    assert sleep_events == [
+        (3, "clanRaid_endBossBattle"),
+        (4, "clanRaid_startBossBattle"),
+    ]
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "skipped already used: slot 2" in out
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 2
+    assert calls.count("clanRaid_endBossBattle") == 1
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_all_enabled_not_available_with_disabled_mixed(
+    mock_client, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, enabled=False))
+    set_asgard_raid_team(
+        "Alice", _team(slot=3, heroes=(13, 46, 40, 64, 29))
+    )
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _err("NotAvailable"),
+        _err("NotAvailable"),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5)),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+    capsys.readouterr()
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SKIPPED,
+    ]
+    assert [team.skip_reason for team in result.teams] == [
+        SKIP_REASON_ALREADY_USED,
+        SKIP_REASON_DISABLED,
+        SKIP_REASON_ALREADY_USED,
+    ]
+    assert result.error == ALL_ENABLED_TEAMS_SKIPPED_ERROR
+    assert result.all_enabled_not_available is True
+    assert result.failed_count == 0
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.attempts_after == 5
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_getInfo") == 2
+    assert calls.count("clanRaid_farmRatingReward") == 2
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 1
+    out = capsys.readouterr().out
+    assert ALL_ENABLED_TEAMS_SKIPPED_ERROR in out
+    assert "disabled: slot 2" in out
+    assert "skipped already used" not in out
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_missing_battle_with_unresolved_cancel_appends_suffix(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    responses = iter([
+        _ok(_info(attempts=5)),
+        _ok({"response": {}}),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5)),
+    ])
+    state = {"cancelled": False}
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_endBossBattle":
+            state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == (
+        "slot 1: cancelled after unresolved end; start response missing battle"
+    )
+    assert [team.status for team in result.teams] == [ResponseStatus.ERROR]
+    assert result.teams[0].error == (
+        "cancelled after unresolved end; start response missing battle"
+    )
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 1
+    assert result.attempts_after == 5
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    assert calls.count("clanRaid_getInfo") == 2  # no verification getInfo on pre-sleep cancel
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_retry_start_other_failure_mentions_unresolved_end(
+    mock_client,
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _err("InvalidTeam"),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5)),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == (
+        "slot 1: end not auto-simulated (retry start failed: InvalidTeam)"
+    )
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_retry_end_failure_with_missing_battle_appends_suffix(
+    mock_client,
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _ok({"response": {}}),
+        _err("Invalid battle"),
+        _reward_ok(),
+        _reward_ok(),
+        _err("NotAvailable"),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == (
+        "end failed for slot 1: Invalid battle; start response missing battle"
+    )
+    assert result.teams[0].status == ResponseStatus.ERROR
+    assert result.teams[0].error == (
+        "end failed: Invalid battle; start response missing battle"
+    )
+    assert result.failed_count == 1
+    assert result.attempts_after == 5  # end failure is not confirmed as spent
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 2
+    assert calls.count("clanRaid_endBossBattle") == 2
+    assert calls.count("clanRaid_getInfo") == 3
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_end_failure_with_missing_battle_appends_suffix(mock_client):
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok({"response": {}}),
+        _err("Invalid battle"),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5)),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    detail = "Invalid battle; start response missing battle"
+    assert result.error == f"end failed for slot 1: {detail}"
+    assert result.teams[0].status == ResponseStatus.ERROR
+    assert result.teams[0].error == f"end failed: {detail}"
+    assert result.failed_count == 1
+    assert result.attempts_after == 5
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    assert calls.count("clanRaid_getInfo") == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_retry_uses_expected_remaining_after_previous_success(
+    mock_client,
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=4)),
+        _ok(_start_detail()),
+        _ok(_end_detail(20)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=3, damage=30)),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.total_damage == 30
+    assert result.failed_count == 0
+    assert result.attempts_after == 3
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 3
+    assert calls.count("clanRaid_endBossBattle") == 3
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_retry_expected_remaining_reflects_previous_retry_success(
+    mock_client,
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=4)),
+        _ok(_start_detail()),
+        _ok(_end_detail(20)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=3, damage=30)),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.total_damage == 30
+    assert result.failed_count == 0
+    assert result.attempts_after == 3
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 4
+    assert calls.count("clanRaid_endBossBattle") == 4
+    assert calls.count("clanRaid_getInfo") == 4
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_retry_reports_mismatch_against_expected_remaining_after_success(
+    mock_client,
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5)),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == (
+        "slot 2: end not auto-simulated (bossAttempts=5, expected=4)"
+    )
+    assert result.teams[-1].slot == 2
+    assert result.teams[-1].status == ResponseStatus.ERROR
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 2
+    assert calls.count("clanRaid_endBossBattle") == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_retry_success_falls_back_to_spent_count_when_refresh_fails(
+    mock_client,
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _reward_ok(),
+        _reward_ok(),
+        _err("NotAvailable"),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.teams[0].status == ResponseStatus.SUCCESS
+    assert result.failed_count == 0
+    assert result.attempts_after == 4
+    _assert_battle_calls_no_retry(mock_call)
+
+
+@pytest.mark.parametrize(
+    "detail, expected",
+    [
+        (None, False),
+        ({}, False),
+        ({"response": {}}, False),
+        ({"response": "x"}, False),
+        ({"response": {"battle": {}}}, False),
+        ({"response": {"battle": []}}, False),
+        ({"response": {"battle": "not-a-dict"}}, False),
+        ({"response": {"battle": {"seed": 1}}}, True),
+    ],
+)
+def test_start_battle_present_requires_non_empty_battle_dict(detail, expected):
+    from hw_genie.commands.asgard_raid import _start_battle_present
+
+    assert _start_battle_present(detail) is expected
+
+
+def test_run_reports_unknown_attempts_before_run(mock_client, monkeypatch):
+    client, mock_call = _setup_single_slot(mock_client)
+    initial = _info(attempts=5)
+    del initial["response"]["bossAttempts"]
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(initial),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+    ]
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.teams[0].status == ResponseStatus.ERROR
+    assert result.error == (
+        "slot 1: end not auto-simulated (bossAttempts before run unknown)"
+    )
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    assert calls.count("clanRaid_getInfo") == 2  # initial + final refresh only
+    assert stub.call_count == 2
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(3, "clanRaid_endBossBattle")]
+    assert inter_slot_calls == []
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_increased_attempts_refresh_failure_uses_observed_attempts(
+    mock_client,
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=6)),
+        _reward_ok(),
+        _reward_ok(),
+        _err("NotAvailable"),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == (
+        "slot 1: end not auto-simulated (bossAttempts=6, expected=5)"
+    )
+    assert result.attempts_after == 6
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_warns_on_missing_start_battle_and_still_accepts_confirmed_end(
+    mock_client, capsys, caplog
+):
+    caplog.set_level(logging.WARNING, logger="hw_genie.commands.asgard_raid")
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok({"response": {}}),
+        _ok(_end_detail(10)),
         _reward_ok(),
         _reward_ok(),
         _ok(_info(attempts=4, damage=10)),
@@ -1092,13 +2242,3031 @@ def test_run_warns_when_end_was_not_auto_simulated(mock_client, capsys):
     result = run_asgard_raid(client, account_alias="Alice")
 
     out = capsys.readouterr().out
-    assert "not auto-simulated" in out
-    assert "auto=False" in out
+    assert "start response missing battle; continuing with the end call." in out
+    assert "start response missing battle" in caplog.text
     assert result.teams[0].status == ResponseStatus.SUCCESS
-    assert result.teams[0].after_invalid is False
-    # warning only: the attempt was spent, the team is still recorded
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_includes_missing_start_battle_in_unresolved_error(mock_client):
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok({"response": {}}),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=4)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=4)),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == (
+        "slot 1: end not auto-simulated "
+        "(attempt consumed; start response missing battle)"
+    )
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_end_failure_falls_back_to_unspent_attempt_when_refresh_fails(
+    mock_client,
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _err("Invalid battle"),
+        _reward_ok(),
+        _reward_ok(),
+        _err("NotAvailable"),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == "end failed for slot 1: Invalid battle"
+    assert result.attempts_after == 5
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_fetch_attempts_auth_error_propagates(mock_client):
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        HWAuthError("session expired"),
+    ]
+    client.sleep = MagicMock()
+
+    with pytest.raises(HWAuthError):
+        run_asgard_raid(client, account_alias="Alice")
+    assert client.sleep.call_count == 1  # verification sleep only
+    _assert_battle_calls_no_retry(mock_call)
+
+
+@pytest.mark.parametrize("fail_on", ["start", "end"])
+def test_run_start_or_end_exception_skips_pre_reward_sleep(mock_client, fail_on):
+    client, mock_call = _setup_single_slot(mock_client)
+    responses = [_ok(_info(attempts=5))]
+    if fail_on == "start":
+        responses.append(HWAuthError("session expired"))
+    else:
+        responses.extend(
+            [_ok(_start_detail()), HWAuthError("session expired")]
+        )
+    mock_call.side_effect = responses
+    client.sleep = MagicMock()
+
+    with pytest.raises(HWAuthError):
+        run_asgard_raid(client, account_alias="Alice")
+    assert client.sleep.call_count == 0
+    _assert_battle_calls_no_retry(mock_call)
+
+
+@pytest.mark.parametrize("sleep_phase", ["verification", "inter-slot", "pre-reward"])
+def test_run_sleep_exception_propagates_without_rewards(
+    mock_client, sleep_phase, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    if sleep_phase == "inter-slot":
+        set_asgard_raid_team(
+            "Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29))
+        )
+        responses = [
+            _ok(_info(attempts=5)),
+            _ok(_start_detail()),
+            _ok(_end_detail(10)),
+        ]
+    elif sleep_phase == "pre-reward":
+        responses = [
+            _ok(_info(attempts=5)),
+            _ok(_start_detail()),
+            _ok(_end_detail(10)),
+        ]
+    else:
+        responses = [
+            _ok(_info(attempts=5)),
+            _ok(_start_detail()),
+            _ok(_end_detail(0, "", after_invalid=False)),
+        ]
+    mock_call.side_effect = responses
+    client.sleep = MagicMock(side_effect=RuntimeError("sleep failed"))
+
+    with pytest.raises(RuntimeError, match="sleep failed"):
+        run_asgard_raid(client, account_alias="Alice")
+
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls == [
+        "clanRaid_getInfo",
+        "clanRaid_startBossBattle",
+        "clanRaid_endBossBattle",
+    ]
+    assert calls.count("clanRaid_farmRatingReward") == 0
+    assert client.sleep.call_count == 1
+    assert "Asgard raid (" not in capsys.readouterr().out
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_two_slot_success_falls_back_to_spent_count_when_refresh_fails(
+    mock_client,
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_start_detail()),
+        _ok(_end_detail(20)),
+        _reward_ok(),
+        _reward_ok(),
+        _err("NotAvailable"),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.total_damage == 30
+    assert result.failed_count == 0
+    assert result.attempts_after == 3
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_refresh_after_spent_fallback_when_verified_attempts_none(mock_client):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    client, mock_call = mock_client
+    mock_call.side_effect = [_err("NotAvailable")]
+    result = AsgardRaidRunResult(
+        boss="maestro", dry_run=False, attempts_before=5, verified_attempts=None
+    )
+
+    asgard_raid._refresh_after(client, result, attempts_spent=2)
+
+    assert result.attempts_after == 3
+
+
+@pytest.mark.parametrize("refresh_kind", ["missing", "invalid"])
+def test_refresh_after_success_without_valid_attempts_prefers_verified(
+    mock_client, refresh_kind
+):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    client, mock_call = mock_client
+    refresh = _info(attempts=5)
+    if refresh_kind == "missing":
+        del refresh["response"]["bossAttempts"]
+    else:
+        refresh["response"]["bossAttempts"] = "bad"
+    mock_call.side_effect = [_ok(refresh)]
+    result = AsgardRaidRunResult(
+        boss="maestro", dry_run=False, attempts_before=5, verified_attempts=2
+    )
+
+    asgard_raid._refresh_after(client, result, attempts_spent=1)
+
+    assert result.attempts_after == 2
+
+
+@pytest.mark.parametrize("refresh_kind", ["missing", "invalid"])
+def test_refresh_after_unknown_before_with_valid_attempts_uses_verified(
+    mock_client, refresh_kind
+):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    client, mock_call = mock_client
+    refresh = _info(attempts=5)
+    if refresh_kind == "missing":
+        del refresh["response"]["bossAttempts"]
+    else:
+        refresh["response"]["bossAttempts"] = "bad"
+    mock_call.side_effect = [_ok(refresh)]
+    result = AsgardRaidRunResult(
+        boss="maestro", dry_run=False, attempts_before=None, verified_attempts=2
+    )
+
+    asgard_raid._refresh_after(client, result, attempts_spent=1)
+
+    assert result.attempts_after == 2
+
+
+def test_refresh_after_verified_fresh_and_none_precedence(mock_client):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    client, mock_call = mock_client
+    mock_call.side_effect = [_err("NotAvailable")]
+    verified = AsgardRaidRunResult(
+        boss="maestro", dry_run=False, attempts_before=9, verified_attempts=4
+    )
+    asgard_raid._refresh_after(client, verified, attempts_spent=1)
+    assert verified.attempts_after == 4
+
+    mock_call.side_effect = [_ok(_info(attempts=3))]
+    fresh = AsgardRaidRunResult(
+        boss="maestro", dry_run=False, attempts_before=5, verified_attempts=4
+    )
+    asgard_raid._refresh_after(client, fresh, attempts_spent=1)
+    assert fresh.attempts_after == 3
+
+    mock_call.side_effect = [_err("NotAvailable")]
+    verified_zero = AsgardRaidRunResult(
+        boss="maestro", dry_run=False, attempts_before=5, verified_attempts=0
+    )
+    asgard_raid._refresh_after(client, verified_zero, attempts_spent=1)
+    assert verified_zero.attempts_after == 0
+
+    mock_call.side_effect = [_ok(_info(attempts=0))]
+    fresh_zero = AsgardRaidRunResult(
+        boss="maestro", dry_run=False, attempts_before=5, verified_attempts=4
+    )
+    asgard_raid._refresh_after(client, fresh_zero, attempts_spent=1)
+    assert fresh_zero.attempts_after == 0
+
+    mock_call.side_effect = [_err("NotAvailable")]
+    unknown = AsgardRaidRunResult(
+        boss="maestro", dry_run=False, attempts_before=None, verified_attempts=None
+    )
+    asgard_raid._refresh_after(client, unknown, attempts_spent=1)
+    assert unknown.attempts_after is None
+
+
+def test_run_retry_consumed_with_previous_success_uses_observed_attempts(
+    mock_client,
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=2)),
+        _reward_ok(),
+        _reward_ok(),
+        _err("NotAvailable"),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == "slot 2: end not auto-simulated (attempt consumed)"
+    assert result.teams[-1].slot == 2
+    assert result.teams[-1].status == ResponseStatus.ERROR
+    assert result.attempts_after == 2  # observed verification bossAttempts=2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+@pytest.mark.parametrize(
+    ("attempts_now", "expected_attempts_after", "expected_error"),
+    [
+        (
+            4,
+            4,
+            "slot 1: cancelled after unresolved end (attempt consumed)",
+        ),
+        (5, 5, "slot 1: cancelled after unresolved end"),
+        (
+            6,
+            6,
+            "slot 1: cancelled after unresolved end "
+            "(bossAttempts=6, expected=5)",
+        ),
+    ],
+)
+def test_run_cancel_during_verification_rpc_with_refresh_failure_uses_observed(
+    mock_client,
+    monkeypatch,
+    attempts_now,
+    expected_attempts_after,
+    expected_error,
+):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=attempts_now)),
+        _reward_ok(),
+        _reward_ok(),
+        _err("NotAvailable"),
+    ]
+    state = {"cancelled": False}
+    real_fetch = asgard_raid._fetch_boss_attempts
+
+    def fetch_then_cancel(target_client, *, slot):
+        info = real_fetch(target_client, slot=slot)
+        state["cancelled"] = True
+        return info
+
+    monkeypatch.setattr(asgard_raid, "_fetch_boss_attempts", fetch_then_cancel)
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == expected_error
+    assert result.teams[0].error == expected_error.removeprefix("slot 1: ")
+    assert result.failed_count == 1
+    assert result.attempts_after == expected_attempts_after
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_records_cancel_before_retry_start_after_verification(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5)),
+    ]
+    _patch_cancel_after_retry_decision(monkeypatch, nth=1)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    out = capsys.readouterr().out
+    assert "cancelled; stopping before slot 1 retry." in out
+    assert [team.status for team in result.teams] == [ResponseStatus.SKIPPED]
+    assert len(result.teams) == 1
+    assert result.teams[0].slot == 1
+    assert result.teams[0].skip_reason == SKIP_REASON_CANCELLED
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.error is None
+    assert result.failed_count == 0
+    assert result.attempts_after == 5
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    assert calls.count("clanRaid_getInfo") == 3
+    assert calls.count("clanRaid_farmRatingReward") == 2
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "cancelled: slot 1" in out
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_cancel_during_retry_warning_is_unresolved_error(
+    single_slot, monkeypatch, capsys
+):
+    client, mock_call = single_slot
+    _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _ok(_info(attempts=5)),
+    ]
+    state = {"cancelled": False}
+    real_print = print
+
+    def print_then_cancel(*args, **kwargs):
+        if args and "retrying (" in str(args[0]):
+            state["cancelled"] = True
+        real_print(*args, **kwargs)
+
+    monkeypatch.setattr("builtins.print", print_then_cancel)
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    out = capsys.readouterr().out
+    assert "retrying (" in out
+    assert result.error == "slot 1: cancelled after unresolved end"
+    assert result.teams[0].error == "cancelled after unresolved end"
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 1
+    assert result.attempts_after == 5
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    assert calls.count("clanRaid_getInfo") == 3
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_records_cancel_when_cancelled_during_verification_sleep(
+    mock_client, monkeypatch, capsys, caplog
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+    ]
+    _patch_cancel_on_verification_sleep(monkeypatch, client)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    out = capsys.readouterr().out
+    assert "cancelled; stopping after unresolved slot 1." in out
+    assert "asgard-raid slot 1: cancelled after unresolved end" in caplog.text
+    assert "retrying (" not in out
+    assert "attempt not consumed" not in out
+    assert client.sleep.call_count == 2  # verification sleep + pre-reward sleep
+    assert [team.status for team in result.teams] == [ResponseStatus.ERROR]
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.error == "slot 1: cancelled after unresolved end"
+    assert result.failed_count == 1
+    assert result.attempts_after == 5
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    assert calls.count("clanRaid_getInfo") == 2  # verification skipped
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert stub.call_count == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_records_cancel_after_unresolved_before_sleep(
+    mock_client, monkeypatch, capsys, caplog
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    stub = _patch_claim_reward(monkeypatch)
+    responses = iter([
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+    ])
+    state = {"cancelled": False}
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_endBossBattle":
+            state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(3, "clanRaid_endBossBattle")]
+    assert inter_slot_calls == []
+    out = capsys.readouterr().out
+    assert "cancelled; stopping after unresolved slot 1." in out
+    assert "asgard-raid slot 1: cancelled after unresolved end" in caplog.text
+    assert [team.status for team in result.teams] == [ResponseStatus.ERROR]
+    assert result.teams[0].error == "cancelled after unresolved end"
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.error == "slot 1: cancelled after unresolved end"
+    assert result.failed_count == 1
+    assert result.attempts_after == 5
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    assert calls.count("clanRaid_getInfo") == 2  # initial + final refresh only
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 1
+    out = capsys.readouterr().out
+    assert "cancelled after unresolved end" in out
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert stub.call_count == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_unknown_attempts_cancel_before_verification_skips_get_info(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    initial = _info(attempts=5)
+    del initial["response"]["bossAttempts"]
+    responses = iter([
+        _ok(initial),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=3, damage=7)),
+    ])
+    state = {"cancelled": False}
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_endBossBattle":
+            state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+    stub = _patch_claim_reward(monkeypatch)
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    out = capsys.readouterr().out
+    assert "cancelled; stopping after unresolved slot 1." in out
+    assert result.error == "slot 1: cancelled after unresolved end"
+    assert result.teams[0].error == "cancelled after unresolved end"
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 1
+    assert result.attempts_before is None
+    assert result.attempts_after == 3
+    assert result.damage_after == 7
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    assert calls.count("clanRaid_getInfo") == 2
+    assert stub.call_count == 2
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(3, "clanRaid_endBossBattle")]
+    assert inter_slot_calls == []
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_records_cancel_when_cancelled_before_second_retry(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5)),
+    ]
+    _patch_cancel_after_retry_decision(monkeypatch, nth=2)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    out = capsys.readouterr().out
+    assert "cancelled; stopping before slot 1 retry." in out
+    assert [team.status for team in result.teams] == [ResponseStatus.SKIPPED]
+    assert result.teams[0].skip_reason == SKIP_REASON_CANCELLED
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.error is None
+    assert result.failed_count == 0
+    assert result.attempts_after == 5
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 2
+    assert calls.count("clanRaid_endBossBattle") == 2
+    assert calls.count("clanRaid_getInfo") == 4
+    assert calls.count("clanRaid_farmRatingReward") == 2
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "cancelled: slot 1" in out
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    _assert_battle_calls_no_retry(mock_call)
+
+
+@pytest.mark.parametrize("attempts", [0, -1])
+def test_run_cancelled_before_slot_when_attempts_zero_records_cancelled(
+    mock_client, monkeypatch, capsys, attempts
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=attempts)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=attempts)),
+    ]
+    monkeypatch.setattr("hw_genie.runner.is_cancelled", lambda: True)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    out = capsys.readouterr().out
+    assert "slot 1: skipped (cancelled)" in out
+    assert [team.status for team in result.teams] == [ResponseStatus.SKIPPED]
+    assert result.teams[0].skip_reason == SKIP_REASON_CANCELLED
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
     assert result.failed_count == 0
     assert result.error is None
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    summary_out = capsys.readouterr().out
+    assert "cancelled: slot 1" in summary_out
+    assert "no attempts left" not in summary_out
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    _call_names = [
+        call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list
+    ]
+    assert _call_names.count("clanRaid_farmRatingReward") == 2
+    assert _call_names.count("clanRaid_getInfo") == 2
+    assert result.attempts_after == attempts
+    _assert_battle_calls_no_retry(mock_call)
+
+
+@pytest.mark.parametrize("attempts", [0, -1])
+def test_run_attempts_zero_disabled_then_cancel_records_both(
+    mock_client, monkeypatch, capsys, attempts
+):
+    client, mock_call = mock_client
+    _register_alice()
+    set_asgard_raid_team("Alice", _team(slot=1, enabled=False))
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=attempts)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=attempts)),
+    ]
+    monkeypatch.setattr("hw_genie.runner.is_cancelled", lambda: True)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+    capsys.readouterr()
+
+    assert [team.skip_reason for team in result.teams] == [
+        SKIP_REASON_DISABLED,
+        SKIP_REASON_CANCELLED,
+    ]
+    assert result.interrupted is True
+    assert result.error is None
+    assert result.failed_count == 0
+    assert result.attempts_after == attempts
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "disabled: slot 1; cancelled: slot 2" in out
+    assert "no attempts left" not in out
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_cancelled_between_outer_check_and_slot_start_skips_start(
+    mock_client, monkeypatch, capsys
+):
+    """The inner _run_slot check closes the gap after the outer cancel check."""
+    client, mock_call = _setup_single_slot(mock_client)
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_info(attempts=5)),
+    ]
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    state = {"cancelled": False}
+    real_run_slot = asgard_raid._run_slot
+
+    def run_slot_after_cancel(*args, **kwargs):
+        state["cancelled"] = True
+        return real_run_slot(*args, **kwargs)
+
+    monkeypatch.setattr(asgard_raid, "_run_slot", run_slot_after_cancel)
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [ResponseStatus.SKIPPED]
+    assert result.teams[0].skip_reason == SKIP_REASON_CANCELLED
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.error is None
+    assert result.failed_count == 0
+    assert result.attempts_after == 5
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 0
+    assert calls.count("clanRaid_endBossBattle") == 0
+    assert calls.count("clanRaid_getInfo") == 2
+    assert stub.call_count == 2
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(1, "clanRaid_getInfo")]
+    assert inter_slot_calls == []
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_summarize_asgard_raid_attempts_zero_then_cancel_prefers_cancel_note(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=0)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=0)),
+    ]
+    _patch_cancel_when_skip_result(monkeypatch, SKIP_REASON_NO_ATTEMPTS)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+    capsys.readouterr()
+
+    assert [team.skip_reason for team in result.teams] == [
+        SKIP_REASON_NO_ATTEMPTS,
+        SKIP_REASON_CANCELLED,
+    ]
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "cancelled: slot 2" in out
+    assert "no attempts left" not in out
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    _call_names = [
+        call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list
+    ]
+    assert _call_names.count("clanRaid_farmRatingReward") == 2
+    assert _call_names.count("clanRaid_getInfo") == 2
+    assert result.attempts_after == 0
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_disabled_slot_kept_before_enabled_slot_cancelled(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = mock_client
+    _register_alice()
+    set_asgard_raid_team("Alice", _team(slot=1, enabled=False))
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5)),
+    ]
+    monkeypatch.setattr("hw_genie.runner.is_cancelled", lambda: True)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+    capsys.readouterr()
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SKIPPED,
+    ]
+    assert [team.skip_reason for team in result.teams] == [
+        SKIP_REASON_DISABLED,
+        SKIP_REASON_CANCELLED,
+    ]
+    assert result.interrupted is True
+    assert result.failed_count == 0
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "disabled: slot 1" in out
+    assert "cancelled: slot 2" in out
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_cancelled_slot_does_not_record_later_disabled_team(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, enabled=False))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5)),
+    ]
+    monkeypatch.setattr("hw_genie.runner.is_cancelled", lambda: True)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+    capsys.readouterr()
+
+    assert [team.slot for team in result.teams] == [1]
+    assert result.teams[0].status == ResponseStatus.SKIPPED
+    assert result.teams[0].skip_reason == SKIP_REASON_CANCELLED
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 0
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_farmRatingReward") == 2
+    assert calls.count("clanRaid_getInfo") == 2
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "cancelled: slot 1" in out
+    assert "disabled" not in out
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_error_slot_does_not_record_later_disabled_team(
+    mock_client, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, enabled=False))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=4)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=4, damage=12)),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+    capsys.readouterr()
+
+    assert [team.slot for team in result.teams] == [1]
+    assert result.teams[0].status == ResponseStatus.ERROR
+    assert result.error == "slot 1: end not auto-simulated (attempt consumed)"
+    assert result.failed_count == 1
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.attempts_after == 4
+    assert result.damage_after == 12
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_farmRatingReward") == 2
+    assert calls.count("clanRaid_getInfo") == 3
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 1
+    out = capsys.readouterr().out
+    assert "disabled" not in out
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_success_with_disabled_team_summary_notes_disabled(
+    mock_client, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, enabled=False))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=4, damage=10)),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+    capsys.readouterr()
+
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "disabled: slot 2" in out
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_not_available_skip_then_unresolved_retry_keeps_expected_attempts(
+    mock_client,
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _err("NotAvailable"),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=4, damage=10)),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.teams[0].skip_reason == SKIP_REASON_ALREADY_USED
+    assert result.teams[1].damage == 10
+    assert result.failed_count == 0
+    assert result.attempts_after == 4
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 3
+    assert calls.count("clanRaid_endBossBattle") == 2
+    assert calls.count("clanRaid_getInfo") == 3
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_cancelled_before_slot_when_attempts_exhausted_mid_run(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    responses = iter([
+        _ok(_info(attempts=1)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=0, damage=10)),
+    ])
+    state = {"cancelled": False}
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_endBossBattle":
+            state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    out = capsys.readouterr().out
+    assert "slot 2: skipped (cancelled)" in out
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SKIPPED,
+    ]
+    assert result.teams[1].skip_reason == SKIP_REASON_CANCELLED
+    assert result.teams[1].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 0
+    assert result.attempts_after == 0
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    _call_names = [
+        call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list
+    ]
+    assert _call_names.count("clanRaid_farmRatingReward") == 2
+    assert _call_names.count("clanRaid_getInfo") == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_no_attempts_skip_and_cancel_coexist_in_summary(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    set_asgard_raid_team("Alice", _team(slot=3, heroes=(37, 42, 4, 56, 16)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=1)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=0, damage=10)),
+    ]
+    _patch_cancel_when_skip_result(monkeypatch, SKIP_REASON_NO_ATTEMPTS)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+    capsys.readouterr()
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SKIPPED,
+    ]
+    assert [team.skip_reason for team in result.teams] == [
+        None,
+        SKIP_REASON_NO_ATTEMPTS,
+        SKIP_REASON_CANCELLED,
+    ]
+    assert result.teams[2].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 0
+    assert result.attempts_after == 0
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "no attempts left: slot 2; cancelled: slot 3" in out
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_retry_start_not_available_is_error(mock_client, capsys):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _err("NotAvailable"),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5, damage=12)),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    out = capsys.readouterr().out
+    assert "retry start NotAvailable" in out
+    assert [team.status for team in result.teams] == [ResponseStatus.ERROR]
+    assert result.error == (
+        "slot 1: end not auto-simulated (retry start NotAvailable)"
+    )
+    assert result.failed_count == 1
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.attempts_after == 5
+    assert result.damage_after == 12
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 2
+    assert calls.count("clanRaid_endBossBattle") == 1
+    assert calls.count("clanRaid_farmRatingReward") == 2
+    assert calls.count("clanRaid_getInfo") == 3
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_missing_battle_suffix_uses_latest_successful_start(
+    mock_client,
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok({"response": {}}),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=4)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=4)),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    detail = "end not auto-simulated (attempt consumed)"
+    assert result.error == f"slot 1: {detail}"
+    assert result.teams[0].status == ResponseStatus.ERROR
+    assert result.teams[0].error == detail
+    assert result.failed_count == 1
+    assert result.attempts_after == 4
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 2
+    assert calls.count("clanRaid_endBossBattle") == 2
+    assert calls.count("clanRaid_getInfo") == 4
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_retry_consumed_end_uses_observed_attempt_when_refresh_fails(
+    mock_client,
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=4)),
+        _reward_ok(),
+        _reward_ok(),
+        _err("NotAvailable"),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.teams[0].status == ResponseStatus.ERROR
+    assert result.error == "slot 1: end not auto-simulated (attempt consumed)"
+    assert result.failed_count == 1
+    assert result.attempts_after == 4
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 2
+    assert calls.count("clanRaid_endBossBattle") == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_records_skipped_when_cancelled_before_first_slot(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5)),
+    ]
+    monkeypatch.setattr("hw_genie.runner.is_cancelled", lambda: True)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    out = capsys.readouterr().out
+    assert "cancelled; stopping before slot 1." in out
+    assert "slot 1: skipped (cancelled)" in out
+    assert [team.status for team in result.teams] == [ResponseStatus.SKIPPED]
+    assert len(result.teams) == 1
+    assert result.teams[0].slot == 1
+    assert result.teams[0].skip_reason == SKIP_REASON_CANCELLED
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 0
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert "clanRaid_startBossBattle" not in calls
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "cancelled: slot 1" in out
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    _call_names = [
+        call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list
+    ]
+    assert _call_names.count("clanRaid_farmRatingReward") == 2
+    assert _call_names.count("clanRaid_getInfo") == 2
+    assert result.attempts_after == 5
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_cancelled_before_slot2_keeps_slot1_and_skips_slot2(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    set_asgard_raid_team("Alice", _team(slot=3, heroes=(37, 42, 4, 56, 16)))
+    stub = _patch_claim_reward(monkeypatch)
+    responses = iter([
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_info(attempts=4, damage=10)),
+    ])
+    state = {"cancelled": False}
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_endBossBattle":
+            state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SKIPPED,
+    ]
+    assert result.teams[0].slot == 1
+    assert result.teams[0].damage == 10
+    assert result.teams[1].slot == 2
+    assert result.teams[1].skip_reason == SKIP_REASON_CANCELLED
+    assert result.failed_count == 0
+    assert result.attempts_after == 4
+    # No inter-slot sleep when cancelled; only the post-loop pre-reward sleep.
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(3, "clanRaid_endBossBattle")]
+    assert inter_slot_calls == []
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "cancelled: slot 2" in out
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    _call_names = [
+        call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list
+    ]
+    assert _call_names.count("clanRaid_getInfo") == 2
+    assert result.attempts_after == 4
+    assert stub.call_count == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_not_available_with_cancel_requested_during_start_is_already_used(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    stub = _patch_claim_reward(monkeypatch)
+    responses = iter([
+        _ok(_info(attempts=5)),
+        _err("NotAvailable"),
+        _ok(_info(attempts=5)),
+    ])
+    state = {"cancelled": False}
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_startBossBattle":
+            state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SKIPPED,
+    ]
+    assert [team.skip_reason for team in result.teams] == [
+        SKIP_REASON_ALREADY_USED,
+        SKIP_REASON_CANCELLED,
+    ]
+    assert result.error is None
+    assert result.all_enabled_not_available is False
+    assert result.interrupted is True
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(2, "clanRaid_startBossBattle")]
+    assert inter_slot_calls == []
+    out = capsys.readouterr().out
+    assert "cancelled; stopping before slot 2" in out
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    _call_names = [
+        call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list
+    ]
+    assert _call_names.count("clanRaid_getInfo") == 2
+    assert result.attempts_after == 5
+    assert stub.call_count == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_single_slot_not_available_with_cancel_during_start_is_error(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    stub = _patch_claim_reward(monkeypatch)
+    responses = iter([
+        _ok(_info(attempts=5)),
+        _err("NotAvailable"),
+        _ok(_info(attempts=5)),
+    ])
+    state = {"cancelled": False}
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_startBossBattle":
+            state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert len(result.teams) == 1
+    assert result.teams[0].status == ResponseStatus.SKIPPED
+    assert result.teams[0].skip_reason == SKIP_REASON_ALREADY_USED
+    assert result.teams[0].cancelled is False
+    assert result.error == ALL_ENABLED_TEAMS_SKIPPED_ERROR
+    assert result.all_enabled_not_available is True
+    assert result.interrupted is False
+    assert result.failed_count == 0
+    assert result.attempts_after == 5
+    assert stub.call_count == 2
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 1
+    summary_out = capsys.readouterr().out
+    assert ALL_ENABLED_TEAMS_SKIPPED_ERROR in summary_out
+    assert "interrupted" not in summary_out
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_getInfo") == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_cancel_after_not_available_before_inter_slot_sleep_cancels_next(
+    mock_client, monkeypatch, capsys
+):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _err("NotAvailable"),
+        _ok(_info(attempts=5)),
+    ]
+    state = {"cancelled": False}
+    real_has_next = asgard_raid._has_next_enabled_start
+
+    def has_next_then_cancel(*args, **kwargs):
+        has_next = real_has_next(*args, **kwargs)
+        state["cancelled"] = True
+        return has_next
+
+    monkeypatch.setattr(
+        asgard_raid, "_has_next_enabled_start", has_next_then_cancel
+    )
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SKIPPED,
+    ]
+    assert [team.skip_reason for team in result.teams] == [
+        SKIP_REASON_ALREADY_USED,
+        SKIP_REASON_CANCELLED,
+    ]
+    assert result.error is None
+    assert result.all_enabled_not_available is False
+    assert result.interrupted is True
+    assert result.failed_count == 0
+    assert result.attempts_after == 5
+    assert stub.call_count == 2
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(2, "clanRaid_startBossBattle")]
+    assert inter_slot_calls == []
+    out = capsys.readouterr().out
+    assert "cancelled; stopping before slot 2" in out
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_getInfo") == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_single_slot_success_has_single_pre_reward_sleep(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_info(attempts=4, damage=10)),
+    ]
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.teams[0].status == ResponseStatus.SUCCESS
+    assert stub.call_count == 2
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.attempts_after == 4
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_getInfo") == 2
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(3, "clanRaid_endBossBattle")]
+    assert inter_slot_calls == []
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_single_slot_not_available_skip_has_single_pre_reward_sleep(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _err("NotAvailable"),
+        _ok(_info(attempts=5)),
+    ]
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.teams[0].status == ResponseStatus.SKIPPED
+    assert result.error == ALL_ENABLED_TEAMS_SKIPPED_ERROR
+    assert stub.call_count == 2
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.attempts_after == 5
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_getInfo") == 2
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(2, "clanRaid_startBossBattle")]
+    assert inter_slot_calls == []
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_not_available_skip_skips_inter_slot_sleep_with_trailing_disabled(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, enabled=False))
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _err("NotAvailable"),
+        _ok(_info(attempts=5)),
+    ]
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SKIPPED,
+    ]
+    assert [team.skip_reason for team in result.teams] == [
+        SKIP_REASON_ALREADY_USED,
+        SKIP_REASON_DISABLED,
+    ]
+    assert result.error == ALL_ENABLED_TEAMS_SKIPPED_ERROR
+    assert result.attempts_after == 5
+    assert stub.call_count == 2
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(2, "clanRaid_startBossBattle")]
+    assert inter_slot_calls == []
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_getInfo") == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_success_sleep_skipped_when_next_team_disabled(mock_client, monkeypatch):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, enabled=False))
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_info(attempts=4, damage=10)),
+    ]
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SKIPPED,
+    ]
+    assert sleep_events == [(3, "clanRaid_endBossBattle")]
+    assert client.sleep.call_count == 1
+    assert inter_slot_calls == []
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    _call_names = [
+        call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list
+    ]
+    assert _call_names.count("clanRaid_getInfo") == 2
+    assert result.attempts_after == 4
+    assert stub.call_count == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_success_sleep_skipped_when_next_team_has_no_attempts(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=1)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_info(attempts=0, damage=10)),
+    ]
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SKIPPED,
+    ]
+    assert result.teams[1].skip_reason == SKIP_REASON_NO_ATTEMPTS
+    assert sleep_events == [(3, "clanRaid_endBossBattle")]
+    assert client.sleep.call_count == 1
+    assert inter_slot_calls == []
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    _call_names = [
+        call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list
+    ]
+    assert _call_names.count("clanRaid_getInfo") == 2
+    assert result.attempts_after == 0
+    assert stub.call_count == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_success_sleep_added_when_next_team_enabled(mock_client, monkeypatch):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=2)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_start_detail()),
+        _ok(_end_detail(20)),
+        _ok(_info(attempts=0, damage=30)),
+    ]
+    sleep_events, _ = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert sleep_events == [
+        (3, "clanRaid_endBossBattle"),
+        (5, "clanRaid_endBossBattle"),
+    ]
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    _call_names = [
+        call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list
+    ]
+    assert _call_names.count("clanRaid_getInfo") == 2
+    assert result.attempts_after == 0
+    assert stub.call_count == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_success_sleep_added_when_disabled_then_enabled(mock_client, monkeypatch):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, enabled=False))
+    set_asgard_raid_team(
+        "Alice", _team(slot=3, heroes=(13, 46, 40, 64, 29))
+    )
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=2)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_start_detail()),
+        _ok(_end_detail(20)),
+        _ok(_info(attempts=0, damage=30)),
+    ]
+    sleep_events, _ = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SUCCESS,
+    ]
+    assert sleep_events == [
+        (3, "clanRaid_endBossBattle"),
+        (5, "clanRaid_endBossBattle"),
+    ]
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    _call_names = [
+        call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list
+    ]
+    assert _call_names.count("clanRaid_getInfo") == 2
+    assert result.attempts_after == 0
+    assert stub.call_count == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_not_available_sleep_added_when_disabled_then_enabled(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, enabled=False))
+    set_asgard_raid_team(
+        "Alice", _team(slot=3, heroes=(13, 46, 40, 64, 29))
+    )
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=2)),
+        _err("NotAvailable"),
+        _ok(_start_detail()),
+        _ok(_end_detail(20)),
+        _ok(_info(attempts=1, damage=20)),
+    ]
+    sleep_events, _ = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.teams[0].skip_reason == SKIP_REASON_ALREADY_USED
+    assert result.teams[1].skip_reason == SKIP_REASON_DISABLED
+    assert sleep_events == [
+        (2, "clanRaid_startBossBattle"),
+        (4, "clanRaid_endBossBattle"),
+    ]
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    _call_names = [
+        call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list
+    ]
+    assert _call_names.count("clanRaid_getInfo") == 2
+    assert result.attempts_after == 1
+    assert stub.call_count == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_not_available_sleep_added_when_attempts_unknown(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    initial = _info(attempts=5)
+    del initial["response"]["bossAttempts"]
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(initial),
+        _err("NotAvailable"),
+        _ok(_start_detail()),
+        _ok(_end_detail(20)),
+        _ok(_info(attempts=4, damage=20)),
+    ]
+    sleep_events, _ = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.teams[0].skip_reason == SKIP_REASON_ALREADY_USED
+    assert result.attempts_before is None
+    assert result.attempts_after == 4
+    assert sleep_events == [
+        (2, "clanRaid_startBossBattle"),
+        (4, "clanRaid_endBossBattle"),
+    ]
+    assert stub.call_count == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_success_with_attempts_unknown_sleeps_between_slots(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    initial = _info(attempts=5)
+    del initial["response"]["bossAttempts"]
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(initial),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_start_detail()),
+        _ok(_end_detail(20)),
+        _ok(_info(attempts=4, damage=30)),
+    ]
+    sleep_events, _ = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.total_damage == 30
+    assert result.attempts_before is None
+    assert result.attempts_after == 4
+    assert client.sleep.call_count == 2
+    assert sleep_events == [
+        (3, "clanRaid_endBossBattle"),
+        (5, "clanRaid_endBossBattle"),
+    ]
+    assert stub.call_count == 2
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 2
+    assert calls.count("clanRaid_endBossBattle") == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_retry_success_then_next_slot_has_three_sleeps(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_start_detail()),
+        _ok(_end_detail(20)),
+        _ok(_info(attempts=3, damage=30)),
+    ]
+    sleep_events, _ = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.total_damage == 30
+    assert result.attempts_after == 3
+    assert client.sleep.call_count == 3
+    assert sleep_events == [
+        (3, "clanRaid_endBossBattle"),
+        (6, "clanRaid_endBossBattle"),
+        (8, "clanRaid_endBossBattle"),
+    ]
+    assert stub.call_count == 2
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 3
+    assert calls.count("clanRaid_endBossBattle") == 3
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_slot_private_not_available_skips_sleep_when_attempts_exhausted(
+    mock_client,
+):
+    """Private helper contract; public path is covered by run-level tests."""
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    client, mock_call = mock_client
+    _register_alice()
+    team = _team(slot=1)
+    next_team = _team(slot=2, heroes=(13, 46, 40, 64, 29))
+    result = AsgardRaidRunResult(
+        boss="maestro", dry_run=False, attempts_before=0
+    )
+    mock_call.side_effect = [_err("NotAvailable")]
+    client.sleep = MagicMock()
+
+    team_result, spent, stop = asgard_raid._run_slot(
+        client,
+        team,
+        result,
+        teams=[team, next_team],
+        team_index=0,
+        expected_attempts=0,
+        spent_attempts=0,
+    )
+
+    assert team_result.status == ResponseStatus.SKIPPED
+    assert team_result.skip_reason == SKIP_REASON_ALREADY_USED
+    assert spent == 0
+    assert stop is False
+    assert client.sleep.call_count == 0
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_cancelled_during_inter_slot_sleep_marks_next_slot_cancelled(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_info(attempts=4, damage=10)),
+    ]
+    _patch_cancel_after_next_start_sleep(monkeypatch, client)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SKIPPED,
+    ]
+    assert result.teams[1].skip_reason == SKIP_REASON_CANCELLED
+    assert result.teams[1].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 0
+    assert result.error is None
+    assert result.attempts_after == 4
+    assert client.sleep.call_count == 2  # inter-slot wait completes + post-loop
+    assert stub.call_count == 2
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_inter_slot_cancel_after_success_with_disabled_then_enabled(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, enabled=False))
+    set_asgard_raid_team("Alice", _team(slot=3, heroes=(13, 46, 40, 64, 29)))
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_info(attempts=4, damage=10)),
+    ]
+    _patch_cancel_after_next_start_sleep(monkeypatch, client)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+    capsys.readouterr()
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SKIPPED,
+    ]
+    assert [team.skip_reason for team in result.teams] == [
+        None,
+        SKIP_REASON_DISABLED,
+        SKIP_REASON_CANCELLED,
+    ]
+    assert result.teams[1].cancelled is False
+    assert result.teams[2].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 0
+    assert result.error is None
+    assert result.attempts_after == 4
+    assert client.sleep.call_count == 2
+    assert stub.call_count == 2
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "disabled: slot 2; cancelled: slot 3" in out
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_cancelled_during_not_available_inter_slot_sleep_cancels_next(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _err("NotAvailable"),
+        _ok(_info(attempts=5)),
+    ]
+    _patch_cancel_after_next_start_sleep(monkeypatch, client)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SKIPPED,
+    ]
+    assert [team.skip_reason for team in result.teams] == [
+        SKIP_REASON_ALREADY_USED,
+        SKIP_REASON_CANCELLED,
+    ]
+    assert result.teams[1].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 0
+    assert result.error is None
+    assert result.attempts_after == 5
+    assert client.sleep.call_count == 2  # inter-slot wait completes + post-loop
+    assert stub.call_count == 2
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 0
+    assert calls.count("clanRaid_getInfo") == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_missing_battle_with_verification_sleep_cancel_appends_suffix(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok({"response": {}}),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+    ]
+    _patch_cancel_on_verification_sleep(monkeypatch, client)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == (
+        "slot 1: cancelled after unresolved end; start response missing battle"
+    )
+    assert result.teams[0].error == (
+        "cancelled after unresolved end; start response missing battle"
+    )
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 1
+    assert result.attempts_after == 5
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    assert calls.count("clanRaid_getInfo") == 2
+    assert stub.call_count == 2
+    assert client.sleep.call_count == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_missing_battle_cancel_after_verification_rpc_result_appends_suffix(
+    mock_client, monkeypatch
+):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok({"response": {}}),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5)),
+    ]
+    state = {"cancelled": False}
+    real_fetch = asgard_raid._fetch_boss_attempts
+
+    def fetch_then_cancel(target_client, *, slot):
+        info = real_fetch(target_client, slot=slot)
+        state["cancelled"] = True
+        return info
+
+    monkeypatch.setattr(asgard_raid, "_fetch_boss_attempts", fetch_then_cancel)
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == (
+        "slot 1: cancelled after unresolved end; start response missing battle"
+    )
+    assert result.teams[0].error == (
+        "cancelled after unresolved end; start response missing battle"
+    )
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 1
+    assert result.attempts_after == 5
+    _assert_battle_calls_no_retry(mock_call)
+
+
+@pytest.mark.parametrize(
+    ("attempts_now", "expected_error"),
+    [
+        (
+            4,
+            "slot 1: cancelled after unresolved end (attempt consumed)",
+        ),
+        (5, "slot 1: cancelled after unresolved end"),
+        (
+            6,
+            "slot 1: cancelled after unresolved end "
+            "(bossAttempts=6, expected=5)",
+        ),
+    ],
+)
+def test_run_records_cancel_after_verification_rpc_result_before_retry_decision(
+    mock_client, monkeypatch, capsys, attempts_now, expected_error
+):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=attempts_now)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=attempts_now, damage=12)),
+    ]
+    state = {"cancelled": False}
+    real_fetch = asgard_raid._fetch_boss_attempts
+
+    def fetch_then_cancel(target_client, *, slot):
+        info = real_fetch(target_client, slot=slot)
+        state["cancelled"] = True
+        return info
+
+    monkeypatch.setattr(asgard_raid, "_fetch_boss_attempts", fetch_then_cancel)
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    out = capsys.readouterr().out
+    assert "cancelled; stopping after unresolved slot 1." in out
+    assert "retrying (" not in out
+    assert [team.status for team in result.teams] == [ResponseStatus.ERROR]
+    assert result.teams[0].error == expected_error.removeprefix("slot 1: ")
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.error == expected_error
+    assert result.failed_count == 1
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.attempts_after == attempts_now
+    assert result.damage_after == 12
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    assert calls.count("clanRaid_farmRatingReward") == 2
+    assert calls.count("clanRaid_getInfo") == 3
+    _assert_battle_calls_no_retry(mock_call)
+
+
+@pytest.mark.parametrize(
+    (
+        "responses_factory",
+        "detail",
+        "attempts_before",
+        "attempts_after",
+        "damage_after",
+        "start_count",
+        "end_count",
+        "get_info_count",
+    ),
+    [
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok(_start_detail()),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=4)),
+                _reward_ok(),
+                _reward_ok(),
+                _err("NotAvailable"),
+            ],
+            "cancelled after unresolved end (attempt consumed)",
+            5,
+            4,
+            None,
+            1,
+            1,
+            3,
+        ),
+        (
+            lambda: [
+                _ok(_info_missing_attempts(attempts=5)),
+                _ok(_start_detail()),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=3, damage=7)),
+            ],
+            "cancelled after unresolved end (bossAttempts before run unknown)",
+            None,
+            3,
+            7,
+            1,
+            1,
+            2,
+        ),
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok(_start_detail()),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=5)),
+                _ok(_start_detail()),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=5)),
+                _ok(_start_detail()),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=5)),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=5)),
+            ],
+            "cancelled after unresolved end (retries exhausted)",
+            5,
+            5,
+            None,
+            3,
+            3,
+            5,
+        ),
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok(_start_detail()),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _err("NotAvailable"),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=5)),
+            ],
+            "cancelled after unresolved end (bossAttempts could not be verified)",
+            5,
+            5,
+            None,
+            1,
+            1,
+            3,
+        ),
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok(_start_detail()),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=6)),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=6)),
+            ],
+            "cancelled after unresolved end (bossAttempts=6, expected=5)",
+            5,
+            6,
+            None,
+            1,
+            1,
+            3,
+        ),
+        (
+            lambda: [
+                _ok(_info(attempts=5)),
+                _ok({"response": {}}),
+                _ok(_end_detail(0, "", after_invalid=False)),
+                _ok(_info(attempts=4)),
+                _reward_ok(),
+                _reward_ok(),
+                _ok(_info(attempts=4)),
+            ],
+            "cancelled after unresolved end (attempt consumed); "
+            "start response missing battle",
+            5,
+            4,
+            None,
+            1,
+            1,
+            3,
+        ),
+    ],
+)
+def test_run_terminal_cancellations_include_detail(
+    single_slot,
+    monkeypatch,
+    responses_factory,
+    detail,
+    attempts_before,
+    attempts_after,
+    damage_after,
+    start_count,
+    end_count,
+    get_info_count,
+):
+    client, mock_call = single_slot
+    mock_call.side_effect = responses_factory()
+    _patch_cancel_on_terminal_check(monkeypatch)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == f"slot 1: {detail}"
+    assert result.teams[0].error == detail
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 1
+    if attempts_before is None:
+        assert result.attempts_before is None
+    else:
+        assert result.attempts_before == attempts_before
+    assert result.attempts_after == attempts_after
+    if damage_after is not None:
+        assert result.damage_after == damage_after
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == start_count
+    assert calls.count("clanRaid_endBossBattle") == end_count
+    assert calls.count("clanRaid_farmRatingReward") == 2
+    assert calls.count("clanRaid_getInfo") == get_info_count
+    _assert_battle_calls_no_retry(mock_call)
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_run_end_failure_with_cancel_requested_is_not_interrupted(
+    single_slot, monkeypatch, retry
+):
+    from hw_genie.main import _build_run_log_summary
+
+    client, mock_call = single_slot
+    stub = _patch_claim_reward(monkeypatch)
+    if retry:
+        responses = iter([
+            _ok(_info(attempts=5)),
+            _ok(_start_detail()),
+            _ok(_end_detail(0, "", after_invalid=False)),
+            _ok(_info(attempts=5)),
+            _ok(_start_detail()),
+            _err("Invalid battle"),
+            _ok(_info(attempts=5)),
+        ])
+    else:
+        responses = iter([
+            _ok(_info(attempts=5)),
+            _ok(_start_detail()),
+            _err("Invalid battle"),
+            _ok(_info(attempts=5)),
+        ])
+    state = {"cancelled": False, "start_calls": 0}
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_startBossBattle":
+            state["start_calls"] += 1
+            if not retry or state["start_calls"] == 2:
+                state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == "end failed for slot 1: Invalid battle"
+    assert result.teams[0].status == ResponseStatus.ERROR
+    assert result.teams[0].error == "end failed: Invalid battle"
+    assert result.teams[0].cancelled is False
+    assert result.interrupted is False
+    assert result.failed_count == 1
+    assert result.attempts_after == 5
+    assert stub.call_count == 2
+    entries, summary = _build_run_log_summary("asgard-raid", {"a": (result, None)})
+    assert entries == [
+        {
+            "account": "a",
+            "ok": False,
+            "error": "end failed for slot 1: Invalid battle",
+            "interrupted": False,
+        }
+    ]
+    assert summary == (
+        "1 account(s) failed: a (end failed for slot 1: Invalid battle)"
+    )
+    _assert_battle_calls_no_retry(mock_call)
+
+
+@pytest.mark.parametrize(
+    ("error_name", "expected_error", "expected_status"),
+    [
+        (
+            "InvalidTeam",
+            "start failed for slot 1: InvalidTeam",
+            ResponseStatus.ERROR,
+        ),
+        (
+            "NotAvailable",
+            ALL_ENABLED_TEAMS_SKIPPED_ERROR,
+            ResponseStatus.SKIPPED,
+        ),
+    ],
+)
+def test_run_initial_start_failure_ignores_cancel_request(
+    mock_client, monkeypatch, error_name, expected_error, expected_status
+):
+    from hw_genie.main import _build_run_log_summary
+
+    client, mock_call = _setup_single_slot(mock_client)
+    stub = _patch_claim_reward(monkeypatch)
+    responses = iter([
+        _ok(_info(attempts=5)),
+        _err(error_name),
+        _ok(_info(attempts=5)),
+    ])
+    state = {"cancelled": False}
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_startBossBattle":
+            state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == expected_error
+    assert result.teams[0].status == expected_status
+    assert result.teams[0].cancelled is False
+    assert result.interrupted is False
+    assert result.attempts_after == 5
+    assert stub.call_count == 2
+    if error_name == "InvalidTeam":
+        assert result.teams[0].error == "start failed: InvalidTeam"
+        assert result.failed_count == 1
+    else:
+        assert result.teams[0].skip_reason == SKIP_REASON_ALREADY_USED
+        assert result.failed_count == 0
+        assert result.all_enabled_not_available is True
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 0
+    assert calls.count("clanRaid_getInfo") == 2
+    entries, summary = _build_run_log_summary("asgard-raid", {"a": (result, None)})
+    assert entries == [
+        {
+            "account": "a",
+            "ok": False,
+            "error": expected_error,
+            "interrupted": False,
+        }
+    ]
+    assert summary == f"1 account(s) failed: a ({expected_error})"
+    _assert_battle_calls_no_retry(mock_call)
+
+
+@pytest.mark.parametrize(
+    ("error_name", "expected_detail"),
+    [
+        ("NotAvailable", "retry start NotAvailable"),
+        ("InvalidTeam", "retry start failed: InvalidTeam"),
+    ],
+)
+def test_run_retry_start_error_with_cancel_requested_not_interrupted(
+    mock_client, monkeypatch, error_name, expected_detail
+):
+    from hw_genie.main import _build_run_log_summary
+
+    client, mock_call = _setup_single_slot(mock_client)
+    stub = _patch_claim_reward(monkeypatch)
+    responses = iter([
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _err(error_name),
+        _ok(_info(attempts=5)),
+    ])
+    state = _patch_cancel_on_retry_start(monkeypatch)
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_startBossBattle" and state["next_start_is_retry"]:
+            state["next_start_is_retry"] = False
+            state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    detail = f"end not auto-simulated ({expected_detail})"
+    expected_error = f"slot 1: {detail}"
+    assert result.error == expected_error
+    assert result.teams[0].status == ResponseStatus.ERROR
+    assert result.teams[0].error == detail
+    assert result.teams[0].cancelled is False
+    assert result.interrupted is False
+    assert result.failed_count == 1
+    assert result.attempts_after == 5
+    assert stub.call_count == 2
+    entries, summary = _build_run_log_summary("asgard-raid", {"a": (result, None)})
+    assert entries == [
+        {
+            "account": "a",
+            "ok": False,
+            "error": expected_error,
+            "interrupted": False,
+        }
+    ]
+    assert summary == f"1 account(s) failed: a ({expected_error})"
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_retries_exhausted_cancel_after_final_verification_rpc(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5, damage=12)),
+    ]
+    _patch_cancel_on_final_verification_fetch(monkeypatch)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    detail = "cancelled after unresolved end (retries exhausted)"
+    assert result.error == f"slot 1: {detail}"
+    assert result.teams[0].error == detail
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 1
+    assert result.attempts_after == 5
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 3
+    assert calls.count("clanRaid_endBossBattle") == 3
+    assert calls.count("clanRaid_farmRatingReward") == 2
+    assert calls.count("clanRaid_getInfo") == 5
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_verification_rpc_failure_with_cancel_returns_cancelled(
+    mock_client, monkeypatch
+):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _err("NotAvailable"),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5)),
+    ]
+    state = {"cancelled": False}
+    real_fetch = asgard_raid._fetch_boss_attempts
+
+    def fetch_fail_then_cancel(target_client, *, slot):
+        info = real_fetch(target_client, slot=slot)
+        state["cancelled"] = True
+        return info
+
+    monkeypatch.setattr(
+        asgard_raid, "_fetch_boss_attempts", fetch_fail_then_cancel
+    )
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    detail = (
+        "cancelled after unresolved end "
+        "(bossAttempts could not be verified)"
+    )
+    assert result.error == f"slot 1: {detail}"
+    assert result.teams[0].error == detail
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 1
+    assert result.attempts_after == 5
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    assert calls.count("clanRaid_farmRatingReward") == 2
+    assert calls.count("clanRaid_getInfo") == 3
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_missing_battle_suffix_when_attempts_before_run_unknown(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    initial = _info(attempts=5)
+    del initial["response"]["bossAttempts"]
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [
+        _ok(initial),
+        _ok({"response": {}}),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+    ]
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    detail = (
+        "end not auto-simulated "
+        "(bossAttempts before run unknown; start response missing battle)"
+    )
+    assert result.error == f"slot 1: {detail}"
+    assert result.teams[0].status == ResponseStatus.ERROR
+    assert result.teams[0].error == detail
+    assert result.failed_count == 1
+    assert result.attempts_after == 5
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    assert calls.count("clanRaid_getInfo") == 2
+    assert stub.call_count == 2
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(3, "clanRaid_endBossBattle")]
+    assert inter_slot_calls == []
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_no_teams_with_cancel_does_not_mark_interrupted(mock_client, monkeypatch):
+    client, mock_call = mock_client
+    _register_alice()
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [_ok(_info(attempts=5)), _ok(_info(attempts=5))]
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+    monkeypatch.setattr("hw_genie.runner.is_cancelled", lambda: True)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.teams == []
+    assert result.interrupted is False
+    assert result.failed_count == 0
+    assert result.error is None
+    assert [r.status for r in result.rewards] == [ResponseStatus.SUCCESS] * 2
+    assert stub.call_count == 2
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(1, "clanRaid_getInfo")]
+    assert inter_slot_calls == []
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_all_disabled_with_cancel_does_not_mark_interrupted(
+    mock_client, monkeypatch
+):
+    client, mock_call = mock_client
+    _register_alice()
+    set_asgard_raid_team("Alice", _team(slot=1, enabled=False))
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [_ok(_info(attempts=5)), _ok(_info(attempts=5))]
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+    monkeypatch.setattr("hw_genie.runner.is_cancelled", lambda: True)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [ResponseStatus.SKIPPED]
+    assert result.teams[0].skip_reason == SKIP_REASON_DISABLED
+    assert result.teams[0].cancelled is False
+    assert result.interrupted is False
+    assert result.failed_count == 0
+    assert [r.status for r in result.rewards] == [ResponseStatus.SUCCESS] * 2
+    assert stub.call_count == 2
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(1, "clanRaid_getInfo")]
+    assert inter_slot_calls == []
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_cancel_during_initial_get_info_cancels_first_enabled_slot(
+    mock_client, monkeypatch
+):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    client, mock_call = mock_client
+    _register_alice()
+    set_asgard_raid_team("Alice", _team(slot=1, enabled=False))
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5)),
+    ]
+    state = {"cancelled": False}
+    real_fetch = asgard_raid.fetch_clan_raid_info
+
+    def fetch_then_cancel(target_client):
+        info = real_fetch(target_client)
+        state["cancelled"] = True
+        return info
+
+    monkeypatch.setattr(asgard_raid, "fetch_clan_raid_info", fetch_then_cancel)
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SKIPPED,
+    ]
+    assert result.teams[0].skip_reason == SKIP_REASON_DISABLED
+    assert result.teams[1].slot == 2
+    assert result.teams[1].skip_reason == SKIP_REASON_CANCELLED
+    assert result.interrupted is True
+    assert result.failed_count == 0
+    assert result.error is None
+    assert result.attempts_after == 5
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_getInfo") == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_sends_end_when_cancelled_during_start_and_skips_next_slot(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    _patch_claim_reward(monkeypatch)
+    responses = iter([
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_info(attempts=4, damage=10)),
+    ])
+    state = {"cancelled": False}
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_startBossBattle":
+            state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SKIPPED,
+    ]
+    assert result.teams[0].damage == 10
+    assert result.teams[1].slot == 2
+    assert result.teams[1].skip_reason == SKIP_REASON_CANCELLED
+    assert result.interrupted is True
+    out = capsys.readouterr().out
+    assert "cancelled; stopping before slot 2." in out
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_cancel_during_start_with_unresolved_end_stops_without_verify(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    stub = _patch_claim_reward(monkeypatch)
+    responses = iter([
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+    ])
+    state = {"cancelled": False}
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_startBossBattle":
+            state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == "slot 1: cancelled after unresolved end"
+    assert result.teams[0].error == "cancelled after unresolved end"
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 1
+    assert result.attempts_after == 5
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(3, "clanRaid_endBossBattle")]
+    assert inter_slot_calls == []
+    assert stub.call_count == 2
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    assert calls.count("clanRaid_getInfo") == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_sends_end_when_cancelled_during_retry_start(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    stub = _patch_claim_reward(monkeypatch)
+    responses = iter([
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_info(attempts=4, damage=10)),
+    ])
+    state = _patch_cancel_on_retry_start(monkeypatch)
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_startBossBattle" and state["next_start_is_retry"]:
+            state["next_start_is_retry"] = False
+            state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 2
+    assert calls.count("clanRaid_endBossBattle") == 2
+    assert result.teams[0].status == ResponseStatus.SUCCESS
+    assert result.teams[0].damage == 10
+    assert result.teams[0].cancelled is False
+    assert result.interrupted is False
+    assert result.error is None
+    assert result.failed_count == 0
+    assert result.attempts_after == 4
+    assert stub.call_count == 2
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_cancel_during_retry_start_with_unresolved_end_returns_error(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    stub = _patch_claim_reward(monkeypatch)
+    responses = iter([
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=5)),
+    ])
+    state = _patch_cancel_on_retry_start(monkeypatch)
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_startBossBattle" and state["next_start_is_retry"]:
+            state["next_start_is_retry"] = False
+            state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == "slot 1: cancelled after unresolved end"
+    assert result.teams[0].error == "cancelled after unresolved end"
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 1
+    assert result.attempts_after == 5
+    assert stub.call_count == 2
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 2
+    assert calls.count("clanRaid_endBossBattle") == 2
+    assert calls.count("clanRaid_getInfo") == 3
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_single_slot_cancel_during_start_confirmed_end_not_interrupted(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    stub = _patch_claim_reward(monkeypatch)
+    responses = iter([
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_info(attempts=4, damage=10)),
+    ])
+    state = {"cancelled": False}
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_startBossBattle":
+            state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [ResponseStatus.SUCCESS]
+    assert result.teams[0].damage == 10
+    assert result.interrupted is False
+    assert result.error is None
+    assert result.failed_count == 0
+    assert result.attempts_after == 4
+    assert stub.call_count == 2
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_single_slot_cancel_after_confirmed_end_not_interrupted(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    stub = _patch_claim_reward(monkeypatch)
+    responses = iter([
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _ok(_info(attempts=4, damage=10)),
+    ])
+    state = {"cancelled": False}
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_endBossBattle":
+            state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [ResponseStatus.SUCCESS]
+    assert result.teams[0].damage == 10
+    assert result.interrupted is False
+    assert result.error is None
+    assert result.failed_count == 0
+    assert result.attempts_after == 4
+    assert stub.call_count == 2
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_unresolved_error_stops_before_next_enabled_slot(mock_client):
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(0, "", after_invalid=False)),
+        _ok(_info(attempts=4)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=4)),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.error == "slot 1: end not auto-simulated (attempt consumed)"
+    assert [team.slot for team in result.teams] == [1]
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 1
+    assert calls.count("clanRaid_endBossBattle") == 1
+    _assert_battle_calls_no_retry(mock_call)
 
 
 def test_run_skips_disabled_team(mock_client):
@@ -1119,6 +5287,7 @@ def test_run_skips_disabled_team(mock_client):
 
     assert result.teams[0].status == ResponseStatus.SKIPPED
     assert result.teams[0].enabled is False
+    assert result.teams[0].skip_reason == SKIP_REASON_DISABLED
     assert result.teams[1].status == ResponseStatus.SUCCESS
     starts = [
         call
@@ -1126,31 +5295,76 @@ def test_run_skips_disabled_team(mock_client):
         if call.args[0]["calls"][0]["name"] == "clanRaid_startBossBattle"
     ]
     assert len(starts) == 1
+    _assert_battle_calls_no_retry(mock_call)
 
 
-def test_run_stops_without_attempts(mock_client):
+@pytest.mark.parametrize("attempts", [0, -1])
+def test_run_with_no_attempts_marks_disabled_team_disabled(
+    mock_client, capsys, attempts
+):
     client, mock_call = mock_client
     _register_alice()
-    set_asgard_raid_team("Alice", _team(slot=1))
+    set_asgard_raid_team("Alice", _team(slot=1, enabled=False))
+    set_asgard_raid_team("Alice", _team(slot=2))
     mock_call.side_effect = [
-        _ok(_info(attempts=0)),
+        _ok(_info(attempts=attempts)),
         _reward_ok(),
         _reward_ok(),
-        _ok(_info(attempts=0)),
+        _ok(_info(attempts=attempts)),
+    ]
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert [team.status for team in result.teams] == [
+        ResponseStatus.SKIPPED,
+        ResponseStatus.SKIPPED,
+    ]
+    assert [team.skip_reason for team in result.teams] == [
+        SKIP_REASON_DISABLED,
+        SKIP_REASON_NO_ATTEMPTS,
+    ]
+    out = capsys.readouterr().out
+    assert "slot 1: skipped (disabled)" in out
+    assert "slot 2: skipped (no attempts left)" in out
+    starts = [
+        call
+        for call in mock_call.call_args_list
+        if call.args[0]["calls"][0]["name"] == "clanRaid_startBossBattle"
+    ]
+    assert starts == []
+    _assert_battle_calls_no_retry(mock_call)
+
+
+@pytest.mark.parametrize("attempts", [0, -1])
+def test_run_stops_without_attempts(mock_client, attempts, capsys):
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=attempts)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=attempts)),
     ]
 
     result = run_asgard_raid(client, account_alias="Alice")
 
     assert result.failed_count == 0
+    assert result.error is None
     assert result.teams[0].status == ResponseStatus.SKIPPED
+    assert result.teams[0].skip_reason == SKIP_REASON_NO_ATTEMPTS
+    assert result.interrupted is False
     assert [r.status for r in result.rewards] == [ResponseStatus.SUCCESS] * 2
     assert mock_call.call_count == 4
+    out = capsys.readouterr().out
+    assert "slot 1: skipped (no attempts left)" in out
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    summary_out = capsys.readouterr().out
+    assert "no attempts left" in summary_out
+    assert "no attempts left: slot 1" not in summary_out
+    _assert_battle_calls_no_retry(mock_call)
 
 
 def test_run_skips_remaining_when_attempts_run_out_mid_list(mock_client):
-    client, mock_call = mock_client
-    _register_alice()
-    set_asgard_raid_team("Alice", _team(slot=1))
+    client, mock_call = _setup_single_slot(mock_client)
     set_asgard_raid_team("Alice", _team(slot=2))
     mock_call.side_effect = [
         _ok(_info(attempts=1)),
@@ -1167,6 +5381,7 @@ def test_run_skips_remaining_when_attempts_run_out_mid_list(mock_client):
         ResponseStatus.SUCCESS,
         ResponseStatus.SKIPPED,
     ]
+    assert result.teams[1].skip_reason == SKIP_REASON_NO_ATTEMPTS
     assert result.total_damage == 10
     starts = [
         call
@@ -1174,16 +5389,15 @@ def test_run_skips_remaining_when_attempts_run_out_mid_list(mock_client):
         if call.args[0]["calls"][0]["name"] == "clanRaid_startBossBattle"
     ]
     assert len(starts) == 1
+    _assert_battle_calls_no_retry(mock_call)
 
 
 def test_run_stops_on_start_failure(mock_client):
-    client, mock_call = mock_client
-    _register_alice()
-    set_asgard_raid_team("Alice", _team(slot=1))
+    client, mock_call = _setup_single_slot(mock_client)
     set_asgard_raid_team("Alice", _team(slot=2))
     mock_call.side_effect = [
         _ok(_info(attempts=5)),
-        _err("NotAvailable"),
+        _err("InvalidTeam"),
         _reward_ok(),
         _reward_ok(),
         _ok(_info(attempts=5)),
@@ -1193,14 +5407,14 @@ def test_run_stops_on_start_failure(mock_client):
 
     assert result.failed_count == 1
     assert "start failed" in (result.error or "")
+    assert result.error == "start failed for slot 1: InvalidTeam"
     assert len(result.teams) == 1
     assert result.teams[0].status == ResponseStatus.ERROR
+    _assert_battle_calls_no_retry(mock_call)
 
 
 def test_run_stops_on_end_failure(mock_client):
-    client, mock_call = mock_client
-    _register_alice()
-    set_asgard_raid_team("Alice", _team(slot=1))
+    client, mock_call = _setup_single_slot(mock_client)
     set_asgard_raid_team("Alice", _team(slot=2))
     mock_call.side_effect = [
         _ok(_info(attempts=5)),
@@ -1217,12 +5431,11 @@ def test_run_stops_on_end_failure(mock_client):
     assert "end failed" in (result.error or "")
     assert len(result.teams) == 1
     assert result.teams[0].status == ResponseStatus.ERROR
+    _assert_battle_calls_no_retry(mock_call)
 
 
 def test_run_skips_already_claimed_reward(mock_client):
-    client, mock_call = mock_client
-    _register_alice()
-    set_asgard_raid_team("Alice", _team(slot=1))
+    client, mock_call = _setup_single_slot(mock_client)
     mock_call.side_effect = [
         _ok(_info(attempts=5)),
         _ok(_start_detail()),
@@ -1241,12 +5454,11 @@ def test_run_skips_already_claimed_reward(mock_client):
     assert result.rewards[0].error == "NotAvailable"
     assert result.failed_count == 0
     assert result.error is None
+    _assert_battle_calls_no_retry(mock_call)
 
 
 def test_run_skips_reward_transport_error(mock_client):
-    client, mock_call = mock_client
-    _register_alice()
-    set_asgard_raid_team("Alice", _team(slot=1))
+    client, mock_call = _setup_single_slot(mock_client)
     mock_call.side_effect = [
         _ok(_info(attempts=5)),
         _ok(_start_detail()),
@@ -1261,12 +5473,11 @@ def test_run_skips_reward_transport_error(mock_client):
     assert result.rewards[0].status == ResponseStatus.SKIPPED
     assert "bridge down" in (result.rewards[0].error or "")
     assert result.error is None
+    _assert_battle_calls_no_retry(mock_call)
 
 
 def test_reward_auth_error_propagates(mock_client):
-    client, mock_call = mock_client
-    _register_alice()
-    set_asgard_raid_team("Alice", _team(slot=1))
+    client, mock_call = _setup_single_slot(mock_client)
     mock_call.side_effect = [
         _ok(_info(attempts=5)),
         _ok(_start_detail()),
@@ -1276,40 +5487,60 @@ def test_reward_auth_error_propagates(mock_client):
 
     with pytest.raises(HWAuthError):
         run_asgard_raid(client, account_alias="Alice")
+    _assert_battle_calls_no_retry(mock_call)
 
 
 def test_run_dry_run_does_not_start(mock_client):
-    client, mock_call = mock_client
-    _register_alice()
-    set_asgard_raid_team("Alice", _team(slot=1))
+    client, mock_call = _setup_single_slot(mock_client)
     mock_call.side_effect = [_ok(_info(attempts=5))]
 
     result = run_asgard_raid(client, account_alias="Alice", dry_run=True)
 
     assert result.dry_run is True
     assert result.teams[0].status == ResponseStatus.SKIPPED
+    assert result.teams[0].skip_reason is None
     assert result.rewards == []
     assert mock_call.call_count == 1
     assert mock_call.call_args_list[0].args[0]["calls"][0]["name"] == "clanRaid_getInfo"
+    _assert_battle_calls_no_retry(mock_call)
 
 
-def test_run_unknown_week_still_claims_rewards(mock_client):
+def test_run_dry_run_with_disabled_team_summary_has_no_skip_notes(
+    mock_client, capsys
+):
+    client, mock_call = mock_client
+    _register_alice()
+    set_asgard_raid_team("Alice", _team(slot=1, enabled=False))
+    mock_call.side_effect = [_ok(_info(attempts=5))]
+
+    result = run_asgard_raid(client, account_alias="Alice", dry_run=True)
+
+    assert result.teams[0].skip_reason is None
+    assert summarize_asgard_raid([("Alice", (result, None))], dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert "dry-run" in out
+    assert "disabled:" not in out
+    assert "cancelled:" not in out
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_unknown_week_still_claims_rewards(mock_client, monkeypatch):
     client, mock_call = mock_client
     _register_alice()
     unknown = {"response": {"shop": {}, "buffs": {}, "userStats": {}}}
-    mock_call.side_effect = [
-        _ok(unknown),
-        _reward_ok(),
-        _reward_ok(),
-        _ok(unknown),
-    ]
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [_ok(unknown), _ok(unknown)]
+    client.sleep = MagicMock()
 
     result = run_asgard_raid(client, account_alias="Alice")
 
     assert result.boss is None
     assert result.teams == []
     assert [r.status for r in result.rewards] == [ResponseStatus.SUCCESS] * 2
-    assert mock_call.call_count == 4
+    assert mock_call.call_count == 2
+    assert stub.call_count == 2
+    assert client.sleep.call_count == 0
+    _assert_battle_calls_no_retry(mock_call)
 
 
 def test_run_unknown_week_dry_run_skips_rewards(mock_client):
@@ -1322,6 +5553,70 @@ def test_run_unknown_week_dry_run_skips_rewards(mock_client):
     assert result.boss is None
     assert result.rewards == []
     assert mock_call.call_count == 1
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_unknown_week_with_cancel_does_not_mark_interrupted(
+    mock_client, monkeypatch
+):
+    client, mock_call = mock_client
+    _register_alice()
+    unknown = {"response": {"shop": {}, "buffs": {}, "userStats": {}}}
+    unknown_after = {
+        "response": {
+            "shop": {},
+            "buffs": {},
+            "bossAttempts": 3,
+            "userStats": {"damage": "42", "points": "777"},
+        }
+    }
+    mock_call.side_effect = [
+        _ok(unknown),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(unknown_after),
+    ]
+    monkeypatch.setattr("hw_genie.runner.is_cancelled", lambda: True)
+
+    result = run_asgard_raid(client, account_alias="Alice")
+
+    assert result.boss is None
+    assert result.teams == []
+    assert result.interrupted is False
+    assert result.error is None
+    assert result.attempts_before is None
+    assert result.attempts_after == 3
+    assert result.damage_after == 42
+    assert result.points_after == 777
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_farmRatingReward") == 2
+    assert calls.count("clanRaid_getInfo") == 2
+    assert mock_call.call_count == 4
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_dry_run_with_cancel_does_not_mark_interrupted(
+    mock_client, monkeypatch
+):
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [_ok(_info(attempts=5))]
+    monkeypatch.setattr("hw_genie.runner.is_cancelled", lambda: True)
+
+    result = run_asgard_raid(client, account_alias="Alice", dry_run=True)
+
+    assert result.dry_run is True
+    assert result.rewards == []
+    assert result.interrupted is False
+    assert len(result.teams) == 1
+    assert result.teams[0].status == ResponseStatus.SKIPPED
+    assert result.teams[0].skip_reason is None
+    assert result.teams[0].cancelled is False
+    assert mock_call.call_count == 1
+    _assert_battle_calls_no_retry(mock_call)
 
 
 def test_run_no_registered_teams(mock_client):
@@ -1340,53 +5635,147 @@ def test_run_no_registered_teams(mock_client):
     assert result.teams == []
     assert [r.status for r in result.rewards] == [ResponseStatus.SUCCESS] * 2
     assert mock_call.call_count == 4
+    _assert_battle_calls_no_retry(mock_call)
 
 
-def test_run_explicit_boss_overrides_detected_week(mock_client):
+def test_run_explicit_boss_overrides_detected_week(mock_client, monkeypatch):
     client, mock_call = mock_client
     _register_alice()
     set_asgard_raid_team("Alice", _team(slot=1, boss="osh"))
+    stub = _patch_claim_reward(monkeypatch)
     mock_call.side_effect = [
         _ok(_info(maestro=True, attempts=5)),
         _ok(_start_detail()),
         _ok(_end_detail(10)),
-        _reward_ok(),
-        _reward_ok(),
         _ok(_info(maestro=True, attempts=4, damage=10)),
     ]
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
 
     result = run_asgard_raid(client, account_alias="Alice", boss="osh")
 
     assert result.boss == "osh"
     assert result.failed_count == 0
+    assert stub.call_count == 2
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(3, "clanRaid_endBossBattle")]
+    assert inter_slot_calls == []
     start = mock_call.call_args_list[1].args[0]["calls"][0]
     assert start["args"]["heroes"] == [50, 60, 58, 51, 72]
+    _assert_battle_calls_no_retry(mock_call)
 
 
-def test_run_explicit_boss_when_week_is_unknown(mock_client):
+def test_run_explicit_boss_when_week_is_unknown(mock_client, monkeypatch):
     client, mock_call = mock_client
     _register_alice()
     set_asgard_raid_team("Alice", _team(slot=1, boss="osh"))
     unknown = {"response": {"shop": {}, "buffs": {}, "bossAttempts": 5, "userStats": {}}}
+    stub = _patch_claim_reward(monkeypatch)
     mock_call.side_effect = [
         _ok(unknown),
         _ok(_start_detail()),
         _ok(_end_detail(10)),
-        _reward_ok(),
-        _reward_ok(),
         _ok(unknown),
     ]
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
 
     result = run_asgard_raid(client, account_alias="Alice", boss="osh")
 
     assert result.boss == "osh"
     assert result.teams[0].status == ResponseStatus.SUCCESS
+    assert stub.call_count == 2
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(3, "clanRaid_endBossBattle")]
+    assert inter_slot_calls == []
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_explicit_boss_unknown_week_cancel_after_initial_info(
+    mock_client, monkeypatch
+):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    client, mock_call = mock_client
+    _register_alice()
+    set_asgard_raid_team("Alice", _team(slot=1, boss="osh"))
+    unknown = {"response": {"shop": {}, "buffs": {}, "bossAttempts": 5, "userStats": {}}}
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [_ok(unknown), _ok(unknown)]
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+    state = {"cancelled": False}
+    real_fetch = asgard_raid.fetch_clan_raid_info
+
+    def fetch_then_cancel(target_client):
+        info = real_fetch(target_client)
+        state["cancelled"] = True
+        return info
+
+    monkeypatch.setattr(asgard_raid, "fetch_clan_raid_info", fetch_then_cancel)
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice", boss="osh")
+
+    assert result.boss == "osh"
+    assert len(result.teams) == 1
+    assert result.teams[0].status == ResponseStatus.SKIPPED
+    assert result.teams[0].skip_reason == SKIP_REASON_CANCELLED
+    assert result.teams[0].cancelled is True
+    assert result.interrupted is True
+    assert result.failed_count == 0
+    assert result.error is None
+    assert result.attempts_before == 5
+    assert result.attempts_after == 5
+    assert stub.call_count == 2
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(1, "clanRaid_getInfo")]
+    assert inter_slot_calls == []
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_startBossBattle") == 0
+    assert calls.count("clanRaid_endBossBattle") == 0
+    assert calls.count("clanRaid_getInfo") == 2
+    _assert_battle_calls_no_retry(mock_call)
+
+
+@pytest.mark.parametrize("team_mode", ["empty", "all_disabled"])
+def test_run_explicit_boss_unknown_week_empty_or_disabled_sleeps(
+    mock_client, monkeypatch, team_mode
+):
+    client, mock_call = mock_client
+    _register_alice()
+    if team_mode == "all_disabled":
+        set_asgard_raid_team("Alice", _team(slot=1, boss="osh", enabled=False))
+    unknown = {"response": {"shop": {}, "buffs": {}, "bossAttempts": 5, "userStats": {}}}
+    stub = _patch_claim_reward(monkeypatch)
+    mock_call.side_effect = [_ok(unknown), _ok(unknown)]
+    sleep_events, inter_slot_calls = _install_sleep_probe(
+        monkeypatch, client, mock_call
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice", boss="osh")
+
+    assert result.boss == "osh"
+    if team_mode == "empty":
+        assert result.teams == []
+    else:
+        assert [team.status for team in result.teams] == [ResponseStatus.SKIPPED]
+        assert result.teams[0].skip_reason == SKIP_REASON_DISABLED
+    assert [r.status for r in result.rewards] == [ResponseStatus.SUCCESS] * 2
+    assert stub.call_count == 2
+    assert client.sleep.call_count == 1
+    assert sleep_events == [(1, "clanRaid_getInfo")]
+    assert inter_slot_calls == []
+    _assert_battle_calls_no_retry(mock_call)
 
 
 def test_run_refresh_without_attempts_and_stats_falls_back(mock_client):
-    client, mock_call = mock_client
-    _register_alice()
-    set_asgard_raid_team("Alice", _team(slot=1))
+    client, mock_call = _setup_single_slot(mock_client)
     refresh = _info()
     del refresh["response"]["bossAttempts"]
     del refresh["response"]["userStats"]
@@ -1401,12 +5790,48 @@ def test_run_refresh_without_attempts_and_stats_falls_back(mock_client):
 
     result = run_asgard_raid(client, account_alias="Alice")
 
-    assert result.attempts_after == 4  # before(5) - executed(1)
+    assert result.attempts_after == 4  # before(5) - spent_attempts(1)
     assert result.damage_after == 110  # damage_before(100) + total_damage(10)
     assert result.points_after == 920  # unchanged points_before
+    _assert_battle_calls_no_retry(mock_call)
+
+
+def test_run_asgard_raid_step_logs_not_suppressed_by_quiet(mock_client, capsys):
+    from hw_genie import runner
+
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(_end_detail(10)),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=4, damage=10)),
+    ]
+    runner.set_quiet(True)
+    try:
+        result = run_asgard_raid(client, account_alias="Alice")
+    finally:
+        runner.set_quiet(False)
+
+    out = capsys.readouterr().out
+    assert result.teams[0].status == ResponseStatus.SUCCESS
+    assert "starting boss battle" in out
+    assert "Asgard raid (Maestro)" in out
+    _assert_battle_calls_no_retry(mock_call)
 
 
 # --- multi summary --------------------------------------------------------
+
+
+@pytest.mark.parametrize("res", ["not-a-result", None])
+def test_summarize_asgard_raid_invalid_result_is_unavailable(capsys, res):
+    failed = summarize_asgard_raid([("Alice", (res, None))])
+
+    assert failed == 1
+    out = capsys.readouterr().out
+    assert "result unavailable" in out
+    assert "asgard-raid result unavailable" in out
 
 
 def test_summarize_asgard_raid_counts_errors(capsys):
@@ -1429,6 +5854,19 @@ def test_summarize_asgard_raid_counts_errors(capsys):
     assert "asgard-raid" in capsys.readouterr().out
 
 
+def test_asgard_raid_empty_error_is_ok_in_summary_and_run_log(capsys):
+    from hw_genie.main import _build_run_log_summary
+
+    result = AsgardRaidRunResult(boss="maestro", dry_run=False, teams=[], error="")
+    assert result.error == ""
+    assert summarize_asgard_raid([("a", (result, None))]) == 0
+    entries, summary = _build_run_log_summary("asgard-raid", {"a": (result, None)})
+    assert entries == [
+        {"account": "a", "ok": True, "error": None, "interrupted": False}
+    ]
+    assert summary is None
+
+
 def test_summarize_asgard_raid_dry_run_is_ok(capsys):
     result = AsgardRaidRunResult(boss="maestro", dry_run=True, teams=[])
     assert summarize_asgard_raid([("Alice", (result, None))], dry_run=True) == 0
@@ -1437,14 +5875,57 @@ def test_summarize_asgard_raid_dry_run_is_ok(capsys):
     assert "planned" in out
 
 
+@pytest.mark.parametrize(
+    ("res_dry_run", "arg_dry_run"),
+    [(True, False), (False, True), (True, True)],
+)
+def test_summarize_asgard_raid_dry_run_omits_skip_reason_notes(
+    capsys, res_dry_run, arg_dry_run
+):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=res_dry_run,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=False,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_DISABLED,
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_CANCELLED,
+                cancelled=True,
+            ),
+        ],
+    )
+    assert (
+        summarize_asgard_raid(
+            [("Alice", (result, None))], dry_run=arg_dry_run
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "dry-run" in out
+    assert "disabled:" not in out
+    assert "cancelled:" not in out
+
+
 def test_summarize_asgard_raid_attempts_without_after_is_not_none(capsys):
     result = AsgardRaidRunResult(
         boss="maestro", dry_run=True, attempts_before=5, teams=[]
     )
     assert summarize_asgard_raid([("Alice", (result, None))], dry_run=True) == 0
     out = capsys.readouterr().out
-    assert "5->None" not in out
-    assert "5" in out
+    row = next(
+        line for line in out.splitlines() if line.startswith("Alice")
+    )
+    cells = [cell.strip() for cell in row.split("|")]
+    assert cells[5] == "5"
 
 
 def test_summarize_asgard_raid_attempts_arrow_when_after_present(capsys):
@@ -1457,7 +5938,11 @@ def test_summarize_asgard_raid_attempts_arrow_when_after_present(capsys):
     )
     assert summarize_asgard_raid([("Alice", (result, None))]) == 0
     out = capsys.readouterr().out
-    assert "5->3" in out
+    row = next(
+        line for line in out.splitlines() if line.startswith("Alice")
+    )
+    cells = [cell.strip() for cell in row.split("|")]
+    assert cells[5] == "5->3"
 
 
 def test_summarize_asgard_raid_shows_score_and_rewards(capsys):
@@ -1566,7 +6051,7 @@ def test_summarize_asgard_raid_aggregates_boss_and_damage_rewards(capsys):
     assert "user⏭" not in out
 
 
-def test_summarize_asgard_raid_notes_non_auto_end(capsys):
+def test_summarize_asgard_raid_notes_already_used_skips(capsys):
     result = AsgardRaidRunResult(
         boss="maestro",
         dry_run=False,
@@ -1579,17 +6064,358 @@ def test_summarize_asgard_raid_notes_non_auto_end(capsys):
                 enabled=True,
                 status=ResponseStatus.SUCCESS,
                 damage=10,
-                after_invalid=False,
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_ALREADY_USED,
+            ),
+            AsgardRaidTeamResult(
+                slot=3,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_ALREADY_USED,
+            ),
+        ],
+    )
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "Maestro" in out
+    assert "skipped already used: slot 2, slot 3" in out
+
+
+def test_summarize_asgard_raid_keeps_already_used_note_with_error(capsys):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_ALREADY_USED,
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.ERROR,
+                error="end not auto-simulated (attempt consumed)",
+            ),
+        ],
+        error="slot 2: end not auto-simulated (attempt consumed)",
+    )
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 1
+    out = capsys.readouterr().out
+    assert "slot 2: end not auto-simulated (attempt consumed)" in out
+    assert "skipped already used: slot 1" in out
+
+
+def test_summarize_asgard_raid_keeps_already_used_note_with_failed_count(capsys):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.ERROR,
+                error="start failed: Invalid",
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_ALREADY_USED,
+            ),
+        ],
+    )
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 1
+    out = capsys.readouterr().out
+    assert "1 team(s) failed; skipped already used: slot 2" in out
+
+
+@pytest.mark.parametrize("attempts", [0, -1])
+def test_summarize_asgard_raid_reports_no_attempts_left(capsys, attempts):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=attempts,
+        attempts_after=attempts,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_NO_ATTEMPTS,
             )
         ],
     )
-    # warning only, not a failure
     assert summarize_asgard_raid([("Alice", (result, None))]) == 0
     out = capsys.readouterr().out
-    assert "end not auto-simulated" in out
+    assert "no attempts left" in out
+    assert "no attempts left: slot 1" not in out
 
 
-def test_summarize_asgard_raid_reports_no_attempts_left(capsys):
+def test_summarize_asgard_raid_multiple_no_attempts_and_disabled_slots(capsys):
+    no_attempts = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=1,
+        attempts_after=0,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SUCCESS,
+                damage=10,
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_NO_ATTEMPTS,
+            ),
+            AsgardRaidTeamResult(
+                slot=3,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_NO_ATTEMPTS,
+            ),
+        ],
+    )
+    assert summarize_asgard_raid([("Alice", (no_attempts, None))]) == 0
+    out = capsys.readouterr().out
+    assert "no attempts left: slot 2, slot 3" in out
+
+    disabled = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=5,
+        attempts_after=4,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SUCCESS,
+                damage=10,
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=False,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_DISABLED,
+            ),
+            AsgardRaidTeamResult(
+                slot=3,
+                memo=None,
+                enabled=False,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_DISABLED,
+            ),
+        ],
+    )
+    assert summarize_asgard_raid([("Alice", (disabled, None))]) == 0
+    out = capsys.readouterr().out
+    assert "disabled: slot 2, slot 3" in out
+
+
+def test_run_not_available_then_cancel_notes_used_and_cancelled(
+    mock_client, monkeypatch, capsys
+):
+    from hw_genie.main import _build_run_log_summary
+
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    responses = iter([
+        _ok(_info(attempts=5)),
+        _err("NotAvailable"),
+        _reward_ok(),
+        _reward_ok(),
+        _ok(_info(attempts=5)),
+    ])
+    state = {"cancelled": False}
+
+    def fake_call(payload, **kwargs):
+        name = payload["calls"][0]["name"]
+        response = next(responses)
+        if name == "clanRaid_startBossBattle":
+            state["cancelled"] = True
+        return response
+
+    mock_call.side_effect = fake_call
+    monkeypatch.setattr(
+        "hw_genie.runner.is_cancelled", lambda: bool(state["cancelled"])
+    )
+
+    result = run_asgard_raid(client, account_alias="Alice")
+    capsys.readouterr()
+
+    assert [team.skip_reason for team in result.teams] == [
+        SKIP_REASON_ALREADY_USED,
+        SKIP_REASON_CANCELLED,
+    ]
+    assert result.error is None
+    assert result.all_enabled_not_available is False
+    assert result.failed_count == 0
+    assert result.interrupted is True
+    assert [reward.status for reward in result.rewards] == [
+        ResponseStatus.SUCCESS,
+        ResponseStatus.SUCCESS,
+    ]
+    assert result.attempts_after == 5
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert calls.count("clanRaid_getInfo") == 2
+    assert calls.count("clanRaid_farmRatingReward") == 2
+    entries, summary = _build_run_log_summary("asgard-raid", {"a": (result, None)})
+    assert entries == [
+        {"account": "a", "ok": True, "error": None, "interrupted": True}
+    ]
+    assert summary is None
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "skipped already used: slot 1; cancelled: slot 2" in out
+    _assert_battle_calls_no_retry(mock_call)
+
+
+@pytest.mark.parametrize("skip_reason", [None, "", SKIP_REASON_UNKNOWN, "mystery"])
+def test_print_summary_skipped_without_reason_uses_unknown_fallback(
+    capsys, skip_reason
+):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=skip_reason,
+            )
+        ],
+    )
+
+    asgard_raid._print_summary("Alice", result)
+
+    out = capsys.readouterr().out
+    assert f"slot 1: skipped ({SKIP_REASON_UNKNOWN})" in out
+
+
+@pytest.mark.parametrize(
+    "reason", [None, "", SKIP_REASON_CANCELLED, "mystery"]
+)
+def test_summarize_asgard_raid_disabled_team_uses_disabled_bucket(
+    capsys, reason
+):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=5,
+        attempts_after=5,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=False,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=reason,
+            )
+        ],
+    )
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "disabled: slot 1" in out
+    assert "unknown reason" not in out
+    assert "cancelled:" not in out
+
+
+def test_summarize_asgard_raid_enabled_team_with_disabled_reason_is_disabled(
+    capsys,
+):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=5,
+        attempts_after=5,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_DISABLED,
+            )
+        ],
+    )
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "disabled: slot 1" in out
+    assert "unknown reason" not in out
+
+
+def test_asgard_raid_cancelled_skip_reason_without_flag_marks_interrupted(
+    capsys,
+):
+    from hw_genie.main import _build_run_log_summary
+
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_CANCELLED,
+            )
+        ],
+    )
+    assert result.interrupted is True
+    entries, summary = _build_run_log_summary("asgard-raid", {"a": (result, None)})
+    assert entries == [
+        {"account": "a", "ok": True, "error": None, "interrupted": True}
+    ]
+    assert summary is None
+    assert summarize_asgard_raid([("a", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "cancelled: slot 1" in out
+
+    disabled = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=False,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_CANCELLED,
+                cancelled=True,
+            )
+        ],
+    )
+    assert disabled.interrupted is False
+
+
+def test_summarize_and_cli_cancelled_flag_without_skip_reason(capsys):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
     result = AsgardRaidRunResult(
         boss="maestro",
         dry_run=False,
@@ -1601,12 +6427,761 @@ def test_summarize_asgard_raid_reports_no_attempts_left(capsys):
                 memo=None,
                 enabled=True,
                 status=ResponseStatus.SKIPPED,
+                cancelled=True,
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_NO_ATTEMPTS,
+            ),
+            AsgardRaidTeamResult(
+                slot=3,
+                memo=None,
+                enabled=False,
+                status=ResponseStatus.SKIPPED,
+                cancelled=True,
+            ),
+            AsgardRaidTeamResult(
+                slot=4,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_DISABLED,
+                cancelled=True,
+            ),
+        ],
+    )
+
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "disabled: slot 3, slot 4; cancelled: slot 1" in out
+    assert "no attempts left" not in out
+    assert "unknown reason" not in out
+
+    asgard_raid._print_summary("Alice", result)
+    cli_out = capsys.readouterr().out
+    assert "slot 1: skipped (cancelled)" in cli_out
+    assert "slot 2: skipped (no attempts left)" in cli_out
+    assert "slot 3: skipped (disabled)" in cli_out
+    assert "slot 4: skipped (disabled)" in cli_out
+
+
+def test_enabled_disabled_reason_cancelled_flag_is_not_interrupted():
+    from hw_genie.main import _build_run_log_summary
+
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_DISABLED,
+                cancelled=True,
+            )
+        ],
+    )
+
+    assert result.teams[0].is_cancelled is False
+    assert result.interrupted is False
+    entries, summary = _build_run_log_summary("asgard-raid", {"a": (result, None)})
+    assert entries == [
+        {"account": "a", "ok": True, "error": None, "interrupted": False}
+    ]
+    assert summary is None
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [SKIP_REASON_ALREADY_USED, SKIP_REASON_NO_ATTEMPTS, "mystery"],
+)
+def test_cancelled_flag_wins_over_other_skip_reasons(reason, capsys):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=5,
+        attempts_after=5,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=reason,
+                cancelled=True,
+            )
+        ],
+    )
+
+    assert result.teams[0].is_cancelled is True
+    assert result.interrupted is True
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "cancelled: slot 1" in out
+    assert "skipped already used" not in out
+    assert "no attempts left" not in out
+    assert "unknown reason" not in out
+
+    asgard_raid._print_summary("Alice", result)
+    cli_out = capsys.readouterr().out
+    assert "slot 1: skipped (cancelled)" in cli_out
+
+
+def test_summarize_and_cli_multiple_cancelled_slots(capsys):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=5,
+        attempts_after=5,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                cancelled=True,
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_CANCELLED,
+            ),
+            AsgardRaidTeamResult(
+                slot=3,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_ALREADY_USED,
+                cancelled=True,
+            ),
+        ],
+    )
+
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "cancelled: slot 1, slot 2, slot 3" in out
+    assert "skipped already used" not in out
+    assert "unknown reason" not in out
+
+    asgard_raid._print_summary("Alice", result)
+    cli_out = capsys.readouterr().out
+    for slot in (1, 2, 3):
+        assert f"slot {slot}: skipped (cancelled)" in cli_out
+
+
+def test_print_summary_disabled_team_always_shows_disabled(capsys):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=False,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_CANCELLED,
+                cancelled=True,
+            )
+        ],
+    )
+
+    asgard_raid._print_summary("Alice", result)
+
+    out = capsys.readouterr().out
+    assert "slot 1: skipped (disabled)" in out
+    assert "skipped (cancelled)" not in out
+
+
+@pytest.mark.parametrize(
+    ("enabled", "reason"),
+    [(True, SKIP_REASON_DISABLED), (False, SKIP_REASON_CANCELLED)],
+)
+def test_print_summary_disabled_flag_or_reason_shows_disabled(
+    capsys, enabled, reason
+):
+    import hw_genie.commands.asgard_raid as asgard_raid
+
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=enabled,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=reason,
+            )
+        ],
+    )
+    asgard_raid._print_summary("Alice", result)
+    out = capsys.readouterr().out
+    assert "slot 1: skipped (disabled)" in out
+    assert "skipped (cancelled)" not in out
+    assert "skipped (unknown reason)" not in out
+
+
+@pytest.mark.parametrize("skip_reason", [None, "", SKIP_REASON_UNKNOWN, "mystery"])
+def test_summarize_asgard_raid_skipped_without_reason_uses_unknown_fallback(
+    capsys, skip_reason
+):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=skip_reason,
+            )
+        ],
+    )
+
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert f"{SKIP_REASON_UNKNOWN}: slot 1" in out
+
+
+def test_summarize_asgard_raid_dry_run_skipped_without_reason_omits_unknown(
+    capsys,
+):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=True,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+            )
+        ],
+    )
+
+    assert summarize_asgard_raid([("Alice", (result, None))], dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert SKIP_REASON_UNKNOWN not in out
+
+
+def test_summarize_asgard_raid_disabled_cancelled_does_not_suppress_no_attempts(
+    capsys,
+):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=0,
+        attempts_after=0,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=False,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_CANCELLED,
+                cancelled=True,
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_NO_ATTEMPTS,
+            ),
+        ],
+    )
+
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "no attempts left" in out
+    assert "disabled: slot 1" in out
+    assert "cancelled:" not in out
+
+
+def test_summarize_asgard_raid_fixed_reason_order(capsys):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=5,
+        attempts_after=5,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=False,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_DISABLED,
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_ALREADY_USED,
+            ),
+            AsgardRaidTeamResult(
+                slot=3,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason="mystery",
+            ),
+            AsgardRaidTeamResult(
+                slot=4,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_NO_ATTEMPTS,
+            ),
+            AsgardRaidTeamResult(
+                slot=5,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_CANCELLED,
+                cancelled=True,
+            ),
+        ],
+    )
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert (
+        "skipped already used: slot 2; no attempts left: slot 4; "
+        "disabled: slot 1; cancelled: slot 5; unknown reason: slot 3"
+        in out
+    )
+
+
+@pytest.mark.parametrize("failure_kind", ["error", "failed_count"])
+def test_summarize_asgard_raid_zero_attempts_failure_keeps_no_attempts_note(
+    capsys, failure_kind
+):
+    teams = [
+        AsgardRaidTeamResult(
+            slot=1,
+            memo=None,
+            enabled=True,
+            status=ResponseStatus.SKIPPED,
+            skip_reason=SKIP_REASON_NO_ATTEMPTS,
+        )
+    ]
+    error = None
+    if failure_kind == "error":
+        error = "boom"
+    else:
+        teams.append(
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.ERROR,
+                error="start failed",
+            )
+        )
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=0,
+        attempts_after=0,
+        teams=teams,
+        error=error,
+    )
+
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 1
+    out = capsys.readouterr().out
+    if failure_kind == "error":
+        assert "boom; no attempts left: slot 1" in out
+    else:
+        assert "1 team(s) failed; no attempts left: slot 1" in out
+
+
+@pytest.mark.parametrize("failure_kind", ["error", "failed_count"])
+def test_summarize_asgard_raid_zero_attempts_cancel_failure_keeps_skip_notes(
+    capsys, failure_kind
+):
+    teams = [
+        AsgardRaidTeamResult(
+            slot=1,
+            memo=None,
+            enabled=True,
+            status=ResponseStatus.SKIPPED,
+            skip_reason=SKIP_REASON_CANCELLED,
+            cancelled=True,
+        ),
+        AsgardRaidTeamResult(
+            slot=2,
+            memo=None,
+            enabled=True,
+            status=ResponseStatus.SKIPPED,
+            skip_reason=SKIP_REASON_NO_ATTEMPTS,
+        ),
+    ]
+    error = "boom" if failure_kind == "error" else None
+    if failure_kind == "failed_count":
+        teams.append(
+            AsgardRaidTeamResult(
+                slot=3,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.ERROR,
+                error="start failed",
+            )
+        )
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=0,
+        attempts_after=0,
+        teams=teams,
+        error=error,
+    )
+
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 1
+    out = capsys.readouterr().out
+    if failure_kind == "error":
+        assert "boom; no attempts left: slot 2; cancelled: slot 1" in out
+    else:
+        assert (
+            "1 team(s) failed; no attempts left: slot 2; cancelled: slot 1"
+            in out
+        )
+
+
+def test_summarize_asgard_raid_unknown_reason_order_and_grouping(capsys):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=5,
+        attempts_after=5,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=False,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_DISABLED,
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_CANCELLED,
+                cancelled=True,
+            ),
+            AsgardRaidTeamResult(
+                slot=3,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+            ),
+            AsgardRaidTeamResult(
+                slot=4,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason="mystery",
+            ),
+        ],
+    )
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "disabled: slot 1; cancelled: slot 2; unknown reason: slot 3, slot 4" in out
+
+
+def test_summarize_asgard_raid_notes_mid_run_no_attempts_and_disabled(capsys):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=1,
+        attempts_after=0,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SUCCESS,
+                damage=10,
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_NO_ATTEMPTS,
+            ),
+            AsgardRaidTeamResult(
+                slot=3,
+                memo=None,
+                enabled=False,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_DISABLED,
+            ),
+        ],
+    )
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "no attempts left: slot 2; disabled: slot 3" in out
+
+
+@pytest.mark.parametrize("attempts", [0, -1])
+def test_summarize_asgard_raid_no_attempts_with_disabled_team(capsys, attempts):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=attempts,
+        attempts_after=attempts,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=False,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_DISABLED,
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_NO_ATTEMPTS,
+            ),
+        ],
+    )
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "no attempts left; disabled: slot 1" in out
+    assert "no attempts left: slot 2" not in out
+
+
+@pytest.mark.parametrize("attempts", [0, -1])
+def test_summarize_asgard_raid_zero_attempts_disabled_and_cancelled(
+    capsys, attempts
+):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=attempts,
+        attempts_after=attempts,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=False,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_DISABLED,
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_CANCELLED,
+                cancelled=True,
+            ),
+        ],
+    )
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "disabled: slot 1; cancelled: slot 2" in out
+    assert "no attempts left" not in out
+
+
+def test_summarize_asgard_raid_zero_attempts_cancelled_suppresses_no_attempts(
+    capsys,
+):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=0,
+        attempts_after=0,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_NO_ATTEMPTS,
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_CANCELLED,
+                cancelled=True,
+            ),
+        ],
+    )
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "cancelled: slot 2" in out
+    assert "no attempts left" not in out
+
+
+def test_summarize_asgard_raid_unknown_week_uses_week_not_detected_note(
+    capsys,
+):
+    result = AsgardRaidRunResult(
+        boss=None,
+        dry_run=False,
+        teams=[],
+    )
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "week not detected" in out
+    assert "no teams registered" not in out
+
+
+def test_summarize_asgard_raid_keeps_no_teams_note_when_attempts_zero(capsys):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=0,
+        attempts_after=0,
+        teams=[],
+    )
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "no teams registered" in out
+    assert "no attempts left" not in out
+
+
+def test_summarize_asgard_raid_mid_run_no_attempts_coexists_with_cancel(capsys):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=1,
+        attempts_after=0,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SUCCESS,
+                damage=10,
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_NO_ATTEMPTS,
+            ),
+            AsgardRaidTeamResult(
+                slot=3,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_CANCELLED,
+                cancelled=True,
+            ),
+        ],
+    )
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "no attempts left: slot 2; cancelled: slot 3" in out
+
+
+def test_summarize_asgard_raid_success_used_and_disabled_notes(capsys):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=5,
+        attempts_after=4,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SUCCESS,
+                damage=10,
+            ),
+            AsgardRaidTeamResult(
+                slot=2,
+                memo=None,
+                enabled=True,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_ALREADY_USED,
+            ),
+            AsgardRaidTeamResult(
+                slot=3,
+                memo=None,
+                enabled=False,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_DISABLED,
+            ),
+        ],
+    )
+    assert summarize_asgard_raid([("Alice", (result, None))]) == 0
+    out = capsys.readouterr().out
+    assert "skipped already used: slot 2; disabled: slot 3" in out
+
+
+def test_summarize_asgard_raid_all_disabled_with_zero_attempts(capsys):
+    result = AsgardRaidRunResult(
+        boss="maestro",
+        dry_run=False,
+        attempts_before=0,
+        attempts_after=0,
+        teams=[
+            AsgardRaidTeamResult(
+                slot=1,
+                memo=None,
+                enabled=False,
+                status=ResponseStatus.SKIPPED,
+                skip_reason=SKIP_REASON_DISABLED,
             )
         ],
     )
     assert summarize_asgard_raid([("Alice", (result, None))]) == 0
     out = capsys.readouterr().out
-    assert "no attempts left" in out
+    assert "disabled: slot 1" in out
+    assert "no attempts left" not in out
+
+
+def test_summarize_asgard_raid_interrupted_error_is_ok(capsys):
+    failed = summarize_asgard_raid([("Alice", (None, _PendingInterruptError()))])
+    assert failed == 0
+    out = capsys.readouterr().out
+    row = next(line for line in out.splitlines() if line.startswith("Alice"))
+    assert row.rstrip().endswith("| interrupted")
+    assert "✅ 1 account(s) completed, ❌ 0 failed." in out
+
+
+def test_summarize_asgard_raid_pending_interrupted_dry_run_note(capsys):
+    failed = summarize_asgard_raid(
+        [("Alice", (None, _PendingInterruptError()))], dry_run=True
+    )
+    assert failed == 0
+    out = capsys.readouterr().out
+    row = next(line for line in out.splitlines() if line.startswith("Alice"))
+    assert row.rstrip().endswith("| dry-run; interrupted")
+    assert "✅ 1 account(s) planned, ❌ 0 failed." in out
+
+
+def test_summarize_asgard_raid_plain_interrupted_error_is_failed(capsys):
+    failed = summarize_asgard_raid(
+        [("Alice", (None, InterruptedError("interrupted by user")))]
+    )
+    assert failed == 1
+    out = capsys.readouterr().out
+    row = next(line for line in out.splitlines() if line.startswith("Alice"))
+    assert row.rstrip().endswith("| interrupted by user")
+    assert "✅ 0 account(s) completed, ❌ 1 failed." in out
 
 
 # --- CLI wiring -----------------------------------------------------------
@@ -1701,6 +7276,90 @@ def test_cmd_asgard_raid_run_failed_count_raises_cli_error(monkeypatch):
     args = SimpleNamespace(account="Alice", boss="osh", dry_run=False)
     with pytest.raises(HWCliError, match=r"1 raid team\(s\) failed"):
         cli.cmd_asgard_raid_run(args)
+
+
+def test_cli_run_exits_1_on_all_enabled_not_available_error(
+    monkeypatch, capsys
+):
+    _register_alice()
+
+    def fake_run(client, **kwargs):
+        return AsgardRaidRunResult(
+            boss="maestro",
+            dry_run=False,
+            error=ALL_ENABLED_TEAMS_SKIPPED_ERROR,
+        )
+
+    _patch_run_cli(monkeypatch, fake_run)
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"],
+        monkeypatch,
+        expect_exit=True,
+    )
+
+    assert result.value.code == 1
+    err = capsys.readouterr().err
+    assert ALL_ENABLED_TEAMS_SKIPPED_ERROR in err
+
+
+def test_cli_run_exits_1_on_unresolved_cancel_error(monkeypatch, capsys):
+    _register_alice()
+
+    def fake_run(client, **kwargs):
+        return AsgardRaidRunResult(
+            boss="maestro",
+            dry_run=False,
+            teams=[
+                AsgardRaidTeamResult(
+                    slot=1,
+                    memo=None,
+                    enabled=True,
+                    status=ResponseStatus.ERROR,
+                    error="cancelled after unresolved end",
+                    cancelled=True,
+                )
+            ],
+            error="slot 1: cancelled after unresolved end",
+        )
+
+    _patch_run_cli(monkeypatch, fake_run)
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"],
+        monkeypatch,
+        expect_exit=True,
+    )
+
+    assert result.value.code == 1
+    assert "cancelled after unresolved end" in capsys.readouterr().err
+
+
+def test_cli_run_cancelled_skip_exits_zero(monkeypatch, capsys):
+    _register_alice()
+
+    def fake_run(client, **kwargs):
+        return AsgardRaidRunResult(
+            boss="maestro",
+            dry_run=False,
+            teams=[
+                AsgardRaidTeamResult(
+                    slot=1,
+                    memo=None,
+                    enabled=True,
+                    status=ResponseStatus.SKIPPED,
+                    skip_reason=SKIP_REASON_CANCELLED,
+                    cancelled=True,
+                )
+            ],
+        )
+
+    _patch_run_cli(monkeypatch, fake_run)
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"],
+        monkeypatch,
+    )
+
+    assert result is None
+    assert capsys.readouterr().err == ""
 
 
 def test_cli_team_set_list_and_remove(monkeypatch, capsys):
@@ -1801,6 +7460,37 @@ def _patch_run_cli(monkeypatch, fake_run, session_calls=None):
     monkeypatch.setattr("hw_genie.main.HWClient", FakeClient)
     monkeypatch.setattr("hw_genie.main._ensure_session", _session)
     monkeypatch.setattr("hw_genie.commands.asgard_raid.run_asgard_raid", fake_run)
+
+
+def test_cli_run_keyboard_interrupt_exits_130_without_rewards(
+    mock_client, monkeypatch, capsys
+):
+    """単体 asgard-raid run の Ctrl+C は即中断 (exit 130) で報酬を受け取らない。"""
+    client, mock_call = _setup_single_slot(mock_client)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        KeyboardInterrupt(),
+    ]
+    monkeypatch.setattr("hw_genie.main.HWClient", lambda headers: client)
+    monkeypatch.setattr(
+        "hw_genie.main._ensure_session",
+        lambda args, account=None: {"x-auth-token": "test"},
+    )
+
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"],
+        monkeypatch,
+        expect_exit=True,
+    )
+
+    assert result.value.code == 130
+    assert "Interrupted (Ctrl+C)." in capsys.readouterr().err
+    calls = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert "clanRaid_startBossBattle" in calls
+    assert "clanRaid_farmRatingReward" not in calls
+    assert "clanRaid_farmBossReward" not in calls
+    assert "clanRaid_farmBossDamageReward" not in calls
 
 
 def test_cli_run_passes_boss_and_dry_run(monkeypatch):

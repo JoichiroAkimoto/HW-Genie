@@ -1,4 +1,4 @@
-"""Single-process multi-account parallel execution.
+"""Single-process multi-account execution with mode-specific concurrency.
 
 This module powers ``hw-genie multi <mode>`` bulk runs without
 spawning one OS process per account. Running every account's routine inside a
@@ -9,7 +9,12 @@ the ``wal_insert_begin failed`` WAL contention that occurs when multiple
 
 The workload is I/O bound (network waits dominate), so a thread pool is enough
 for good concurrency and keeps each account's work isolated behind its own
-``try/except`` so one account's failure cannot abort the others.
+``try/except`` so one account's failure cannot abort the others. The runner
+itself resolves ``max_parallel``; ``main.cmd_multi`` decides each mode's
+default and validation policy (real runs are parallel by default except
+``multi asgard-raid``, dry-run runs in dry-run-capable modes other than
+``arena-watch`` force ``max_parallel=1``, and ``asgard-raid`` rejects
+``--parallel < 1`` with exit 2).
 """
 
 import functools
@@ -60,6 +65,15 @@ _AUTH_REFRESH_POLLS = 30
 _AUTH_REFRESH_WAIT = 2.0
 
 logger = logging.getLogger(__name__)
+
+_INTERRUPTED_BY_USER_MESSAGE = "interrupted by user"
+
+
+class _PendingInterruptError(InterruptedError):
+    """Runner-generated marker for a cancelled future or account left pending."""
+
+    def __init__(self) -> None:
+        super().__init__(_INTERRUPTED_BY_USER_MESSAGE)
 
 
 _cancel_event = threading.Event()
@@ -397,9 +411,10 @@ def run_for_account(
 ) -> tuple[str, object | None, BaseException | None]:
     """Execute ``routine(client, account)`` for a single account.
 
-    Returns ``(account, result, error)``. Any exception is captured (not
+    Returns ``(account, result, error)``. Any ``Exception`` is captured (not
     raised) so callers can decide how to report failures while keeping the
-    other accounts running.
+    other accounts running; ``KeyboardInterrupt`` / ``SystemExit`` propagate
+    to the future handler.
     """
     headers = load_session_headers(account)
     if not multi_headers_ready(headers) or headers is None:
@@ -490,11 +505,16 @@ def _record_future_result(
 ) -> None:
     """Store one future's ``(result, error)`` under ``account``.
 
-    Shared by the done / cooperative-wait paths of the Ctrl+C handler so
-    cancel/interrupt handling cannot drift between them. A ``CancelledError``
-    maps to ``Interrupted``; other exceptions are preserved for reporting.
+    Shared by normal completion (worker ``KeyboardInterrupt``), the done and
+    cooperative-wait paths of the Ctrl+C handler so cancel/interrupt handling
+    cannot drift between them. A ``CancelledError``
+    maps to the runner's dedicated ``_PendingInterruptError`` marker; a
+    worker-raised ``KeyboardInterrupt`` maps to a plain
+    ``InterruptedError("interrupted by user")`` (kept separate from the pending
+    marker); other exceptions are preserved for reporting.
     ``SystemExit`` (2nd Ctrl+C from the main signal handler) force-aborts:
-    the pool is shut down and the exit propagates. On the 2nd press the main
+    cooperative cancellation is requested, the pool is shut down, and the
+    exit propagates. On the 2nd press the main
     SIGINT handler restores ``SIG_DFL`` and raises ``SystemExit(130)`` so any
     further Ctrl+C during interpreter/ThreadPoolExecutor shutdown terminates
     via the OS signal instead of raising KeyboardInterrupt inside atexit.
@@ -506,10 +526,29 @@ def _record_future_result(
     try:
         _res_acc, res, err = fut.result()
     except KeyboardInterrupt:
-        # The worker itself raised (no summary produced): record Interrupted.
-        results[account] = (None, InterruptedError("interrupted by user"))
+        if (
+            not fut.done()
+            or fut.cancelled()
+            or not isinstance(fut.exception(), KeyboardInterrupt)
+        ):
+            request_cancel()
+            if pool is not None:
+                try:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except TypeError:  # pragma: no cover - Python < 3.9
+                    pool.shutdown(wait=False)
+            raise
+        # The worker itself raised (no summary produced): log the original
+        # exception and record a plain interrupted error, not the pending marker.
+        logger.warning(
+            "Account '%s' worker raised KeyboardInterrupt",
+            account,
+            exc_info=True,
+        )
+        results[account] = (None, InterruptedError(_INTERRUPTED_BY_USER_MESSAGE))
         return
     except SystemExit:
+        request_cancel()
         if pool is not None:
             try:
                 pool.shutdown(wait=False, cancel_futures=True)
@@ -517,7 +556,7 @@ def _record_future_result(
                 pool.shutdown(wait=False)
         raise
     except _CancelledError:
-        results[account] = (None, InterruptedError("interrupted by user"))
+        results[account] = (None, _PendingInterruptError())
         return
     except Exception as exc:  # noqa: BLE001 - preserve per-account failure
         results[account] = (None, exc)
@@ -549,11 +588,15 @@ def run_all_accounts(
             are always awaited on interrupt even when this is False so the
             stdout prefix proxy stays installed until in-flight workers finish;
             their completed results are absorbed rather than replaced with
-            ``InterruptedError``. Pending futures stay ``Interrupted``.
+            the dedicated pending-interrupt marker. Pending futures stay
+            ``Interrupted`` with the runner's ``_PendingInterruptError`` marker.
 
     Returns:
-        Mapping of ``account -> (result, error)``. Entries with an error are the
-        accounts that failed (the exception object is provided for reporting).
+        Mapping of ``account -> (result, error)``. Entries with an error may
+        still be displayed/recorded as interrupted/ok depending on mode and
+        error origin (see ``summarize_*`` and ``_run_log_account_failure``);
+        other errors are failed accounts (the exception object is provided for
+        reporting).
     """
     if accounts is None:
         accounts = list_account_aliases()
@@ -565,11 +608,14 @@ def run_all_accounts(
         return {}
 
     workers = resolve_max_parallel(max_parallel, len(accounts))
-    logger.info(
-        "Running routine for %d account(s) (parallel, max %d)...",
-        len(accounts),
-        workers,
-    )
+    if workers == 1:
+        logger.info("Running routine for %d account(s) (sequential)...", len(accounts))
+    else:
+        logger.info(
+            "Running routine for %d account(s) (parallel, max %d)...",
+            len(accounts),
+            workers,
+        )
 
     results: dict[str, tuple[object | None, BaseException | None]] = {}
     prefix_enabled = _prefix_output_enabled(routine)
@@ -583,8 +629,29 @@ def run_all_accounts(
         }
         try:
             for fut in as_completed(futures):
-                acc, res, err = fut.result()
+                try:
+                    acc, res, err = fut.result()
+                except KeyboardInterrupt:
+                    # Only a future whose stored exception is KeyboardInterrupt
+                    # is a worker failure; a main-thread SIGINT near result()
+                    # re-raises to the user-cancel handler below.
+                    if (
+                        is_cancelled()
+                        or not fut.done()
+                        or fut.cancelled()
+                        or not isinstance(fut.exception(), KeyboardInterrupt)
+                    ):
+                        raise
+                    _record_future_result(fut, futures[fut], results, pool)
+                    continue
                 results[acc] = (res, err)
+        except SystemExit:
+            request_cancel()
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:  # pragma: no cover - Python < 3.9
+                pool.shutdown(wait=False)
+            raise
         except KeyboardInterrupt:
             request_cancel()
             for fut in futures:
@@ -597,48 +664,55 @@ def run_all_accounts(
             # request_cancel() and, when it polls the cancel flag (ToE tier loop /
             # Invasion boss loop), returns its partial summary/result after the
             # current attempt. Waiting keeps that progress (wins/total, buys/cycles)
-            # instead of a dashes-only row; pending and non-cooperative routines
-            # stay Interrupted. Prefix-output routines are always waited for so
-            # the stdout prefix proxy stays installed until workers finish, and
-            # their completed results are absorbed normally. A 2nd Ctrl+C raises
-            # SystemExit here and force-aborts.
+            # instead of a dashes-only row; pending and non-cooperative accounts
+            # are recorded with the dedicated _PendingInterruptError marker
+            # (summaries apply mode-specific ok/failed semantics; a worker plain
+            # InterruptedError is not this marker). Prefix-output routines are
+            # always waited for so the stdout prefix proxy stays installed
+            # until workers finish, and their completed results are absorbed
+            # normally. A 2nd Ctrl+C raises SystemExit here and force-aborts.
             wait_for_workers = cooperative_wait or prefix_enabled
             waiting_printed = False
-            for fut, acc in futures.items():
-                if acc in results:
-                    continue
-                if fut.cancelled():
-                    results.setdefault(
-                        acc, (None, InterruptedError("interrupted by user"))
-                    )
-                    continue
-                if fut.done():
-                    _record_future_result(fut, acc, results, pool)
-                    continue
-                if not wait_for_workers:
-                    results.setdefault(
-                        acc, (None, InterruptedError("interrupted by user"))
-                    )
-                    continue
-                if not waiting_printed:
-                    if not is_quiet():
-                        print(
-                            "waiting for running account(s) to stop "
-                            "after the current attempt...",
-                            flush=True,
-                        )
-                    waiting_printed = True
-                _record_future_result(fut, acc, results, pool)
+            wait_completed = False
             try:
-                if prefix_enabled:
-                    # Keep the prefix stream installed until in-flight workers
-                    # finish so residual output keeps its account prefix.
-                    pool.shutdown(wait=True, cancel_futures=True)
-                else:
-                    pool.shutdown(wait=False, cancel_futures=True)
-            except TypeError:  # pragma: no cover - Python < 3.9
-                pool.shutdown(wait=prefix_enabled)
-            return {acc: results.get(acc, (None, InterruptedError("interrupted by user"))) for acc in accounts}
+                for fut, acc in futures.items():
+                    if acc in results:
+                        continue
+                    if fut.cancelled():
+                        results.setdefault(
+                            acc, (None, _PendingInterruptError())
+                        )
+                        continue
+                    if fut.done():
+                        _record_future_result(fut, acc, results, pool)
+                        continue
+                    if not wait_for_workers:
+                        results.setdefault(
+                            acc, (None, _PendingInterruptError())
+                        )
+                        continue
+                    if not waiting_printed:
+                        if not is_quiet():
+                            print(
+                                "waiting for running account(s) to stop "
+                                "after the current attempt...",
+                                flush=True,
+                            )
+                        waiting_printed = True
+                    _record_future_result(fut, acc, results, pool)
+                wait_completed = True
+            finally:
+                wait_on_shutdown = prefix_enabled and wait_completed
+                try:
+                    if wait_on_shutdown:
+                        # Keep the prefix stream installed until in-flight workers
+                        # finish so residual output keeps its account prefix.
+                        pool.shutdown(wait=True, cancel_futures=True)
+                    else:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                except TypeError:  # pragma: no cover - Python < 3.9
+                    pool.shutdown(wait=wait_on_shutdown)
+            return {acc: results.get(acc, (None, _PendingInterruptError())) for acc in accounts}
         else:
             pool.shutdown(wait=True)
             # 完了順ではなく投入順（= 登録順）で返す。dict は挿入順を保持するため、
@@ -2270,16 +2344,38 @@ def summarize_asgard_raid(
 ) -> int:
     """Print a per-account Asgard raid table and return the failed count.
 
-    A dry-run account is never a failure (nothing was started). A run error or
-    any failed team counts as failed. Accounts with no registered teams are
-    reported with a note and count as ok (nothing to do).
+    A normal dry-run result is not a failure; pending-interrupt markers are
+    handled as ok with note ``interrupted`` (below), while other exceptions
+    and result-fetch errors still fail. Base Note: ``dry-run`` / ``dry-run; no teams registered``
+    for dry-run, ``week not detected`` for empty non-dry-run teams with
+    ``boss is None``, ``no teams registered`` for other empty teams, ``no
+    attempts left`` for zero-attempt starts with an enabled no-attempts skip,
+    or ``-``. ``res.error`` or failed teams replace it and mark the account
+    failed; otherwise ok increments. Skip notes append with ``; `` in fixed
+    order: skipped already used -> no attempts left -> disabled -> cancelled ->
+    unknown reason. Enabled SKIPPED teams with ``is_cancelled`` (``cancelled``
+    flag or ``skip_reason == cancelled``) go to cancelled unless their reason
+    is disabled; disabled teams and the disabled reason count under disabled.
+    Skip notes are omitted entirely for dry-run (either argument or
+    ``res.dry_run``). ``no attempts left: slot N`` suppression applies only
+    while the Note still represents a zero-attempt/cancelled suppression;
+    failure replacement disables suppression. Pending-interrupt markers are ok
+    with note ``interrupted`` (``dry-run; interrupted`` in dry-run); plain
+    worker ``InterruptedError`` and other exceptions stay failed. Full rules:
+    ``.agents/skills/asgard-raid/SKILL.md``.
     """
     from hw_genie.commands.asgard_raid import (
         BOSS_LABELS,
+        KNOWN_SKIP_REASONS,
         REWARD_KIND_BOSS,
         REWARD_KIND_DAMAGE,
         REWARD_KIND_STANDING,
         REWARD_STANDING_CLAN,
+        SKIP_REASON_ALREADY_USED,
+        SKIP_REASON_CANCELLED,
+        SKIP_REASON_DISABLED,
+        SKIP_REASON_NO_ATTEMPTS,
+        SKIP_REASON_UNKNOWN,
         AsgardRaidRunResult,
     )
     from hw_genie.core.client import ResponseStatus
@@ -2290,6 +2386,11 @@ def summarize_asgard_raid(
     rows: list[list[str]] = []
     for account, (res, err) in results:
         if err is not None:
+            if _is_pending_interrupt_exc(err):
+                ok += 1
+                pending_note = "dry-run; interrupted" if dry_run else "interrupted"
+                rows.append([account, "-", "0", "-", "-", "-", "-", pending_note])
+                continue
             failed.append(account)
             note = str(err).splitlines()[0] if str(err) else type(err).__name__
             rows.append([account, "-", "0", "-", "-", "-", "-", note])
@@ -2340,27 +2441,108 @@ def summarize_asgard_raid(
         reward_cell = " ".join(rewards) or "-"
         note = "dry-run" if dry_run or res.dry_run else "-"
         if not res.teams:
-            note = (
-                "dry-run; no teams registered"
-                if dry_run or res.dry_run
-                else "no teams registered"
+            if res.boss is None and not (dry_run or res.dry_run):
+                note = "week not detected"
+            else:
+                note = (
+                    "dry-run; no teams registered"
+                    if dry_run or res.dry_run
+                    else "no teams registered"
+                )
+        has_cancelled_skip = any(
+            team.status == ResponseStatus.SKIPPED and team.is_cancelled
+            for team in res.teams
+        )
+        suppress_zero_attempt_notes = (
+            res.attempts_before is not None
+            and res.attempts_before <= 0
+            and has_cancelled_skip
+        )
+        base_zero_attempts_note = (
+            not res.dry_run
+            and not dry_run
+            and res.attempts_before is not None
+            and res.attempts_before <= 0
+            and not suppress_zero_attempt_notes
+            and any(
+                team.enabled
+                and team.status == ResponseStatus.SKIPPED
+                and team.skip_reason == SKIP_REASON_NO_ATTEMPTS
+                for team in res.teams
             )
-        if not res.dry_run and not dry_run and res.attempts_before == 0:
-            note = "no attempts left"
+        )
+        if base_zero_attempts_note:
+            note = SKIP_REASON_NO_ATTEMPTS
+        note_overridden_by_failure = False
         if res.error:
             note = res.error
             failed.append(f"{account} ({res.error})")
+            note_overridden_by_failure = True
         elif res.failed_count:
             note = f"{res.failed_count} team(s) failed"
             failed.append(f"{account} ({res.failed_count} team(s) failed)")
+            note_overridden_by_failure = True
         else:
             ok += 1
-        if any(
-            team.status == ResponseStatus.SUCCESS and not team.after_invalid
-            for team in res.teams
-        ):
-            # Warning only: the attempt was spent and the damage was recorded.
-            note = "end not auto-simulated" if note == "-" else f"{note}; end not auto-simulated"
+        suppress_no_attempts_skip = (
+            base_zero_attempts_note or suppress_zero_attempt_notes
+        ) and not note_overridden_by_failure
+        skip_notes: list[str] = []
+        skip_reasons: list[tuple[str, str]] = []
+        if not (res.dry_run or dry_run):
+            skip_reasons = [
+                (
+                    SKIP_REASON_ALREADY_USED,
+                    f"skipped {SKIP_REASON_ALREADY_USED}",
+                ),
+                (SKIP_REASON_NO_ATTEMPTS, SKIP_REASON_NO_ATTEMPTS),
+                (SKIP_REASON_DISABLED, SKIP_REASON_DISABLED),
+                (SKIP_REASON_CANCELLED, SKIP_REASON_CANCELLED),
+                (SKIP_REASON_UNKNOWN, SKIP_REASON_UNKNOWN),
+            ]
+        for reason, skip_label in skip_reasons:
+            if reason == SKIP_REASON_UNKNOWN:
+                skip_teams = [
+                    team
+                    for team in res.teams
+                    if team.enabled
+                    and team.status == ResponseStatus.SKIPPED
+                    and not team.is_cancelled
+                    and team.skip_reason not in KNOWN_SKIP_REASONS
+                ]
+            elif reason == SKIP_REASON_DISABLED:
+                skip_teams = [
+                    team
+                    for team in res.teams
+                    if team.status == ResponseStatus.SKIPPED
+                    and (not team.enabled or team.skip_reason == reason)
+                ]
+            elif reason == SKIP_REASON_CANCELLED:
+                skip_teams = [
+                    team
+                    for team in res.teams
+                    if team.status == ResponseStatus.SKIPPED and team.is_cancelled
+                ]
+            else:
+                skip_teams = [
+                    team
+                    for team in res.teams
+                    if team.enabled
+                    and team.status == ResponseStatus.SKIPPED
+                    and not team.is_cancelled
+                    and team.skip_reason == reason
+                ]
+            if not skip_teams:
+                continue
+            if reason == SKIP_REASON_NO_ATTEMPTS and suppress_no_attempts_skip:
+                continue
+            if reason == SKIP_REASON_ALREADY_USED and res.all_enabled_not_available:
+                continue
+            slots_text = ", ".join(f"slot {team.slot}" for team in skip_teams)
+            skip_notes.append(f"{skip_label}: {slots_text}")
+        if skip_notes:
+            suffix = "; ".join(skip_notes)
+            note = suffix if note == "-" else f"{note}; {suffix}"
         rows.append(
             [
                 account,
@@ -2965,6 +3147,11 @@ def _is_toe_interrupt_exc(err: BaseException | None) -> bool:
         return False
 
 
+def _is_pending_interrupt_exc(err: BaseException | None) -> bool:
+    """True only for the runner's dedicated pending-interrupt marker."""
+    return isinstance(err, _PendingInterruptError)
+
+
 def _is_toe_interrupt_entry(entry: object) -> bool:
     """True for the ``interrupted by user`` marker in a tier ``errors`` list."""
     if isinstance(entry, dict):
@@ -3125,6 +3312,8 @@ __all__ = [
     "TOE_PROGRESS_THROTTLE_SECS",
     "multi_headers_ready",
     "preflight_multi_accounts",
+    "_PendingInterruptError",
+    "_is_pending_interrupt_exc",
     "_is_toe_interrupt_exc",
     "_is_toe_interrupt_entry",
     "_toe_real_errors",

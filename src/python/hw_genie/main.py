@@ -12,7 +12,7 @@ import sys
 import textwrap
 import json
 from functools import partial
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from types import FrameType
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, overload
 from hw_genie.battle.engine import (
@@ -45,6 +45,7 @@ from hw_genie.commands.power_tournament import (
 )
 from hw_genie.runner import (
     DailyRunResult,
+    _is_pending_interrupt_exc,
     _is_toe_interrupt_exc,
     _toe_real_errors,
     multi_headers_ready as _runner_headers_ready,
@@ -2160,19 +2161,22 @@ def _preflight_multi_accounts(
 
 
 def _is_interrupted_account(mode: str, result: object | None, err: BaseException | None) -> bool:
-    """True when the account's outcome was shaped by a cooperative user cancel.
+    """True when the account's run-log ``interrupted`` flag is set.
 
-    This is the run-log ``interrupted`` *flag* (per-entry marker), not the
-    ``summarize_toe`` / ``summarize_invasion`` display *bucket*: the flag is
-    set for any interrupt-shaped outcome (interrupt exception in toe/invasion
-    mode, a tier summary with ``interrupted=True``, or an ``InvasionResult``
-    with ``interrupted=True``), even when real errors ride along (flag=True +
-    ok=False). The summarize buckets instead show interrupted results *with*
-    real errors as failed. A non-cooperative ``InterruptedError`` (e.g. Ctrl+C
-    during a daily run) is a real failure there, so the exception branch is
-    mode-gated to ``"toe"`` / ``"invasion"`` and never leaks those semantics
-    into other modes.
+    The flag marks cooperative-cancel-shaped outcomes independently of the
+    ok/failure judgement (see ``_run_log_account_failure``): ToE/Invasion
+    accept interrupt-shaped errors and ``interrupted=True`` summaries/results,
+    while ``asgard-raid`` marks cancelled-slot results and failed
+    unresolved-cancel results as ``interrupted=True``. In ``asgard-raid``,
+    among cancellation-derived outcomes, ok judgement accepts only
+    cancelled-slot results (unresolved-cancel remains failed). The runner's dedicated pending-interrupt marker sets the flag in
+    every mode, but ok judgement accepts it only in ToE / Invasion /
+    ``asgard-raid`` (other modes are failed with ``interrupted=True``). Plain
+    worker ``InterruptedError`` is a real failure for ``asgard-raid``.
+    Details: ``.agents/skills/asgard-raid/SKILL.md``.
     """
+    if _is_pending_interrupt_exc(err):
+        return True
     if mode in ("toe", "invasion") and _is_toe_interrupt_exc(err):
         return True
     if (
@@ -2182,6 +2186,8 @@ def _is_interrupted_account(mode: str, result: object | None, err: BaseException
     ):
         return True
     if mode == "invasion" and bool(getattr(result, "interrupted", False)):
+        return True
+    if mode == "asgard-raid" and bool(getattr(result, "interrupted", False)):
         return True
     return False
 
@@ -2287,6 +2293,25 @@ def _strip_multi_accounts(argv: list[str], mode: str) -> list[str] | None:
         return None
 
 
+def _print_failed_accounts(args: argparse.Namespace, account_logs: list[dict]) -> None:
+    """Print failed account names and a rerun command when available."""
+    failed_accounts = [
+        entry["account"]
+        for entry in account_logs
+        if isinstance(entry, dict) and not entry.get("ok", True)
+    ]
+    if not failed_accounts:
+        return
+    print(f"{Emojis.WARNING}Failed account(s): {', '.join(failed_accounts)}")
+    rerun = _multi_rerun_line(
+        getattr(args, "_cli_argv", None),
+        getattr(args, "mode", ""),
+        failed_accounts,
+    )
+    if rerun:
+        print(f"Rerun failed account(s): {rerun}")
+
+
 def _multi_rerun_line(argv: list[str] | None, mode: str, failed_accounts: list[str]) -> str | None:
     """Build the rerun command for ``failed_accounts``, or ``None``."""
     stripped = _strip_multi_accounts(argv, mode) if argv else None
@@ -2329,8 +2354,43 @@ def _persist_multi_player_statuses(
         )
 
 
+def _failure_account_entries(
+    mode: str,
+    results: dict[str, tuple[object | None, BaseException | None]],
+    error_summary: str,
+    accounts: Sequence[str] | None = None,
+) -> list[dict]:
+    """Build all-failed run-log entries when summary construction fails."""
+    ordered_accounts = list(accounts) if accounts is not None else list(results)
+    seen = set(ordered_accounts)
+    for acc in results:
+        if acc not in seen:
+            ordered_accounts.append(acc)
+            seen.add(acc)
+    entries: list[dict] = []
+    for acc in ordered_accounts:
+        item = results.get(acc, (None, None))
+        try:
+            res, err = item
+        except Exception:
+            res, err = None, None
+        try:
+            interrupted = _is_interrupted_account(mode, res, err)
+        except Exception:
+            interrupted = False
+        entries.append(
+            {
+                "account": acc,
+                "ok": False,
+                "error": error_summary,
+                "interrupted": interrupted,
+            }
+        )
+    return entries
+
+
 def cmd_multi(args: argparse.Namespace) -> None:
-    """Run a routine against all accounts inside a single process (parallel)."""
+    """Run a routine against all accounts inside a single process (mode-specific concurrency)."""
     import signal
     import traceback
     from datetime import datetime, timezone
@@ -2412,6 +2472,18 @@ def cmd_multi(args: argparse.Namespace) -> None:
             "'fats-wish', 'invasion', 'gift-up', 'gift-reset', 'skill-up', 'challenge', 'asgard-raid', "
             "'power-tournament' and 'arena-watch' modes "
             "(daily/full/asgard-shop/toe/battle routines always execute their operations).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    if (
+        mode == "asgard-raid"
+        and getattr(args, "parallel", None) is not None
+        and args.parallel < 1
+    ):
+        print(
+            "Error: multi asgard-raid --parallel must be 1 or more "
+            "(the default is 1 and HW_MAX_PARALLEL is ignored).",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -2562,7 +2634,11 @@ def cmd_multi(args: argparse.Namespace) -> None:
         max_parallel = args.parallel
     elif mode == "asgard-raid":
         routine = asgard_raid_routine(dry_run=dry_run)
-        max_parallel = 1 if dry_run else args.parallel
+        # Boss battles against one guild boss contend on the server when
+        # accounts run together (unresolved end responses), so serialize
+        # accounts by default; an explicit --parallel overrides it for a
+        # real run while --dry-run always serializes.
+        max_parallel = 1 if dry_run or args.parallel is None else args.parallel
     elif mode == "arena-watch":
         routine = partial(
             arena_watch_routine,
@@ -2869,10 +2945,13 @@ def cmd_multi(args: argparse.Namespace) -> None:
                 exit_code = 130
             else:
                 exit_code = 1
+            outer_error_summary = str(exc) or type(exc).__name__
             try:
-                accounts = _build_run_log_summary(mode, results)[0]
-            except Exception:  # pragma: no cover - defensive
-                accounts = []
+                account_entries = _build_run_log_summary(mode, results)[0]
+            except Exception:
+                account_entries = _failure_account_entries(
+                    mode, results, outer_error_summary, accounts
+                )
             try:
                 record_run_log(
                     started_at=started_at,
@@ -2880,8 +2959,8 @@ def cmd_multi(args: argparse.Namespace) -> None:
                     mode=mode,
                     status="failed",
                     exit_code=exit_code,
-                    accounts=accounts,
-                    error_summary=str(exc) or type(exc).__name__,
+                    accounts=account_entries,
+                    error_summary=outer_error_summary,
                     log_text=(_sanitize_progress_log_text(capture.getvalue()) + "\n" + trace).strip() or None,
                     log_file=os.environ.get("HWGENIE_LOG_FILE"),
                     hostname=_run_host_identifier(),
@@ -2899,26 +2978,45 @@ def cmd_multi(args: argparse.Namespace) -> None:
             pass
     if is_cancelled():
         # Cooperative 1st-press stop: the mid-run summary was already
-        # printed inside the capture above. A user-aborted account/tier
-        # counts as COMPLETE (ok); only real failures fail the run.
-        # error_summary covers real failures only — the interrupt itself is
-        # never merged into it (no "; interrupted by user" synthesis), and a
-        # cancel with zero real failures stays a clean complete. Real
-        # failures are derived from the structured (res, err) outcome via a
-        # single _build_run_log_summary call (entries with ok=False are
-        # exactly the real failures: toe/invasion cooperative cancels already
-        # map to ok=True there); no error-text substring matching is used,
-        # and InterruptedError in other modes stays a real failure via the
-        # mode gate.
+        # printed inside the capture above. Cooperative cancellation maps to
+        # ok where the mode/timing allows it (ToE/Invasion, asgard-raid
+        # cancelled slots before sending, and asgard-raid pending-interrupt
+        # markers), while asgard-raid unresolved-end verification cancels are
+        # failed (ok=False) with interrupted=True, and worker-originated plain
+        # InterruptedError is a real failure in asgard-raid and other
+        # non-compatible modes (ToE/Invasion accept interrupt-shaped errors as
+        # ok); only failures fail the run. For successfully built
+        # summaries error_summary covers real failures only — the interrupt
+        # itself is never merged into it (no "; interrupted by user"
+        # synthesis), and a cancel with zero real failures stays a clean
+        # complete. Real failures are derived from the structured (res, err)
+        # outcome via a single _build_run_log_summary call (entries with
+        # ok=False are exactly those failures). If that summary itself raises,
+        # every result account gets ok=False and the same
+        # ``failed to build run log summary: ...`` text in its error and in
+        # error_summary, status=failed/exit_code=1 is forced, and the message
+        # is printed to stderr.
+        # Mode-specific helpers decide failure/interrupt compatibility (some
+        # inspect the interrupt marker text); plain InterruptedError in other
+        # modes stays a real failure via the mode gate.
+        summary_error: str | None = None
         try:
             account_logs, _ = _build_run_log_summary(mode, results)
-        except Exception:  # pragma: no cover - defensive
-            account_logs, _ = [], None
+        except Exception as exc:
+            account_logs = []
+            summary_error = str(exc) or type(exc).__name__
         real_failed_entries = [
             e for e in account_logs
             if isinstance(e, dict) and not e.get("ok", True)
         ]
-        if real_failed_entries:
+        if summary_error is not None:
+            status, exit_code = "failed", 1
+            error_summary = f"failed to build run log summary: {summary_error}"
+            account_logs = _failure_account_entries(
+                mode, results, error_summary, accounts
+            )
+            print(f"{Emojis.ERROR}{error_summary}", file=sys.stderr)
+        elif real_failed_entries:
             status, exit_code = "failed", 1
             error_summary = (
                 f"{len(real_failed_entries)} account(s) failed: "
@@ -2951,9 +3049,19 @@ def cmd_multi(args: argparse.Namespace) -> None:
                     raise
                 sys.exit(130)
         if exit_code:
+            _print_failed_accounts(args, account_logs)
             sys.exit(exit_code)
         return
-    account_logs, error_summary = _build_run_log_summary(mode, results)
+    try:
+        account_logs, error_summary = _build_run_log_summary(mode, results)
+    except Exception as exc:
+        summary_error = str(exc) or type(exc).__name__
+        error_summary = f"failed to build run log summary: {summary_error}"
+        account_logs = _failure_account_entries(
+            mode, results, error_summary, accounts
+        )
+        failed = 1
+        print(f"{Emojis.ERROR}{error_summary}", file=sys.stderr)
     record_run_log(
         started_at=started_at,
         finished_at=datetime.now(timezone.utc),
@@ -2967,18 +3075,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         hostname=_run_host_identifier(),
     )
     if failed:
-        failed_accounts = [
-            entry["account"]
-            for entry in account_logs
-            if isinstance(entry, dict) and not entry.get("ok", True)
-        ]
-        if failed_accounts:
-            print(f"{Emojis.WARNING}Failed account(s): {', '.join(failed_accounts)}")
-            rerun = _multi_rerun_line(
-                getattr(args, "_cli_argv", None), mode, failed_accounts
-            )
-            if rerun:
-                print(f"Rerun failed account(s): {rerun}")
+        _print_failed_accounts(args, account_logs)
         sys.exit(1)
 
 
@@ -2992,20 +3089,22 @@ def _run_log_account_failure(
 ) -> str | None:
     """Return the failure reason for one account's run-log entry, or None when ok.
 
-    Mirrors the per-account failure judgement of the runner's ``summarize_*``
-    functions so ``run_logs`` rows stay consistent with the printed summary:
-    quest failures, consumable ERROR/UNEXPECTED items, Asgard purchase errors,
-    Seer's Game failures, Fats' Wish failures, element gift errors / failed
-    heroes, hero skill errors / failed RPCs and unavailable statuses all count
-    as failures, matching the ``failed`` counter returned by ``summarize``.
-    For Fats' Wish, ``error`` or the ``failed`` count mark failure while a
-    ``NotEnough`` clean stop is ok. A cooperative user cancel counts as
-    COMPLETE (ok) for ``toe`` and ``invasion``: ``InterruptedError`` entries
-    and interrupted summaries/results without real bridge/API errors map to
-    None. Exceptions are reported by their first message line.
+    Mirrors the runner's ``summarize_*`` failure judgments. Mode-specific
+    errors / failed counts are failures. ``_is_interrupted_account`` decides
+    the independent ``interrupted`` flag; ok compatibility applies to
+    ToE/Invasion interrupt-shaped errors, ``asgard-raid`` cancelled-before-send
+    results, and pending-interrupt markers only in ToE / Invasion /
+    ``asgard-raid``. Pending markers in other modes are failed with
+    ``interrupted=True``. ``asgard-raid`` unresolved-end cancellation is
+    failed with ``interrupted=True`` and a plain worker ``InterruptedError``
+    is failed with ``interrupted=False``. Exceptions report their first
+    message line. Full ``asgard-raid`` timing rules:
+    ``.agents/skills/asgard-raid/SKILL.md``.
     """
     if err is not None:
         if mode in ("toe", "invasion") and _is_toe_interrupt_exc(err):
+            return None
+        if mode == "asgard-raid" and _is_pending_interrupt_exc(err):
             return None
         message = str(err).strip().splitlines()
         return message[0] if message else type(err).__name__
@@ -3048,7 +3147,7 @@ def _run_log_account_failure(
         from hw_genie.commands.asgard_raid import AsgardRaidRunResult
 
         if isinstance(result, AsgardRaidRunResult):
-            if result.error is not None:
+            if result.error:
                 return result.error
             return (
                 f"{result.failed_count} team(s) failed"
@@ -3998,8 +4097,27 @@ def _order_parser_option_groups(parser: argparse.ArgumentParser) -> None:
         _order_parser_option_groups(sub)
 
 
-def _add_multi_common(parser: argparse.ArgumentParser, *, include_accounts: bool = True) -> argparse._ArgumentGroup:
-    """Add ``multi`` common options: accounts, ``--parallel``, ``--debug``."""
+_PARALLEL_HELP_DEFAULT = (
+    "Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)"
+)
+_PARALLEL_HELP_MODE_DEFAULT = (
+    "Max concurrent accounts (default depends on mode; see each mode's --help)"
+)
+_PARALLEL_HELP_DRY_RUN_SEQUENTIAL = (
+    _PARALLEL_HELP_DEFAULT + "; --dry-run forces sequential"
+)
+_PARALLEL_HELP_ARENA_WATCH = (
+    _PARALLEL_HELP_DEFAULT + "; applies to both dry-run and --execute"
+)
+
+
+def _add_multi_common(
+    parser: argparse.ArgumentParser,
+    *,
+    include_accounts: bool = True,
+    parallel_help: str | None = None,
+) -> argparse._ArgumentGroup:
+    """Add ``multi`` common options: ``accounts`` (only when ``include_accounts=True``), ``--parallel``, ``--debug``, ``--quiet``."""
     if include_accounts:
         parser.add_argument(
             "accounts",
@@ -4013,7 +4131,7 @@ def _add_multi_common(parser: argparse.ArgumentParser, *, include_accounts: bool
         "-p",
         type=int,
         default=argparse.SUPPRESS,
-        help="Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)",
+        help=parallel_help or _PARALLEL_HELP_DEFAULT,
     )
     group.add_argument(
         "--debug",
@@ -5808,24 +5926,29 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_common_options(p_db_check, account=False)
     p_db_check.set_defaults(func=cmd_db_check)
 
-    # Multi (single-process parallel across accounts; one subparser per mode)
-    # accounts / --parallel / --debug are defined on the body and on every
-    # mode leaf (via _add_multi_common), so --parallel/--debug work before
-    # and after the mode name. Mode-specific options exist only on their
-    # mode leaf and are rejected by argparse on any other mode. Long
-    # options on multi must be spelled in full.
+    # Multi (single-process across accounts; concurrency follows each mode's default; one subparser per mode)
+    # --parallel / --debug / --quiet are defined on the body and on every
+    # mode leaf (via _add_multi_common), so they work before and after the
+    # mode name. Positional accounts are defined only on every mode leaf.
+    # Mode-specific options exist only on their mode leaf and are rejected by
+    # argparse on any other mode. Long options on multi must be spelled in full.
     p_multi = _subparser(
         subparsers,
         "multi",
-        help="Run a routine for all accounts inside one process (parallel)",
+        help="Run a routine for all accounts inside one process (mode-specific concurrency)",
         description="Run one routine against every registered account (or the listed accounts) "
-            "in a single process, with accounts executed in parallel.\n"
+            "in a single process, with concurrency following each mode's default "
+            "(multi asgard-raid runs one account at a time by default).\n"
             "Choose a mode; accounts are positional arguments of the mode leaf. "
-            "--parallel/--debug may be placed before or after the mode name.",
+            "--parallel/--debug/--quiet may be placed before or after the mode name.",
         usage="hw-genie multi [-h] <mode> [options]",
         epilog="examples:\n  hw-genie multi daily Alice\n  hw-genie multi toe --engine live --parallel 1 Alice Bob\n  hw-genie multi --parallel 2 battle --prune --keep-days 90",
     )
-    _add_multi_common(p_multi, include_accounts=False)
+    _add_multi_common(
+        p_multi,
+        include_accounts=False,
+        parallel_help=_PARALLEL_HELP_MODE_DEFAULT,
+    )
     multi_sub = p_multi.add_subparsers(prog="hw-genie multi", dest="mode", metavar="<mode>", help="Mode", required=True)
 
     p_multi_daily = _subparser(
@@ -5872,7 +5995,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show the execution plan without running anything",
     )
-    _add_multi_common(p_multi_quests)
+    _add_multi_common(
+        p_multi_quests, parallel_help=_PARALLEL_HELP_DRY_RUN_SEQUENTIAL
+    )
     p_multi_quests.set_defaults(func=cmd_multi)
 
     p_multi_asgard_shop = _subparser(
@@ -5890,7 +6015,7 @@ def _build_parser() -> argparse.ArgumentParser:
         multi_sub,
         "asgard-raid",
         help="Run registered Asgard boss teams for each account",
-        description="Run the enabled Asgard boss-battle teams for each selected account.\nEach account spends boss attempts, so a real run requires --yes; --dry-run shows the plan only.",
+        description="Run the enabled Asgard boss-battle teams for each selected account.\nEach account spends boss attempts, so a real run requires --yes; --dry-run shows the plan only.\nAccounts run one at a time by default (HW_MAX_PARALLEL is always ignored for asgard-raid); pass --parallel N (2 or more) to overlap them (--parallel 1 stays sequential, values below 1 exit 2).\n--dry-run still validates --parallel (values below 1 exit 2) but ignores it and always runs sequentially.",
         epilog="examples:\n  hw-genie multi asgard-raid --dry-run\n  hw-genie multi asgard-raid --yes",
     )
     _execution_group(p_multi_asgard_raid).add_argument(
@@ -5903,7 +6028,15 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show the plan without starting battles",
     )
-    _add_multi_common(p_multi_asgard_raid)
+    _add_multi_common(
+        p_multi_asgard_raid,
+        parallel_help=(
+            "Max concurrent accounts (asgard-raid defaults to 1 and always "
+            "ignores HW_MAX_PARALLEL; --parallel 1 stays sequential, 2 or "
+            "more overlaps accounts, values below 1 exit 2; --dry-run "
+            "validates then ignores it to run sequentially)"
+        ),
+    )
     p_multi_asgard_raid.set_defaults(func=cmd_multi)
 
     p_multi_consumable = _subparser(
@@ -5928,7 +6061,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show the consumption plan without consuming anything",
     )
-    _add_multi_common(p_multi_consumable)
+    _add_multi_common(
+        p_multi_consumable, parallel_help=_PARALLEL_HELP_DRY_RUN_SEQUENTIAL
+    )
     p_multi_consumable.set_defaults(func=cmd_multi)
 
     p_multi_toe = _subparser(
@@ -5975,7 +6110,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show state/coin balance without playing",
     )
-    _add_multi_common(p_multi_seers_game)
+    _add_multi_common(
+        p_multi_seers_game, parallel_help=_PARALLEL_HELP_DRY_RUN_SEQUENTIAL
+    )
     p_multi_seers_game.set_defaults(func=cmd_multi)
 
     p_multi_fats_wish = _subparser(
@@ -5990,7 +6127,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show state/balances and the plan without spinning or playing",
     )
-    _add_multi_common(p_multi_fats_wish)
+    _add_multi_common(
+        p_multi_fats_wish, parallel_help=_PARALLEL_HELP_DRY_RUN_SEQUENTIAL
+    )
     p_multi_fats_wish.set_defaults(func=cmd_multi)
 
     p_multi_invasion = _subparser(
@@ -6049,7 +6188,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default=_DEFAULT_AUTH_SERVER_URL,
         help=f"Auth server URL for the hybrid battle bridge (default: {_DEFAULT_AUTH_SERVER_URL})",
     )
-    _add_multi_common(p_multi_invasion)
+    _add_multi_common(
+        p_multi_invasion, parallel_help=_PARALLEL_HELP_DRY_RUN_SEQUENTIAL
+    )
     p_multi_invasion.set_defaults(func=cmd_multi)
 
     p_multi_power_tournament = _subparser(
@@ -6070,7 +6211,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show state/ranking/claimable rewards without claiming",
     )
-    _add_multi_common(p_multi_power_tournament)
+    _add_multi_common(
+        p_multi_power_tournament, parallel_help=_PARALLEL_HELP_DRY_RUN_SEQUENTIAL
+    )
     p_multi_power_tournament.set_defaults(func=cmd_multi)
 
     p_multi_gift_up = _subparser(
@@ -6095,7 +6238,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show the plan without sending any gift operation",
     )
-    _add_multi_common(p_multi_gift_up)
+    _add_multi_common(
+        p_multi_gift_up, parallel_help=_PARALLEL_HELP_DRY_RUN_SEQUENTIAL
+    )
     p_multi_gift_up.set_defaults(func=cmd_multi)
 
     p_multi_gift_reset = _subparser(
@@ -6125,7 +6270,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show the plan without sending any gift operation",
     )
-    _add_multi_common(p_multi_gift_reset)
+    _add_multi_common(
+        p_multi_gift_reset, parallel_help=_PARALLEL_HELP_DRY_RUN_SEQUENTIAL
+    )
     p_multi_gift_reset.set_defaults(func=cmd_multi)
 
     p_multi_skill_up = _subparser(
@@ -6150,7 +6297,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show the plan without sending any heroUpgradeSkill call",
     )
-    _add_multi_common(p_multi_skill_up)
+    _add_multi_common(
+        p_multi_skill_up, parallel_help=_PARALLEL_HELP_DRY_RUN_SEQUENTIAL
+    )
     p_multi_skill_up.set_defaults(func=cmd_multi)
 
     p_multi_challenge = _subparser(
@@ -6190,7 +6339,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Resolve teams and print the plan only",
     )
-    _add_multi_common(p_multi_challenge)
+    _add_multi_common(
+        p_multi_challenge, parallel_help=_PARALLEL_HELP_DRY_RUN_SEQUENTIAL
+    )
     p_multi_challenge.set_defaults(func=cmd_multi)
 
     p_multi_battle = _subparser(
@@ -6282,7 +6433,9 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Watch and report without sending arenaAttack (overrides --execute)",
     )
-    _add_multi_common(p_multi_arena_watch)
+    _add_multi_common(
+        p_multi_arena_watch, parallel_help=_PARALLEL_HELP_ARENA_WATCH
+    )
     p_multi_arena_watch.set_defaults(func=cmd_multi)
 
     p_log = _subparser(
@@ -6466,8 +6619,9 @@ if __name__ == "__main__":
 def setup_logging(debug: bool = False, quiet: bool = False) -> None:
     """Configure root logging.
 
-    Defaults to INFO so the parallel runner's progress and summary table are
-    shown. ``quiet`` selects WARNING (debug takes precedence over quiet).
+    Defaults to INFO so the runner's progress and summary table are shown
+    (concurrency depends on the mode; ``asgard-raid`` is sequential by
+    default). ``quiet`` selects WARNING (debug takes precedence over quiet).
     ``install_token_masking_filter`` (called later in ``main``) only
     calls ``basicConfig`` when no handler exists yet, so this INFO setup wins.
 
@@ -6491,7 +6645,7 @@ def setup_logging(debug: bool = False, quiet: bool = False) -> None:
         root.setLevel(level)
         return
     # basicConfig only acts when no handler exists yet; force the level so the
-    # parallel runner's progress/summary is shown even if a handler (e.g. the
-    # token-masking filter) was already attached.
+    # runner's progress/summary is shown (concurrency depends on the mode) even
+    # if a handler (e.g. the token-masking filter) was already attached.
     logging.basicConfig(level=level, format="%(levelname)s: %(message)s")
     logging.getLogger().setLevel(level)

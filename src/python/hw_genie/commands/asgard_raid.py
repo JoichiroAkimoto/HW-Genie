@@ -5,18 +5,38 @@ the current week from ``clanRaid_getInfo``'s shop signature (the same Osh
 (61-81) / Maestro (112-133) buffId ranges used by :mod:`asgard_shop`), then
 executes the enabled teams in slot order:
 
-1. ``clanRaid_startBossBattle`` with the stored heroes / pet / favor.
-2. ``clanRaid_endBossBattle`` with an empty ``progress``. The server treats
-   this as an invalid client simulation and falls back to its own auto-battle
-   (``result.afterInvalid: true``), returning the damage / win / replay. This
-   was live-verified on 2026-11-17 (serverVersion 300): start consumes one
-   ``bossAttempts`` immediately, and without the end call the attempt stays
-   unresolved (``userStats.damage`` does not change), so the end call is
-   required.
+1. ``clanRaid_startBossBattle`` with the stored heroes / pet / favor.  A
+   ``NotAvailable`` response (e.g. already-used heroes/team) skips that slot
+   and continues with the next one; if every enabled slot is skipped this way
+   the run is an account error.
+2. ``clanRaid_endBossBattle`` with an empty ``progress``. Normally the
+   server treats this as an invalid client simulation and falls back to its
+   own auto-battle (``result.afterInvalid: true``), returning the damage /
+   win / replay. This was live-verified on 2026-11-17 (serverVersion 300).
+   When ``result.afterInvalid`` is false or missing, the battle is unconfirmed
+   (no damage, replay or log, and ``bossAttempts`` normally does not decrease;
+   if it is below the expected remaining count, the attempt is treated as
+   consumed/error). ``run`` checks ``clanRaid_getInfo`` and retries the same
+   slot up to
+   ``UNRESOLVED_END_RETRIES`` times only while ``bossAttempts`` matches the
+   expected remaining count for that slot (``bossAttempts`` before the run
+   minus already confirmed spent attempts). Consumed/unverified/exhausted
+   attempts, unknown pre-run ``bossAttempts``, an increased count, any retry
+   ``clanRaid_startBossBattle`` failure, or cancellation before/during verification
+   (including while the verification RPC is in flight through receiving its
+   result and before the retry decision) are reported as an account error and
+   stop the remaining teams. A cancellation before sending a slot (including
+   after the retry decision confirmed the expected remaining attempts and
+   before a retry start) records that slot as ``skipped (cancelled)``. A
+   missing, empty, or non-dict ``battle`` in a successful start response is
+   warned about, but the end call is still sent; end failures (including retry
+   ``clanRaid_startBossBattle`` failures), unresolved errors, and cancellation
+   errors append ``start response missing battle`` when the latest successful
+   start response for the slot lacks ``battle``.
 
-The end response also exposes per-defender ``result.damage`` and
-``userStats.damage`` / ``bossAttempts`` before/after, which are used for the
-run summary.
+The run summary combines the end response's per-defender ``result.damage``
+with ``clanRaid_getInfo``'s ``userStats.damage`` / ``points`` and
+``bossAttempts`` before/after.
 """
 
 from __future__ import annotations
@@ -34,6 +54,7 @@ from hw_genie.commands.asgard_shop import (
 from hw_genie.core.client import (
     ApiAction,
     Emojis,
+    ErrorName,
     HWAuthError,
     HWClient,
     ResponseStatus,
@@ -78,6 +99,28 @@ DAMAGE_REWARD_THRESHOLDS = (
     5_000_000,
     10_000_000,
 )
+
+#: Number of start/end retries for an unresolved ``endBossBattle``
+#: (``afterInvalid=false/missing``) while ``bossAttempts`` confirms it was not spent.
+UNRESOLVED_END_RETRIES = 2
+
+SKIP_REASON_ALREADY_USED = "already used"
+SKIP_REASON_DISABLED = "disabled"
+SKIP_REASON_NO_ATTEMPTS = "no attempts left"
+SKIP_REASON_CANCELLED = "cancelled"
+#: Summary / single-CLI display-only fallback label for a SKIPPED enabled team
+#: without a known ``skip_reason`` (never stored in ``result.skip_reason``).
+SKIP_REASON_UNKNOWN = "unknown reason"
+KNOWN_SKIP_REASONS = frozenset(
+    {
+        SKIP_REASON_ALREADY_USED,
+        SKIP_REASON_DISABLED,
+        SKIP_REASON_NO_ATTEMPTS,
+        SKIP_REASON_CANCELLED,
+    }
+)
+_CANCEL_UNRESOLVED_ERROR = "cancelled after unresolved end"
+ALL_ENABLED_TEAMS_SKIPPED_ERROR = "all enabled teams were skipped (start NotAvailable)"
 
 logger = logging.getLogger(__name__)
 
@@ -125,10 +168,24 @@ class AsgardRaidTeamResult:
     stars: int = 0
     replay: str | None = None
     error: str | None = None
-    #: ``result.afterInvalid`` from the end response. ``True`` means the
-    #: server replaced the (empty) client simulation with its own auto-battle;
-    #: ``False`` means the damage may not reflect a completed battle.
-    after_invalid: bool = False
+    #: Reason shown for ``SKIPPED`` teams in a real run (disabled /
+    #: no attempts left / already used / cancelled). ``cancelled=True`` or
+    #: ``skip_reason=cancelled`` takes precedence and displays as cancelled
+    #: (except disabled teams or ``skip_reason=disabled``, which always display
+    #: as disabled); other missing, empty, or unknown reasons fall back to
+    #: ``unknown reason``. Dry-run results leave it ``None``.
+    skip_reason: str | None = None
+    #: True when this outcome was caused by cooperative cancellation.
+    cancelled: bool = False
+
+    @property
+    def is_cancelled(self) -> bool:
+        """True when this enabled, non-disabled outcome reflects cooperative cancel."""
+        return (
+            self.enabled
+            and self.skip_reason != SKIP_REASON_DISABLED
+            and (self.cancelled or self.skip_reason == SKIP_REASON_CANCELLED)
+        )
 
 
 @dataclass
@@ -196,11 +253,19 @@ class AsgardRaidRunResult:
     claim_targets: AsgardPendingRewards = field(default_factory=AsgardPendingRewards)
     attempts_before: int | None = None
     attempts_after: int | None = None
+    #: Latest ``bossAttempts`` observed while verifying an unresolved end.
+    #: Cleared when a later confirmed end succeeds; while set,
+    #: ``_refresh_after`` uses it ahead of the ``attempts_before -
+    #: attempts_spent`` fallback.
+    verified_attempts: int | None = None
     damage_before: int = 0
     damage_after: int = 0
     points_before: int = 0
     points_after: int = 0
     error: str | None = None
+    #: True when at least one enabled slot exists and every enabled slot was
+    #: skipped by an initial NotAvailable.
+    all_enabled_not_available: bool = False
 
     @property
     def failed_count(self) -> int:
@@ -209,6 +274,11 @@ class AsgardRaidRunResult:
     @property
     def total_damage(self) -> int:
         return sum(team.damage for team in self.teams)
+
+    @property
+    def interrupted(self) -> bool:
+        """True when a cooperative cancel stopped a slot, retry, or unresolved-end verification."""
+        return any(team.is_cancelled for team in self.teams)
 
 
 # --- validation -----------------------------------------------------------
@@ -745,7 +815,8 @@ def parse_end_detail(detail: Any) -> tuple[int, bool, int, str | None, bool]:
 
     ``after_invalid`` mirrors ``result.afterInvalid``: the server only marks the
     battle as auto-simulated when it rejected the (empty) client ``progress``.
-    A missing / false value means the reported damage may be unreliable.
+    A missing / false value means the battle is unconfirmed and the run retries
+    or reports an error based on ``bossAttempts``.
     """
     response = detail.get("response") if isinstance(detail, dict) else {}
     if not isinstance(response, dict):
@@ -769,6 +840,305 @@ def parse_end_detail(detail: Any) -> tuple[int, bool, int, str | None, bool]:
         replay,
         bool(result.get("afterInvalid")),
     )
+
+
+def _start_battle_present(detail: Any) -> bool:
+    """Return True when a start response carries a non-empty ``battle`` dict.
+
+    Missing ``battle``, an empty dict, and non-dict values count as missing.
+    """
+    response = detail.get("response") if isinstance(detail, dict) else None
+    if not isinstance(response, dict):
+        return False
+    battle = response.get("battle")
+    return isinstance(battle, dict) and bool(battle)
+
+
+def _fetch_boss_attempts(client: HWClient, *, slot: int) -> int | None:
+    """Read ``bossAttempts`` to verify whether an unresolved battle was spent."""
+    try:
+        info = fetch_clan_raid_info(client)
+    except HWAuthError:
+        raise
+    except AsgardRaidError as exc:
+        logger.warning(
+            "asgard-raid slot %s: could not verify bossAttempts after "
+            "unresolved end: %s",
+            slot,
+            exc,
+        )
+        return None
+    return _optional_int(info.get("bossAttempts"))
+
+
+def _has_next_enabled_start(
+    teams: list[AsgardTeam],
+    team_index: int,
+    *,
+    attempts_before: int | None,
+    spent_attempts: int,
+) -> bool:
+    """True when another enabled team remains and attempts are not known to be exhausted."""
+    return (
+        (attempts_before is None or attempts_before - spent_attempts > 0)
+        and any(later.enabled for later in teams[team_index + 1 :])
+    )
+
+
+def _unresolved_error_result(
+    team: AsgardTeam,
+    result: AsgardRaidRunResult,
+    *,
+    detail: str,
+    started_with_battle: bool,
+) -> AsgardRaidTeamResult:
+    """Record and return an unresolved-end error for ``team``."""
+    message = (
+        "end not auto-simulated "
+        f"({_append_missing_battle_suffix(detail, started_with_battle)})"
+    )
+    print(f"{Emojis.ERROR}slot {team.slot}: {message}.")
+    logger.warning("asgard-raid slot %s: %s", team.slot, message)
+    result.error = f"slot {team.slot}: {message}"
+    return _team_result(team, ResponseStatus.ERROR, error=message)
+
+
+def _verify_unresolved_end(
+    client: HWClient,
+    team: AsgardTeam,
+    result: AsgardRaidRunResult,
+    *,
+    expected_attempts: int | None,
+    attempt_index: int,
+    started_with_battle: bool,
+) -> AsgardRaidTeamResult | None:
+    """Verify or cancel an unresolved end.
+
+    Side effects: when ``expected_attempts`` is known, sleeps before
+    verification, checks for cooperative cancellation again, and calls
+    ``clanRaid_getInfo`` to read ``bossAttempts`` (updating
+    ``result.verified_attempts`` when present). Prints a retry warning when
+    the attempt was not consumed and retries remain. On cancellation or a
+    terminal verification failure, records the error on ``result`` and
+    returns the corresponding ``AsgardRaidTeamResult``.
+
+    Returns ``None`` only after the verification RPC has run and the attempt
+    is confirmed not consumed with retries left, meaning the caller should
+    retry the same slot.
+    """
+    cancel_result = _cancelled_unresolved_result(
+        team, result, started_with_battle=started_with_battle
+    )
+    if cancel_result is not None:
+        return cancel_result
+    attempts_now: int | None = None
+    if expected_attempts is not None:
+        # Space end -> verification getInfo. Initial getInfo -> start
+        # and verification -> retry start intentionally have no sleep.
+        client.sleep()
+        cancel_result = _cancelled_unresolved_result(
+            team, result, started_with_battle=started_with_battle
+        )
+        if cancel_result is not None:
+            return cancel_result
+        attempts_now = _fetch_boss_attempts(client, slot=team.slot)
+        if attempts_now is not None:
+            result.verified_attempts = attempts_now
+    if expected_attempts is None:
+        detail_text = "bossAttempts before run unknown"
+    elif attempts_now is None:
+        detail_text = "bossAttempts could not be verified"
+    elif attempts_now == expected_attempts:
+        if attempt_index < UNRESOLVED_END_RETRIES:
+            cancel_result = _cancelled_unresolved_result(
+                team, result, started_with_battle=started_with_battle
+            )
+            if cancel_result is not None:
+                return cancel_result
+            print(
+                f"{Emojis.WARNING}slot {team.slot}: end was not "
+                f"auto-simulated (attempt not consumed); retrying "
+                f"({attempt_index + 1}/{UNRESOLVED_END_RETRIES})..."
+            )
+            cancel_result = _cancelled_unresolved_result(
+                team, result, started_with_battle=started_with_battle
+            )
+            if cancel_result is not None:
+                return cancel_result
+            return None
+        detail_text = "retries exhausted"
+    elif attempts_now < expected_attempts:
+        detail_text = "attempt consumed"
+    else:
+        detail_text = (
+            f"bossAttempts={attempts_now}, expected={expected_attempts}"
+        )
+    cancel_result = _cancelled_unresolved_result(
+        team,
+        result,
+        started_with_battle=started_with_battle,
+        detail=detail_text,
+    )
+    if cancel_result is not None:
+        return cancel_result
+    return _unresolved_error_result(
+        team,
+        result,
+        detail=detail_text,
+        started_with_battle=started_with_battle,
+    )
+
+
+def _run_slot(
+    client: HWClient,
+    team: AsgardTeam,
+    result: AsgardRaidRunResult,
+    *,
+    teams: list[AsgardTeam],
+    team_index: int,
+    expected_attempts: int | None,
+    spent_attempts: int,
+) -> tuple[AsgardRaidTeamResult, int, bool]:
+    """Run one enabled slot through start/end and unresolved retries.
+
+    Returns ``(team_result, spent_attempts, stop_after_team)``;
+    ``result.error`` is updated on slot errors and ``result.verified_attempts``
+    is updated by unresolved-end verification. A ``None`` result from
+    ``_verify_unresolved_end`` re-enters the loop to retry the same slot.
+    """
+    team_result: AsgardRaidTeamResult | None = None
+    stop_after_team = False
+    started_with_battle = True
+    for attempt_index in range(UNRESOLVED_END_RETRIES + 1):
+        # Re-check before every start (including the first) so a cancel set
+        # after the outer slot-loop check never sends start/end.
+        cancel_result = _cancelled_skip_result(
+            team, retry=bool(attempt_index)
+        )
+        if cancel_result is not None:
+            team_result = cancel_result
+            stop_after_team = True
+            break
+        print(
+            f"{Emojis.STEP}slot {team.slot}: starting boss battle "
+            f"({format_team(team)})..."
+        )
+        start_res = client.call(_start_payload(team), max_retries=0)
+        if not start_res.is_success:
+            error = start_res.error_name or start_res.status.value
+            if attempt_index > 0:
+                detail = (
+                    "retry start NotAvailable"
+                    if error == ErrorName.NOT_AVAILABLE.value
+                    else f"retry start failed: {error}"
+                )
+                team_result = _unresolved_error_result(
+                    team,
+                    result,
+                    detail=detail,
+                    started_with_battle=started_with_battle,
+                )
+                stop_after_team = True
+                break
+            if error == ErrorName.NOT_AVAILABLE.value:
+                print(
+                    f"{Emojis.INFO}slot {team.slot}: start unavailable "
+                    "(NotAvailable); skipping."
+                )
+                team_result = _team_result(
+                    team,
+                    ResponseStatus.SKIPPED,
+                    skip_reason=SKIP_REASON_ALREADY_USED,
+                )
+                if _has_next_enabled_start(
+                    teams,
+                    team_index,
+                    attempts_before=result.attempts_before,
+                    spent_attempts=spent_attempts,
+                ):
+                    _sleep_before_next_start(client)
+                break
+            print(f"{Emojis.ERROR}slot {team.slot}: start failed ({error}).")
+            team_result = _team_result(
+                team, ResponseStatus.ERROR, error=f"start failed: {error}"
+            )
+            result.error = f"start failed for slot {team.slot}: {error}"
+            stop_after_team = True
+            break
+
+        # Missing battle detail is a user-visible warning; the end
+        # response's afterInvalid starts unresolved handling and
+        # bossAttempts verification decides whether to retry.
+        started_with_battle = _start_battle_present(start_res.detail)
+        if not started_with_battle:
+            print(
+                f"{Emojis.WARNING}slot {team.slot}: start response missing "
+                "battle; continuing with the end call."
+            )
+            logger.warning(
+                "asgard-raid slot %s: start response missing battle",
+                team.slot,
+            )
+
+        # Once start succeeds, always send end even if a cancel was requested
+        # (do not leave an unresolved battle behind).
+        end_res = client.call(_end_payload(), max_retries=0)
+        if not end_res.is_success:
+            error = _append_missing_battle_suffix(
+                end_res.error_name or end_res.status.value,
+                started_with_battle,
+            )
+            print(
+                f"{Emojis.WARNING}slot {team.slot}: start accepted but end failed "
+                f"({error}); stopping."
+            )
+            team_result = _team_result(
+                team, ResponseStatus.ERROR, error=f"end failed: {error}"
+            )
+            result.error = f"end failed for slot {team.slot}: {error}"
+            stop_after_team = True
+            break
+
+        damage, win, stars, replay, after_invalid = parse_end_detail(end_res.detail)
+        if after_invalid:
+            spent_attempts += 1
+            result.verified_attempts = None
+            print(
+                f"{Emojis.SUCCESS}slot {team.slot}: damage="
+                f"{format_number_with_suffix(damage)} win={win} stars={stars}"
+                + (f" replay={replay}" if replay else "")
+            )
+            team_result = _team_result(
+                team,
+                ResponseStatus.SUCCESS,
+                damage=damage,
+                win=win,
+                stars=stars,
+                replay=replay,
+            )
+            break
+
+        # afterInvalid=false / missing means the battle is not
+        # confirmed (no damage / log, and live attempts normally do not
+        # decrease; below the expected remaining count is consumed/error).
+        team_result = _verify_unresolved_end(
+            client,
+            team,
+            result,
+            expected_attempts=expected_attempts,
+            attempt_index=attempt_index,
+            started_with_battle=started_with_battle,
+        )
+        if team_result is None:
+            continue
+        stop_after_team = True
+        break
+
+    if team_result is None:
+        raise AsgardRaidError(
+            f"slot {team.slot}: retry loop exited without a result"
+        )
+    return team_result, spent_attempts, stop_after_team
 
 
 # --- run ------------------------------------------------------------------
@@ -1020,7 +1390,8 @@ def _team_result(
     stars: int = 0,
     replay: str | None = None,
     error: str | None = None,
-    after_invalid: bool = False,
+    skip_reason: str | None = None,
+    cancelled: bool = False,
 ) -> AsgardRaidTeamResult:
     return AsgardRaidTeamResult(
         slot=team.slot,
@@ -1032,8 +1403,79 @@ def _team_result(
         stars=stars,
         replay=replay,
         error=error,
-        after_invalid=after_invalid,
+        skip_reason=skip_reason,
+        cancelled=cancelled,
     )
+
+
+def _is_cancelled() -> bool:
+    """Return whether a cooperative user cancel has been requested."""
+    from hw_genie.runner import is_cancelled
+
+    return bool(is_cancelled())
+
+
+def _cancelled_skip_result(
+    team: AsgardTeam, *, retry: bool
+) -> AsgardRaidTeamResult | None:
+    """Return a ``SKIPPED (cancelled)`` result when a cancel is requested.
+
+    Side effect: prints a cancellation message when returning a result.
+    """
+    if not _is_cancelled():
+        return None
+    retry_suffix = " retry" if retry else ""
+    print(f"{Emojis.INFO}cancelled; stopping before slot {team.slot}{retry_suffix}.")
+    return _team_result(
+        team,
+        ResponseStatus.SKIPPED,
+        skip_reason=SKIP_REASON_CANCELLED,
+        cancelled=True,
+    )
+
+
+def _append_missing_battle_suffix(detail: str, started_with_battle: bool) -> str:
+    """Append the missing-battle detail suffix when the start lacked ``battle``."""
+    if started_with_battle:
+        return detail
+    return f"{detail}; start response missing battle"
+
+
+def _cancelled_unresolved_result(
+    team: AsgardTeam,
+    result: AsgardRaidRunResult,
+    *,
+    started_with_battle: bool,
+    detail: str | None = None,
+) -> AsgardRaidTeamResult | None:
+    """Return an unresolved-end cancel error when a cancel is requested.
+
+    Side effects: prints a cancellation message and sets ``result.error``
+    when returning a result.
+    """
+    if not _is_cancelled():
+        return None
+    print(f"{Emojis.INFO}cancelled; stopping after unresolved slot {team.slot}.")
+    base_error = (
+        f"{_CANCEL_UNRESOLVED_ERROR} ({detail})"
+        if detail is not None
+        else _CANCEL_UNRESOLVED_ERROR
+    )
+    error = _append_missing_battle_suffix(base_error, started_with_battle)
+    logger.warning("asgard-raid slot %s: %s", team.slot, error)
+    result.error = f"slot {team.slot}: {error}"
+    return _team_result(
+        team,
+        ResponseStatus.ERROR,
+        error=error,
+        cancelled=True,
+    )
+
+
+def _sleep_before_next_start(client: HWClient) -> None:
+    """Sleep before the next slot start unless a cancel was requested."""
+    if not _is_cancelled():
+        client.sleep()
 
 
 def _print_pending_rewards(pending: AsgardPendingRewards) -> None:
@@ -1082,16 +1524,25 @@ def _print_summary(account: str, result: AsgardRaidRunResult) -> None:
     print(f"\n{Emojis.FINISH}Asgard raid ({label}) for '{account}'")
     for team in result.teams:
         if team.status == ResponseStatus.SKIPPED:
-            reason = "disabled" if not team.enabled else "no attempts left"
+            if not team.enabled or team.skip_reason == SKIP_REASON_DISABLED:
+                reason = SKIP_REASON_DISABLED
+            elif team.is_cancelled:
+                reason = SKIP_REASON_CANCELLED
+            else:
+                raw_reason = team.skip_reason
+                reason = (
+                    raw_reason
+                    if raw_reason and raw_reason in KNOWN_SKIP_REASONS
+                    else SKIP_REASON_UNKNOWN
+                )
             print(f"  slot {team.slot}: skipped ({reason})")
             continue
         memo = f" memo={team.memo}" if team.memo else ""
         if team.status == ResponseStatus.SUCCESS:
             replay = f" replay={team.replay}" if team.replay else ""
-            auto = "" if team.after_invalid else " auto=False"
             print(
                 f"  slot {team.slot}: damage={format_number_with_suffix(team.damage)} "
-                f"win={team.win} stars={team.stars}{replay}{auto}{memo}"
+                f"win={team.win} stars={team.stars}{replay}{memo}"
             )
         else:
             print(f"  slot {team.slot}: ERROR {team.error}{memo}")
@@ -1118,14 +1569,9 @@ def _print_summary(account: str, result: AsgardRaidRunResult) -> None:
         f"{format_number_with_suffix(result.damage_after)}"
     )
     print(f"  Score (points): {result.points_before} -> {result.points_after}")
-    not_auto = sum(
-        1
-        for team in result.teams
-        if team.status == ResponseStatus.SUCCESS and not team.after_invalid
-    )
     logger.info(
         "asgard-raid score (%s): damage %d -> %d, points %d -> %d, "
-        "bossAttempts %s -> %s, rewards %s, end-not-auto %d",
+        "bossAttempts %s -> %s, rewards %s",
         account,
         result.damage_before,
         result.damage_after,
@@ -1137,18 +1583,18 @@ def _print_summary(account: str, result: AsgardRaidRunResult) -> None:
             f"{reward.label}={reward.status.value}" for reward in result.rewards
         )
         or "none",
-        not_auto,
     )
 
 
 def _refresh_after(
-    client: HWClient, result: AsgardRaidRunResult, executed: int
+    client: HWClient, result: AsgardRaidRunResult, attempts_spent: int
 ) -> dict[str, Any]:
     """Refresh the post-run score / attempts and return the fresh info.
 
-    Fields missing from the refreshed response fall back to local estimates
-    (``before - executed`` / ``before + total_damage``) instead of 0, so a
-    partial ``clanRaid_getInfo`` never wipes the displayed score. The caller
+    Fields missing from the refreshed response fall back to the latest verified
+    ``bossAttempts`` when available, otherwise local estimates
+    (``before - attempts_spent`` / ``before + total_damage``) instead of 0, so
+    a partial ``clanRaid_getInfo`` never wipes the displayed score. The caller
     also uses the returned response to decide which boss victory / damage
     rewards are still unclaimed after the battles.
     """
@@ -1161,11 +1607,10 @@ def _refresh_after(
         after = {}
     attempts_after = _optional_int(after.get("bossAttempts")) if after else None
     if attempts_after is None:
-        attempts_after = (
-            None
-            if result.attempts_before is None
-            else result.attempts_before - executed
-        )
+        if result.verified_attempts is not None:
+            attempts_after = result.verified_attempts
+        elif result.attempts_before is not None:
+            attempts_after = result.attempts_before - attempts_spent
     result.attempts_after = attempts_after
     stats = after.get("userStats") if isinstance(after.get("userStats"), dict) else {}
     damage_after = _optional_int(stats.get("damage")) if stats else None
@@ -1249,7 +1694,7 @@ def run_asgard_raid(
         # The weekly ranking reward is independent of the current lineup
         # detection; try it anyway (already-received / unavailable → skipped).
         result.rewards = claim_rating_rewards(client)
-        after = _refresh_after(client, result, executed=0)
+        after = _refresh_after(client, result, attempts_spent=0)
         _claim_boss_rewards_after(client, after, result)
         _print_summary(account_alias, result)
         return result
@@ -1267,119 +1712,112 @@ def run_asgard_raid(
         result.teams = [_team_result(team, ResponseStatus.SKIPPED) for team in teams]
         return result
 
-    executed = 0
+    spent_attempts = 0
     if not teams:
         print(
             f"{Emojis.INFO}No {BOSS_LABELS[selected]} teams registered for "
             f"'{account_alias}'. Register them with "
             f"`hw-genie asgard-raid team set <1-5> --boss {selected} ...`."
         )
-    elif result.attempts_before is not None and result.attempts_before <= 0:
-        print(
-            f"{Emojis.INFO}No boss attempts left; skipping battles "
-            "(weekly rewards are still claimed)."
-        )
-        result.teams = [_team_result(team, ResponseStatus.SKIPPED) for team in teams]
     else:
-        for team in teams:
+        for team_index, team in enumerate(teams):
             if not team.enabled:
                 print(f"{Emojis.INFO}slot {team.slot}: disabled; skipping.")
-                result.teams.append(_team_result(team, ResponseStatus.SKIPPED))
+                result.teams.append(
+                    _team_result(
+                        team,
+                        ResponseStatus.SKIPPED,
+                        skip_reason=SKIP_REASON_DISABLED,
+                    )
+                )
                 continue
+            # Cancellation takes precedence over the attempts-left check; the
+            # inner _run_slot check closes the gap right before the first start.
+            cancel_result = _cancelled_skip_result(team, retry=False)
+            if cancel_result is not None:
+                result.teams.append(cancel_result)
+                break
             if (
                 result.attempts_before is not None
-                and result.attempts_before - executed <= 0
+                and result.attempts_before - spent_attempts <= 0
             ):
                 print(f"{Emojis.INFO}slot {team.slot}: no boss attempts left; skipping.")
-                result.teams.append(_team_result(team, ResponseStatus.SKIPPED))
+                result.teams.append(
+                    _team_result(
+                        team,
+                        ResponseStatus.SKIPPED,
+                        skip_reason=SKIP_REASON_NO_ATTEMPTS,
+                    )
+                )
                 continue
 
-            # Cooperative Ctrl+C: stop between battles (the attempt for the
-            # current slot has not been spent yet, so this is not an error).
-            from hw_genie.runner import is_cancelled
-
-            if is_cancelled():
-                print(f"{Emojis.INFO}cancelled; stopping before slot {team.slot}.")
-                break
-
-            print(
-                f"{Emojis.STEP}slot {team.slot}: starting boss battle "
-                f"({format_team(team)})..."
+            expected_attempts = (
+                None
+                if result.attempts_before is None
+                else result.attempts_before - spent_attempts
             )
-            start_res = client.call(_start_payload(team), max_retries=0)
-            if not start_res.is_success:
-                error = start_res.error_name or start_res.status.value
-                print(f"{Emojis.ERROR}slot {team.slot}: start failed ({error}).")
-                result.teams.append(
-                    _team_result(team, ResponseStatus.ERROR, error=f"start failed: {error}")
-                )
-                result.error = f"start failed for slot {team.slot}: {error}"
-                break
-            executed += 1
-
-            end_res = client.call(_end_payload(), max_retries=0)
-            if not end_res.is_success:
-                error = end_res.error_name or end_res.status.value
-                print(
-                    f"{Emojis.WARNING}slot {team.slot}: start accepted but end failed "
-                    f"({error}); stopping."
-                )
-                result.teams.append(
-                    _team_result(team, ResponseStatus.ERROR, error=f"end failed: {error}")
-                )
-                result.error = f"end failed for slot {team.slot}: {error}"
-                break
-
-            damage, win, stars, replay, after_invalid = parse_end_detail(end_res.detail)
-            if not after_invalid:
-                print(
-                    f"{Emojis.WARNING}slot {team.slot}: end was not auto-simulated "
-                    "(afterInvalid missing/false); damage may be unreliable."
-                )
-                logger.warning(
-                    "asgard-raid slot %s: end response has afterInvalid=false "
-                    "(damage may be unreliable)",
-                    team.slot,
-                )
-            print(
-                f"{Emojis.SUCCESS}slot {team.slot}: damage="
-                f"{format_number_with_suffix(damage)} win={win} stars={stars}"
-                + (f" replay={replay}" if replay else "")
+            team_result, spent_attempts, stop_after_team = _run_slot(
+                client,
+                team,
+                result,
+                teams=teams,
+                team_index=team_index,
+                expected_attempts=expected_attempts,
+                spent_attempts=spent_attempts,
             )
-            result.teams.append(
-                _team_result(
-                    team,
-                    ResponseStatus.SUCCESS,
-                    damage=damage,
-                    win=win,
-                    stars=stars,
-                    replay=replay,
-                    after_invalid=after_invalid,
+            result.teams.append(team_result)
+            if stop_after_team:
+                break
+            if (
+                team_result.status == ResponseStatus.SUCCESS
+                and _has_next_enabled_start(
+                    teams,
+                    team_index,
+                    attempts_before=result.attempts_before,
+                    spent_attempts=spent_attempts,
                 )
-            )
-            # Space the next start (if any) away from this end call.
-            client.sleep()
+            ):
+                # Space the next start (if any) away from this end call.
+                _sleep_before_next_start(client)
+
+        enabled_results = [item for item in result.teams if item.enabled]
+        if enabled_results and all(
+            item.status == ResponseStatus.SKIPPED
+            and item.skip_reason == SKIP_REASON_ALREADY_USED
+            for item in enabled_results
+        ):
+            result.all_enabled_not_available = True
+            result.error = ALL_ENABLED_TEAMS_SKIPPED_ERROR
+            print(f"{Emojis.ERROR}{result.error}.")
 
     client.sleep()
     result.rewards = claim_rating_rewards(client)
-    after = _refresh_after(client, result, executed)
+    after = _refresh_after(client, result, spent_attempts)
     _claim_boss_rewards_after(client, after, result)
     _print_summary(account_alias, result)
     return result
 
 
 __all__ = [
+    "ALL_ENABLED_TEAMS_SKIPPED_ERROR",
     "BOSS_CHOICES",
     "BOSS_LABELS",
     "BOSS_MAESTRO",
     "BOSS_OSH",
     "DAMAGE_REWARD_THRESHOLDS",
+    "KNOWN_SKIP_REASONS",
     "REWARD_KIND_BOSS",
     "REWARD_KIND_DAMAGE",
     "REWARD_KIND_STANDING",
     "REWARD_STANDING_CLAN",
     "REWARD_STANDING_USER",
     "REWARD_TYPES",
+    "SKIP_REASON_ALREADY_USED",
+    "SKIP_REASON_CANCELLED",
+    "SKIP_REASON_DISABLED",
+    "SKIP_REASON_NO_ATTEMPTS",
+    "SKIP_REASON_UNKNOWN",
+    "UNRESOLVED_END_RETRIES",
     "AsgardPendingRewards",
     "AsgardRaidError",
     "AsgardRaidImportResult",
