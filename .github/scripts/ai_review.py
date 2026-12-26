@@ -966,6 +966,15 @@ def _openrouter_request_reserve(api_keys: list[str]) -> float:
     return OPENROUTER_TIMEOUT * max(1, len(api_keys))
 
 
+def _fallback_destination(gemini_keys: list[str], openrouter_keys: list[str]) -> str:
+    """失敗後のフォールバック先表示名（``main`` の失敗注記用）。"""
+    if gemini_keys:
+        return "Gemini チェーン"
+    if openrouter_keys:
+        return "OpenRouter"
+    return "終了"
+
+
 def _prefer_last_error(incoming: Exception | None, prior: Exception | None) -> Exception | None:
     """予算打ち切り例外が通常エラーを未保持なら、保持済みエラーを優先して包み直す。
 
@@ -988,6 +997,9 @@ def _openrouter_attempts(
     1 試行は ``キー数 × OPENROUTER_TIMEOUT × パス数 × モデル数`` のリクエスト時間に、
     パス×モデル分の 429 最大バックオフ（ジッター込み）を加えたものを見積もる。
     ``attempts == 1`` ではバックオフが発生しないが、安全側に含めて見積もる。
+    既定設定ではフォールバックの最後として1回だけ試す。残時間が十分でも429最大
+    バックオフを含めた見積もりにより ``attempts=1`` になることが意図通り
+    （早めに切り上げて失敗コメントを投稿しタイムアウトを避ける）。
     """
     per_round = (
         max(1, key_count)
@@ -1258,6 +1270,31 @@ def _generate_with_openrouter(
             reserve_seconds + _openrouter_request_reserve(api_keys),
         ):
             raise OpenRouterBudgetExceeded(last_exc)
+        # 送信直前の attempt ログ（key 別成功ログと揃えた形式）
+        # start_time=None の通常経路は残時間 cap をしない。
+        # 残時間ありの場合だけ壁時上限で cap し、送信直前の残時間で Timeout を更新する。
+        if start_time is not None:
+            # 送信 timeout を残り時間 - reserve で cap し、不足なら打ち切る
+            left = _time_left_seconds(start_time)
+            wall_left = left - reserve_seconds
+            if wall_left <= 0:
+                raise OpenRouterBudgetExceeded(last_exc)
+            req_timeout = min(OPENROUTER_TIMEOUT, max(0.0, wall_left))
+            # httpx は Timeout で各操作（connect/read/write/pool）の上限、
+            # urllib は timeout で上限（共に残時間で cap）。
+            # 送信 timeout は min(OPENROUTER_TIMEOUT, wall_left) で cap され
+            # 1 操作あたりの上限として働く（フェーズ合計の総時間保証ではない）
+            httpx_timeout: object = OPENROUTER_TIMEOUT
+            if has_httpx:
+                assert _httpx is not None
+                httpx_timeout = _httpx.Timeout(req_timeout)
+        else:
+            req_timeout = OPENROUTER_TIMEOUT
+            httpx_timeout = OPENROUTER_TIMEOUT
+        print(
+            f"OpenRouter attempt {attempt + 1}/{attempts} "
+            f"(model={model_name}, timeout={req_timeout:.1f}s)"
+        )
         for key_idx, api_key in enumerate(api_keys):
             try:
                 payload = {
@@ -1286,7 +1323,7 @@ def _generate_with_openrouter(
                         OPENROUTER_API_URL,
                         headers=headers,
                         json=payload,
-                        timeout=OPENROUTER_TIMEOUT,
+                        timeout=httpx_timeout,
                     )
                     status = resp.status_code
                     body_text = resp.text
@@ -1311,7 +1348,7 @@ def _generate_with_openrouter(
                         method="POST",
                     )
                     try:
-                        with urllib.request.urlopen(req, timeout=OPENROUTER_TIMEOUT) as uresp:
+                        with urllib.request.urlopen(req, timeout=req_timeout) as uresp:
                             status = uresp.status
                             body_text = uresp.read().decode("utf-8", errors="replace")
                             if status == 429 or 500 <= status < 600:
@@ -2802,8 +2839,7 @@ def main():
             opencode_failed = True
             last_exc = RuntimeError("insufficient time budget for OpenCode")
             fallback_notes.append(
-                "OpenCode 予算不足 → "
-                + ("Gemini チェーン" if gemini_keys else "OpenRouter" if openrouter_keys else "終了")
+                "OpenCode 予算不足 → " + _fallback_destination(gemini_keys, openrouter_keys)
             )
             reset_to_gemini_chain()
             print(f"Using model (fallback): {model_key} ({model_name})")
@@ -2828,13 +2864,11 @@ def main():
                 opencode_failed = True
                 if isinstance(oe, OpenCodeBudgetExceeded):
                     fallback_notes.append(
-                        "OpenCode 予算不足 → "
-                        + ("Gemini チェーン" if gemini_keys else "OpenRouter" if openrouter_keys else "終了")
+                        "OpenCode 予算不足 → " + _fallback_destination(gemini_keys, openrouter_keys)
                     )
                 else:
                     fallback_notes.append(
-                        "OpenCode 失敗 → "
-                        + ("Gemini チェーン" if gemini_keys else "OpenRouter" if openrouter_keys else "終了")
+                        "OpenCode 失敗 → " + _fallback_destination(gemini_keys, openrouter_keys)
                     )
                 # OpenCode が使えない場合（CLI 未導入・認証切れ・レート制限・
                 # タイムアウト等）は既定の Gemini 連鎖へ落としてレビューを止めない。
@@ -2957,8 +2991,7 @@ def main():
             )
             if not _budget_allows(start_time, needed):
                 fallback_notes.append(
-                    "OpenCode 予算不足 → "
-                    + ("OpenRouter" if openrouter_keys else "終了")
+                    "OpenCode 予算不足 → " + _fallback_destination([], openrouter_keys)
                 )
                 break
             model_key = fallback_key
@@ -2985,8 +3018,7 @@ def main():
                 last_exc = _prefer_last_error(oe, last_exc)
                 if isinstance(oe, OpenCodeBudgetExceeded):
                     fallback_notes.append(
-                        "OpenCode 予算不足 → "
-                        + ("OpenRouter" if openrouter_keys else "終了")
+                        "OpenCode 予算不足 → " + _fallback_destination([], openrouter_keys)
                     )
                     print("::warning::OpenCode budget exhausted; skipping remaining models.")
                     break
