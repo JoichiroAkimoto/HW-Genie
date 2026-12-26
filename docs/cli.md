@@ -53,7 +53,8 @@ positional arguments:
     skill               Hero skill upgrades (status / up)
     sync                Sync local Turso replica with cloud
     db-check            Scan account_configs for broken config JSON rows (exit 1 if any)
-    multi               Run a routine for all accounts inside one process (parallel)
+    multi               Run a routine for all accounts inside one process (mode-specific
+                        concurrency)
     log                 Show execution run logs (stored in the database)
     completion          Print shell completion script
 
@@ -2201,8 +2202,9 @@ common options:
 usage: hw-genie multi [-h] <mode> [options]
 
 Run one routine against every registered account (or the listed accounts) in a single process, with
-accounts executed in parallel. Choose a mode; accounts are positional arguments of the mode leaf.
---parallel/--debug may be placed before or after the mode name.
+concurrency following each mode's default (multi asgard-raid runs one account at a time by default).
+Choose a mode; accounts are positional arguments of the mode leaf. --parallel/--debug/--quiet may be
+placed before or after the mode name.
 
 positional arguments:
   <mode>                Mode
@@ -2229,7 +2231,7 @@ options:
 
 common options:
   --parallel, -p PARALLEL
-                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)
+                        Max concurrent accounts (default depends on mode; see each mode's --help)
   --debug               Enable debug logging
   --quiet               Suppress progress/step logs (result summaries and errors are still shown;
                         step logs printed inside routines are not suppressed; has no effect when
@@ -2323,7 +2325,8 @@ execution control:
 
 common options:
   --parallel, -p PARALLEL
-                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)
+                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded); --dry-run
+                        forces sequential
   --debug               Enable debug logging
   --quiet               Suppress progress/step logs (result summaries and errors are still shown;
                         step logs printed inside routines are not suppressed; has no effect when
@@ -2373,7 +2376,10 @@ usage: hw-genie multi asgard-raid [-h] [--yes] [--dry-run] [--parallel PARALLEL]
                                   [accounts ...]
 
 Run the enabled Asgard boss-battle teams for each selected account. Each account spends boss
-attempts, so a real run requires --yes; --dry-run shows the plan only.
+attempts, so a real run requires --yes; --dry-run shows the plan only. Accounts run one at a time by
+default (HW_MAX_PARALLEL is always ignored for asgard-raid); pass --parallel N (2 or more) to
+overlap them (--parallel 1 stays sequential, values below 1 exit 2). --dry-run still validates
+--parallel (values below 1 exit 2) but ignores it and always runs sequentially.
 
 positional arguments:
   accounts              Optional account aliases to limit the run (default: all)
@@ -2387,7 +2393,10 @@ execution control:
 
 common options:
   --parallel, -p PARALLEL
-                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)
+                        Max concurrent accounts (asgard-raid defaults to 1 and always ignores
+                        HW_MAX_PARALLEL; --parallel 1 stays sequential, 2 or more overlaps accounts,
+                        values below 1 exit 2; --dry-run validates then ignores it to run
+                        sequentially)
   --debug               Enable debug logging
   --quiet               Suppress progress/step logs (result summaries and errors are still shown;
                         step logs printed inside routines are not suppressed; has no effect when
@@ -2421,7 +2430,8 @@ execution control:
 
 common options:
   --parallel, -p PARALLEL
-                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)
+                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded); --dry-run
+                        forces sequential
   --debug               Enable debug logging
   --quiet               Suppress progress/step logs (result summaries and errors are still shown;
                         step logs printed inside routines are not suppressed; has no effect when
@@ -2524,7 +2534,8 @@ execution control:
 
 common options:
   --parallel, -p PARALLEL
-                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)
+                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded); --dry-run
+                        forces sequential
   --debug               Enable debug logging
   --quiet               Suppress progress/step logs (result summaries and errors are still shown;
                         step logs printed inside routines are not suppressed; has no effect when
@@ -2555,7 +2566,8 @@ execution control:
 
 common options:
   --parallel, -p PARALLEL
-                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)
+                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded); --dry-run
+                        forces sequential
   --debug               Enable debug logging
   --quiet               Suppress progress/step logs (result summaries and errors are still shown;
                         step logs printed inside routines are not suppressed; has no effect when
@@ -2618,7 +2630,8 @@ execution control:
 
 common options:
   --parallel, -p PARALLEL
-                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)
+                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded); --dry-run
+                        forces sequential
   --debug               Enable debug logging
   --quiet               Suppress progress/step logs (result summaries and errors are still shown;
                         step logs printed inside routines are not suppressed; has no effect when
@@ -2651,7 +2664,8 @@ execution control:
 
 common options:
   --parallel, -p PARALLEL
-                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)
+                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded); --dry-run
+                        forces sequential
   --debug               Enable debug logging
   --quiet               Suppress progress/step logs (result summaries and errors are still shown;
                         step logs printed inside routines are not suppressed; has no effect when
@@ -2687,7 +2701,8 @@ execution control:
 
 common options:
   --parallel, -p PARALLEL
-                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)
+                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded); --dry-run
+                        forces sequential
   --debug               Enable debug logging
   --quiet               Suppress progress/step logs (result summaries and errors are still shown;
                         step logs printed inside routines are not suppressed; has no effect when
@@ -2725,7 +2740,8 @@ execution control:
 
 common options:
   --parallel, -p PARALLEL
-                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)
+                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded); --dry-run
+                        forces sequential
   --debug               Enable debug logging
   --quiet               Suppress progress/step logs (result summaries and errors are still shown;
                         step logs printed inside routines are not suppressed; has no effect when
@@ -2760,7 +2776,8 @@ execution control:
 
 common options:
   --parallel, -p PARALLEL
-                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)
+                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded); --dry-run
+                        forces sequential
   --debug               Enable debug logging
   --quiet               Suppress progress/step logs (result summaries and errors are still shown;
                         step logs printed inside routines are not suppressed; has no effect when
@@ -2800,7 +2817,8 @@ execution control:
 
 common options:
   --parallel, -p PARALLEL
-                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)
+                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded); --dry-run
+                        forces sequential
   --debug               Enable debug logging
   --quiet               Suppress progress/step logs (result summaries and errors are still shown;
                         step logs printed inside routines are not suppressed; has no effect when
@@ -2890,7 +2908,8 @@ execution control:
 
 common options:
   --parallel, -p PARALLEL
-                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded)
+                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded); applies to
+                        both dry-run and --execute
   --debug               Enable debug logging
   --quiet               Suppress progress/step logs (result summaries and errors are still shown;
                         step logs printed inside routines are not suppressed; has no effect when

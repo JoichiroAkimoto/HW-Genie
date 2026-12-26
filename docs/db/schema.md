@@ -177,10 +177,10 @@ Unique constraint: `(account_id, boss, slot)`
 | `started_at` | DATETIME | NOT NULL | 実行開始時刻（UTC） |
 | `finished_at` | DATETIME | NOT NULL | 実行終了時刻（UTC） |
 | `mode` | VARCHAR | NOT NULL | ルーチン種別（`daily` / `full` / `quests` / `asgard-shop` / `asgard-raid` / `consumable` / `toe` / `seers-game` / `fats-wish` / `invasion` / `power-tournament` / `gift-up` / `gift-reset` / `skill-up` / `challenge` / `battle` / `arena-watch`） |
-| `status` | VARCHAR | NOT NULL | `ok` / `failed`（スタミナ切れ等の正常終了は `ok`。クエスト失敗・consumable 失敗・購入エラー・ステータス取得不能・例外・割り込みは `failed`） |
-| `exit_code` | INTEGER | | プロセスの終了コード |
-| `accounts` | JSON | NOT NULL | アカウント別結果 `[{account, ok, error, interrupted, warnings?}]`（`error` は失敗理由、`interrupted` は協調キャンセルの影響を受けたか、`warnings` は非致命警告の件数。`warnings` は現在 `battle` モードの部分失敗・パース不能/取り込みスキップ時のみ付き、`ok` は true のまま） |
-| `error_summary` | VARCHAR | | 失敗アカウント一覧とエラー要約（1 件以上失敗した場合のみ） |
+| `status` | VARCHAR | NOT NULL | `ok` / `failed`（通常完了経路では `summarize` の失敗件数が 0 なら `ok`、1 以上なら `failed`。協調キャンセル経路は `accounts[].ok` の集計、キャプチャ内・サマリー構築中の例外はアカウント結果に関わらず `failed`。`accounts[].interrupted` は協調キャンセル影響の有無で `ok` とは独立に決まる。モード別の詳細は [architecture.md](../architecture.md) と [asgard-raid SKILL](../../.agents/skills/asgard-raid/SKILL.md) を参照） |
+| `exit_code` | INTEGER | | `run_logs` に記録する終了コード（通常完了経路・協調キャンセル経路では失敗なし 0 / 失敗あり 1、例外経路では `SystemExit` の整数コード / 非整数の `SystemExit` は 1 に正規化 / `KeyboardInterrupt` は 130 / その他の例外は 1） |
+| `accounts` | JSON | NOT NULL | アカウント別結果 `[{account, ok, error, interrupted, warnings?}]`（`error` は失敗理由、`interrupted` は協調キャンセルの影響を受けたか、`warnings` は非致命警告の件数。`warnings` は現在 `battle` モードの部分失敗・パース不能/取り込みスキップ時のみ付き、`ok` は true のまま）。通常完了・協調キャンセル経路でサマリー構築に失敗した場合は全アカウントを `ok: false` として `error` に失敗理由を記録する。外側例外処理中はサマリー構築成功なら通常の `_build_run_log_summary` 結果、失敗なら全アカウントを `ok: false` として `error` に元例外の要約を記録する |
+| `error_summary` | VARCHAR | | 失敗アカウント一覧とエラー要約（通常完了時は 1 件以上失敗した場合のみ）。通常完了・協調キャンセル経路でサマリー構築が例外なら `failed to build run log summary: <例外>`。外側例外処理中は `error_summary` が元例外の要約（`str(exc) or type(exc).__name__`）。サマリー構築に失敗した場合は `accounts[].error` も同要約、サマリー構築成功時は `accounts` が通常の `_build_run_log_summary` の結果 |
 | `log_text` | TEXT | | 出力全文（ANSI 除去済み） |
 | `log_file` | VARCHAR | | 対応するログファイルパス（`HWGENIE_LOG_FILE` を設定した場合のみ記録され、未設定・Docker では `NULL`） |
 | `hostname` | VARCHAR | | 実行環境識別子（`user@host` 形式。`HWGENIE_HOST` で明示上書き可能。既存行は `NULL`） |

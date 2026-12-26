@@ -48,7 +48,7 @@ flowchart LR
 | モジュール | 責務 | 主な依存先 |
 | :--- | :--- | :--- |
 | [main.py][main] | CLI ツリーの定義（`_build_parser`）、共通オプションの正規化、`init_db()`、`args.func` へのディスパッチ、単一アカウント向けハンドラ、`multi`（`cmd_multi`）のモード分岐と `run_logs` 記録 | `commands/*`, `runner.py`, `battle/engine.py`, `core/*` |
-| [runner.py][runner] | `multi` の実行基盤。アカウントごとの routine をスレッドプールで並列実行し、要約表・キャンセル・認証再取得を担う | `commands/*`, `battle/engine.py`, `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, `core/library.py` |
+| [runner.py][runner] | `multi` の実行基盤。並列度は `main.cmd_multi` がモード別に決定した `max_parallel`（未指定時は通常 `runner` 側で `HW_MAX_PARALLEL` を解決するが、`multi asgard-raid` は `main` 側で既定 1 を設定し環境変数を適用しない。詳細は実行フロー参照）でアカウントごとの routine をスレッドプールで実行し、要約表・キャンセル・認証再取得を担う | `commands/*`, `battle/engine.py`, `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, `core/library.py` |
 | [commands/*][commands] | 機能単位の実装。`HWClient` を受け取り、RPC の組み立てと表示を行う。CLI と `multi` の双方から呼ばれる | `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, `core/library.py`, 機能別の `core/*`（`shop` / `inventory` / `consumables` / `hwa_log` / `utils`）, `core/database.py`（一部）, `runner.py`（`is_cancelled` の遅延 import により commands ↔ runner は相互依存） |
 | [core/client.py][client] | `HWClient.call`（payload の前処理・リトライ・署名付き送信）、`sleep()`（レート制限）、`ResponseStatus` / `Emojis` / `HWAuthError`、アカウント解決 | `core/signing.py`, `core/session_manager.py` |
 | [core/signing.py][signing] | 送信するバイト列に対するリクエスト署名の計算 | なし |
@@ -84,9 +84,18 @@ flowchart LR
 
 ### 複数アカウント（`multi`）
 
-1. `runner.run_all_accounts` がアカウントごとの routine をスレッドプールに投入する（並列度は `--parallel`）。
+1. `runner.run_all_accounts` がアカウントごとの routine をスレッドプールに投入する（並列度は `--parallel`。未指定時は `runner` 側で `HW_MAX_PARALLEL` を解決する。`multi asgard-raid` の既定は `max_parallel=1` で `HW_MAX_PARALLEL` を無視し、`--parallel` は1未満を exit 2 で拒否する。実実行では指定値（1=逐次、2以上=並列）を使い、`--dry-run` は1未満のみ拒否して常に `max_parallel=1`。他モードの実実行では `--parallel` 0以下を `resolve_max_parallel` の unbounded として扱う。dry-run 対応モードのうち `arena-watch` は実実行と同じ `--parallel` を使い、それ以外は `max_parallel=1` 固定）。
 2. routine は `commands/*` を呼び、成功・失敗をアカウント単位で隔離する。
-3. 最後に要約表を描画する。中断は共有キャンセルイベントで伝播する。`cooperative_wait` が有効な routine（ToE / asgard-raid / arena-watch / invasion）に加え、prefix 出力を有効にした `daily` / `full` も実行中のワーカーを待って完了結果を取り込む（`[account]` 接頭辞付き stdout をワーカー終了まで維持するため、`cooperative_wait` の指定に関わらず待つ）。`hero_raid` / `item_raid` / `hero_shopping` / `quests` / `daily_raid` は共有キャンセルイベント（`runner.is_cancelled()`）をステップ間で確認し、未送信の操作を残さないように協調停止する。invasion は `battle_delay` の待機中・`hybrid` の calc ポーリング中・calc 完了後（`invasion_bossEnd` 送信前）・次の状態変更 RPC を送る前などの協調キャンセル検知点で、未送信の状態変更 RPC を残したまま `InvasionResult(interrupted=True)` を返し、partial result（wins / buys / cycles）を保持したまま要約の `⏸ Interrupted` 扱い（失敗にしない）と `run_logs` の `interrupted` フラグに反映する。待機対象でない running ワーカーと pending の future は `InterruptedError("interrupted by user")` として記録する（要約では `⏸ Interrupted`）。
+3. 最後に要約表を描画する。中断は共有キャンセルイベントで伝播する。
+   - `cooperative_wait` が有効な routine（ToE / asgard-raid / arena-watch / invasion）に加え、prefix 出力を有効にした `daily` / `full` も実行中のワーカーを待って完了結果を取り込む（`[account]` 接頭辞付き stdout をワーカー終了まで維持するため、`cooperative_wait` の指定に関わらず待つ）。
+   - 待機対象でない running ワーカーと pending の future は、runner 専用の pending-interrupt マーカー（`InterruptedError` サブクラス、メッセージ `interrupted by user`）として記録する。
+   - `hero_raid` / `item_raid` / `hero_shopping` / `quests` / `daily_raid` は共有キャンセルイベント（`runner.is_cancelled()`）をステップ間で確認し、未送信の操作を残さないように協調停止する。
+   - invasion は `battle_delay` の待機中・`hybrid` の calc ポーリング中・calc 完了後（`invasion_bossEnd` 送信前）・次の状態変更 RPC を送る前などの協調キャンセル検知点で、未送信の状態変更 RPC を残したまま `InvasionResult(interrupted=True)` を返し、partial result（wins / buys / cycles）を保持したまま要約の `⏸ Interrupted` 扱い（失敗にしない）と `run_logs` の `interrupted` フラグに反映する。
+   - `asgard-raid` の規則は [asgard-raid SKILL](../.agents/skills/asgard-raid/SKILL.md) を参照:
+     - 未送信 slot 前および検証関数が `None` を返した後〜再試行 `start` 送信前のキャンセルは `SKIPPED`（単体 CLI は `skipped (cancelled)`、multi サマリーは `cancelled: slot N`）で、multi の run-log では ok + `interrupted`。未確定 `end` のキャンセルは failed + `interrupted`。詳細なしの `cancelled after unresolved end` になるのは検証開始前・検証待機中（sleep 完了後）・検証 `getInfo` 前・リトライ可能経路で検証結果受領後〜検証関数が `None` を返す前までで、端末エラー（消費済み・確認不能・再試行尽き・増加）の詳細が確定した後は実原因を `cancelled after unresolved end (<detail>)` に併記する（詳細条件は [asgard-raid SKILL](../.agents/skills/asgard-raid/SKILL.md) を参照）。
+     - 初回 `start` 失敗・`end` 失敗・再試行 `start` 失敗の経路自体ではキャンセル判定なし（初回 `NotAvailable` で後続 enabled slot があれば次 slot の先頭で判定され得る）。
+     - pending-interrupt マーカーは ToE / Invasion / `asgard-raid` のみ ok で他モードは failed + `interrupted=true`。
+     - worker `KeyboardInterrupt` は plain `InterruptedError` として扱い、`asgard-raid` は failed + `interrupted=false`、ToE / Invasion は ok + `interrupted=true`、その他モードは failed + `interrupted=false`。
 
 ## データの置き場所
 

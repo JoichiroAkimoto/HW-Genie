@@ -619,19 +619,19 @@ curl -s 'https://heroes-wb.nextersglobal.com/api/' \
 | `battle.userId` | string | 攻撃側プレイヤー ID |
 | `battle.attackers` | object | 攻撃側ユニットの状態（hero ID → 状態） |
 
-> **重要**: `startBossBattle` を送った時点で `clanRaid_getInfo` の `bossAttempts` が 1 減ります。`endBossBattle` を送らないとバトルは未確定のまま残り、`userStats.damage` は増えません（`clanRaid_getInfo` を繰り返しても解決されません）。
+> **重要**: `clanRaid_getInfo` の `bossAttempts` は、`endBossBattle` が `result.afterInvalid: true` でバトルを確定したときに 1 減ります。`result.afterInvalid` が false / 欠落の場合の扱いは下記「clanRaid_endBossBattle」の注記を参照してください。`endBossBattle` を送らないとバトルは未確定のまま残り、`userStats.damage` は増えず `bossAttempts` も減りません（`clanRaid_getInfo` を繰り返しても解決されません）。
 
 ---
 
-### clanRaid_endBossBattle - ボス戦終了（オートバトル確定）
-ボス戦の結果を送信します。**空の `progress` を送ると、サーバーがクライアント側シミュレーションの不備とみなしてサーバー側オートバトルで結果を確定します**（実測 serverVersion 300, 2026-11-17）。
+### clanRaid_endBossBattle - ボス戦終了（通常はオートバトル確定）
+ボス戦の結果を送信します。**空の `progress` を送ると、通常はサーバーがクライアント側シミュレーションの不備とみなしてサーバー側オートバトルで結果を確定します**（`result.afterInvalid: true`、実測 serverVersion 300, 2026-11-17）。`afterInvalid` が false / 欠落の場合は未確定で、下記の注記を参照してください。
 
 ### Request Arguments
 
 | 引数 | 型 | 必須 | 説明 |
 |------|-----|------|------|
 | `result` | object | ✓ | `{"win": bool, "stars": int}` |
-| `progress` | array | | クライアント側シミュレーション結果。空配列 `[]` でオートバトル確定 |
+| `progress` | array | | クライアント側シミュレーション結果。空配列 `[]` は通常サーバー側オートバトルで確定（`result.afterInvalid: true`）。`afterInvalid` が false / 欠落の場合は下記の注記を参照 |
 
 ### curl 実行例（オートバトル）
 ```bash
@@ -646,7 +646,7 @@ curl -s 'https://heroes-wb.nextersglobal.com/api/' \
 |-----------|-----|------|
 | `response.result.win` | bool | 勝敗 |
 | `response.result.stars` | int | スター数 |
-| `response.result.afterInvalid` | bool | `true` = 空/不正 progress によりサーバー側オートバトルで確定 |
+| `response.result.afterInvalid` | bool | `true` = 空/不正 progress によりサーバー側オートバトルで確定。`false` / 欠落 = 未確定（damage 0・replay なし。扱いは下記の注記を参照） |
 | `response.result.damage` | object | defender インデックス → 与ダメージ（例: `{"1":35790884,"2":0}`） |
 | `response.result.raidId` | string | レイド ID |
 | `response.result.level` | string | ボスレベル |
@@ -657,11 +657,13 @@ curl -s 'https://heroes-wb.nextersglobal.com/api/' \
 
 > クライアントが通常送る `progress` は `[{"v":300,"b":0,"seed":<int>,"attackers":{"input":["auto",...],"heroes":{...}},"defenders":{"input":[],"heroes":{...}}}]` の形ですが、`hw-genie asgard-raid` はシミュレーションを行わず空配列でオートバトルを利用します。
 
+> `result.afterInvalid` が `false` / 欠落の場合、そのバトルは未確定で `result.damage` は 0、`replay` はなく、`clanRaid_logBoss` にも残らず、通常 `bossAttempts` も減りません（実測）。`afterInvalid: true` で確定した場合のみ `bossAttempts` が 1 減ります。`hw-genie asgard-raid` の `bossAttempts` 検証・再試行・エラー・キャンセル・`start` の `battle` 欠落サフィックスの挙動は CLI 仕様として [asgard-raid スキル：未確定・使用済みチーム](../../.agents/skills/asgard-raid/SKILL.md#未確定使用済みチーム) を参照してください。
+
 #### `clanRaid_getInfo` のスコア関連フィールド
 
 | フィールド | 型 | 説明 |
 |-----------|-----|------|
-| `bossAttempts` | int | 残りボス攻撃回数（`startBossBattle` で 1 減る） |
+| `bossAttempts` | int | 残りボス攻撃回数（`endBossBattle` が `afterInvalid: true` で確定すると 1 減る。未確定 `end` の扱いは上記「clanRaid_endBossBattle」の注記を参照） |
 | `attempts` | int | ミニオンフェーズの残り攻撃回数 |
 | `userStats.damage` | string | 自分の今週の累計ダメージ（数値文字列） |
 | `userStats.points` | string | 自分のクランポイント |

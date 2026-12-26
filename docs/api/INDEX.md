@@ -83,7 +83,7 @@ Hero WarsのAPIは、**「機能ごとに独立したメソッド (`xxxGetAll` �
 *   **`clanWarGetBriefInfo`**: ギルド戦（ゴールドリーグ等）の概要・対戦相手。
 *   **`clanRaid_getInfo` / `clanDomination_getInfo`**: ギルドレイド（Asgard）の進捗（`response.shop` にショップ在庫・`coins` に残高・`bossAttempts` に残りボス攻撃回数・`userStats.damage` に累計ダメージ・`stats.bossKilled` に撃破済みボスレベル・`userStats.bossReward` / `damageReward` に受取済み報酬。詳細は GUILD_API.md）。
 *   **`clanRaid_shopBuy`**: ギルドレイド（Asgard）のショップ購入（`args: {"slotId": N}`。詳細は GUILD_API.md）。
-*   **`clanRaid_startBossBattle` / `clanRaid_endBossBattle`**: ギルドレイド（Asgard）のボス戦。`endBossBattle` に空の `progress` を送るとサーバー側オートバトルで確定する（`afterInvalid: true`。詳細は GUILD_API.md）。
+*   **`clanRaid_startBossBattle` / `clanRaid_endBossBattle`**: ギルドレイド（Asgard）のボス戦。`endBossBattle` に空の `progress` を送ると通常はサーバー側オートバトルで確定する（`afterInvalid: true`）。`afterInvalid` が false / 欠落の場合は未確定（damage 0・replay なし・log なし・通常は `bossAttempts` も減らない。詳細は GUILD_API.md）。CLI の検証・再試行・エラー・キャンセル仕様は asgard-raid スキルを参照。
 *   **`clanRaid_farmRatingReward`**: ギルドレイド（Asgard）の週間ランキング報酬（`type`: `standingClan` / `standingUser`、週1回。詳細は GUILD_API.md）。
 *   **`clanRaid_farmBossReward` / `clanRaid_farmBossDamageReward`**: ギルドレイド（Asgard）のボス撃破報酬（`level`）とダメージ報酬（`damage`）。未受取分は `clanRaid_getInfo` の `stats.bossKilled` / `userStats.bossReward` / `damageReward` で判定（詳細は GUILD_API.md）。
 *   **`clanRaid_logBoss`**: ギルドレイド（Asgard）のボス戦履歴（userId → battleId → attackers / result。`asgard-raid team import-log` の復元元。詳細は GUILD_API.md）。

@@ -52,7 +52,7 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 - **Titan Arena (ToE)**（開発中・実験的）: 状態確認は API のみ。Raid 攻略（`--engine hybrid`）・個別戦（`--engine live`）は Dev userscript（auth-server + ToE ブリッジ）が必要で、**通常版 userscript では動作しません**。v302 以降の個別戦/壁はゲームクライアントでの実戦が必要で、API 単独では攻略できません。Dev 版の干渉リスクは [Dev userscript（ToE / Invasion 用・開発中）](#dev-userscript) を参照してください。[titan-arena](.agents/skills/titan-arena/SKILL.md) / [docs/api/GUILD_API.md#titan-arena-toe](docs/api/GUILD_API.md#titan-arena-toe)
 - **Arena（開発中）**: 順位・チーム確認、上位プレイヤーへの攻撃、`plan` / `auto` / `target-watch`。実機検証の一部が未完了です。[arena](.agents/skills/arena/SKILL.md) / [docs/api/ARENA_API.md](docs/api/ARENA_API.md)
 - **Battle Log Corpus（開発中）**: 戦闘リプレイの取り込み・編成別の勝率集計・再シミュレーション（`battle import` / `battle stats` / `battle simulate`）。[arena スキル](.agents/skills/arena/SKILL.md) / [docs/api/ARENA_API.md](docs/api/ARENA_API.md)
-- **Multi Account**: 複数アカウントのレイド・ショッピング・デイリー等の各モードを単一プロセス内で並列実行（`hw-genie multi <mode>`）。コマンド例は[一括実行（multi）の例](#一括実行multiの例)、対応モードとオプションは[コンテナ内での全アカウント一括実行（並列）](#コンテナ内での全アカウント一括実行並列)を参照してください。
+- **Multi Account**: 複数アカウントのレイド・ショッピング・デイリー等の各モードを単一プロセス内でモードに応じた並列度で実行（`hw-genie multi <mode>`）。コマンド例は[一括実行（multi）の例](#一括実行multiの例)、対応モードとオプションは[コンテナ内での全アカウント一括実行（並列・逐次）](#コンテナ内での全アカウント一括実行並列逐次)を参照してください。
 - **Version / Help / Completion**: `hw-genie --version` でバージョン表示、`hw-genie help [command...]` で各階層のヘルプ、`hw-genie completion bash|zsh` でシェル補完を生成します（`-a/--account` の値と `multi` のアカウント位置は `hw-genie auth --list-names` で動的補完）。
 - **DB Sync / DB Check / Run Log**: `hw-genie sync` でローカル Turso レプリカをクラウドと明示的に同期し、`hw-genie db-check` で壊れた config JSON を検出・一覧表示します（壊れがあれば exit 1）。`multi` 実行の結果サマリーと出力全文は DB の `run_logs` に保存され、`hw-genie log ls` / `log show <id>` で閲覧できます（保持日数は `HW_LOG_KEEP_DAYS`、既定 7 日）。[db-inspect](.agents/skills/db-inspect/SKILL.md)
 - **Auth & Session Sync**: `curl` コマンドを利用したセッション情報の管理・更新と、ユーザースクリプトによる自動同期。[hero-wars-auth](.agents/skills/hero-wars-auth/SKILL.md)
@@ -176,16 +176,19 @@ uv run hw-genie multi seers-game --dry-run
 uv run hw-genie multi invasion --dry-run
 uv run hw-genie multi power-tournament --dry-run
 uv run hw-genie multi consumable --dry-run
+uv run hw-genie multi fats-wish --dry-run
+uv run hw-genie multi skill-up --dry-run
 uv run hw-genie multi challenge --dry-run
 uv run hw-genie multi gift-up --dry-run
 uv run hw-genie multi gift-reset --dry-run
 uv run hw-genie multi arena-watch --once --dry-run  # 要: 各アカウントの保存済みスナップショットとチームプリセット（--team 省略時は既定または唯一のプリセット）
 
 # 実操作に --yes が必要なモード（アカウント省略時は全アカウント対象）
-# asgard-raid / gift-up / gift-reset / challenge（arena-watch は --execute 時のみ）
+# asgard-raid / gift-up / gift-reset / skill-up / challenge（arena-watch は --execute 時のみ）
 uv run hw-genie multi gift-up --yes --parallel 2
 uv run hw-genie multi gift-reset --yes --max-power 100000
 uv run hw-genie multi asgard-raid --yes
+uv run hw-genie multi skill-up --yes
 uv run hw-genie multi challenge --yes
 
 # --dry-run 非対応（実行すると実操作になる）: daily / full / asgard-shop / toe / battle
@@ -318,9 +321,9 @@ docker compose logs -f
 > - コンテナ内の Python から確認する場合は `docker compose exec auth-server /usr/bin/python3 /opt/launcher/entrypoint.py /usr/bin/python3 -c "..."` を使います（`exec` は ENTRYPOINT を通らないため、entrypoint を明示的に経由して UID を調整します）。rootless Podman では crun の `write to /proc/self/oom_score_adj` 権限エラーで `exec` が失敗する場合があり、その場合は `docker compose run --rm --no-deps auth-server /usr/bin/python3 -c "..."` で一時コンテナを起動します（実行中の auth-server と同じ DB レプリカを開くため、書き込み確認は読み取り専用にするか auth-server を停止してから行ってください）。
 > - `docker run` で直接起動する場合は、ホストポートを公開する前にコンテナ内のバインドを `0.0.0.0` にし、DB の永続化先をマウントしてください（例: `docker run -d --name hw-genie -e HW_GENIE_AUTH_HOST=0.0.0.0 -p 127.0.0.1:8765:8765 -v "$PWD/data:/app/data:z" ghcr.io/joichiroakimoto/hw-genie:latest`。`data/` を削除している場合は先に `mkdir -p data` を実行）。SELinux Enforcing 環境の `:z` を含め、rootless/rootful や Docker/Podman を問わず追加の UID 設定は不要です。
 
-#### コンテナ内での全アカウント一括実行（並列）
+#### コンテナ内での全アカウント一括実行（並列・逐次）
 
-全アカウントの一括実行は、1 つのコンテナプロセス内で全アカウントを並列（スレッドプール）実行する `hw-genie multi <mode>` コマンドで行います。プロセス内並列のため、Turso Sync レプリカ（ローカルファイル + Turso Sync）をそのまま共有でき、`wal_insert_begin failed` の WAL 競合を回避できます（issue #47 の「案 E」）。
+全アカウントの一括実行は、1 つのコンテナプロセス内で全アカウントをモードに応じた並列度で実行する `hw-genie multi <mode>` コマンドで行います（並列度は下記「並列度（`--parallel` / `HW_MAX_PARALLEL`）」を参照）。プロセス内並列のため、Turso Sync レプリカ（ローカルファイル + Turso Sync）をそのまま共有でき、`wal_insert_begin failed` の WAL 競合を回避できます（issue #47 の「案 E」）。
 
 ```bash
 # 全アカウント / アカウント指定（汎用 cli サービスで hw-genie から指定する）
@@ -355,10 +358,11 @@ uv run hw-genie multi full
   別ディレクトリから呼ぶ場合は `-f <repo>/docker-compose.yml` を指定します（例: `hwgenie() { docker compose -f /path/to/HW-Genie/docker-compose.yml run --rm cli hw-genie "$@"; }`）。
 - Compose の環境変数は、`.env` の値をコンテナへ渡すには `docker-compose.yml` 側で `${VAR}` 補間が必要です。DB 接続系の共通環境変数（`auth-server` も使用）は `x-db-env`、`cli` 固有の環境変数（`HW_MAX_PARALLEL` / `HWGENIE_*` 等）は `cli.environment` に追加してください。`${VAR}` 補間しない固定値はそのままコンテナへ渡ります。`cli` は `TURSO_SYNC_INTERVAL` を無効化しています。コンテナ内から認証サーバーへ接続するコマンド（`multi toe` の `--engine hybrid` / `--engine live` や `multi invasion` の `--engine hybrid` 等）は `--auth-server-url http://auth-server:8765` を指定します。
 - `multi daily` / `multi full` はステータス取得を1回に集約し（クエストのギルド日付境界判定にも再利用）、ソウルストーン換金もクエスト後に1回だけ実行します。クエスト・換金前に取得した有効なステータスは終了時に全アカウント分をまとめて DB へ保存し、`auth --list` の表示にも反映されます（ステータス取得に失敗したアカウント、無効なステータスのアカウント、またはルーチンが失敗・中断したアカウント（途中キャンセルを含む）は旧値のままで、`Last update` は保存時刻。保存に失敗してもルーチン自体は成功扱い）。`full` は `DEFAULT_HERO_MISSION_IDS`（54件）のヒーローレイドを1回実行し、ヒーローソウル・ソウルショップ非ヒーロー・ペットポーション・タウン固定枠を1回のショップでまとめて購入します。
-- その他の単機能モード: `multi quests`（デイリークエスト自動完了のみ。daily / full は実行後に各アカウントの `quest_defaults.enabled` クエストと `guild_glyph_defaults.enabled` のグリフ強化を自動実行します）、`multi asgard-shop`（Osh / Maestro 週を自動判定）、`multi asgard-raid`（登録済みチームを slot 順に実行し週次ランキング報酬を受取。攻撃回数を消費するため **`--yes` 必須**）、`multi arena-watch`（保存済み候補を監視し out-of-band のときだけ攻撃。既定 dry-run、`--execute` 時は **`--yes` 必須**）、`multi seers-game`、`multi fats-wish`、`multi invasion`、`multi power-tournament`、`multi consumable`、`multi battle`、`multi toe`、`multi challenge`（各アカウントから実メッセージを送るため **`--yes` 必須**）、`multi gift-up` / `multi gift-reset` / `multi skill-up`（書き込みは **`--yes` 必須**）。各モードのオプション・exit 条件は該当スキル（[quest-status](.agents/skills/quest-status/SKILL.md)、[asgard-shop](.agents/skills/asgard-shop/SKILL.md)、[asgard-raid](.agents/skills/asgard-raid/SKILL.md)、[arena](.agents/skills/arena/SKILL.md)、[seers-game](.agents/skills/seers-game/SKILL.md)、[fats-wish](.agents/skills/fats-wish/SKILL.md)、[invasion](.agents/skills/invasion/SKILL.md)、[power-tournament](.agents/skills/power-tournament/SKILL.md)、[consumable](.agents/skills/consumable/SKILL.md)、[titan-arena](.agents/skills/titan-arena/SKILL.md)、[challenge](.agents/skills/challenge/SKILL.md)、[element-gift](.agents/skills/element-gift/SKILL.md)、[hero-skill](.agents/skills/hero-skill/SKILL.md)）を参照してください。
+- その他の単機能モード: `multi quests`（デイリークエスト自動完了のみ。daily / full は実行後に各アカウントの `quest_defaults.enabled` クエストと `guild_glyph_defaults.enabled` のグリフ強化を自動実行します）、`multi asgard-shop`（Osh / Maestro 週を自動判定）、`multi asgard-raid`（登録済みチームを slot 順に実行し週次ランキング報酬を受取。攻撃回数を消費するため **`--yes` 必須**。`--dry-run`・キャンセル時の報酬取扱い等の詳細は [asgard-raid](.agents/skills/asgard-raid/SKILL.md) を参照）、`multi arena-watch`（保存済み候補を監視し out-of-band のときだけ攻撃。既定 dry-run、`--execute` 時は **`--yes` 必須**）、`multi seers-game`、`multi fats-wish`、`multi invasion`、`multi power-tournament`、`multi consumable`、`multi battle`、`multi toe`、`multi challenge`（各アカウントから実メッセージを送るため **`--yes` 必須**）、`multi gift-up` / `multi gift-reset` / `multi skill-up`（書き込みは **`--yes` 必須**）。各モードのオプション・exit 条件は該当スキル（[quest-status](.agents/skills/quest-status/SKILL.md)、[asgard-shop](.agents/skills/asgard-shop/SKILL.md)、[asgard-raid](.agents/skills/asgard-raid/SKILL.md)、[arena](.agents/skills/arena/SKILL.md)、[seers-game](.agents/skills/seers-game/SKILL.md)、[fats-wish](.agents/skills/fats-wish/SKILL.md)、[invasion](.agents/skills/invasion/SKILL.md)、[power-tournament](.agents/skills/power-tournament/SKILL.md)、[consumable](.agents/skills/consumable/SKILL.md)、[titan-arena](.agents/skills/titan-arena/SKILL.md)、[challenge](.agents/skills/challenge/SKILL.md)、[element-gift](.agents/skills/element-gift/SKILL.md)、[hero-skill](.agents/skills/hero-skill/SKILL.md)）を参照してください。
 - `multi <mode> --dry-run`: 対応は `quests` / `consumable` / `seers-game` / `fats-wish` / `invasion` / `power-tournament` / `gift-up` / `gift-reset` / `skill-up` / `challenge` / `asgard-raid` / `arena-watch` のみ。`daily` / `full` / `asgard-shop` / `toe` / `battle` では exit 2。
-- 呼び出し形式: `hw-genie multi <mode> [accounts...] [mode-options] [--parallel N] [--debug]`（例: `hw-genie multi toe --engine live --parallel 1 Alice`、`hw-genie multi daily Alice --iterations 5`）。`<mode>` は必須で17モードのいずれか、モード固有オプションはモードより後ろに置きます。`--parallel` / `--debug` はモードの前後どちらに置いても構いません（正規形はモード後）。ロングオプションは完全な綴りで記述します（省略形は受け付けません）。モード省略（裸の `multi`）、モード固有オプションの前置、および他のモードのオプションは起動前にエラー（exit 2）になります。
-- `--quiet`: 進捗・ステップログを抑止します（結果サマリーとエラーは表示します。`--debug` を同時指定した場合は quiet は無効になります）。同時実行数は環境変数 `HW_MAX_PARALLEL` で制限できます（0 / 未設定 = アカウント数 = 事実上無制限）。
+- 呼び出し形式: `hw-genie multi <mode> [accounts...] [mode-options] [--parallel N] [--debug] [--quiet]`（例: `hw-genie multi toe --engine live --parallel 1 Alice`、`hw-genie multi daily Alice --iterations 5`）。`<mode>` は必須で17モードのいずれか、モード固有オプションはモードより後ろに置きます。`--parallel` / `--debug` / `--quiet` はモードの前後どちらに置いても構いません（正規形はモード後）。ロングオプションは完全な綴りで記述します（省略形は受け付けません）。モード省略（裸の `multi`）、モード固有オプションの前置、および他のモードのオプションは起動前にエラー（exit 2）になります。
+- 並列度（`--parallel` / `HW_MAX_PARALLEL`）: `--parallel` 明示時はそちらが優先され、`HW_MAX_PARALLEL` は `--parallel` 未指定時のみ使われます。`multi asgard-raid` は常に `HW_MAX_PARALLEL` を参照せず、`--parallel` 未指定時は常に逐次（1）です。`multi asgard-raid` の実実行では `--parallel N`（2以上）明示時のみ並列（1は逐次）、`multi asgard-raid` の `--dry-run` では1以上の指定値を無視して常に逐次、`multi asgard-raid` は実実行・`--dry-run` を問わず `--parallel` 1未満を exit 2 とします。`multi asgard-raid` 以外の実実行では、`--parallel` 未指定時は `HW_MAX_PARALLEL`（0 以下 / 未設定 = アカウント数 = 事実上無制限）、`--parallel` 指定時はその値（0 以下は unbounded）を同時実行数として使います。`multi arena-watch --dry-run` は `--parallel`（未指定なら `HW_MAX_PARALLEL`）を尊重し、dry-run 対応モードのうち `arena-watch` 以外はすべて逐次です（`asgard-raid` は `--parallel` 1未満を exit 2 とし、その他は指定値を無視して常に1。詳細は各スキル、`asgard-raid` は [asgard-raid](.agents/skills/asgard-raid/SKILL.md) を参照）。
+- `--quiet`: runner の進捗・ステップ表示を抑止します（結果サマリーとエラーは表示します。ルーチン内の print によるステップ出力は抑止されませんが、logger の INFO 出力は抑止されます。`--debug` を同時指定した場合は quiet は無効になります）。
 - `--json` 対応（単体コマンドのみ。`multi` 配下は対応しません）: `auth --list` / `--list-names`、`log ls` / `log show`、`db-check`、`arena status` / `arena top`、`quests`、`chat`、`power-tournament`、`gift status`、`skill status`、`inventory`、`library sync` / `library status`。失敗アカウントがある場合はサマリー後に再実行コマンドを表示します。
 
 ### Turso の利用
