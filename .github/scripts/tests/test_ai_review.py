@@ -3142,8 +3142,12 @@ def _run_main_default_priority(
     existing_failure=None,
     openrouter_keys=None,
     real_gemini_chain=False,
+    or_calls=None,
 ):
-    """既定（Gemini -> Go DeepSeek -> 無料 DeepSeek -> OpenRouter）の連鎖を再現する。"""
+    """既定（Gemini -> Go DeepSeek -> 無料 DeepSeek -> OpenRouter）の連鎖を再現する。
+
+    ``openrouter_keys=None`` で既定の 1 キーの挙動、``[]`` でキーなしの挙動を切り替える。
+    """
     _set_review_env(monkeypatch, tmp_path)
     monkeypatch.setenv("MODEL_KEY", "hydrogen")
     monkeypatch.setenv("OPENCODE_API_KEY", "secret")
@@ -3173,7 +3177,11 @@ def _run_main_default_priority(
     with ExitStack() as stack:
         stack.enter_context(mock.patch.object(ai_review, "_collect_gemini_keys", return_value=["key"]))
         stack.enter_context(
-            mock.patch.object(ai_review, "_collect_openrouter_keys", return_value=["or-key"])
+            mock.patch.object(
+                ai_review,
+                "_collect_openrouter_keys",
+                return_value=list(openrouter_keys) if openrouter_keys is not None else ["or-key"],
+            )
         )
         stack.enter_context(
             mock.patch.object(ai_review.subprocess, "check_output", return_value=diff.encode())
@@ -3208,9 +3216,19 @@ def _run_main_default_priority(
                 None,
             )
         )
-        orp = stack.enter_context(
-            mock.patch.object(ai_review, "_run_openrouter_pass", return_value=or_result)
-        )
+        if or_calls is not None:
+
+            def fake_or(*args, **kwargs):
+                or_calls.append((args, kwargs))
+                return or_result
+
+            orp = stack.enter_context(
+                mock.patch.object(ai_review, "_run_openrouter_pass", side_effect=fake_or)
+            )
+        else:
+            orp = stack.enter_context(
+                mock.patch.object(ai_review, "_run_openrouter_pass", return_value=or_result)
+            )
         stack.enter_context(
             mock.patch("ai_review.subprocess.run", return_value=mock.Mock(returncode=0))
         )
@@ -3333,7 +3351,9 @@ def test_all_providers_fail_and_publish_failed_exits_1(tmp_path, monkeypatch, ca
         )
     assert excinfo.value.code == 1
     out = capsys.readouterr().out
-    assert "::warning::AI review skipped" in out
+    assert "::error::Failed to publish the failure review comment" in out
+    assert "::warning::AI review skipped" not in out
+    assert "see the failure comment on the PR" not in out
 
 
 def test_openrouter_fallback_budget_trims_models_and_attempts(
@@ -3351,6 +3371,28 @@ def test_openrouter_fallback_budget_trims_models_and_attempts(
     assert orp.call_args.args[0] == ["openrouter/free"]
     assert "OR 本文" in review
     assert "OpenCode 予算不足 → OpenRouter" in review
+
+
+def test_opencode_budget_exhausted_without_openrouter_keys_reports_timeout_end(
+    tmp_path, monkeypatch
+):
+    """OR キー無しで OpenCode 予算が尽きたら「→ 終了」になり OR ブロックに入らない。"""
+    or_calls = []
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda start: 100.0)
+    with pytest.raises(SystemExit) as excinfo:
+        _run_main_default_priority(
+            tmp_path,
+            monkeypatch,
+            gemini_error=Exception("Gemini exhausted"),
+            openrouter_keys=[],
+            or_calls=or_calls,
+        )
+    assert excinfo.value.code == 0
+    assert or_calls == []
+    review = (tmp_path / "review.md").read_text(encoding="utf-8")
+    assert "OpenCode 予算不足 → 終了" in review
+    assert "→ OpenRouter" not in review
+    assert "生成に失敗しました" in review
 
 
 def test_effort_off_keeps_model_and_skips_reasoning_with_full_budget(
@@ -3762,6 +3804,59 @@ def test_run_openrouter_pass_budget_exceeded_preserves_last_error(monkeypatch):
     assert "429 rate limited" in str(exc.last_error)
 
 
+def test_run_openrouter_pass_inner_budget_exceeded_keeps_prior_last_error(monkeypatch):
+    """内側の開始直後打ち切り（``last_error=None``）では保持済みのエラーを優先する。"""
+    calls = []
+
+    def fake_generate(model, prompt, sys_instr, keys, reasoning_effort=None, **kwargs):
+        calls.append(model)
+        if len(calls) == 1:
+            raise Exception("first model failed")
+        raise ai_review.OpenRouterBudgetExceeded(None)
+
+    def fake_time_left(_start):
+        # パスゲート側・内側ゲート側ともに「残時間は十分」にして内側の例外だけを踏む。
+        return 500.0
+
+    start = datetime.datetime.now()
+    monkeypatch.setattr(ai_review, "_time_left_seconds", fake_time_left)
+    with mock.patch.object(ai_review, "_generate_with_openrouter", fake_generate):
+        resp, used_model, used_effort, exc = ai_review._run_openrouter_pass(
+            ["a", "b"],
+            "p",
+            "s",
+            ["k"],
+            None,
+            start_time=start,
+            reserve_seconds=30.0,
+        )
+    assert resp is None
+    assert calls == ["a", "b"]
+    assert isinstance(exc, ai_review.OpenRouterBudgetExceeded)
+    assert isinstance(exc.last_error, Exception)
+    assert "first model failed" in str(exc.last_error)
+
+
+def test_prefer_last_error_unit():
+    """集約ラッパーの代表条件を独立に検証する。"""
+    prior = ValueError("prior error")
+    # 予算打ち切りかつ未保持の場合は prior で包み直す。
+    wrapped = ai_review._prefer_last_error(ai_review.OpenRouterBudgetExceeded(None), prior)
+    assert isinstance(wrapped, ai_review.OpenRouterBudgetExceeded)
+    assert wrapped.last_error is prior
+    # 通常エラーはそのまま返す。
+    normal = RuntimeError("x")
+    assert ai_review._prefer_last_error(normal, prior) is normal
+    # 保持済みの打ち切りは prior で上書きしない。
+    held = ai_review.OpenRouterBudgetExceeded(ValueError("held"))
+    assert ai_review._prefer_last_error(held, prior) is held
+    # prior が無ければ incoming をそのまま返す。
+    incoming = ai_review.OpenRouterBudgetExceeded(None)
+    assert ai_review._prefer_last_error(incoming, None) is incoming
+    # incoming が None ならそのまま返す。
+    assert ai_review._prefer_last_error(None, prior) is None
+
+
 @pytest.mark.parametrize(
     ("left_first", "left_second", "expected_calls"),
     [
@@ -3992,13 +4087,14 @@ def test_generate_with_opencode_retry_sleep_respects_budget(monkeypatch):
 
     def fake_time_left(_start):
         # 1 回目は attempt 開始ゲートを通し（reserve 30 + OPENCODE_TIMEOUT）、
-        # 2 回目以降は reserve を切って単独リトライゲートを通すが sleep は行わない。
+        # 2 回目以降はリトライゲート（reserve + RETRY_DELAY + TIMEOUT）を切って
+        # スリープせず打ち切る。
         if not seen:
             return 30.0 + ai_review.OPENCODE_TIMEOUT
         return 29.0
 
     monkeypatch.setattr(ai_review, "_time_left_seconds", fake_time_left)
-    with pytest.raises(ai_review.OpenCodeBudgetExceeded):
+    with pytest.raises(ai_review.OpenCodeBudgetExceeded) as excinfo:
         _generate_with_opencode(
             "opencode/deepseek-v4.1-flash-free",
             "x" * 2000,
@@ -4010,6 +4106,31 @@ def test_generate_with_opencode_retry_sleep_respects_budget(monkeypatch):
         )
     assert run.call_count == 1
     sleep.assert_not_called()
+    assert isinstance(excinfo.value.last_error, subprocess.TimeoutExpired)
+
+    # 境界値: reserve < left < reserve + OPENCODE_RETRY_DELAY + OPENCODE_TIMEOUT では
+    # リトライゲートでスリープせず打ち切る。
+    reserve = 30.0
+    needed = reserve + ai_review.OPENCODE_RETRY_DELAY + ai_review.OPENCODE_TIMEOUT
+    boundary_left = reserve + (needed - reserve) / 2
+    seen.clear()
+    run.reset_mock()
+    sleep.reset_mock()
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _start, _left=boundary_left: _left if seen else 30.0 + ai_review.OPENCODE_TIMEOUT)
+    with pytest.raises(ai_review.OpenCodeBudgetExceeded) as excinfo2:
+        _generate_with_opencode(
+            "opencode/deepseek-v4.1-flash-free",
+            "x" * 2000,
+            "s",
+            None,
+            info,
+            start_time=start,
+            reserve_seconds=reserve,
+        )
+    assert reserve < boundary_left < needed
+    assert run.call_count == 1
+    sleep.assert_not_called()
+    assert excinfo2.value.last_error is not None
 
 
 def test_opencode_cli_missing_skips_remaining_fallback_models(
@@ -4305,7 +4426,7 @@ def test_default_priority_gemini_budget_exhausted_skips_to_opencode(
     assert "Gemini チェーン全滅" not in review
 
 
-def _run_main_openrouter_primary(tmp_path, monkeypatch):
+def _run_main_openrouter_primary(tmp_path, monkeypatch, *, openrouter_result=None):
     _set_review_env(monkeypatch, tmp_path)
     monkeypatch.setenv("MODEL_KEY", "openrouter/free")
     monkeypatch.setenv("OPENCODE_API_KEY", "secret")
@@ -4338,7 +4459,9 @@ def _run_main_openrouter_primary(tmp_path, monkeypatch):
             mock.patch.object(
                 ai_review,
                 "_run_openrouter_pass",
-                return_value=(
+                return_value=openrouter_result
+                if openrouter_result is not None
+                else (
                     ai_review.OpenRouterResponse(text="OR 本文"),
                     "openrouter/free",
                     "high",
@@ -4363,4 +4486,20 @@ def test_openrouter_primary_skips_opencode_fallback(tmp_path, monkeypatch):
     # 配線検証: OpenRouter primary _run_openrouter_pass に start_time/reserve_seconds を渡す
     assert orp.call_args.kwargs["start_time"] is not None
     assert orp.call_args.kwargs["reserve_seconds"] == ai_review.POST_FALLBACK_MARGIN_SECONDS
+
+
+def test_openrouter_primary_none_last_error_does_not_crash(tmp_path, monkeypatch, capsys):
+    """通常エラーを未保持の打ち切りでも失敗レビューの投稿まで崩れない。"""
+    with pytest.raises(SystemExit) as excinfo:
+        _run_main_openrouter_primary(
+            tmp_path,
+            monkeypatch,
+            openrouter_result=(None, None, None, ai_review.OpenRouterBudgetExceeded(None)),
+        )
+    assert excinfo.value.code == 0
+    review = (tmp_path / "review.md").read_text(encoding="utf-8")
+    out = capsys.readouterr().out
+    assert "OpenRouter 予算不足" in review
+    assert "生成に失敗しました" in review
+    assert "::warning::Last provider error: insufficient time budget for OpenRouter" in out
 
