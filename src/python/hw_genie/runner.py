@@ -512,6 +512,16 @@ def _record_future_result(
     worker-raised ``KeyboardInterrupt`` maps to a plain
     ``InterruptedError("interrupted by user")`` (kept separate from the pending
     marker); other exceptions are preserved for reporting.
+    The worker-raised ``KeyboardInterrupt`` decision uses the future state
+    (``done()``, ``cancelled()`` and the stored exception) rather than
+    ``is_cancelled()``. This helper is also called from the cancellation
+    handler after ``request_cancel()`` for futures that already completed with
+    a worker ``KeyboardInterrupt``, and the same contract applies to futures
+    that finish with a worker ``KeyboardInterrupt`` during the cooperative
+    wait; those must stay plain account errors.
+    The normal completion path checks ``is_cancelled()`` first only to route a
+    main-thread SIGINT raised near ``future.result()`` into the cancellation
+    handler, which cancels pending futures and performs the cooperative wait.
     ``SystemExit`` (2nd Ctrl+C from the main signal handler) force-aborts:
     cooperative cancellation is requested, the pool is shut down, and the
     exit propagates. On the 2nd press the main

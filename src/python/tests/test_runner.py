@@ -6017,6 +6017,53 @@ def test_record_future_result_main_keyboard_interrupt_pool_none_reraises(
         runner.reset_cancel()
 
 
+def test_record_future_result_worker_keyboard_interrupt_with_cancel_requested_is_plain(
+    caplog,
+):
+    from hw_genie import runner
+
+    runner.reset_cancel()
+    try:
+        worker_exc = KeyboardInterrupt("worker stop")
+
+        class _Future:
+            def done(self):
+                return True
+
+            def cancelled(self):
+                return False
+
+            def exception(self):
+                return worker_exc
+
+            def result(self):
+                raise worker_exc
+
+        pool = MagicMock()
+        results = {}
+        runner.request_cancel()
+        with caplog.at_level(logging.WARNING, logger="hw_genie.runner"):
+            runner._record_future_result(_Future(), "a", results, pool)
+
+        assert runner.is_cancelled() is True
+        res, err = results["a"]
+        assert res is None
+        assert isinstance(err, InterruptedError)
+        assert not isinstance(err, runner._PendingInterruptError)
+        assert str(err) == "interrupted by user"
+        pool.shutdown.assert_not_called()
+        record = next(
+            r
+            for r in caplog.records
+            if "worker raised KeyboardInterrupt" in r.getMessage()
+        )
+        assert "Account 'a'" in record.getMessage()
+        assert record.exc_info is not None
+        assert record.exc_info[0] is KeyboardInterrupt
+    finally:
+        runner.reset_cancel()
+
+
 def test_run_all_accounts_systemexit_stops_cooperative_worker(monkeypatch):
     import threading
 

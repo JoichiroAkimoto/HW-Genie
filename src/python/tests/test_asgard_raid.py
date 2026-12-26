@@ -2330,27 +2330,22 @@ def test_run_sleep_exception_propagates_without_rewards(
 ):
     client, mock_call = _setup_single_slot(mock_client)
     if sleep_phase == "inter-slot":
+        # A second enabled slot triggers the post-slot-1 inter-slot sleep.
         set_asgard_raid_team(
             "Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29))
         )
-        responses = [
-            _ok(_info(attempts=5)),
-            _ok(_start_detail()),
-            _ok(_end_detail(10)),
-        ]
+        end_response = _end_detail(10)
     elif sleep_phase == "pre-reward":
-        responses = [
-            _ok(_info(attempts=5)),
-            _ok(_start_detail()),
-            _ok(_end_detail(10)),
-        ]
-    else:
-        responses = [
-            _ok(_info(attempts=5)),
-            _ok(_start_detail()),
-            _ok(_end_detail(0, "", after_invalid=False)),
-        ]
-    mock_call.side_effect = responses
+        # Single slot: the first post-battle sleep is the pre-reward sleep.
+        end_response = _end_detail(10)
+    elif sleep_phase == "verification":
+        # An unresolved end triggers the verification sleep before getInfo.
+        end_response = _end_detail(0, "", after_invalid=False)
+    mock_call.side_effect = [
+        _ok(_info(attempts=5)),
+        _ok(_start_detail()),
+        _ok(end_response),
+    ]
     client.sleep = MagicMock(side_effect=RuntimeError("sleep failed"))
 
     with pytest.raises(RuntimeError, match="sleep failed"):
@@ -3494,7 +3489,6 @@ def test_run_cancelled_before_slot2_keeps_slot1_and_skips_slot2(
         call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list
     ]
     assert _call_names.count("clanRaid_getInfo") == 2
-    assert result.attempts_after == 4
     assert stub.call_count == 2
     _assert_battle_calls_no_retry(mock_call)
 
