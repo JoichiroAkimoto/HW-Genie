@@ -557,6 +557,36 @@ class GeminiChainBudgetExceeded(TimeoutError):
         self.last_error = last_error
 
 
+class OpenRouterBudgetExceeded(TimeoutError):
+    """後続フォールバックの予算を守るため OpenRouter 試行を打ち切った例外。
+
+    ``TimeoutError`` のサブクラスだが、urllib 側の builtin ``TimeoutError``
+    （ソケットタイムアウト）とは別種である。``last_error`` に最後の通常エラーを
+    保持し、呼び出し側がフォールバック注記や失敗表示に使えるようにする。
+    """
+
+    def __init__(self, last_error: Exception | None = None) -> None:
+        message = "insufficient time budget for OpenRouter"
+        if last_error is not None:
+            message += f" (last error: {last_error})"
+        super().__init__(message)
+        self.last_error = last_error
+
+
+class OpenCodeBudgetExceeded(TimeoutError):
+    """後続フォールバックの予算を守るため OpenCode 試行を打ち切った例外。
+
+    ``TimeoutError`` のサブクラスだが、builtin ``TimeoutError`` とは別種である。
+    """
+
+    def __init__(self, last_error: Exception | None = None) -> None:
+        message = "insufficient time budget for OpenCode"
+        if last_error is not None:
+            message += f" (last error: {last_error})"
+        super().__init__(message)
+        self.last_error = last_error
+
+
 def _has_gemini_attempt_budget(
     start_time: datetime.datetime | None, reserve_seconds: float
 ) -> bool:
@@ -931,12 +961,33 @@ def _get_openrouter_fallback_models() -> list[str]:
     return [m for m in OPENROUTER_FALLBACK_MODELS if "gemma" not in m.lower()]
 
 
+def _openrouter_request_reserve(api_keys: list[str]) -> float:
+    """OpenRouter 1 リクエスト分の予算（キーを順に回すためキー数倍）。"""
+    return OPENROUTER_TIMEOUT * max(1, len(api_keys))
+
+
+def _prefer_last_error(incoming: Exception | None, prior: Exception | None) -> Exception | None:
+    """予算打ち切り例外が通常エラーを未保持なら、保持済みエラーを優先して包み直す。
+
+    ``OpenRouterBudgetExceeded`` と ``OpenCodeBudgetExceeded`` の両方に対応し、
+    未保持の打ち切りは各クラスのコンストラクタで ``prior`` を包み直す。
+    入力が ``None`` の場合と予算例外でない場合はそのまま返す。
+    """
+    if isinstance(incoming, OpenRouterBudgetExceeded) and incoming.last_error is None and prior is not None:
+        return OpenRouterBudgetExceeded(prior)
+    if isinstance(incoming, OpenCodeBudgetExceeded) and incoming.last_error is None and prior is not None:
+        return OpenCodeBudgetExceeded(prior)
+    return incoming
+
+
 def _openrouter_attempts(
     budget: float, key_count: int, pass_count: int, model_count: int = 1
 ) -> int:
     """残予算から OpenRouter のリトライ回数を算出する。
 
-    1 試行は ``キー数 × OPENROUTER_TIMEOUT × パス数 × モデル数`` を消費し得る。
+    1 試行は ``キー数 × OPENROUTER_TIMEOUT × パス数 × モデル数`` のリクエスト時間に、
+    パス×モデル分の 429 最大バックオフ（ジッター込み）を加えたものを見積もる。
+    ``attempts == 1`` ではバックオフが発生しないが、安全側に含めて見積もる。
     """
     per_round = (
         max(1, key_count)
@@ -944,7 +995,10 @@ def _openrouter_attempts(
         * max(1, pass_count)
         * max(1, model_count)
     )
-    return max(1, min(MAX_ATTEMPTS, int(budget // per_round)))
+    per_round_with_backoff = per_round + (
+        max(1, pass_count) * max(1, model_count) * (RETRY_MAX_DELAY_429 + 5)
+    )
+    return max(1, min(MAX_ATTEMPTS, int(budget // per_round_with_backoff)))
 
 
 def _trim_openrouter_models(models: list[str], keep_first: bool = True) -> list[str]:
@@ -1092,6 +1146,9 @@ def _run_openrouter_pass(
     api_keys: list[str],
     reasoning_effort: str | None,
     max_attempts: int | None = None,
+    *,
+    start_time: datetime.datetime | None = None,
+    reserve_seconds: float = 0.0,
 ) -> tuple[OpenRouterResponse | None, str | None, str | None, Exception | None]:
     """OpenRouter のモデル群を順に試行し (response, model, 表示値, last_exc) を返す。
 
@@ -1104,6 +1161,12 @@ def _run_openrouter_pass(
 
     ``max_attempts`` を指定すると各モデルのリトライ上限を制限する（None で
     ``MAX_ATTEMPTS``）。残時間が少ないフォールバック時に使用する。
+
+    ``start_time`` を渡すと、各モデル試行の開始前に残時間が
+    ``reserve_seconds`` と OpenRouter 1 リクエスト分（``OPENROUTER_TIMEOUT`` に
+    キー数を掛けたもの）の合計以上あるか確認し、下回る場合は即座に打ち切る
+    （Gemini 連鎖と同じ方針）。正確な定義は ``_gemini_chain_reserve_seconds``
+    の docstring を参照。
     """
     last_exc: Exception | None = None
     passes: list[str | None] = [reasoning_effort]
@@ -1111,6 +1174,11 @@ def _run_openrouter_pass(
         passes.append(None)
     for effort in passes:
         for fb_model in fallback_models:
+            if start_time is not None and not _budget_allows(
+                start_time,
+                reserve_seconds + _openrouter_request_reserve(api_keys),
+            ):
+                return None, None, None, OpenRouterBudgetExceeded(last_exc)
             try:
                 sent_reasoning = _reasoning_payload(fb_model, effort)
                 display_value = _reasoning_display_value(sent_reasoning)
@@ -1121,8 +1189,12 @@ def _run_openrouter_pass(
                     api_keys,
                     reasoning_effort=effort,
                     max_attempts=max_attempts,
+                    start_time=start_time,
+                    reserve_seconds=reserve_seconds,
                 )
                 return resp, fb_model, display_value, None
+            except OpenRouterBudgetExceeded as fe:
+                return None, None, None, _prefer_last_error(fe, last_exc)
             except Exception as fe:  # noqa: BLE001
                 last_exc = fe
                 print(f"OpenRouter model {fb_model} failed: {fe}")
@@ -1138,6 +1210,9 @@ def _generate_with_openrouter(
     api_keys: list[str],
     reasoning_effort: str | None = None,
     max_attempts: int | None = None,
+    *,
+    start_time: datetime.datetime | None = None,
+    reserve_seconds: float = 0.0,
 ) -> OpenRouterResponse:
     """OpenRouter (OpenAI 互換) 経由で生成を実行する。
 
@@ -1178,6 +1253,11 @@ def _generate_with_openrouter(
     attempts = MAX_ATTEMPTS if max_attempts is None else max(1, max_attempts)
 
     for attempt in range(attempts):
+        if start_time is not None and not _budget_allows(
+            start_time,
+            reserve_seconds + _openrouter_request_reserve(api_keys),
+        ):
+            raise OpenRouterBudgetExceeded(last_exc)
         for key_idx, api_key in enumerate(api_keys):
             try:
                 payload = {
@@ -1376,6 +1456,12 @@ def _generate_with_openrouter(
                         f"OpenRouter API Error ({last_exc}). Retrying in {delay}s... "
                         f"(Attempt {attempt + 1}/{attempts})"
                     )
+                # バックオフと次 attempt のリクエスト分を確保できない場合は待たずに打ち切る。
+                if start_time is not None and not _budget_allows(
+                    start_time,
+                    reserve_seconds + delay + _openrouter_request_reserve(api_keys),
+                ):
+                    raise OpenRouterBudgetExceeded(last_exc)
                 time.sleep(delay)
             else:
                 # 非リトライエラーで全キー失敗 → 即終了
@@ -1505,7 +1591,7 @@ def _opencode_budget(openrouter_keys: list[str]) -> float:
     """OpenCode の 2 試行＋OpenRouter 最低試行＋コメント投稿の予備時間。"""
     reserve = POST_FALLBACK_MARGIN_SECONDS
     if openrouter_keys:
-        reserve += max(1, len(openrouter_keys)) * OPENROUTER_TIMEOUT
+        reserve += _openrouter_request_reserve(openrouter_keys)
     return OPENCODE_ATTEMPT_BUDGET + reserve
 
 
@@ -1520,6 +1606,19 @@ def _gemini_chain_reserve_seconds(
 
     Gemini 連鎖は OpenCode フォールバック → OpenRouter フォールバックの順に
     後続へ委ねるため、先に試すフォールバックのゲート予算を優先して残す。
+
+    予算ゲートの定義（集約先。ゲート式はここを参照）:
+    - OpenRouter の 3 ゲートはすべて「1 リクエスト分」を
+      ``_openrouter_request_reserve(api_keys)``（キーを順に回すためキー数倍）と
+      定義する: パスゲート（``_run_openrouter_pass``）は
+      ``reserve_seconds + _openrouter_request_reserve(api_keys)``、attempt 開始時
+      ゲート（``_generate_with_openrouter``）も同値、バックオフ前ゲートは同値に
+      バックオフ ``delay`` を加える。各ゲート式は上記の単一定義を参照する。
+    - ``or_min_budget`` は ``_openrouter_request_reserve(openrouter_keys) +
+      POST_FALLBACK_MARGIN_SECONDS``（キー数倍リクエスト＋投稿予備）。
+      OpenCode primary とフォールバック回路で ``reserve_seconds`` として渡す。
+    - OpenCode は ``reserve + OPENCODE_TIMEOUT``、Gemini は
+      ``reserve + GEMINI_TIMEOUT`` で開始判定する。
     """
     if opencode_fallback_possible:
         return opencode_budget
@@ -1594,11 +1693,20 @@ def _generate_with_opencode(
     effort: str | None,
     model_info: dict,
     shrunk_only: bool = False,
+    *,
+    start_time: datetime.datetime | None = None,
+    reserve_seconds: float = 0.0,
 ) -> tuple[OpenCodeResponse, str | None]:
     """OpenCode CLI (``opencode run``) 経由でレビューを生成する。
 
     認証は ``OPENCODE_API_KEY`` をサブプロセスへ渡す。プロンプト（巨大な diff を含む）
     はコマンド引数ではなく一時ファイルへ書き出し ``--file`` で渡すことで E2BIG を避ける。
+
+    ``start_time`` を渡すと、各 attempt 開始前に残時間が ``reserve_seconds`` と
+    ``OPENCODE_TIMEOUT`` の合計以上あるか確認し、下回る場合は ``OpenCodeBudgetExceeded``
+    で打ち切る。リトライ前の待機（``OPENCODE_RETRY_DELAY``）の前にも残時間が
+    ``reserve_seconds + OPENCODE_RETRY_DELAY + OPENCODE_TIMEOUT`` 以上あるか確認し、
+    下回る場合は同じ例外で打ち切る（OpenRouter のバックオフ前ゲートと同じ方針）。
     """
     api_key = os.environ.get("OPENCODE_API_KEY", "").strip()
     if not api_key:
@@ -1663,7 +1771,20 @@ def _generate_with_opencode(
         # 許可リスト方式: GH_TOKEN / GEMINI_API_KEY / OPENROUTER_API_KEY 等は渡さない。
         env = {k: os.environ[k] for k in OPENCODE_SUBPROCESS_ENV_KEYS if k in os.environ}
         env["OPENCODE_API_KEY"] = api_key
+        # リトライ前の待機では待機時間と次リクエスト分も必要になるため、
+        # 待機前に残時間が reserve + OPENCODE_RETRY_DELAY + OPENCODE_TIMEOUT 以上あるか
+        # 確認する（OpenRouter のバックオフ前ゲートと同じ方針）。
+        def _check_retry_budget(prior_exc: Exception | None) -> None:
+            required = reserve_seconds + OPENCODE_RETRY_DELAY + OPENCODE_TIMEOUT
+            if start_time is not None and not _budget_allows(start_time, required):
+                raise OpenCodeBudgetExceeded(prior_exc)
+
+        last_exc: Exception | None = None
         for attempt, (attempt_prompt, selector, attempt_display) in enumerate(attempts):
+            if start_time is not None and not _budget_allows(
+                start_time, reserve_seconds + OPENCODE_TIMEOUT
+            ):
+                raise OpenCodeBudgetExceeded(last_exc)
             with open(path, "w", encoding="utf-8") as f:
                 f.write(attempt_prompt)
             cmd = [
@@ -1693,9 +1814,11 @@ def _generate_with_opencode(
                     cwd=workdir,
                     stdin=subprocess.DEVNULL,
                 )
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as te:
+                last_exc = te
                 if attempt < len(attempts) - 1:
                     print(f"::warning::OpenCode run timed out; {retry_note}.")
+                    _check_retry_budget(te)
                     time.sleep(OPENCODE_RETRY_DELAY)
                     continue
                 raise
@@ -1703,8 +1826,10 @@ def _generate_with_opencode(
                 full_detail = (proc.stderr or proc.stdout or "").strip()
                 detail = full_detail.replace(api_key, "[REDACTED]")[:1000]
                 err = RuntimeError(f"opencode run failed (exit {proc.returncode}): {detail}")
+                last_exc = err
                 if attempt < len(attempts) - 1 and _is_opencode_transient(full_detail):
                     print(f"::warning::OpenCode transient failure; {retry_note}.")
+                    _check_retry_budget(err)
                     time.sleep(OPENCODE_RETRY_DELAY)
                     continue
                 raise err
@@ -1712,6 +1837,12 @@ def _generate_with_opencode(
             if not text or not _is_review_output_valid(text):
                 if attempt < len(attempts) - 1:
                     print(f"::warning::OpenCode output is empty or invalid; {retry_note}.")
+                    invalid_exc = RuntimeError(
+                        "opencode run returned empty or invalid output "
+                        "(expected **判定** with APPROVE/CHANGES_REQUESTED)"
+                    )
+                    last_exc = invalid_exc
+                    _check_retry_budget(invalid_exc)
                     time.sleep(OPENCODE_RETRY_DELAY)
                     continue
                 raise RuntimeError(
@@ -2264,7 +2395,12 @@ def _publish_review(
     existing_comment: dict | None,
     review_file: str = "review.md",
 ) -> bool:
-    """レビュー本文を保存して REST 投稿する。投稿失敗は警告に留め check を落とさない。"""
+    """レビュー本文を保存して REST 投稿する。
+
+    正常レビュー生成後の投稿失敗は警告に留め、生成済みレビューを step summary に
+    残す（check を落とさない）。全プロバイダ失敗＋投稿失敗の場合は呼び出し側で
+    exit 1 とする。
+    """
     try:
         with open(review_file, "w", encoding="utf-8") as f:
             f.write(review_text)
@@ -2658,7 +2794,7 @@ def main():
         )
         # OpenCode の 2 試行に加え、後続の OpenRouter 最低試行とコメント投稿の
         # 予備時間も残しておく（ジョブ打ち切りでレビューを失わないため）。
-        or_min_request = max(1, len(openrouter_keys)) * OPENROUTER_TIMEOUT
+        or_min_request = _openrouter_request_reserve(openrouter_keys)
         or_min_budget = or_min_request + POST_FALLBACK_MARGIN_SECONDS
         opencode_budget = _opencode_budget(openrouter_keys)
 
@@ -2667,7 +2803,7 @@ def main():
             last_exc = RuntimeError("insufficient time budget for OpenCode")
             fallback_notes.append(
                 "OpenCode 予算不足 → "
-                + ("Gemini チェーン" if gemini_keys else "OpenRouter")
+                + ("Gemini チェーン" if gemini_keys else "OpenRouter" if openrouter_keys else "終了")
             )
             reset_to_gemini_chain()
             print(f"Using model (fallback): {model_key} ({model_name})")
@@ -2675,19 +2811,31 @@ def main():
         if is_opencode_primary and not opencode_failed:
             try:
                 response, opencode_effort_display = _generate_with_opencode(
-                    model_name, prompt, system_instruction, thinking_effort, model_info
+                    model_name,
+                    prompt,
+                    system_instruction,
+                    thinking_effort,
+                    model_info,
+                    start_time=start_time,
+                    reserve_seconds=or_min_budget,
                 )
                 used_opencode = True
                 if getattr(response, "prompt_shrunk", False) is True:
                     is_truncated = True
                 print(f"OpenCode succeeded with model {model_name}")
             except Exception as oe:  # noqa: BLE001
-                last_exc = oe
+                last_exc = _prefer_last_error(oe, last_exc)
                 opencode_failed = True
-                fallback_notes.append(
-                    "OpenCode 失敗 → "
-                    + ("Gemini チェーン" if gemini_keys else "OpenRouter")
-                )
+                if isinstance(oe, OpenCodeBudgetExceeded):
+                    fallback_notes.append(
+                        "OpenCode 予算不足 → "
+                        + ("Gemini チェーン" if gemini_keys else "OpenRouter" if openrouter_keys else "終了")
+                    )
+                else:
+                    fallback_notes.append(
+                        "OpenCode 失敗 → "
+                        + ("Gemini チェーン" if gemini_keys else "OpenRouter" if openrouter_keys else "終了")
+                    )
                 # OpenCode が使えない場合（CLI 未導入・認証切れ・レート制限・
                 # タイムアウト等）は既定の Gemini 連鎖へ落としてレビューを止めない。
                 print(
@@ -2718,6 +2866,8 @@ def main():
                 system_instruction,
                 openrouter_keys,
                 initial_reasoning_effort,
+                start_time=start_time,
+                reserve_seconds=POST_FALLBACK_MARGIN_SECONDS,
             )
             if or_resp is not None:
                 response = or_resp
@@ -2733,7 +2883,10 @@ def main():
                 used_openrouter = True
                 print(f"OpenRouter succeeded with model {or_model}")
             else:
-                last_exc = or_exc
+                if or_exc is not None:
+                    last_exc = _prefer_last_error(or_exc, last_exc)
+                if isinstance(or_exc, OpenRouterBudgetExceeded):
+                    fallback_notes.append("OpenRouter 予算不足")
 
         # Gemini 連鎖には、後続で実際に使うフォールバックとコメント投稿の予算を
         # 残す。後段のゲートと同じ条件・予算値を共有する。
@@ -2803,7 +2956,10 @@ def main():
                 else OPENCODE_TIMEOUT + or_min_budget
             )
             if not _budget_allows(start_time, needed):
-                fallback_notes.append("OpenCode 予算不足 → OpenRouter")
+                fallback_notes.append(
+                    "OpenCode 予算不足 → "
+                    + ("OpenRouter" if openrouter_keys else "終了")
+                )
                 break
             model_key = fallback_key
             model_info, model_name = resolve_model(model_key, model_config)
@@ -2818,13 +2974,22 @@ def main():
                     thinking_effort,
                     model_info,
                     shrunk_only=fallback_index > 0,
+                    start_time=start_time,
+                    reserve_seconds=or_min_budget,
                 )
                 used_opencode = True
                 if getattr(response, "prompt_shrunk", False) is True:
                     is_truncated = True
                 print(f"OpenCode fallback succeeded with model {model_name}")
             except Exception as oe:  # noqa: BLE001
-                last_exc = oe
+                last_exc = _prefer_last_error(oe, last_exc)
+                if isinstance(oe, OpenCodeBudgetExceeded):
+                    fallback_notes.append(
+                        "OpenCode 予算不足 → "
+                        + ("OpenRouter" if openrouter_keys else "終了")
+                    )
+                    print("::warning::OpenCode budget exhausted; skipping remaining models.")
+                    break
                 fallback_notes.append(f"{model_name} 失敗")
                 if isinstance(oe, FileNotFoundError):
                     # CLI 自体が無ければ次のモデルを試しても同じなので即座に OR へ。
@@ -2873,6 +3038,8 @@ def main():
                 openrouter_keys,
                 or_effort,
                 max_attempts=or_attempts,
+                start_time=start_time,
+                reserve_seconds=POST_FALLBACK_MARGIN_SECONDS,
             )
             if or_resp is not None:
                 response = or_resp
@@ -2893,7 +3060,10 @@ def main():
                 safe_model = str(or_model).replace("\r", "").replace("\n", " ")
                 print(f"::warning::All primary models failed; used OpenRouter fallback model {safe_model}")
             else:
-                last_exc = or_exc
+                if or_exc is not None:
+                    last_exc = _prefer_last_error(or_exc, last_exc)
+                if isinstance(or_exc, OpenRouterBudgetExceeded):
+                    fallback_notes.append("OpenRouter 予算不足")
 
         if response is None:
             # 全プロバイダが使えない場合もレビューを残す（投稿が失われないようにする）。
@@ -3007,8 +3177,9 @@ def main():
         if review_failed:
             review_text += f"\n\n{FAILURE_MARKER}"
 
-        # 投稿失敗はレビュー生成の失敗ではないため check を落とさない。
+        # 正常レビュー生成後の投稿失敗はレビュー生成の失敗ではないため check を落とさない。
         # _publish_review が review.md / GITHUB_STEP_SUMMARY に本文を残して警告する。
+        # 全プロバイダ失敗（review_failed=True）と投稿失敗が重なった場合は後段で exit 1 する。
         published = False
         try:
             # 失敗レビューは既存の正常レビューを上書きせず、別コメントとして残す。
@@ -3023,8 +3194,19 @@ def main():
         if published and not review_failed:
             _delete_failure_comment(repo, existing_failure)
         if review_failed:
-            # 障害を Actions のステータスにも反映する（投稿は完了している）。
-            sys.exit(1)
+            # 失敗レビューを投稿できた場合は、::warning:: と PR コメントと Actions ログが障害検知の経路として可視化される。
+            # 失敗レビューを投稿できない場合は exit 1 で失敗を可視化する。
+            if published:
+                print(
+                    "::warning::AI review skipped: all providers failed. "
+                    "This is not a code failure; see the failure comment on the PR."
+                )
+            else:
+                print(
+                    "::error::Failed to publish the failure review comment; "
+                    "all providers failed and the failure comment could not be posted."
+                )
+            sys.exit(0 if published else 1)
 
     except Exception as e:
         print(f"Gemini Review Error: {e}")
