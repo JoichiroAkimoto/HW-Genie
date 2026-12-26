@@ -3881,6 +3881,7 @@ def test_run_openrouter_pass_stops_when_budget_drops(
     monkeypatch, left_first, left_second, expected_calls
 ):
     """残時間が境界以下ならモデル試行を打ち切る（等号通過・None 素通り）。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
     calls = []
 
     def fake_generate(model, prompt, sys_instr, keys, reasoning_effort=None, **kwargs):
@@ -3992,6 +3993,7 @@ def test_generate_with_opencode_budget_boundary_and_none(monkeypatch):
 
 def test_generate_with_openrouter_backoff_respects_time_budget(monkeypatch):
     """バックオフ前に対象時間が無ければスリープせず打ち切る。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
     resp = mock.MagicMock()
     resp.status_code = 429
     resp.text = "rate limit"
@@ -4040,6 +4042,7 @@ def test_generate_with_openrouter_backoff_success_when_budget_allows(monkeypatch
 
 def test_generate_with_openrouter_backoff_5xx_timeout_when_budget_tight(monkeypatch):
     """5xx でもバックオフ＋次リクエスト分の時間が無ければ打ち切る。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
     resp = mock.MagicMock()
     resp.status_code = 503
     resp.text = "service unavailable"
@@ -4060,6 +4063,27 @@ def test_generate_with_openrouter_backoff_5xx_timeout_when_budget_tight(monkeypa
             )
         assert post.call_count == 1
         ai_review.time.sleep.assert_not_called()
+
+
+def test_generate_with_openrouter_logs_attempt_on_send(monkeypatch, capsys):
+    """通常経路（start_time=None）で attempt 開始ログが出る。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    resp = mock.MagicMock()
+    resp.status_code = 429
+    resp.text = "rate limit"
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    with mock.patch("httpx.post", return_value=resp) as post:
+        with pytest.raises(Exception, match="OpenRouter API Error 429"):
+            ai_review._generate_with_openrouter(
+                "openrouter/free",
+                "p",
+                "s",
+                ["key"],
+                start_time=None,
+            )
+    assert post.call_count == ai_review.MAX_ATTEMPTS
+    out = capsys.readouterr().out
+    assert "OpenRouter attempt 1/6 (model=openrouter/free, timeout=60.0s)" in out
 
 
 def test_generate_with_opencode_respects_time_budget(monkeypatch):
