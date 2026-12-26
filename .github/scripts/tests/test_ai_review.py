@@ -4065,71 +4065,25 @@ def test_generate_with_openrouter_backoff_5xx_timeout_when_budget_tight(monkeypa
         ai_review.time.sleep.assert_not_called()
 
 
-def test_generate_with_openrouter_wallclock_timeout_caps_and_logs_attempt(monkeypatch, capsys):
-    """1 リクエストの timeout は残時間 - reserve で cap され attempt ログが出る。
-
-    壁時上限は httpx.Timeout（各操作 connect/read/write/pool の上限）として渡され、残りが reserve 以下なら
-    OpenRouterBudgetExceeded で即打ち切りになる（builtin TimeoutError と区別）。
-    """
+def test_generate_with_openrouter_logs_attempt_on_send(monkeypatch, capsys):
+    """通常経路（start_time=None）で attempt 開始ログが出る。"""
     monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
     resp = mock.MagicMock()
     resp.status_code = 429
     resp.text = "rate limit"
     monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
-    # attempt ゲート（reserve 30 + 60 = 90）は通るが、送信直前の残時間で cap する
-    # 本テストの left=100 なら cap=70→ min(60,70)=60 は同値なので、cap を検証できる
-    # よう left を reserve + 10 = 40 に絞る。ただし 40 では attempt ゲート（90）が
-    # 通らないため、時間依存を切り分けて送信直前に wall_left を算出する経路を観察
-    # できるよう、attempt ゲート通過後の _time_left_seconds を切り替える。
-    calls = []
-
-    def fake_time_left(_start):
-        calls.append(1)
-        return 100.0 if len(calls) <= 1 else 40.0
-
-    monkeypatch.setattr(ai_review, "_time_left_seconds", fake_time_left)
-    start = datetime.datetime.now()
     with mock.patch("httpx.post", return_value=resp) as post:
-        with pytest.raises(ai_review.OpenRouterBudgetExceeded):
+        with pytest.raises(Exception, match="OpenRouter API Error 429"):
             ai_review._generate_with_openrouter(
                 "openrouter/free",
                 "p",
                 "s",
                 ["key"],
-                start_time=start,
-                reserve_seconds=30.0,
+                start_time=None,
             )
-    assert post.call_count == 1
-    # 送信直前の残時間 40 - reserve 30 = 10 が Timeout 上限として渡される
-    passed_timeout = post.call_args.kwargs["timeout"]
-    assert passed_timeout.read == 10.0
-    assert passed_timeout.connect == 10.0
-    assert passed_timeout.write == 10.0
-    assert passed_timeout.pool == 10.0
+    assert post.call_count == ai_review.MAX_ATTEMPTS
     out = capsys.readouterr().out
-    assert "OpenRouter attempt 1/6 (model=openrouter/free, timeout=10.0s)" in out
-
-
-def test_generate_with_openrouter_wallclock_budget_exceeded_raises(monkeypatch):
-    """送信直前に wall_left<=0 なら httpx.post へ行かず OpenRouterBudgetExceeded。"""
-    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
-    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
-    # attempt ゲート用の _budget_allows は無条件通過（常に True）、
-    # 残時間 20.0 - reserve 30.0 = -10 で wall_left チェックに落とす
-    monkeypatch.setattr(ai_review, "_budget_allows", lambda start, n: True)
-    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda start: 20.0)
-    start = datetime.datetime.now()
-    with mock.patch("httpx.post") as post:
-        with pytest.raises(ai_review.OpenRouterBudgetExceeded):
-            ai_review._generate_with_openrouter(
-                "openrouter/free",
-                "p",
-                "s",
-                ["key"],
-                start_time=start,
-                reserve_seconds=30.0,
-            )
-        post.assert_not_called()
+    assert "OpenRouter attempt 1/6 (model=openrouter/free, timeout=60.0s)" in out
 
 
 def test_generate_with_opencode_respects_time_budget(monkeypatch):

@@ -1271,29 +1271,9 @@ def _generate_with_openrouter(
         ):
             raise OpenRouterBudgetExceeded(last_exc)
         # 送信直前の attempt ログ（key 別成功ログと揃えた形式）
-        # start_time=None の通常経路は残時間 cap をしない。
-        # 残時間ありの場合だけ壁時上限で cap し、送信直前の残時間で Timeout を更新する。
-        if start_time is not None:
-            # 送信 timeout を残り時間 - reserve で cap し、不足なら打ち切る
-            left = _time_left_seconds(start_time)
-            wall_left = left - reserve_seconds
-            if wall_left <= 0:
-                raise OpenRouterBudgetExceeded(last_exc)
-            req_timeout = min(OPENROUTER_TIMEOUT, max(0.0, wall_left))
-            # httpx は Timeout で各操作（connect/read/write/pool）の上限、
-            # urllib は timeout で上限（共に残時間で cap）。
-            # 送信 timeout は min(OPENROUTER_TIMEOUT, wall_left) で cap され
-            # 1 操作あたりの上限として働く（フェーズ合計の総時間保証ではない）
-            httpx_timeout: object = OPENROUTER_TIMEOUT
-            if has_httpx:
-                assert _httpx is not None
-                httpx_timeout = _httpx.Timeout(req_timeout)
-        else:
-            req_timeout = OPENROUTER_TIMEOUT
-            httpx_timeout = OPENROUTER_TIMEOUT
         print(
             f"OpenRouter attempt {attempt + 1}/{attempts} "
-            f"(model={model_name}, timeout={req_timeout:.1f}s)"
+            f"(model={model_name}, timeout={OPENROUTER_TIMEOUT:.1f}s)"
         )
         for key_idx, api_key in enumerate(api_keys):
             try:
@@ -1323,7 +1303,7 @@ def _generate_with_openrouter(
                         OPENROUTER_API_URL,
                         headers=headers,
                         json=payload,
-                        timeout=httpx_timeout,
+                        timeout=OPENROUTER_TIMEOUT,
                     )
                     status = resp.status_code
                     body_text = resp.text
@@ -1348,7 +1328,7 @@ def _generate_with_openrouter(
                         method="POST",
                     )
                     try:
-                        with urllib.request.urlopen(req, timeout=req_timeout) as uresp:
+                        with urllib.request.urlopen(req, timeout=OPENROUTER_TIMEOUT) as uresp:
                             status = uresp.status
                             body_text = uresp.read().decode("utf-8", errors="replace")
                             if status == 429 or 500 <= status < 600:
