@@ -1849,10 +1849,12 @@ def _annotation_safe(text: object) -> str:
 
 def _redact_secret_text(text: str, secrets: list[str]) -> str:
     """本文中の API キー等のシークレットをマスクする。"""
-    # 短いキーが長いキーの一部の場合に後半が残らないよう長いものから置換する。
-    for secret in sorted({s for s in secrets if s}, key=len, reverse=True):
-        text = text.replace(secret, "[REDACTED]")
-    return text
+    # 長いキーを優先し、置換結果（[REDACTED]）が再置換されないよう単一パスで行う。
+    patterns = sorted({s for s in secrets if s}, key=len, reverse=True)
+    if not patterns:
+        return text
+    pattern = "|".join(re.escape(s) for s in patterns)
+    return re.sub(pattern, "[REDACTED]", text)
 
 
 def _strip_ansi(text: str) -> str:
@@ -3377,7 +3379,9 @@ def main():
             print("::warning::All providers failed; publishing a failure review comment.")
             failure_detail = ""
             if safe_error is not None:
-                failure_detail = f"\n> 最後のプロバイダエラー: {safe_error}"
+                failure_detail = (
+                    f"\n> 最後のプロバイダエラー: {html.escape(safe_error, quote=False)}"
+                )
             response = OpenCodeResponse(
                 text=(
                     "> [!CAUTION]\n> AI レビューの生成に失敗しました。\n> "

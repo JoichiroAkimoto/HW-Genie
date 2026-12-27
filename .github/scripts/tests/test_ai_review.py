@@ -3385,6 +3385,8 @@ def test_redact_secret_text_masks_all_configured_secrets():
         )
         == "auth failed: [REDACTED] / [REDACTED] / [REDACTED] / [REDACTED]"
     )
+    # 置換結果 [REDACTED] の一部に一致するシークレットがあっても再置換しない。
+    assert ai_review._redact_secret_text("abcdef", ["abcdef", "ED"]) == "[REDACTED]"
 
 
 def test_all_providers_fail_redacts_secrets_in_review_and_warning(
@@ -3410,6 +3412,26 @@ def test_all_providers_fail_redacts_secrets_in_review_and_warning(
     assert "or-key" not in out
     assert "secret" not in out
     assert "[REDACTED]" in out
+
+
+def test_all_providers_fail_escapes_html_in_failure_detail(
+    tmp_path, monkeypatch, capsys
+):
+    """失敗理由に含まれる HTML 特殊文字を失敗レビュー本文でエスケープする。"""
+    with pytest.raises(SystemExit) as excinfo:
+        _run_main_default_priority(
+            tmp_path,
+            monkeypatch,
+            gemini_error=Exception("Gemini exhausted"),
+            opencode_error=[RuntimeError("Go failed"), RuntimeError("Free failed")],
+            openrouter_failure=True,
+            openrouter_error=Exception("<b>boom</b> & more"),
+        )
+    assert excinfo.value.code == 0
+    failure_review = (tmp_path / "review.md").read_text(encoding="utf-8")
+    assert "&lt;b&gt;boom&lt;/b&gt; &amp; more" in failure_review
+    out = capsys.readouterr().out
+    assert "<b>boom</b> & more" in out
 
 
 def test_all_providers_fail_redacts_secret_across_truncation_boundary(
