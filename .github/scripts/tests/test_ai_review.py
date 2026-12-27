@@ -4443,6 +4443,108 @@ def test_run_with_wallclock_times_out_and_cleans_up_worker():
         assert exited.wait(2.0)
 
 
+def test_run_with_wallclock_timeout_runs_cleanup_and_reaps_within_grace(monkeypatch):
+    """タイムアウト時に cleanup が呼ばれ、grace 内に終了した worker は登録されない。"""
+    abandoned: list[threading.Thread] = []
+    monkeypatch.setattr(ai_review, "_abandoned_workers", abandoned)
+    monkeypatch.setattr(ai_review, "_ABANDONED_WORKER_GRACE_SECONDS", 1.0)
+    release = threading.Event()
+    cleaned = threading.Event()
+
+    def block():
+        release.wait(5.0)
+        return 1
+
+    def cleanup():
+        cleaned.set()
+        release.set()
+
+    with pytest.raises(ai_review._WallClockExpired):
+        ai_review._run_with_wallclock(0.05, block, cleanup=cleanup)
+
+    assert cleaned.is_set()
+    assert abandoned == []
+
+
+def test_run_with_wallclock_timeout_cleanup_exception_keeps_timeout(monkeypatch):
+    """cleanup が例外を送出しても元のタイムアウトの _WallClockExpired が送出される。"""
+    abandoned: list[threading.Thread] = []
+    monkeypatch.setattr(ai_review, "_abandoned_workers", abandoned)
+    monkeypatch.setattr(ai_review, "_ABANDONED_WORKER_GRACE_SECONDS", 0.05)
+    entered = threading.Event()
+    release = threading.Event()
+    exited = threading.Event()
+
+    def block():
+        entered.set()
+        try:
+            release.wait(5.0)
+        finally:
+            exited.set()
+
+    def failing_cleanup():
+        raise RuntimeError("cleanup failed")
+
+    try:
+        with pytest.raises(ai_review._WallClockExpired):
+            ai_review._run_with_wallclock(0.05, block, cleanup=failing_cleanup)
+        assert entered.is_set()
+    finally:
+        release.set()
+        assert exited.wait(2.0)
+        for worker in list(abandoned):
+            worker.join(timeout=1.0)
+        abandoned.clear()
+
+
+def test_run_with_wallclock_abandoned_limit_blocks_new_worker(monkeypatch):
+    """放棄 worker が上限以上なら新しい worker を起動せず _WallClockExpired を送出する。"""
+    release = threading.Event()
+    live_workers = [threading.Thread(target=release.wait, daemon=True) for _ in range(2)]
+    finished_worker = threading.Thread(target=lambda: None)
+    finished_worker.start()
+    finished_worker.join(1.0)
+    for worker in live_workers:
+        worker.start()
+
+    abandoned = [finished_worker, *live_workers]
+    monkeypatch.setattr(ai_review, "_abandoned_workers", abandoned)
+    monkeypatch.setattr(ai_review, "_MAX_ABANDONED_WORKERS", 2)
+    fn = mock.Mock(return_value=1)
+
+    try:
+        with pytest.raises(ai_review._WallClockExpired):
+            ai_review._run_with_wallclock(0.05, fn)
+        fn.assert_not_called()
+    finally:
+        release.set()
+        for worker in live_workers:
+            worker.join(1.0)
+
+
+def test_run_with_wallclock_propagates_original_traceback_without_context():
+    """worker 内の例外フレームを保ったまま再送出し、余計な context 連鎖を抑制する。"""
+
+    def _inner_worker_failure():
+        raise ValueError("worker boom")
+
+    def _outer_worker_call():
+        _inner_worker_failure()
+
+    with pytest.raises(ValueError, match="worker boom") as excinfo:
+        ai_review._run_with_wallclock(1.0, _outer_worker_call)
+
+    frame_names = []
+    tb = excinfo.value.__traceback__
+    while tb is not None:
+        frame_names.append(tb.tb_frame.f_code.co_name)
+        tb = tb.tb_next
+    assert "_inner_worker_failure" in frame_names
+    assert "_outer_worker_call" in frame_names
+    assert excinfo.value.__cause__ is None
+    assert excinfo.value.__suppress_context__ is True
+
+
 def test_generate_with_openrouter_httpx_timeout_clamped_to_remaining(monkeypatch):
     """残時間が OPENROUTER_TIMEOUT より短いリクエストは timeout を残時間で clamp する。"""
     monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
