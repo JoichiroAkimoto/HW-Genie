@@ -3489,11 +3489,11 @@ def test_all_providers_fail_redacts_secret_across_truncation_boundary(
     assert "x" * 998 + "[R" in out
 
 
-@pytest.mark.parametrize("empty_error", ["", "   "])
+@pytest.mark.parametrize("empty_error", ["", "   ", " " * 1001 + "boom"])
 def test_all_providers_fail_omits_blank_error_detail(
     tmp_path, monkeypatch, capsys, empty_error
 ):
-    """最後のプロバイダエラーが空・空白のみなら本文の見出し行と警告ログを出さない。"""
+    """最後のプロバイダエラーが空・空白のみ（切り詰め後を含む）なら見出し行と警告ログを出さない。"""
     with pytest.raises(SystemExit) as excinfo:
         _run_main_default_priority(
             tmp_path,

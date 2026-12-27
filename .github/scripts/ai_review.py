@@ -3398,10 +3398,10 @@ def main():
                 redacted_error = _redact_secret_text(str(last_exc), secrets)
                 # Markdown 本文では % を保持する（workflow command は別途エスケープ）。
                 safe_error = _single_line_truncate(redacted_error)
-                if redacted_error.strip():
+                if safe_error.strip():
                     print(
                         f"::warning::Last provider error: "
-                        f"{_workflow_command_safe(redacted_error)}"
+                        f"{_workflow_command_safe(safe_error)}"
                     )
             print("::warning::All providers failed; publishing a failure review comment.")
             failure_detail = ""
