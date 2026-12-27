@@ -8,7 +8,7 @@ description: HW-Genie を使用して、Asgard（ギルドレイド）のボス�
 
 `clanRaid_startBossBattle` / `clanRaid_endBossBattle` を使って Asgard のボス戦を自動化します。チームはアカウント × ボス（`osh` / `maestro`）× slot（1〜5）ごとに専用テーブル `asgard_raid_teams` へ保存します。週は `clanRaid_getInfo` の `shop` に含まれる buffId シグネチャ（Osh: 61〜81 / Maestro: 112〜133）で自動判定します。shop が空（全 slot 購入済み等）の場合は、同じ週の buffId を持つ `buffs` をフォールバックに使います。
 
-- **チーム登録**: `team set <1-5> --boss osh|maestro --heroes <5体> [--pet N] [--favor HERO=PATRON ...] [--disabled] [--memo TEXT]`。`enabled` はチームごとでデフォルト `true`。`--disabled` を付けたチームは実行時にスキップされます。ヒーロー／ペット／パトロン ID は Library キャッシュ（マスタ）と照合し、未登録 ID があれば保存前にエラーになります。Library キャッシュが無い場合は警告を表示して照合をスキップし、オフラインでも保存できます（`hw-genie library sync` でキャッシュを作成）。
+- **チーム登録**: `team set <1-5> --boss osh|maestro --heroes <5体> [--pet N] [--favor HERO=PATRON ...] [--disabled] [--memo TEXT]`。`enabled` はチームごとでデフォルト `true`。`--disabled` を付けたチームは実行時にスキップされます。ヒーロー／ペット／パトロン ID は Library キャッシュ（マスタ）と照合し、未登録 ID があれば保存前にエラーになります。Library キャッシュが無い場合は警告を表示して照合をスキップし、オフラインでも保存できます（`hw-genie library sync` でキャッシュを作成）。キャッシュに専用の `heroMaster` / `pet` カテゴリが無い（または空）場合、影響するカテゴリ（ペットは照合対象の ID があるとき）について警告を表示して統合 `hero` マップへフォールバックします。ヒーロー名が一切無い場合は警告を表示して照合をスキップします。
 - **実行**: `run` は週を自動判定し、`enabled=true` のチームを slot 昇順で実行します。通常は次の2コールです（未確定 `end` 時は、その slot 開始時点の想定残回数（実行前の `bossAttempts` − 既に確定した消費数）と `bossAttempts` が一致したときのみ同じ slot で start/end を最大2回再試行し、間に `clanRaid_getInfo` で確認）。
   1. `clanRaid_startBossBattle`（`heroes` / `pet` / `favor`）— 攻撃を開始します（`bossAttempts` は対応する `end`（同じ slot の end）が `afterInvalid=true` で確定したときに1減ります）。
   2. `clanRaid_endBossBattle` に **空の `progress`** を送信（`args: {"result":{"win":false,"stars":0},"progress":[]}`）。通常はサーバーがクライアント側シミュレーションの不備とみなし、**サーバー側オートバトル**で結果を確定します（レスポンスの `result.afterInvalid: true`。実機検証済み serverVersion 300, 2026-11-17）。`afterInvalid` が false / 欠落の場合は未確定として下記の再試行・エラー判定に従います。
@@ -113,11 +113,14 @@ cron / systemd timer / OpenCode automation で週次実行する場合の標準�
 3. 実行結果は `uv run hw-genie log ls`（詳細は `uv run hw-genie log show <id>`）で確認します。
 
 - 並列度: `multi asgard-raid` は既定で1アカウントずつ逐次実行し、`HW_MAX_PARALLEL` を参照しません。レートリミット回避のため `--parallel` は省略（または `1`）のままにしてください。
-- 終了コード: `0` = 成功（協調 Ctrl+C によるクリーンな停止を含む）、`1` = 実失敗（未確定 end の検証中キャンセル `cancelled after unresolved end` を含む）、`130` = 2回目 Ctrl+C による強制中断。
+- 終了コード:
+  - `multi asgard-raid`: `0` = 成功、`1` = 実失敗、`130` = 1回目・2回目いずれの Ctrl+C でも中断（1回目は `request_cancel()` 後に `KeyboardInterrupt` で部分結果を回収し、`run_logs` は `status=failed` / `exit_code=130`）。
+  - 単体 `hw-genie asgard-raid run`: `0` = 成功および1回目 Ctrl+C によるクリーン停止、`1` = 未確定 end の検証中キャンセル（`cancelled after unresolved end`）等の実失敗、`130` = 2回目 Ctrl+C による強制中断。
 - cron の例（曜日・時刻と `<ABS_PATH_TO_UV>` は環境に合わせて置換。cron の PATH は最小構成のため `uv` の絶対パスを指定するか、crontab 内で `PATH=...` を設定してください）:
   ```cron
-  <MM> <HH> * * <weekday> cd /path/to/HW-Genie && <ABS_PATH_TO_UV> run hw-genie multi asgard-raid --dry-run && <ABS_PATH_TO_UV> run hw-genie multi asgard-raid --yes
+  <MM> <HH> * * <weekday> cd /path/to/HW-Genie && <ABS_PATH_TO_UV> run hw-genie multi asgard-raid --yes
   ```
+  `--dry-run` は手順 1 の手動プレビューで使い、無人 cron では実行しません（余分な `clanRaid_getInfo` 呼び出しと `run_logs` 記録を避けるため）。
 
 ## 注意
 

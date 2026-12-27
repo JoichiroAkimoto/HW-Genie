@@ -361,8 +361,9 @@ def validate_team_library_ids(
 ) -> None:
     """Library マスタに対してヒーロー・ペット・パトロンの ID を検証する。
 
-    Library キャッシュが無い場合は警告を表示して検証をスキップし、オフラインの
-    チーム保存を妨げない。
+    Library キャッシュが無い、またはヒーロー名が無い場合は警告を表示して検証を
+    スキップし、オフラインのチーム保存を妨げない。``heroMaster`` / ``pet``
+    カテゴリが無い場合は統合 ``hero`` マップへフォールバックする。
     """
     info = library if library is not None else load_library()
     if info is None:
@@ -371,8 +372,17 @@ def validate_team_library_ids(
             "validation. Run `hw-genie library sync` to enable it."
         )
         return
+    if not info.names.get("hero"):
+        print(
+            f"{Emojis.WARNING}Library cache contains no hero names; skipping hero/pet "
+            "ID validation. Run `hw-genie library sync` to enable it."
+        )
+        return
 
-    missing_pet = not info.names.get("pet")
+    pet_ids = set(team.favor.values())
+    if team.pet is not None:
+        pet_ids.add(team.pet)
+    missing_pet = bool(pet_ids) and not info.names.get("pet")
     missing_hero_master = not info.names.get("heroMaster")
     if missing_pet or missing_hero_master:
         if missing_pet and missing_hero_master:
@@ -396,9 +406,6 @@ def validate_team_library_ids(
         )
 
     unknown_heroes = sorted({h for h in team.heroes if info.name("heroMaster", h) is None})
-    pet_ids = set(team.favor.values())
-    if team.pet is not None:
-        pet_ids.add(team.pet)
     unknown_pets = sorted(pid for pid in pet_ids if info.name("pet", pid) is None)
     if unknown_heroes or unknown_pets:
         details: list[str] = []

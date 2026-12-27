@@ -1729,7 +1729,7 @@ def test_library_cli_sync_and_status_text(monkeypatch, capsys, tmp_path):
     assert init_calls == []
 
 
-def test_library_cli_summary_counts_duplicate_names_once(monkeypatch, capsys, tmp_path):
+def test_library_cli_summary_deduplicates_only_subset_categories(monkeypatch, capsys, tmp_path):
     _patch_main_for_library(monkeypatch)
     lib_path = tmp_path / "lib.json"
     locale_path = tmp_path / "ja.json"
@@ -1737,6 +1737,7 @@ def test_library_cli_summary_counts_duplicate_names_once(monkeypatch, capsys, tm
         json.dumps(
             {
                 "hero": {"17": {"id": 17}},
+                "pet": {"17": {"id": 17}},
                 "inventoryItem": {"consumable": {"17": {"id": 17}}},
             }
         ),
@@ -1765,8 +1766,9 @@ def test_library_cli_summary_counts_duplicate_names_once(monkeypatch, capsys, tm
         ]
     )
     out = capsys.readouterr().out
-    assert "Library ready (locale=ja, 1 names)" in out
-    assert "names : consumable: 1 | hero: 1 | heroMaster: 1" in out
+    assert "Library ready (locale=ja, 2 names)" in out
+    assert "names : consumable: 1 | hero: 1 | heroMaster: 1 | pet: 1" in out
+
 
 def test_library_cli_status_corrupt_cache_falls_back(monkeypatch, capsys):
     from hw_genie.core import library

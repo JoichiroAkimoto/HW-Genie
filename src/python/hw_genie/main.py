@@ -613,7 +613,13 @@ def _print_library_summary(info: "LibraryInfo", *, as_json: bool = False) -> Non
     counts = " | ".join(
         f"{category}: {len(entries)}" for category, entries in sorted(info.names.items())
     )
-    distinct_names = len({name for entries in info.names.values() for name in entries.values()})
+    distinct_names = len(
+        {
+            ("hero" if category in ("heroMaster", "pet") else category, key)
+            for category, entries in info.names.items()
+            for key in entries
+        }
+    )
     print(f"{Emojis.SUCCESS}Library ready (locale={info.locale}, {distinct_names} names)")
     print(f"  cache : {cache_path()}")
     if info.fetched_at:
@@ -711,6 +717,7 @@ def cmd_asgard_raid_team_set(args: argparse.Namespace) -> None:
         validate_boss,
         validate_pet,
         validate_slot,
+        validate_team,
         validate_team_library_ids,
     )
 
@@ -725,6 +732,7 @@ def cmd_asgard_raid_team_set(args: argparse.Namespace) -> None:
         enabled=not args.disabled,
         memo=args.memo,
     )
+    validate_team(team)
     validate_team_library_ids(team)
     set_asgard_raid_team(account, team)
     state = "enabled" if team.enabled else "disabled"
@@ -820,14 +828,17 @@ def _cooperative_sigint(message: str) -> Iterator[None]:
     1回目の SIGINT は ``KeyboardInterrupt`` を送出せず ``request_cancel()`` のみ
     行うため、進行中の ``start`` / ``end`` RPC を中断させず完了させてから停止
     境界でキャンセルする。2回目の SIGINT は ``SIG_DFL`` を戻してから
-    ``SystemExit(130)`` で即時中断する。終了時は元のハンドラ（強制中断時は
-    ``SIG_DFL``）と共有キャンセルフラグを必ず復元する。
+    ``SystemExit(130)`` で即時中断する。元のハンドラを取得できた場合は終了時に
+    元のハンドラ（強制中断時は ``SIG_DFL``）を復元し、共有キャンセルフラグは
+    必ずリセットする。
     """
     from hw_genie.runner import request_cancel, reset_cancel
 
     reset_cancel()
+    has_orig_sigint = False
     try:
         orig_sigint = signal.getsignal(signal.SIGINT)
+        has_orig_sigint = True
     except Exception:  # pragma: no cover - defensive
         orig_sigint = None
     state: dict = {"count": 0, "forced": False}
@@ -850,7 +861,8 @@ def _cooperative_sigint(message: str) -> Iterator[None]:
     try:
         yield
     finally:
-        _restore_sigint(orig_sigint, forced=state["forced"])
+        if has_orig_sigint:
+            _restore_sigint(orig_sigint, forced=state["forced"])
         reset_cancel()
 
 
@@ -2479,7 +2491,6 @@ def _failure_account_entries(
 
 def cmd_multi(args: argparse.Namespace) -> None:
     """Run a routine against all accounts inside a single process (mode-specific concurrency)."""
-    import signal
     import traceback
     from datetime import datetime, timezone
 

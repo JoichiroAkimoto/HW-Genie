@@ -7633,7 +7633,7 @@ def test_cooperative_sigint_first_press_requests_cancel_without_raising(monkeypa
 
     from hw_genie import main, runner
 
-    installed, state = _patch_sigint(monkeypatch, original=signal.SIG_DFL)
+    installed, state = _patch_sigint(monkeypatch)
     runner.request_cancel()
     with main._cooperative_sigint("stopping after current battle..."):
         assert runner.is_cancelled() is False
@@ -7645,6 +7645,21 @@ def test_cooperative_sigint_first_press_requests_cancel_without_raising(monkeypa
     out = capsys.readouterr().out
     assert "stopping after current battle..." in out
     assert "forced abort." not in out
+
+
+def test_cooperative_sigint_restores_custom_handler_on_normal_exit(monkeypatch):
+    from hw_genie import main, runner
+
+    def custom_handler(signum, frame):
+        return None
+
+    installed, state = _patch_sigint(monkeypatch, original=custom_handler)
+    with main._cooperative_sigint("stop"):
+        assert callable(state["current"])
+        assert state["current"] is not custom_handler
+    assert state["current"] is custom_handler
+    assert installed[-1] is custom_handler
+    assert runner.is_cancelled() is False
 
 
 def test_cooperative_sigint_second_press_forces_sig_dfl_and_exit_130(monkeypatch, capsys):
@@ -7677,7 +7692,7 @@ def test_cooperative_sigint_restores_state_on_exception(monkeypatch):
 
     from hw_genie import main, runner
 
-    installed, _ = _patch_sigint(monkeypatch, original=signal.SIG_DFL)
+    installed, _ = _patch_sigint(monkeypatch)
     with pytest.raises(RuntimeError, match="boom"):
         with main._cooperative_sigint("stop"):
             _trigger_sigint()
@@ -7698,6 +7713,45 @@ def test_cooperative_sigint_tolerates_signal_install_failure(monkeypatch):
     monkeypatch.setattr(signal, "signal", _fail)
     with main._cooperative_sigint("stop"):
         assert runner.is_cancelled() is False
+    assert runner.is_cancelled() is False
+
+
+def test_cooperative_sigint_getsignal_failure_skips_restore(monkeypatch):
+    import signal
+
+    from hw_genie import main, runner
+
+    installed, _ = _patch_sigint(monkeypatch)
+
+    def _fail_getsignal(*args, **kwargs):
+        raise ValueError("signal only works in main thread")
+
+    monkeypatch.setattr(signal, "getsignal", _fail_getsignal)
+    with main._cooperative_sigint("stop"):
+        assert runner.is_cancelled() is False
+    assert len(installed) == 1
+    assert callable(installed[0])
+    assert runner.is_cancelled() is False
+
+
+def test_cooperative_sigint_getsignal_failure_forced_abort_skips_restore(monkeypatch):
+    import signal
+
+    from hw_genie import main, runner
+
+    installed, _ = _patch_sigint(monkeypatch)
+
+    def _fail_getsignal(*args, **kwargs):
+        raise ValueError("signal only works in main thread")
+
+    monkeypatch.setattr(signal, "getsignal", _fail_getsignal)
+    with pytest.raises(SystemExit) as exc:
+        with main._cooperative_sigint("stop"):
+            main._force_abort_sigint({"forced": False})
+    assert exc.value.code == 130
+    assert len(installed) == 2
+    assert callable(installed[0])
+    assert installed[1] is signal.SIG_DFL
     assert runner.is_cancelled() is False
 
 
@@ -7749,41 +7803,39 @@ def test_cli_run_sigint_between_start_and_end_stops_cleanly(
     client, mock_call = _setup_single_slot(mock_client)
     set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
     set_asgard_raid_team("Alice", _team(slot=3, enabled=False, heroes=(1, 2, 3, 4, 5)))
-    orig_handler = signal.getsignal(signal.SIGINT)
-    try:
-        index = _rpc_sequence(
-            monkeypatch,
-            client,
-            mock_call,
-            [
-                _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
-                _rpc(
-                    "clanRaid_startBossBattle",
-                    _ok(_start_detail()),
-                    before=_trigger_sigint,
-                ),
-                _rpc("clanRaid_endBossBattle", _ok(_end_detail(10, "r1"))),
-                _rpc("clanRaid_farmRatingReward", _reward_ok()),
-                _rpc("clanRaid_farmRatingReward", _reward_ok()),
-                _rpc("clanRaid_getInfo", _ok(_info(attempts=4, damage=10))),
-            ],
-        )
-        result = _invoke_main(
-            ["hw-genie", "asgard-raid", "run", "-a", "Alice"], monkeypatch
-        )
-        assert result is None
-        assert index["i"] == 6
-        out = capsys.readouterr().out
-        assert "slot 1: damage=" in out
-        assert "slot 2: skipped (cancelled)" in out
-        assert "slot 3: skipped (disabled)" not in out
-        assert "stopping after current battle..." in out
-        assert "Interrupted by user (Ctrl+C); stopped cleanly." in out
-        assert "Total battle damage: 10" in out
-        assert runner.is_cancelled() is False
-        assert signal.getsignal(signal.SIGINT) is orig_handler
-    finally:
-        signal.signal(signal.SIGINT, orig_handler)
+    installed, state = _patch_sigint(monkeypatch)
+    index = _rpc_sequence(
+        monkeypatch,
+        client,
+        mock_call,
+        [
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+            _rpc(
+                "clanRaid_startBossBattle",
+                _ok(_start_detail()),
+                before=_trigger_sigint,
+            ),
+            _rpc("clanRaid_endBossBattle", _ok(_end_detail(10, "r1"))),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=4, damage=10))),
+        ],
+    )
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"], monkeypatch
+    )
+    assert result is None
+    assert index["i"] == 6
+    out = capsys.readouterr().out
+    assert "slot 1: damage=" in out
+    assert "slot 2: skipped (cancelled)" in out
+    assert "slot 3: skipped (disabled)" not in out
+    assert "stopping after current battle..." in out
+    assert "Interrupted by user (Ctrl+C); stopped cleanly." in out
+    assert "Total battle damage: 10" in out
+    assert runner.is_cancelled() is False
+    assert installed[-1] is signal.SIG_DFL
+    assert state["current"] is signal.SIG_DFL
 
 
 def test_cli_run_sigint_before_team_loop_records_cancelled_skip(
@@ -7795,33 +7847,31 @@ def test_cli_run_sigint_before_team_loop_records_cancelled_skip(
     from hw_genie import runner
 
     client, mock_call = _setup_single_slot(mock_client)
-    orig_handler = signal.getsignal(signal.SIGINT)
-    try:
-        index = _rpc_sequence(
-            monkeypatch,
-            client,
-            mock_call,
-            [
-                _rpc(
-                    "clanRaid_getInfo", _ok(_info(attempts=5)), before=_trigger_sigint
-                ),
-                _rpc("clanRaid_farmRatingReward", _reward_ok()),
-                _rpc("clanRaid_farmRatingReward", _reward_ok()),
-                _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
-            ],
-        )
-        result = _invoke_main(
-            ["hw-genie", "asgard-raid", "run", "-a", "Alice"], monkeypatch
-        )
-        assert result is None
-        assert index["i"] == 4
-        out = capsys.readouterr().out
-        assert "slot 1: skipped (cancelled)" in out
-        assert "Interrupted by user (Ctrl+C); stopped cleanly." in out
-        assert runner.is_cancelled() is False
-        assert signal.getsignal(signal.SIGINT) is orig_handler
-    finally:
-        signal.signal(signal.SIGINT, orig_handler)
+    installed, state = _patch_sigint(monkeypatch)
+    index = _rpc_sequence(
+        monkeypatch,
+        client,
+        mock_call,
+        [
+            _rpc(
+                "clanRaid_getInfo", _ok(_info(attempts=5)), before=_trigger_sigint
+            ),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+        ],
+    )
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"], monkeypatch
+    )
+    assert result is None
+    assert index["i"] == 4
+    out = capsys.readouterr().out
+    assert "slot 1: skipped (cancelled)" in out
+    assert "Interrupted by user (Ctrl+C); stopped cleanly." in out
+    assert runner.is_cancelled() is False
+    assert installed[-1] is signal.SIG_DFL
+    assert state["current"] is signal.SIG_DFL
 
 
 def test_cli_run_sigint_during_unresolved_verification_exits_1(
@@ -7834,41 +7884,39 @@ def test_cli_run_sigint_during_unresolved_verification_exits_1(
 
     client, mock_call = _setup_single_slot(mock_client)
     set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
-    orig_handler = signal.getsignal(signal.SIGINT)
-    try:
-        index = _rpc_sequence(
-            monkeypatch,
-            client,
-            mock_call,
-            [
-                _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
-                _rpc("clanRaid_startBossBattle", _ok(_start_detail())),
-                _rpc(
-                    "clanRaid_endBossBattle",
-                    _ok(_end_detail(0, "", after_invalid=False)),
-                    before=_trigger_sigint,
-                ),
-                _rpc("clanRaid_farmRatingReward", _reward_ok()),
-                _rpc("clanRaid_farmRatingReward", _reward_ok()),
-                _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
-            ],
-        )
-        result = _invoke_main(
-            ["hw-genie", "asgard-raid", "run", "-a", "Alice"],
-            monkeypatch,
-            expect_exit=True,
-        )
-        assert result.value.code == 1
-        assert index["i"] == 6
-        out, err = capsys.readouterr()
-        assert "slot 1: ERROR cancelled after unresolved end" in out
-        assert "cancelled after unresolved end" in err
-        assert "stopped cleanly" not in out
-        assert "slot 2: skipped" not in out
-        assert runner.is_cancelled() is False
-        assert signal.getsignal(signal.SIGINT) is orig_handler
-    finally:
-        signal.signal(signal.SIGINT, orig_handler)
+    installed, state = _patch_sigint(monkeypatch)
+    index = _rpc_sequence(
+        monkeypatch,
+        client,
+        mock_call,
+        [
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+            _rpc("clanRaid_startBossBattle", _ok(_start_detail())),
+            _rpc(
+                "clanRaid_endBossBattle",
+                _ok(_end_detail(0, "", after_invalid=False)),
+                before=_trigger_sigint,
+            ),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+        ],
+    )
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"],
+        monkeypatch,
+        expect_exit=True,
+    )
+    assert result.value.code == 1
+    assert index["i"] == 6
+    out, err = capsys.readouterr()
+    assert "slot 1: ERROR cancelled after unresolved end" in out
+    assert "cancelled after unresolved end" in err
+    assert "stopped cleanly" not in out
+    assert "slot 2: skipped" not in out
+    assert runner.is_cancelled() is False
+    assert installed[-1] is signal.SIG_DFL
+    assert state["current"] is signal.SIG_DFL
 
 
 def test_cli_run_sigint_during_verification_rpc_exits_1_without_retry(
@@ -7878,38 +7926,37 @@ def test_cli_run_sigint_during_verification_rpc_exits_1_without_retry(
     import signal
 
     client, mock_call = _setup_single_slot(mock_client)
-    orig_handler = signal.getsignal(signal.SIGINT)
-    try:
-        index = _rpc_sequence(
-            monkeypatch,
-            client,
-            mock_call,
-            [
-                _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
-                _rpc("clanRaid_startBossBattle", _ok(_start_detail())),
-                _rpc("clanRaid_endBossBattle", _ok(_end_detail(0, "", after_invalid=False))),
-                _rpc(
-                    "clanRaid_getInfo",
-                    _ok(_info(attempts=5)),
-                    during=_trigger_sigint,
-                ),
-                _rpc("clanRaid_farmRatingReward", _reward_ok()),
-                _rpc("clanRaid_farmRatingReward", _reward_ok()),
-                _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
-            ],
-        )
-        result = _invoke_main(
-            ["hw-genie", "asgard-raid", "run", "-a", "Alice"],
-            monkeypatch,
-            expect_exit=True,
-        )
-        assert result.value.code == 1
-        assert index["i"] == 7
-        out, err = capsys.readouterr()
-        assert "slot 1: ERROR cancelled after unresolved end" in out
-        assert "cancelled after unresolved end" in err
-    finally:
-        signal.signal(signal.SIGINT, orig_handler)
+    installed, state = _patch_sigint(monkeypatch)
+    index = _rpc_sequence(
+        monkeypatch,
+        client,
+        mock_call,
+        [
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+            _rpc("clanRaid_startBossBattle", _ok(_start_detail())),
+            _rpc("clanRaid_endBossBattle", _ok(_end_detail(0, "", after_invalid=False))),
+            _rpc(
+                "clanRaid_getInfo",
+                _ok(_info(attempts=5)),
+                during=_trigger_sigint,
+            ),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+        ],
+    )
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"],
+        monkeypatch,
+        expect_exit=True,
+    )
+    assert result.value.code == 1
+    assert index["i"] == 7
+    out, err = capsys.readouterr()
+    assert "slot 1: ERROR cancelled after unresolved end" in out
+    assert "cancelled after unresolved end" in err
+    assert installed[-1] is signal.SIG_DFL
+    assert state["current"] is signal.SIG_DFL
 
 
 def test_cli_run_sigint_after_verification_result_received_exits_1_without_retry(
@@ -7930,7 +7977,7 @@ def test_cli_run_sigint_after_verification_result_received_exits_1_without_retry
         return attempts
 
     monkeypatch.setattr(asgard_raid, "_fetch_boss_attempts", fetch_then_cancel)
-    installed, state = _patch_sigint(monkeypatch, original=signal.SIG_DFL)
+    installed, state = _patch_sigint(monkeypatch)
     index = _rpc_sequence(
         monkeypatch,
         client,
@@ -7987,35 +8034,33 @@ def test_cli_run_sigint_after_retry_decision_skips_retry_and_exits_0(
         return team_result
 
     monkeypatch.setattr(asgard_raid, "_verify_unresolved_end", verify_then_cancel)
-    orig_handler = signal.getsignal(signal.SIGINT)
-    try:
-        index = _rpc_sequence(
-            monkeypatch,
-            client,
-            mock_call,
-            [
-                _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
-                _rpc("clanRaid_startBossBattle", _ok(_start_detail())),
-                _rpc("clanRaid_endBossBattle", _ok(_end_detail(0, "", after_invalid=False))),
-                _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
-                _rpc("clanRaid_farmRatingReward", _reward_ok()),
-                _rpc("clanRaid_farmRatingReward", _reward_ok()),
-                _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
-            ],
-        )
-        result = _invoke_main(
-            ["hw-genie", "asgard-raid", "run", "-a", "Alice"], monkeypatch
-        )
-        assert result is None
-        assert index["i"] == 7
-        out = capsys.readouterr().out
-        assert "cancelled; stopping before slot 1 retry." in out
-        assert "slot 1: skipped (cancelled)" in out
-        assert "Interrupted by user (Ctrl+C); stopped cleanly." in out
-        assert runner.is_cancelled() is False
-        assert signal.getsignal(signal.SIGINT) is orig_handler
-    finally:
-        signal.signal(signal.SIGINT, orig_handler)
+    installed, state = _patch_sigint(monkeypatch)
+    index = _rpc_sequence(
+        monkeypatch,
+        client,
+        mock_call,
+        [
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+            _rpc("clanRaid_startBossBattle", _ok(_start_detail())),
+            _rpc("clanRaid_endBossBattle", _ok(_end_detail(0, "", after_invalid=False))),
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+        ],
+    )
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"], monkeypatch
+    )
+    assert result is None
+    assert index["i"] == 7
+    out = capsys.readouterr().out
+    assert "cancelled; stopping before slot 1 retry." in out
+    assert "slot 1: skipped (cancelled)" in out
+    assert "Interrupted by user (Ctrl+C); stopped cleanly." in out
+    assert runner.is_cancelled() is False
+    assert installed[-1] is signal.SIG_DFL
+    assert state["current"] is signal.SIG_DFL
 
 
 def test_cli_run_second_sigint_forces_exit_130(monkeypatch, capsys):
@@ -8031,23 +8076,21 @@ def test_cli_run_second_sigint_forces_exit_130(monkeypatch, capsys):
         return AsgardRaidRunResult(boss="maestro", dry_run=False)
 
     _patch_run_cli(monkeypatch, fake_run)
-    orig_handler = signal.getsignal(signal.SIGINT)
-    try:
-        result = _invoke_main(
-            ["hw-genie", "asgard-raid", "run", "-a", "Alice"],
-            monkeypatch,
-            expect_exit=True,
-        )
-        assert result.value.code == 130
-        out, err = capsys.readouterr()
-        assert "forced abort." in out
-        assert "Unexpected Error" not in err
-        assert runner.is_cancelled() is False
-        # A forced abort keeps SIG_DFL installed so a later Ctrl+C during
-        # shutdown cannot raise KeyboardInterrupt inside atexit.
-        assert signal.getsignal(signal.SIGINT) is signal.SIG_DFL
-    finally:
-        signal.signal(signal.SIGINT, orig_handler)
+    installed, state = _patch_sigint(monkeypatch)
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"],
+        monkeypatch,
+        expect_exit=True,
+    )
+    assert result.value.code == 130
+    out, err = capsys.readouterr()
+    assert "forced abort." in out
+    assert "Unexpected Error" not in err
+    assert runner.is_cancelled() is False
+    # A forced abort keeps SIG_DFL installed so a later Ctrl+C during
+    # shutdown cannot raise KeyboardInterrupt inside atexit.
+    assert installed[-1] is signal.SIG_DFL
+    assert state["current"] is signal.SIG_DFL
 
 
 def test_cli_run_dry_run_unaffected_by_cooperative_sigint(monkeypatch, capsys):
@@ -8060,42 +8103,18 @@ def test_cli_run_dry_run_unaffected_by_cooperative_sigint(monkeypatch, capsys):
         monkeypatch,
         lambda client, **kwargs: AsgardRaidRunResult(boss="maestro", dry_run=True),
     )
-    orig_handler = signal.getsignal(signal.SIGINT)
-    try:
-        result = _invoke_main(
-            ["hw-genie", "asgard-raid", "run", "-a", "Alice", "--dry-run"],
-            monkeypatch,
-        )
-        assert result is None
-        assert "stopped cleanly" not in capsys.readouterr().out
-        assert runner.is_cancelled() is False
-        assert signal.getsignal(signal.SIGINT) is orig_handler
-    finally:
-        signal.signal(signal.SIGINT, orig_handler)
-
-
-def test_cli_run_dry_run_does_not_install_sigint_handler(monkeypatch, capsys):
-    import signal
-
-    from hw_genie import runner
-
-    _register_alice()
-    _patch_run_cli(
-        monkeypatch,
-        lambda client, **kwargs: AsgardRaidRunResult(boss="maestro", dry_run=True),
-    )
-    installed, state = _patch_sigint(monkeypatch, original=signal.SIG_DFL)
-
+    installed, state = _patch_sigint(monkeypatch)
     result = _invoke_main(
         ["hw-genie", "asgard-raid", "run", "-a", "Alice", "--dry-run"],
         monkeypatch,
     )
-
     assert result is None
     assert installed == []
     assert state["current"] is signal.SIG_DFL
-    assert "stopping after current battle" not in capsys.readouterr().out
     assert runner.is_cancelled() is False
+    out = capsys.readouterr().out
+    assert "stopped cleanly" not in out
+    assert "stopping after current battle" not in out
 
 
 # --- import-log boss auto-detection ---------------------------------------
@@ -8352,6 +8371,7 @@ def test_validate_team_library_ids_missing_category_keys_warns(
     assert "merged hero map" in out
     assert "library sync" in out
     assert out.count(Emojis.WARNING) == 1
+    assert "contains no hero names" not in out
     if "pet" not in missing_categories:
         assert "lacks a dedicated pet category" not in out
     if "heroMaster" not in missing_categories:
@@ -8389,10 +8409,56 @@ def test_validate_team_library_ids_empty_category_maps_warns(capsys, empty_categ
     assert "merged hero map" in out
     assert "library sync" in out
     assert out.count(Emojis.WARNING) == 1
+    assert "contains no hero names" not in out
     if "pet" not in empty_categories:
         assert "lacks a dedicated pet category" not in out
     if "heroMaster" not in empty_categories:
         assert "lacks a dedicated hero master category" not in out
+
+
+@pytest.mark.parametrize("empty_pet", [True, False])
+def test_validate_team_library_ids_missing_pet_without_pet_ids_does_not_warn(
+    capsys, empty_pet
+):
+    heroes = (50, 60, 58, 51, 72)
+    names = {
+        "hero": {
+            **{str(hero): f"Hero {hero}" for hero in heroes},
+            "6000": "Pet 6000",
+        },
+        "heroMaster": {str(hero): f"Hero {hero}" for hero in heroes},
+    }
+    if empty_pet:
+        names["pet"] = {}
+    info = LibraryInfo(names=names, locale="en", fetched_at="", source={})
+    validate_team_library_ids(
+        _team(slot=1, heroes=heroes, pet=None, favor={}), library=info
+    )
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        {},
+        {
+            "hero": {},
+            "heroMaster": {str(hero): f"Hero {hero}" for hero in (50, 60, 58, 51, 72)},
+            "pet": {"6000": "Pet 6000"},
+        },
+    ],
+)
+def test_validate_team_library_ids_empty_hero_names_skips_validation(capsys, names):
+    info = LibraryInfo(names=names, locale="en", fetched_at="", source={})
+    validate_team_library_ids(
+        _team(slot=1, heroes=(50, 9999, 58, 51, 72), pet=7007, favor={50: 7008}),
+        library=info,
+    )
+    out = capsys.readouterr().out
+    assert out.count(Emojis.WARNING) == 1
+    assert "Library cache contains no hero names" in out
+    assert "skipping hero/pet" in out
+    assert "library sync" in out
 
 
 def test_validate_team_library_ids_missing_cache_warns_and_skips(capsys):
@@ -8450,6 +8516,33 @@ def test_cli_team_set_unknown_library_ids_rejected(
     )
     assert result.value.code == 1
     assert expected in capsys.readouterr().err
+    assert list_asgard_raid_teams("Alice", "maestro") == []
+
+
+def test_cli_team_set_invalid_favor_hero_rejected_before_library_cache(monkeypatch, capsys):
+    from hw_genie.main import cmd_asgard_raid_team_set
+
+    _register_alice()
+
+    def _fail_load_library(*args, **kwargs):
+        raise AssertionError("load_library must not be called")
+
+    monkeypatch.setattr(
+        "hw_genie.commands.asgard_raid.load_library", _fail_load_library
+    )
+    args = SimpleNamespace(
+        account="Alice",
+        boss="maestro",
+        slot="1",
+        heroes=[50, 60, 58, 51, 72],
+        pet=None,
+        favor=["13=6005"],
+        disabled=False,
+        memo=None,
+    )
+    with pytest.raises(AsgardRaidError, match="Favor heroes must be part of the team"):
+        cmd_asgard_raid_team_set(args)
+    assert capsys.readouterr().out == ""
     assert list_asgard_raid_teams("Alice", "maestro") == []
 
 
