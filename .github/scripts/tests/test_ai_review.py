@@ -3489,6 +3489,27 @@ def test_all_providers_fail_redacts_secret_across_truncation_boundary(
     assert "x" * 998 + "[R" in out
 
 
+@pytest.mark.parametrize("empty_error", ["", "   "])
+def test_all_providers_fail_omits_blank_error_detail(
+    tmp_path, monkeypatch, capsys, empty_error
+):
+    """最後のプロバイダエラーが空・空白のみなら本文の見出し行を出さない。"""
+    with pytest.raises(SystemExit) as excinfo:
+        _run_main_default_priority(
+            tmp_path,
+            monkeypatch,
+            gemini_error=Exception("Gemini exhausted"),
+            opencode_error=[RuntimeError("Go failed"), RuntimeError("Free failed")],
+            openrouter_failure=True,
+            openrouter_error=Exception(empty_error),
+        )
+    assert excinfo.value.code == 0
+    failure_review = (tmp_path / "review.md").read_text(encoding="utf-8")
+    assert "最後のプロバイダエラー" not in failure_review
+    out = capsys.readouterr().out
+    assert "::warning::Last provider error:" in out
+
+
 def test_all_providers_fail_and_publish_failed_exits_1(tmp_path, monkeypatch, capsys):
     """失敗レビューすら投稿できない場合は失敗終了する（published=False）。"""
 

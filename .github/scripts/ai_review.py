@@ -1843,7 +1843,10 @@ def _opencode_variant(model_info: dict, effort: str | None) -> tuple[str | None,
 
 
 def _annotation_safe(text: object) -> str:
-    """GitHub Actions のアノテーション用に改行を無害化する。"""
+    """ログ・Markdown 本文用に改行を空白化し 1000 文字に切り詰める。
+
+    GitHub Actions の workflow command には ``_workflow_command_safe`` を使う。
+    """
     return str(text).replace("\r", " ").replace("\n", " ")[:1000]
 
 
@@ -3393,6 +3396,7 @@ def main():
             if last_exc is not None:
                 # 切り詰めより先にマスクし、境界をまたぐシークレットも漏らさない。
                 redacted_error = _redact_secret_text(str(last_exc), secrets)
+                # Markdown 本文では % を保持する（workflow command は別途エスケープ）。
                 safe_error = _annotation_safe(redacted_error)
                 print(
                     f"::warning::Last provider error: "
@@ -3400,7 +3404,7 @@ def main():
                 )
             print("::warning::All providers failed; publishing a failure review comment.")
             failure_detail = ""
-            if safe_error is not None:
+            if safe_error and safe_error.strip():
                 failure_detail = (
                     f"\n> 最後のプロバイダエラー: {_markdown_inline_code(safe_error)}"
                 )
