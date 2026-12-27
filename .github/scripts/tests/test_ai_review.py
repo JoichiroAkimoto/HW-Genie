@@ -5,8 +5,10 @@ import datetime
 import html
 import json
 import os
+import socket
 import subprocess
 import sys
+import types
 from contextlib import ExitStack
 from unittest import mock
 
@@ -1737,14 +1739,29 @@ def test_run_openrouter_pass_reports_used_effort():
     assert exc is None
 
 
-def _openrouter_post_mock(data: dict) -> mock.MagicMock:
-    """_generate_with_openrouter 用の httpx.post 戻り値モック。"""
+def _openrouter_stream_mock(data: dict) -> mock.MagicMock:
+    """_generate_with_openrouter 用の httpx.stream 戻り値モック（CM＋iter_bytes）。"""
     resp = mock.MagicMock()
     resp.status_code = 200
-    resp.text = json.dumps(data, ensure_ascii=False)
-    resp.json.return_value = data
+    body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    resp.iter_bytes.return_value = [body]
     resp.raise_for_status.return_value = None
-    return resp
+    ctx = mock.MagicMock()
+    ctx.__enter__.return_value = resp
+    ctx.__exit__.return_value = False
+    return ctx
+
+
+def _openrouter_status_mock(status: int, body: str) -> mock.MagicMock:
+    """429/5xx 用の CM 形 httpx.stream モック（iter_bytes に本文を流す）。"""
+    resp = mock.MagicMock()
+    resp.status_code = status
+    resp.iter_bytes.return_value = [body.encode("utf-8")]
+    resp.raise_for_status.return_value = None
+    ctx = mock.MagicMock()
+    ctx.__enter__.return_value = resp
+    ctx.__exit__.return_value = False
+    return ctx
 
 
 def test_openrouter_fallback_models_default_order():
@@ -1812,7 +1829,7 @@ def test_generate_with_openrouter_payload_reasoning_and_max_tokens():
         },
         "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
     }
-    with mock.patch("httpx.post", return_value=_openrouter_post_mock(data)) as post:
+    with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)) as post:
         resp = ai_review._generate_with_openrouter(
             "nvidia/nemotron-3-ultra-550b-a55b:free",
             "prompt",
@@ -1837,7 +1854,7 @@ def test_generate_with_openrouter_non_effort_model_payload():
         "usage": {},
         "model": "nvidia/nemotron-3.5-lightning:free",
     }
-    with mock.patch("httpx.post", return_value=_openrouter_post_mock(data)) as post:
+    with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)) as post:
         ai_review._generate_with_openrouter(
             "nvidia/nemotron-3.5-lightning:free", "p", "s", ["k"], reasoning_effort="high"
         )
@@ -1893,7 +1910,7 @@ def test_run_openrouter_pass_non_effort_model_display_integration():
 def test_generate_with_openrouter_choices_text_body():
     """choices[0].text のみのレスポンスも本文として採用する（従来互換）。"""
     data = {"choices": [{"text": "本文です", "finish_reason": "stop"}], "usage": {}}
-    with mock.patch("httpx.post", return_value=_openrouter_post_mock(data)):
+    with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)):
         resp = ai_review._generate_with_openrouter("openrouter/free", "p", "s", ["k"], None)
     assert resp.text == "本文です"
 
@@ -1915,7 +1932,7 @@ def test_generate_with_openrouter_list_content_text_parts_only():
         ],
         "usage": {},
     }
-    with mock.patch("httpx.post", return_value=_openrouter_post_mock(data)):
+    with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)):
         resp = ai_review._generate_with_openrouter("openrouter/free", "p", "s", ["k"], None)
     assert resp.text == "指摘1。\n指摘2。"
     assert "Let me think" not in resp.text
@@ -1928,7 +1945,7 @@ def test_generate_with_openrouter_router_payload():
         "usage": {},
         "model": "openrouter/free",
     }
-    with mock.patch("httpx.post", return_value=_openrouter_post_mock(data)) as post:
+    with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)) as post:
         ai_review._generate_with_openrouter("openrouter/free", "p", "s", ["k"], "high")
     assert post.call_args.kwargs["json"]["reasoning"] == {
         "effort": "high",
@@ -1954,7 +1971,7 @@ def test_generate_with_openrouter_ignores_reasoning_only_body():
         ],
         "usage": {},
     }
-    with mock.patch("httpx.post", return_value=_openrouter_post_mock(data)):
+    with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)):
         with pytest.raises(Exception, match="empty content"):
             ai_review._generate_with_openrouter("openrouter/free", "p", "s", ["k"], "high")
 
@@ -1965,7 +1982,7 @@ def test_generate_with_openrouter_length_finish_reason_message():
         "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
         "usage": {},
     }
-    with mock.patch("httpx.post", return_value=_openrouter_post_mock(data)):
+    with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)):
         with pytest.raises(Exception, match="length"):
             ai_review._generate_with_openrouter("openrouter/free", "p", "s", ["k"], "high")
 
@@ -2513,7 +2530,7 @@ def test_main_openrouter_fallback_respects_effort_off(tmp_path, monkeypatch):
 def test_generate_with_openrouter_empty_content_does_not_rotate_keys():
     """空本文はキーを変えても改善しないため、残りキーを回さない。"""
     data = {"choices": [{"message": {"content": ""}, "finish_reason": "stop"}], "usage": {}}
-    with mock.patch("httpx.post", return_value=_openrouter_post_mock(data)) as post:
+    with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)) as post:
         with pytest.raises(Exception, match="empty content"):
             ai_review._generate_with_openrouter("openrouter/free", "p", "s", ["k1", "k2"], "high")
     assert post.call_count == 1
@@ -2522,7 +2539,7 @@ def test_generate_with_openrouter_empty_content_does_not_rotate_keys():
 def test_run_openrouter_pass_empty_content_skips_keys_of_same_model():
     """空本文/length なら同一モデルの残りキーを飛ばし、次のモデルへ移る。"""
     data = {"choices": [{"message": {"content": ""}, "finish_reason": "length"}], "usage": {}}
-    with mock.patch("httpx.post", return_value=_openrouter_post_mock(data)) as post:
+    with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)) as post:
         resp, model, used_effort, exc = ai_review._run_openrouter_pass(
             ["model-a", "model-b"], "p", "s", ["k1", "k2", "k3"], None
         )
@@ -2537,7 +2554,7 @@ def test_generate_with_openrouter_length_finish_reason_marks_truncated():
         "choices": [{"message": {"content": "途中までの本文"}, "finish_reason": "length"}],
         "usage": {},
     }
-    with mock.patch("httpx.post", return_value=_openrouter_post_mock(data)):
+    with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)):
         resp = ai_review._generate_with_openrouter("openrouter/free", "p", "s", ["k"], "high")
     assert resp.text == "途中までの本文"
     assert resp.truncated is True
@@ -2549,7 +2566,7 @@ def test_generate_with_openrouter_normal_finish_reason_not_truncated():
         "choices": [{"message": {"content": "完整な本文"}, "finish_reason": "stop"}],
         "usage": {},
     }
-    with mock.patch("httpx.post", return_value=_openrouter_post_mock(data)):
+    with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)):
         resp = ai_review._generate_with_openrouter("openrouter/free", "p", "s", ["k"], "high")
     assert resp.truncated is False
 
@@ -3409,11 +3426,9 @@ def test_effort_off_keeps_model_and_skips_reasoning_with_full_budget(
 
 def test_openrouter_max_attempts_limits_retries(monkeypatch):
     """max_attempts=1 なら 429 でも 1 回で打ち切る。"""
-    resp = mock.MagicMock()
-    resp.status_code = 429
-    resp.text = "rate limit"
+    resp = _openrouter_status_mock(429, "rate limit")
     monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
-    with mock.patch("httpx.post", return_value=resp) as post:
+    with mock.patch("httpx.stream", return_value=resp) as post:
         with pytest.raises(Exception, match="OpenRouter API Error 429"):
             ai_review._generate_with_openrouter(
                 "openrouter/free", "p", "s", ["key"], max_attempts=1
@@ -3994,15 +4009,13 @@ def test_generate_with_opencode_budget_boundary_and_none(monkeypatch):
 def test_generate_with_openrouter_backoff_respects_time_budget(monkeypatch):
     """バックオフ前に対象時間が無ければスリープせず打ち切る。"""
     monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
-    resp = mock.MagicMock()
-    resp.status_code = 429
-    resp.text = "rate limit"
+    resp = _openrouter_status_mock(429, "rate limit")
     monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
     # attempt 開始ゲート（reserve 30 + リクエスト 60 = 90）は通るが、
     # バックオフゲートは残時間では通らない。残時間 90 で attempt 0 の1回だけ呼ばれる。
     monkeypatch.setattr(ai_review, "_time_left_seconds", lambda start: 90.0)
     start = datetime.datetime.now()
-    with mock.patch("httpx.post", return_value=resp) as post:
+    with mock.patch("httpx.stream", return_value=resp) as post:
         with pytest.raises(ai_review.OpenRouterBudgetExceeded):
             ai_review._generate_with_openrouter(
                 "openrouter/free",
@@ -4018,14 +4031,12 @@ def test_generate_with_openrouter_backoff_respects_time_budget(monkeypatch):
 
 def test_generate_with_openrouter_backoff_success_when_budget_allows(monkeypatch):
     """残時間に余裕があればバックオフ後に元の 429 で失敗する（スリープする）。"""
-    resp = mock.MagicMock()
-    resp.status_code = 429
-    resp.text = "rate limit"
+    resp = _openrouter_status_mock(429, "rate limit")
     monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
     monkeypatch.setattr(ai_review, "_time_left_seconds", lambda start: 500.0)
     monkeypatch.setattr(ai_review.random, "uniform", lambda *a, **k: 0.0)
     start = datetime.datetime.now()
-    with mock.patch("httpx.post", return_value=resp) as post:
+    with mock.patch("httpx.stream", return_value=resp) as post:
         with pytest.raises(Exception, match="OpenRouter API Error 429"):
             ai_review._generate_with_openrouter(
                 "openrouter/free",
@@ -4043,15 +4054,13 @@ def test_generate_with_openrouter_backoff_success_when_budget_allows(monkeypatch
 def test_generate_with_openrouter_backoff_5xx_timeout_when_budget_tight(monkeypatch):
     """5xx でもバックオフ＋次リクエスト分の時間が無ければ打ち切る。"""
     monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
-    resp = mock.MagicMock()
-    resp.status_code = 503
-    resp.text = "service unavailable"
+    resp = _openrouter_status_mock(503, "service unavailable")
     monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
     # attempt 開始ゲート（reserve 30 + リクエスト 60 = 90）は通るが、
     # バックオフゲート（90 + delay 5 = 95）は通らない。残時間 90 で打ち切る。
     monkeypatch.setattr(ai_review, "_time_left_seconds", lambda start: 90.0)
     start = datetime.datetime.now()
-    with mock.patch("httpx.post", return_value=resp) as post:
+    with mock.patch("httpx.stream", return_value=resp) as post:
         with pytest.raises(ai_review.OpenRouterBudgetExceeded):
             ai_review._generate_with_openrouter(
                 "openrouter/free",
@@ -4065,14 +4074,465 @@ def test_generate_with_openrouter_backoff_5xx_timeout_when_budget_tight(monkeypa
         ai_review.time.sleep.assert_not_called()
 
 
+def test_generate_with_openrouter_httpx_wallclock_cutoff(monkeypatch):
+    """httpx streaming 受信が遅いと wall-clock 超過で即打ち切りになる。
+
+    datetime 残時間と monotonic を共に進める scripted セマンティクスで、
+    deadline 迄は通過・超過後はチャンク単位で切断されることを確認する。
+    """
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    data = {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+    body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    resp = mock.MagicMock()
+    resp.status_code = 200
+    resp.iter_bytes.return_value = [body[:5], body[5:], body[5:]]
+    resp.raise_for_status.return_value = None
+    ctx = mock.MagicMock()
+    ctx.__enter__.return_value = resp
+    ctx.__exit__.return_value = False
+    # scripted セマンティクス: monotonic と datetime 残時間が共に 60 -> 0 へ
+    # 前進する。呼び出し回数に依存せず、deadline 超過後のチャンクで切断する。
+    base_mono = 1000.0
+    base_time = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    time_left = {"v": 60.0}
+    consumed = 0
+
+    def fake_time_left(_start):
+        return time_left["v"]
+
+    def fake_monotonic():
+        # monotonic は time_left と同じだけ前進する（残時間 0 なら deadline）。
+        return base_mono + (60.0 - time_left["v"])
+
+    def fake_iter_bytes():
+        nonlocal consumed
+        for chunk in resp.iter_bytes.return_value:
+            consumed += 1
+            if consumed == 2:
+                # 2 チャンク目相当で deadline を迎える: 残時間を 0 に落とす。
+                time_left["v"] = 0.0
+            yield chunk
+
+    resp.iter_bytes.side_effect = fake_iter_bytes
+    monkeypatch.setattr(ai_review, "_time_left_seconds", fake_time_left)
+    monkeypatch.setattr(ai_review.time, "monotonic", fake_monotonic)
+    start = base_time
+    with mock.patch("httpx.stream", return_value=ctx) as stream:
+        with pytest.raises(ai_review.OpenRouterBudgetExceeded):
+            ai_review._generate_with_openrouter(
+                "openrouter/free", "p", "s", ["key"], start_time=start
+            )
+        assert stream.call_count == 1
+        assert consumed == 2
+        assert resp.iter_bytes.call_count == 1
+
+
+def test_generate_with_openrouter_urllib_wallclock_cutoff(monkeypatch):
+    """urllib 経路でもチャンク読み受信が wall-clock 超過で即打ち切りになる。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 60.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+
+    class ChunkedResponse:
+        status = 200
+        body = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode("utf-8")
+
+        def __init__(self):
+            self._chunks = [self.body[:4], self.body[4:]]
+            self.read_calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, n=-1):
+            self.read_calls += 1
+            if self._chunks:
+                return self._chunks.pop(0)
+            return b""
+
+    calls = {"n": 0}
+
+    def fake_monotonic():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # 1 回目: deadline 固定（deadline = 1060）。
+            return 1000.0
+        if calls["n"] == 2:
+            # 2 回目: key ゲート（通過。deadline 未満）。
+            return 1001.0
+        if calls["n"] == 3:
+            # 3 回目: 送信前の残時間計算（通過。timeout も clamp される）。
+            return 1002.0
+        if calls["n"] == 4:
+            # 4 回目: レスポンス取得後の残時間計算（通過）。
+            return 1003.0
+        # 5 回目以降: 可読ループ中に超過（deadline 1060 を超える）。
+        return 1100.0
+
+    monkeypatch.setattr(ai_review.time, "monotonic", fake_monotonic)
+    start = datetime.datetime.now(datetime.timezone.utc)
+    chunked = ChunkedResponse()
+    with mock.patch.dict(sys.modules, {"httpx": None}):
+        with mock.patch(
+            "urllib.request.urlopen", return_value=chunked
+        ) as urlopen:
+            with pytest.raises(ai_review.OpenRouterBudgetExceeded):
+                ai_review._generate_with_openrouter(
+                    "openrouter/free", "p", "s", ["key"], start_time=start
+                )
+            assert urlopen.call_count == 1
+            assert chunked.read_calls == 1
+
+
+def test_generate_with_openrouter_httpx_timeout_clamped_to_remaining(monkeypatch):
+    """残時間が OPENROUTER_TIMEOUT より短いリクエストは timeout を残時間で clamp する。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 120.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    rate_limited = _openrouter_status_mock(429, "rate limit")
+    ok = _openrouter_stream_mock(
+        {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+    )
+    counter = {"n": 0}
+
+    def fake_monotonic():
+        counter["n"] += 1
+        if counter["n"] <= 6:
+            return 1000.0
+        # 2 キー目は deadline まで残り 50 秒の時点（deadline = 1120）。
+        return 1070.0
+
+    monkeypatch.setattr(ai_review.time, "monotonic", fake_monotonic)
+    start = datetime.datetime.now(datetime.timezone.utc)
+    with mock.patch("httpx.stream", side_effect=[rate_limited, ok]) as stream:
+        resp = ai_review._generate_with_openrouter(
+            "openrouter/free", "p", "s", ["k1", "k2"], start_time=start
+        )
+    assert resp.text == "ok"
+    assert stream.call_args_list[0].kwargs["timeout"] == 60.0
+    assert stream.call_args_list[1].kwargs["timeout"] == 50.0
+
+
+def test_generate_with_openrouter_urllib_timeout_clamped_to_remaining(monkeypatch):
+    """urllib 経路でも残時間が短い場合は urlopen timeout を残時間で clamp する。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 120.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    body = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode("utf-8")
+
+    class SingleResponse:
+        status = 200
+
+        def __init__(self):
+            self._chunks = [body]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, n=-1):
+            return self._chunks.pop(0) if self._chunks else b""
+
+    counter = {"n": 0}
+
+    def fake_monotonic():
+        counter["n"] += 1
+        if counter["n"] <= 2:
+            return 1000.0
+        # 送信前の残時間計算では deadline（1120）まで 50 秒。
+        return 1070.0
+
+    monkeypatch.setattr(ai_review.time, "monotonic", fake_monotonic)
+    start = datetime.datetime.now(datetime.timezone.utc)
+    with mock.patch.dict(sys.modules, {"httpx": None}):
+        with mock.patch(
+            "urllib.request.urlopen", return_value=SingleResponse()
+        ) as urlopen:
+            resp = ai_review._generate_with_openrouter(
+                "openrouter/free", "p", "s", ["key"], start_time=start
+            )
+    assert resp.text == "ok"
+    assert urlopen.call_args.kwargs["timeout"] == 50.0
+
+
+def test_generate_with_openrouter_urllib_http_error_body_timeout_clamped(monkeypatch):
+    """HTTPError 本文読み取り前にソケットタイムアウトを残時間で clamp する。"""
+    import urllib.error
+
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 120.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    sock = mock.MagicMock()
+    inner = types.SimpleNamespace(
+        fp=types.SimpleNamespace(raw=types.SimpleNamespace(_sock=sock)),
+        read=lambda n=-1: b"",
+        close=lambda: None,
+    )
+    he = urllib.error.HTTPError("http://example.invalid", 429, "rate", {}, inner)
+    counter = {"n": 0}
+
+    def fake_monotonic():
+        counter["n"] += 1
+        if counter["n"] <= 4:
+            return 1000.0
+        # HTTPError 捕捉後の残時間は 50 秒（deadline = 1120）。
+        return 1070.0
+
+    monkeypatch.setattr(ai_review.time, "monotonic", fake_monotonic)
+    start = datetime.datetime.now(datetime.timezone.utc)
+    with mock.patch.dict(sys.modules, {"httpx": None}):
+        with mock.patch("urllib.request.urlopen", side_effect=he):
+            with pytest.raises(Exception, match="OpenRouter API Error 429"):
+                ai_review._generate_with_openrouter(
+                    "openrouter/free",
+                    "p",
+                    "s",
+                    ["key"],
+                    start_time=start,
+                    max_attempts=1,
+                )
+    sock.settimeout.assert_called_once_with(50.0)
+
+
+def test_generate_with_openrouter_httpx_response_after_deadline_aborts(monkeypatch):
+    """レスポンス取得時点で deadline 超過なら本文を読まず打ち切る。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 60.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    ctx = _openrouter_stream_mock(
+        {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+    )
+    counter = {"n": 0}
+
+    def fake_monotonic():
+        counter["n"] += 1
+        if counter["n"] <= 3:
+            return 1000.0
+        # レスポンス取得後の残時間計算で deadline（1060）を超過。
+        return 1100.0
+
+    monkeypatch.setattr(ai_review.time, "monotonic", fake_monotonic)
+    start = datetime.datetime.now(datetime.timezone.utc)
+    with mock.patch("httpx.stream", return_value=ctx) as stream:
+        with pytest.raises(ai_review.OpenRouterBudgetExceeded):
+            ai_review._generate_with_openrouter(
+                "openrouter/free", "p", "s", ["key"], start_time=start
+            )
+    assert stream.call_count == 1
+    ctx.__enter__.return_value.iter_bytes.assert_not_called()
+
+
+def test_generate_with_openrouter_urllib_http_error_body_cutoff_becomes_budget(monkeypatch):
+    """HTTPError 本文読み取り中の切断例外が deadline 超過なら BudgetExceeded になる。"""
+    import urllib.error
+
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 60.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    sock = mock.MagicMock()
+
+    def read_fail(n=-1):
+        raise OSError("socket closed by watchdog")
+
+    inner = types.SimpleNamespace(
+        fp=types.SimpleNamespace(raw=types.SimpleNamespace(_sock=sock)),
+        read=read_fail,
+        close=lambda: None,
+    )
+    he = urllib.error.HTTPError("http://example.invalid", 429, "rate", {}, inner)
+    counter = {"n": 0}
+
+    def fake_monotonic():
+        counter["n"] += 1
+        if counter["n"] <= 5:
+            return 1000.0
+        return 1100.0
+
+    monkeypatch.setattr(ai_review.time, "monotonic", fake_monotonic)
+    start = datetime.datetime.now(datetime.timezone.utc)
+    with mock.patch.dict(sys.modules, {"httpx": None}):
+        with mock.patch("urllib.request.urlopen", side_effect=he):
+            with pytest.raises(ai_review.OpenRouterBudgetExceeded) as excinfo:
+                ai_review._generate_with_openrouter(
+                    "openrouter/free",
+                    "p",
+                    "s",
+                    ["key"],
+                    start_time=start,
+                    max_attempts=1,
+                )
+    assert excinfo.value.last_error is he
+    assert isinstance(excinfo.value.__cause__, OSError)
+
+
+def test_generate_with_openrouter_urllib_http_error_after_deadline_keeps_he(monkeypatch):
+    """HTTPError 捕捉直後に deadline 超過なら ``he`` を ``last_error`` に保持する。"""
+    import urllib.error
+
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 60.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    sock = mock.MagicMock()
+    inner = types.SimpleNamespace(
+        fp=types.SimpleNamespace(raw=types.SimpleNamespace(_sock=sock)),
+        read=lambda n=-1: b"",
+        close=lambda: None,
+    )
+    he = urllib.error.HTTPError("http://example.invalid", 429, "rate", {}, inner)
+    counter = {"n": 0}
+
+    def fake_monotonic():
+        counter["n"] += 1
+        if counter["n"] <= 3:
+            return 1000.0
+        # HTTPError 捕捉時の変換ゲートで deadline（1060）を超過。
+        return 1100.0
+
+    monkeypatch.setattr(ai_review.time, "monotonic", fake_monotonic)
+    start = datetime.datetime.now(datetime.timezone.utc)
+    with mock.patch.dict(sys.modules, {"httpx": None}):
+        with mock.patch("urllib.request.urlopen", side_effect=he):
+            with pytest.raises(ai_review.OpenRouterBudgetExceeded) as excinfo:
+                ai_review._generate_with_openrouter(
+                    "openrouter/free",
+                    "p",
+                    "s",
+                    ["key"],
+                    start_time=start,
+                    max_attempts=1,
+                )
+    assert excinfo.value.last_error is he
+    assert excinfo.value.__cause__ is he
+
+
+def test_generate_with_openrouter_urllib_http_error_body_chunk_deadline_keeps_he(monkeypatch):
+    """HTTPError 本文のチャンク受信後に deadline 超過した場合も ``he`` を保持する。"""
+    import urllib.error
+
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 60.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    sock = mock.MagicMock()
+    chunks = [b"error body"]
+    inner = types.SimpleNamespace(
+        fp=types.SimpleNamespace(raw=types.SimpleNamespace(_sock=sock)),
+        read=lambda n=-1: chunks.pop(0) if chunks else b"",
+        close=lambda: None,
+    )
+    he = urllib.error.HTTPError("http://example.invalid", 429, "rate", {}, inner)
+    counter = {"n": 0}
+
+    def fake_monotonic():
+        counter["n"] += 1
+        if counter["n"] <= 5:
+            return 1000.0
+        # 本文チャンク受信後の deadline チェックで deadline（1060）を超過。
+        return 1100.0
+
+    monkeypatch.setattr(ai_review.time, "monotonic", fake_monotonic)
+    start = datetime.datetime.now(datetime.timezone.utc)
+    with mock.patch.dict(sys.modules, {"httpx": None}):
+        with mock.patch("urllib.request.urlopen", side_effect=he):
+            with pytest.raises(ai_review.OpenRouterBudgetExceeded) as excinfo:
+                ai_review._generate_with_openrouter(
+                    "openrouter/free",
+                    "p",
+                    "s",
+                    ["key"],
+                    start_time=start,
+                    max_attempts=1,
+                )
+    assert excinfo.value.last_error is he
+
+
+def test_arm_deadline_timer_shuts_down_socket_and_closes_response():
+    """deadline タイマー発火時にソケット shutdown と close を行う。"""
+    sock = mock.MagicMock()
+
+    class FakeResp:
+        def __init__(self):
+            self.fp = types.SimpleNamespace(raw=types.SimpleNamespace(_sock=sock))
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    resp = FakeResp()
+    timer = ai_review._arm_deadline_timer(0.01, resp)
+    timer.join(2.0)
+    sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+    assert resp.closed is True
+
+
+def test_generate_with_openrouter_wallclock_body_gate_skips_remaining_keys(monkeypatch):
+    """body 確定後に deadline 超過したら次キーを送信せず打ち切る。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 120.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    stream_ctx = _openrouter_stream_mock(
+        {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+    )
+    counter = {"n": 0}
+
+    def fake_monotonic():
+        counter["n"] += 1
+        # 1 回目（deadline 固定）= 10、deadline = 130。
+        # 2〜5 回目（key gate / 送信前 / 取得後 / チャンク）は deadline 内、
+        # 6 回目（body 確定後チェック）で超過する。
+        if counter["n"] <= 5:
+            return counter["n"] * 10.0
+        return 500.0
+
+    monkeypatch.setattr(ai_review.time, "monotonic", fake_monotonic)
+    start = datetime.datetime.now(datetime.timezone.utc)
+    with mock.patch("httpx.stream", return_value=stream_ctx) as stream:
+        with pytest.raises(ai_review.OpenRouterBudgetExceeded):
+            ai_review._generate_with_openrouter(
+                "openrouter/free", "p", "s", ["k1", "k2"], start_time=start
+            )
+        assert stream.call_count == 1
+
+
+def test_generate_with_openrouter_key_gate_skips_second_key(monkeypatch):
+    """初キーを 429 で高速失敗させ、キーの合間に超過すると 2 キー目を送らない。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 120.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    rate_limited = _openrouter_status_mock(429, "rate limit")
+    counter = {"n": 0}
+
+    def fake_monotonic():
+        counter["n"] += 1
+        if counter["n"] <= 7:
+            # deadline 固定 + 初キー gate + 送信前/取得後残時間 + チャンク + body 確定 + except 変換確認まで通過。
+            return 1000.0
+        # 初キーの 429 が失敗に回った後の 2 キー目ゲートでは超過にする。
+        return 5000.0
+
+    monkeypatch.setattr(ai_review.time, "monotonic", fake_monotonic)
+    start = datetime.datetime.now(datetime.timezone.utc)
+    with mock.patch("httpx.stream", return_value=rate_limited) as stream:
+        with pytest.raises(ai_review.OpenRouterBudgetExceeded) as excinfo:
+            ai_review._generate_with_openrouter(
+                "openrouter/free", "p", "s", ["k1", "k2"], start_time=start
+            )
+        assert stream.call_count == 1
+        assert excinfo.value.last_error is not None
+        assert "429" in str(excinfo.value.last_error)
+
+
 def test_generate_with_openrouter_logs_attempt_on_send(monkeypatch, capsys):
     """通常経路（start_time=None）で attempt 開始ログが出る。"""
     monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
-    resp = mock.MagicMock()
-    resp.status_code = 429
-    resp.text = "rate limit"
+    resp = _openrouter_status_mock(429, "rate limit")
     monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
-    with mock.patch("httpx.post", return_value=resp) as post:
+    with mock.patch("httpx.stream", return_value=resp) as post:
         with pytest.raises(Exception, match="OpenRouter API Error 429"):
             ai_review._generate_with_openrouter(
                 "openrouter/free",
@@ -4084,6 +4544,176 @@ def test_generate_with_openrouter_logs_attempt_on_send(monkeypatch, capsys):
     assert post.call_count == ai_review.MAX_ATTEMPTS
     out = capsys.readouterr().out
     assert "OpenRouter attempt 1/6 (model=openrouter/free, timeout=60.0s)" in out
+
+
+def test_generate_with_openrouter_key_gate_suppresses_attempt_log(monkeypatch, capsys):
+    """key ゲートで即打ち切り時は attempt ログを出さない。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 120.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    counter = {"n": 0}
+
+    def fake_monotonic():
+        counter["n"] += 1
+        if counter["n"] == 1:
+            return 1000.0
+        return 5000.0
+
+    monkeypatch.setattr(ai_review.time, "monotonic", fake_monotonic)
+    start = datetime.datetime.now(datetime.timezone.utc)
+    with pytest.raises(ai_review.OpenRouterBudgetExceeded):
+        ai_review._generate_with_openrouter(
+            "openrouter/free", "p", "s", ["k1"], start_time=start
+        )
+    out = capsys.readouterr().out
+    assert "OpenRouter attempt 1/" not in out
+
+
+def test_generate_with_openrouter_httpx_generic_exception_becomes_budget(monkeypatch):
+    """httpx 汎用例外は deadline 超過時に ``OpenRouterBudgetExceeded`` へ変換される。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 60.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    counter = {"n": 0}
+
+    def fake_monotonic():
+        counter["n"] += 1
+        if counter["n"] <= 3:
+            return 1000.0
+        return 5000.0
+
+    monkeypatch.setattr(ai_review.time, "monotonic", fake_monotonic)
+
+    def fake_stream(*args, **kwargs):
+        raise RuntimeError("connection reset by peer")
+
+    start = datetime.datetime.now(datetime.timezone.utc)
+    with mock.patch("httpx.stream", side_effect=fake_stream):
+        with pytest.raises(ai_review.OpenRouterBudgetExceeded) as excinfo:
+            ai_review._generate_with_openrouter(
+                "openrouter/free", "p", "s", ["key"], start_time=start
+            )
+        assert isinstance(excinfo.value.__cause__, RuntimeError)
+        assert "connection reset by peer" in str(excinfo.value.__cause__)
+
+
+def test_generate_with_openrouter_urllib_socket_timeout_is_normal_error(monkeypatch):
+    """urllib の builtin ``TimeoutError`` は deadline 未超過なら BudgetExceeded に変換されない。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 500.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    start = datetime.datetime.now(datetime.timezone.utc)
+
+    with mock.patch.dict(sys.modules, {"httpx": None}):
+        with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("socket timeout")):
+            with pytest.raises(TimeoutError) as excinfo:
+                ai_review._generate_with_openrouter(
+                    "openrouter/free", "p", "s", ["key"], start_time=start, max_attempts=1
+                )
+    assert type(excinfo.value) is TimeoutError
+
+
+def test_generate_with_openrouter_urllib_generic_exception_becomes_budget(monkeypatch):
+    """urllib 汎用例外は deadline 超過時に ``OpenRouterBudgetExceeded`` へ変換される。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 60.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    counter = {"n": 0}
+
+    def fake_monotonic():
+        counter["n"] += 1
+        if counter["n"] <= 3:
+            return 1000.0
+        return 5000.0
+
+    monkeypatch.setattr(ai_review.time, "monotonic", fake_monotonic)
+    start = datetime.datetime.now(datetime.timezone.utc)
+    with mock.patch.dict(sys.modules, {"httpx": None}):
+        with mock.patch(
+            "urllib.request.urlopen", side_effect=OSError("connection reset")
+        ) as urlopen:
+            with pytest.raises(ai_review.OpenRouterBudgetExceeded) as excinfo:
+                ai_review._generate_with_openrouter(
+                    "openrouter/free", "p", "s", ["key"], start_time=start
+                )
+    urlopen.assert_called_once()
+    assert isinstance(excinfo.value.__cause__, OSError)
+    assert "connection reset" in str(excinfo.value.__cause__)
+
+
+def test_generate_with_openrouter_none_start_time_allows_full_attempts(monkeypatch, capsys):
+    """``start_time is None`` でも正規の全 attempts まで走り、早期打ち切りにならない。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    resp = _openrouter_status_mock(429, "rate limit")
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    with mock.patch("httpx.stream", return_value=resp) as post:
+        with pytest.raises(Exception, match="OpenRouter API Error 429"):
+            ai_review._generate_with_openrouter(
+                "openrouter/free",
+                "p",
+                "s",
+                ["key"],
+                start_time=None,
+            )
+    assert post.call_count == ai_review.MAX_ATTEMPTS
+    out = capsys.readouterr().out
+    assert "OpenRouter attempt 6/6" in out
+
+
+def test_generate_with_openrouter_429_budget_keeps_last_error_and_cause(monkeypatch):
+    """429/5xx が deadline 直後に BudgetExceeded へ化ける際 ``last_error``/``__cause__`` を保持する。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 500.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    first = _openrouter_status_mock(429, "first-429")
+    second = _openrouter_status_mock(503, "second-503")
+    counter = {"n": 0}
+
+    def fake_monotonic():
+        counter["n"] += 1
+        if counter["n"] <= 13:
+            # 1 回目の 429 は通常エラーとして回り ``last_exc`` に残る。
+            # 2 回目も body 確定ゲートまでは通過し、503 raise 後の
+            # except 変換チェック（14 回目）で deadline 超過となる。
+            return 1000.0
+        # 2 回目の 503 は except 変換点で deadline 超過となり BudgetExceeded へ化ける。
+        return 5000.0
+
+    monkeypatch.setattr(ai_review.time, "monotonic", fake_monotonic)
+    start = datetime.datetime.now(datetime.timezone.utc)
+    with mock.patch("httpx.stream", side_effect=[first, second]) as stream:
+        with pytest.raises(ai_review.OpenRouterBudgetExceeded) as excinfo:
+            ai_review._generate_with_openrouter(
+                "openrouter/free",
+                "p",
+                "s",
+                ["key"],
+                start_time=start,
+                max_attempts=3,
+            )
+        assert stream.call_count == 2
+        assert excinfo.value.last_error is not None
+        assert "first-429" in str(excinfo.value.last_error)
+        assert excinfo.value.__cause__ is not excinfo.value.last_error
+        assert "second-503" in str(excinfo.value.__cause__)
+
+
+def test_run_openrouter_pass_budget_exceeded_stops_without_next_model(monkeypatch):
+    """``OpenRouterBudgetExceeded`` は次モデルへ行かず即返す。"""
+    calls = []
+
+    def fake_generate(model, prompt, sys_instr, keys, reasoning_effort=None, **kwargs):
+        calls.append(model)
+        raise ai_review.OpenRouterBudgetExceeded(ValueError("prior"))
+
+    with mock.patch.object(ai_review, "_generate_with_openrouter", fake_generate):
+        resp, used_model, used_effort, exc = ai_review._run_openrouter_pass(
+            ["a", "b"], "p", "s", ["k"], None
+        )
+    assert resp is None
+    assert calls == ["a"]
+    assert isinstance(exc, ai_review.OpenRouterBudgetExceeded)
+    assert isinstance(exc.last_error, ValueError)
 
 
 def test_generate_with_opencode_respects_time_budget(monkeypatch):
