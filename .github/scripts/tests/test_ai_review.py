@@ -5499,6 +5499,101 @@ def test_generate_with_openrouter_urllib_http_error_body_read_is_capped_and_clos
     assert closed["value"] is True
 
 
+def _boundary_secret_error_body(api_key: str) -> str:
+    # 旧実装ではキー先頭 10 文字が 500 文字切り詰めに残る位置に配置し、
+    # 切り詰め前マスク後は [REDACTED]（10 文字）が 500 文字内に収まるようにする。
+    return "x" * 490 + api_key + " trailing-body"
+
+
+def test_openrouter_httpx_error_and_invalid_json_redact_before_500_cutoff(
+    monkeypatch, capsys
+):
+    """httpx の 5xx 本文・不正 JSON 抜粋でも切り詰め前マスクでキー片を残さない。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    api_key = "sk-live-boundary-secret-987"
+    body = _boundary_secret_error_body(api_key)
+
+    for label, ctx in (
+        ("5xx", _openrouter_status_mock(503, body)),
+        ("invalid-json", _openrouter_status_mock(200, body)),
+    ):
+        with mock.patch("httpx.stream", return_value=ctx):
+            with pytest.raises(Exception) as excinfo:
+                ai_review._generate_with_openrouter(
+                    "openrouter/free", "p", "s", [api_key], max_attempts=1
+                )
+        msg = str(excinfo.value)
+        assert "sk-live" not in msg, label
+        assert api_key not in msg, label
+        assert "[REDACTED]" in msg, label
+        out = capsys.readouterr().out
+        assert "sk-live" not in out, label
+
+
+@pytest.mark.parametrize("via_http_error", [False, True])
+def test_openrouter_urllib_error_body_redacts_before_500_cutoff(
+    monkeypatch, capsys, via_http_error
+):
+    """urllib の 5xx 本文・HTTPError 本文でも切り詰め前マスクでキー片を残さない。"""
+    import urllib.error
+
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    api_key = "sk-live-boundary-secret-987"
+    raw = _boundary_secret_error_body(api_key).encode("utf-8")
+
+    if via_http_error:
+        reads = {"n": 0}
+
+        def reader(n=-1):
+            reads["n"] += 1
+            return raw if reads["n"] == 1 else b""
+
+        inner = types.SimpleNamespace(read=reader, close=lambda: None)
+        outcome: object = urllib.error.HTTPError(
+            "https://example.invalid", 503, "err", {}, inner
+        )
+    else:
+        class UrlResponse:
+            status = 503
+
+            def __init__(self):
+                self._sent = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n=-1):
+                if self._sent:
+                    return b""
+                self._sent = True
+                return raw
+
+        outcome = UrlResponse()
+
+    urlopen_patch = (
+        mock.patch("urllib.request.urlopen", side_effect=outcome)
+        if via_http_error
+        else mock.patch("urllib.request.urlopen", return_value=outcome)
+    )
+    with mock.patch.dict(sys.modules, {"httpx": None}):
+        with urlopen_patch:
+            with pytest.raises(Exception) as excinfo:
+                ai_review._generate_with_openrouter(
+                    "openrouter/free", "p", "s", [api_key], max_attempts=1
+                )
+    msg = str(excinfo.value)
+    assert "sk-live" not in msg
+    assert api_key not in msg
+    assert "[REDACTED]" in msg
+    out = capsys.readouterr().out
+    assert "sk-live" not in out
+
+
 def test_arm_deadline_timer_shuts_down_socket_without_closing_response():
     """deadline タイマー発火時はソケット shutdown のみ行い close はメインスレッドに委ねる。"""
     sock = mock.MagicMock()
