@@ -8,11 +8,13 @@ import re
 import socket
 import shlex
 import shutil
+import signal
 import sys
 import textwrap
 import json
+from contextlib import contextmanager
 from functools import partial
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from types import FrameType
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, overload
 from hw_genie.battle.engine import (
@@ -611,7 +613,8 @@ def _print_library_summary(info: "LibraryInfo", *, as_json: bool = False) -> Non
     counts = " | ".join(
         f"{category}: {len(entries)}" for category, entries in sorted(info.names.items())
     )
-    print(f"{Emojis.SUCCESS}Library ready (locale={info.locale}, {sum(len(v) for v in info.names.values())} names)")
+    distinct_names = len({name for entries in info.names.values() for name in entries.values()})
+    print(f"{Emojis.SUCCESS}Library ready (locale={info.locale}, {distinct_names} names)")
     print(f"  cache : {cache_path()}")
     if info.fetched_at:
         print(f"  fetched: {info.fetched_at}")
@@ -708,6 +711,7 @@ def cmd_asgard_raid_team_set(args: argparse.Namespace) -> None:
         validate_boss,
         validate_pet,
         validate_slot,
+        validate_team_library_ids,
     )
 
     account = resolve_account(args.account)
@@ -721,6 +725,7 @@ def cmd_asgard_raid_team_set(args: argparse.Namespace) -> None:
         enabled=not args.disabled,
         memo=args.memo,
     )
+    validate_team_library_ids(team)
     set_asgard_raid_team(account, team)
     state = "enabled" if team.enabled else "disabled"
     memo = f" memo={team.memo}" if team.memo else ""
@@ -782,6 +787,73 @@ def cmd_asgard_raid_team_import_log(args: argparse.Namespace) -> None:
     )
 
 
+def _install_sigint(handler: Any) -> None:
+    """Install a SIGINT handler when signal installation is permitted."""
+    try:
+        signal.signal(signal.SIGINT, handler)
+    except Exception:  # pragma: no cover - non-main thread
+        pass
+
+
+def _force_abort_sigint(state: dict) -> NoReturn:
+    """Keep SIG_DFL installed and abort immediately with exit code 130."""
+    state["forced"] = True
+    _install_sigint(signal.SIG_DFL)
+    try:
+        print("\nforced abort.", flush=True)
+    except Exception:
+        pass
+    raise SystemExit(130)
+
+
+def _restore_sigint(orig_sigint: Any, *, forced: bool) -> None:
+    """Restore the original SIGINT handler, or SIG_DFL after a forced abort."""
+    _install_sigint(
+        signal.SIG_DFL if forced or orig_sigint is None else orig_sigint
+    )
+
+
+@contextmanager
+def _cooperative_sigint(message: str) -> Iterator[None]:
+    """単体コマンド用の協調 Ctrl+C コンテキスト。
+
+    1回目の SIGINT は ``KeyboardInterrupt`` を送出せず ``request_cancel()`` のみ
+    行うため、進行中の ``start`` / ``end`` RPC を中断させず完了させてから停止
+    境界でキャンセルする。2回目の SIGINT は ``SIG_DFL`` を戻してから
+    ``SystemExit(130)`` で即時中断する。終了時は元のハンドラ（強制中断時は
+    ``SIG_DFL``）と共有キャンセルフラグを必ず復元する。
+    """
+    from hw_genie.runner import request_cancel, reset_cancel
+
+    reset_cancel()
+    try:
+        orig_sigint = signal.getsignal(signal.SIGINT)
+    except Exception:  # pragma: no cover - defensive
+        orig_sigint = None
+    state: dict = {"count": 0, "forced": False}
+
+    def _sigint_handler(signum: int, frame: FrameType | None) -> None:
+        if state["count"] == 0:
+            state["count"] += 1
+            try:
+                request_cancel()
+            except Exception:
+                pass
+            try:
+                print("\n" + message, flush=True)
+            except Exception:
+                pass
+            return
+        _force_abort_sigint(state)
+
+    _install_sigint(_sigint_handler)
+    try:
+        yield
+    finally:
+        _restore_sigint(orig_sigint, forced=state["forced"])
+        reset_cancel()
+
+
 def cmd_asgard_raid_run(args: argparse.Namespace) -> None:
     """Run the enabled Asgard boss-battle teams for the current week."""
     from hw_genie.commands.asgard_raid import run_asgard_raid
@@ -790,16 +862,29 @@ def cmd_asgard_raid_run(args: argparse.Namespace) -> None:
     _require_registered_account(account)
     headers = _ensure_session(args, account)
     client = HWClient(headers)
-    result = run_asgard_raid(
-        client,
-        account_alias=account,
-        boss=args.boss,
-        dry_run=bool(args.dry_run),
-    )
+    if getattr(args, "dry_run", False):
+        result = run_asgard_raid(
+            client,
+            account_alias=account,
+            boss=args.boss,
+            dry_run=True,
+        )
+    else:
+        with _cooperative_sigint(
+            "stopping after current battle... (press Ctrl+C again to force abort)"
+        ):
+            result = run_asgard_raid(
+                client,
+                account_alias=account,
+                boss=args.boss,
+                dry_run=False,
+            )
     if result.error or result.failed_count:
         raise HWCliError(
             result.error or f"{result.failed_count} raid team(s) failed"
         )
+    if getattr(result, "interrupted", False):
+        print(f"{Emojis.INFO}Interrupted by user (Ctrl+C); stopped cleanly.")
 
 
 def cmd_seers_game(args: argparse.Namespace) -> None:
@@ -2841,21 +2926,9 @@ def cmd_multi(args: argparse.Namespace) -> None:
         # ThreadPoolExecutor atexit join ("Exception ignored on threading
         # shutdown"). SystemExit(130) bypasses cooperative partial-result
         # gathering.
-        _sig_state["forced"] = True
-        try:
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
-        except Exception:
-            pass
-        try:
-            print("\nforced abort.", flush=True)
-        except Exception:
-            pass
-        raise SystemExit(130)
+        _force_abort_sigint(_sig_state)
 
-    try:
-        signal.signal(signal.SIGINT, _sigint_handler)
-    except Exception:  # pragma: no cover - non-main thread
-        pass
+    _install_sigint(_sigint_handler)
     try:
         try:
             with capture:
@@ -3020,13 +3093,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
                 print(f"Warning: failed to record run log: {str(log_exc) or type(log_exc).__name__}", file=sys.stderr)
             raise
     finally:
-        try:
-            if _sig_state.get("forced") or _orig_sigint is None:
-                signal.signal(signal.SIGINT, signal.SIG_DFL)
-            else:
-                signal.signal(signal.SIGINT, _orig_sigint)
-        except Exception:  # pragma: no cover - defensive
-            pass
+        _restore_sigint(_orig_sigint, forced=_sig_state.get("forced", False))
     if is_cancelled():
         # Cooperative 1st-press stop: the mid-run summary was already
         # printed inside the capture above. Cooperative cancellation maps to
@@ -4562,7 +4629,7 @@ def _build_parser() -> argparse.ArgumentParser:
         asgard_raid_team_sub,
         "set",
         help="Create/update one team",
-        description='Create or update one Asgard boss-battle team.\nExactly five hero IDs are required; the team is stored locally and no battle is sent.',
+        description='Create or update one Asgard boss-battle team.\nExactly five hero IDs are required; the team is stored locally and no battle is sent.\nHero, pet, and patron IDs are checked against the Library cache when available.',
         epilog='examples:\n  hw-genie asgard-raid team set 1 --boss osh --heroes 101 102 103 104 105 -a Alice',
     )
     p_asgard_raid_team_set.add_argument("slot", type=int, help="Team slot (1-5)")
@@ -4616,11 +4683,13 @@ def _build_parser() -> argparse.ArgumentParser:
         asgard_raid_team_sub,
         "import-log",
         help="Rebuild teams from clanRaid_logBoss",
-        description='Rebuild Asgard boss-battle teams from clanRaid_logBoss history.\n--dry-run shows the reconstructed teams without writing; --overwrite replaces existing slots.',
-        epilog='examples:\n  hw-genie asgard-raid team import-log --boss osh -a Alice --dry-run',
+        description='Rebuild Asgard boss-battle teams from clanRaid_logBoss history.\nWhen --boss is omitted, the current boss is auto-detected from clanRaid_getInfo (errors if the week cannot be detected).\n--dry-run shows the reconstructed teams without writing; --overwrite replaces existing slots.',
+        epilog='examples:\n  hw-genie asgard-raid team import-log -a Alice --dry-run\n  hw-genie asgard-raid team import-log --boss osh -a Alice',
     )
     p_asgard_raid_team_import.add_argument(
-        "--boss", choices=["osh", "maestro"], required=True, help="Boss key"
+        "--boss",
+        choices=["osh", "maestro"],
+        help="Boss key (default: auto-detect from the current week's clanRaid_getInfo)",
     )
     p_asgard_raid_team_import.add_argument(
         "--user-id",

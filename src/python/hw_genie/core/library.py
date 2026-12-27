@@ -61,7 +61,14 @@ class LibraryInfo:
 
     def name(self, category: str, item_id: int | str) -> str | None:
         canonical = CATEGORY_ALIASES.get(category, category)
-        entries = self.names.get(canonical)
+        if canonical == "pet":
+            # "pet" キーを持たないキャッシュでは統合 "hero" マップへフォールバック
+            entries = self.names.get("pet") or self.names.get("hero")
+        elif canonical == "heroMaster":
+            # "heroMaster" キーを持たないキャッシュでは統合 "hero" マップへフォールバック
+            entries = self.names.get("heroMaster") or self.names.get("hero")
+        else:
+            entries = self.names.get(canonical)
         if not entries:
             return None
         key = str(item_id).strip()
@@ -76,7 +83,7 @@ CATEGORY_ALIASES: dict[str, str] = {
     "fragmentTitan": "hero",
     "hero": "hero",
     "titan": "hero",
-    "pet": "hero",
+    "pet": "pet",
     "fragmentGear": "gear",
     "gear": "gear",
     "fragmentScroll": "scroll",
@@ -477,12 +484,15 @@ def build_names(lib: Mapping[str, Any], locale_map: Mapping[str, Any]) -> dict[s
             add(category, item_id, name)
 
     # ヒーロー・タイタン・ペットはすべて LIB_HERO_NAME_<id> を使う
+    # ("hero" は統合マップ、"pet" はペット専用、"heroMaster" はヒーロー専用マップ)
     hero_entries: dict[str, Any] = {}
     for section in ("hero", "titan", "pet"):
         section_entries = lib.get(section)
         if isinstance(section_entries, dict):
             hero_entries.update(section_entries)
     add_entries("hero", hero_entries, prefix="LIB_HERO_NAME_")
+    add_entries("pet", lib.get("pet"), prefix="LIB_HERO_NAME_")
+    add_entries("heroMaster", lib.get("hero"), prefix="LIB_HERO_NAME_")
 
     add_entries("skill", lib.get("skill"), prefix="LIB_SKILL_")
     add_entries("shop", lib.get("shop"), prefix="LIB_SHOP_NAME_", id_field="name_localeKey")

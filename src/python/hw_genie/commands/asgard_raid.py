@@ -60,7 +60,7 @@ from hw_genie.core.client import (
     ResponseStatus,
     _safe_int,
 )
-from hw_genie.core.library import id_label
+from hw_genie.core.library import LibraryInfo, id_label, load_library
 from hw_genie.core.utils import format_number_with_suffix
 
 BOSS_OSH = "osh"
@@ -354,6 +354,62 @@ def validate_pet(pet: Any) -> int | None:
     if value <= 0:
         raise AsgardRaidError(f"Invalid pet ID {pet!r}: expected a positive integer.")
     return value
+
+
+def validate_team_library_ids(
+    team: AsgardTeam, *, library: LibraryInfo | None = None
+) -> None:
+    """Library マスタに対してヒーロー・ペット・パトロンの ID を検証する。
+
+    Library キャッシュが無い場合は警告を表示して検証をスキップし、オフラインの
+    チーム保存を妨げない。
+    """
+    info = library if library is not None else load_library()
+    if info is None:
+        print(
+            f"{Emojis.WARNING}Library cache unavailable; skipping hero/pet ID "
+            "validation. Run `hw-genie library sync` to enable it."
+        )
+        return
+
+    missing_pet = not info.names.get("pet")
+    missing_hero_master = not info.names.get("heroMaster")
+    if missing_pet or missing_hero_master:
+        if missing_pet and missing_hero_master:
+            warning = (
+                "Library cache lacks dedicated pet and hero master categories; "
+                "using the merged hero map for those checks."
+            )
+        elif missing_pet:
+            warning = (
+                "Library cache lacks a dedicated pet category; "
+                "using the merged hero map for pet/patron checks."
+            )
+        else:
+            warning = (
+                "Library cache lacks a dedicated hero master category; "
+                "using the merged hero map for hero checks."
+            )
+        print(
+            f"{Emojis.WARNING}{warning} Run `hw-genie library sync` "
+            "for strict per-category validation."
+        )
+
+    unknown_heroes = sorted({h for h in team.heroes if info.name("heroMaster", h) is None})
+    pet_ids = set(team.favor.values())
+    if team.pet is not None:
+        pet_ids.add(team.pet)
+    unknown_pets = sorted(pid for pid in pet_ids if info.name("pet", pid) is None)
+    if unknown_heroes or unknown_pets:
+        details: list[str] = []
+        if unknown_heroes:
+            details.append(f"unknown hero IDs: {unknown_heroes}")
+        if unknown_pets:
+            details.append(f"unknown pet/patron IDs: {unknown_pets}")
+        raise AsgardRaidError(
+            f"Team ID validation failed against Library master ({'; '.join(details)}). "
+            "Check for typos, or run `hw-genie library sync` if the cache is outdated."
+        )
 
 
 def validate_team(team: AsgardTeam) -> None:
@@ -1259,7 +1315,7 @@ def import_teams_from_log(
     client: HWClient,
     *,
     account_alias: str,
-    boss: str,
+    boss: str | None = None,
     user_id: str | None = None,
     overwrite: bool = False,
     dry_run: bool = False,
@@ -1267,14 +1323,31 @@ def import_teams_from_log(
 ) -> AsgardRaidImportResult:
     """Register teams reconstructed from ``clanRaid_logBoss``.
 
-    Existing slots are left untouched unless ``overwrite`` is set. When a slot
-    is overwritten its ``enabled`` / ``memo`` values are preserved because the
-    battle log carries no such metadata. With more than five battles in the
-    log, ``latest`` selects the five most recent ones instead of erroring.
+    When ``boss`` is omitted, the current week's boss is auto-detected from
+    ``clanRaid_getInfo``; an error is raised before the battle log is read if
+    it cannot be detected. Existing slots are left untouched unless
+    ``overwrite`` is set, and overwriting preserves ``enabled`` / ``memo``
+    because the battle log carries no such metadata. With more than five
+    battles in the log, ``latest`` selects the five most recent ones instead
+    of erroring.
     """
     if not account_alias:
         raise AsgardRaidError("account alias is required")
-    boss = validate_boss(boss)
+    if boss is None:
+        info = fetch_clan_raid_info(client)
+        detected = detect_boss(info)
+        if detected is None:
+            raise AsgardRaidError(
+                "Could not auto-detect the current Asgard boss from clanRaid_getInfo. "
+                "Specify --boss osh or --boss maestro."
+            )
+        boss = detected
+        print(
+            f"{Emojis.INFO}Auto-detected current Asgard boss: "
+            f"{boss} ({BOSS_LABELS[boss]})."
+        )
+    else:
+        boss = validate_boss(boss)
     player_id = resolve_player_id(client, user_id)
     log = fetch_boss_log(client)
     logged = parse_logged_teams(log, player_id, latest=latest)
@@ -1851,4 +1924,5 @@ __all__ = [
     "validate_pet",
     "validate_slot",
     "validate_team",
+    "validate_team_library_ids",
 ]

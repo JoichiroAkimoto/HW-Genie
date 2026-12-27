@@ -122,6 +122,49 @@ def test_build_names_resolves_ids_and_aliases():
     assert format_reward_key("gold") == "gold"
 
 
+def test_build_names_emits_pet_category_without_changing_hero_merge():
+    names = build_names(_sample_lib(), _sample_locale())
+
+    assert names["pet"] == {"6000": "Fenris"}
+    assert names["heroMaster"] == {"17": "Mojo"}
+    assert names["hero"] == {"17": "Mojo", "4000": "Sigurd", "6000": "Fenris"}
+    assert library.CATEGORY_ALIASES["pet"] == "pet"
+
+    info = library.LibraryInfo(
+        names=names, locale="en", fetched_at="", source={}
+    )
+    assert info.name("pet", 6000) == "Fenris"
+    assert info.name("pet", 17) is None
+    assert info.name("heroMaster", 17) == "Mojo"
+    assert info.name("heroMaster", 6000) is None
+    assert info.name("heroMaster", 4000) is None
+    assert info.name("hero", 17) == "Mojo"
+    assert info.name("hero", 4000) == "Sigurd"
+    assert info.name("hero", 6000) == "Fenris"
+
+
+def test_cache_without_pet_key_falls_back_to_hero_map():
+    path = library.cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "version": library.CACHE_SCHEMA_VERSION,
+                "locale": "en",
+                "fetched_at": "",
+                "source": {},
+                "names": {"hero": {"17": "Mojo", "6000": "Fenris"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    info = load_library()
+    assert info is not None
+    assert info.name("pet", 6000) == "Fenris"
+    assert info.name("hero", 17) == "Mojo"
+
+
 def test_missing_cache_falls_back_without_error():
     assert load_library() is None
     assert resolve_name("consumable", 17) is None
