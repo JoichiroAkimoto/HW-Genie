@@ -691,6 +691,8 @@ class _WallClockExpired(Exception):
 _MAX_ABANDONED_WORKERS = 8
 _ABANDONED_WORKER_GRACE_SECONDS = 0.5
 _abandoned_workers: list[threading.Thread] = []
+# 起動予約済み・未完了のワーカー数（_abandoned_workers と同じロックで保護する）。
+_active_workers: int = 0
 _abandoned_workers_lock = threading.Lock()
 
 
@@ -706,48 +708,60 @@ def _run_with_wallclock(
     上限ではないため、レスポンスヘッダ到着前の接続・送信待ちも含めて
     呼び出し元は deadline で待機をやめ例外を受け取る。タイムアウト時は
     ``cleanup`` でソケット解放などを試みて grace 期間だけ終了を待つ。
-    それでも残ったワーカーは ``_abandoned_workers`` に登録して数を追跡し、
-    放棄ワーカーが上限に達している間は新規ワーカーを起動せず
-    ``_WallClockExpired`` を送出して FD・スレッド枯渇を防ぐ。
+    それでも残ったワーカーは ``_abandoned_workers`` に登録して数を追跡する。
+    ワーカー起動時は 1 つのロック区間で ``_abandoned_workers`` を pruning し、
+    ``len(_abandoned_workers) + _active_workers`` が上限未満のときだけ
+    ``_active_workers`` を 1 増やして in-flight スロットを予約する。
+    上限に達している場合はワーカーを起動せず ``_WallClockExpired`` を送出して
+    FD・スレッド枯渇を防ぐ。予約したカウンタは ``finally`` で必ず 1 減らす。
     登録された daemon ワーカーはリクエスト自身の per-operation timeout 等で
     終了するまで残り得る。
     """
+    global _active_workers
     with _abandoned_workers_lock:
         _abandoned_workers[:] = [
             worker for worker in _abandoned_workers if worker.is_alive()
         ]
-        if len(_abandoned_workers) >= _MAX_ABANDONED_WORKERS:
-            raise _WallClockExpired("OpenRouter abandoned worker limit reached")
+        if len(_abandoned_workers) + _active_workers >= _MAX_ABANDONED_WORKERS:
+            raise _WallClockExpired("OpenRouter worker concurrency limit reached")
+        _active_workers += 1
 
-    result: list[_T] = []
-    errors: list[BaseException] = []
+    try:
+        result: list[_T] = []
+        errors: list[BaseException] = []
 
-    def _target() -> None:
-        try:
-            result.append(fn())
-        except BaseException as exc:
-            errors.append(exc)
-
-    worker = threading.Thread(target=_target, daemon=True)
-    worker.start()
-    worker.join(timeout=max(timeout, 0.0))
-    if worker.is_alive():
-        if cleanup is not None:
+        def _target() -> None:
             try:
-                cleanup()
-            except Exception:
-                pass
-        worker.join(timeout=_ABANDONED_WORKER_GRACE_SECONDS)
+                result.append(fn())
+            except BaseException as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=_target, daemon=True)
+        worker.start()
+        worker.join(timeout=max(timeout, 0.0))
         if worker.is_alive():
-            with _abandoned_workers_lock:
-                _abandoned_workers[:] = [
-                    w for w in _abandoned_workers if w.is_alive()
-                ]
-                _abandoned_workers.append(worker)
-        raise _WallClockExpired("OpenRouter wall-clock deadline exceeded")
-    if errors:
-        raise errors[0].with_traceback(errors[0].__traceback__) from None
-    return result[0]
+            if cleanup is not None:
+                try:
+                    cleanup()
+                except Exception:
+                    pass
+            worker.join(timeout=_ABANDONED_WORKER_GRACE_SECONDS)
+            if worker.is_alive():
+                with _abandoned_workers_lock:
+                    _abandoned_workers[:] = [
+                        w for w in _abandoned_workers if w.is_alive()
+                    ]
+                    _abandoned_workers.append(worker)
+            raise _WallClockExpired("OpenRouter wall-clock deadline exceeded")
+        if errors:
+            exc = errors[0]
+            if exc.__cause__ is not None:
+                raise exc.with_traceback(exc.__traceback__) from exc.__cause__
+            raise exc.with_traceback(exc.__traceback__) from None
+        return result[0]
+    finally:
+        with _abandoned_workers_lock:
+            _active_workers -= 1
 
 
 class OpenCodeBudgetExceeded(TimeoutError):
@@ -1449,7 +1463,8 @@ def _generate_with_openrouter(
     # wait is cut off at the deadline. On cutoff the cleanup hook shuts down
     # sockets of any opened responses and the worker gets a short grace period
     # to exit. Workers still alive after grace are tracked as abandoned daemons
-    # (and new workers are refused once the abandoned limit is reached); they
+    # (and new workers are refused once the combined abandoned and in-flight
+    # worker limit is reached); they
     # may continue until their own per-operation timeouts finish. The socket
     # watchdog is armed only after response headers arrive. Once headers
     # arrive, the deadline is rechecked, the watchdog timer shuts down the
@@ -1741,7 +1756,6 @@ def _generate_with_openrouter(
 
                                 def _cleanup_error_response(he: object = he) -> None:
                                     _shutdown_response_socket(he)
-                                    _close_response_quietly(he)
 
                                 err_body = ""
                                 try:

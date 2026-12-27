@@ -4424,6 +4424,7 @@ def test_run_with_wallclock_times_out_and_cleans_up_worker(monkeypatch):
     """_run_with_wallclock は timeout で _WallClockExpired を送出する。"""
     abandoned: list[threading.Thread] = []
     monkeypatch.setattr(ai_review, "_abandoned_workers", abandoned)
+    monkeypatch.setattr(ai_review, "_active_workers", 0)
     entered = threading.Event()
     release = threading.Event()
     exited = threading.Event()
@@ -4452,6 +4453,7 @@ def test_run_with_wallclock_timeout_runs_cleanup_and_reaps_within_grace(monkeypa
     """タイムアウト時に cleanup が呼ばれ、grace 内に終了した worker は登録されない。"""
     abandoned: list[threading.Thread] = []
     monkeypatch.setattr(ai_review, "_abandoned_workers", abandoned)
+    monkeypatch.setattr(ai_review, "_active_workers", 0)
     monkeypatch.setattr(ai_review, "_ABANDONED_WORKER_GRACE_SECONDS", 1.0)
     release = threading.Event()
     cleaned = threading.Event()
@@ -4475,6 +4477,7 @@ def test_run_with_wallclock_timeout_cleanup_exception_keeps_timeout(monkeypatch)
     """cleanup が例外を送出しても元のタイムアウトの _WallClockExpired が送出される。"""
     abandoned: list[threading.Thread] = []
     monkeypatch.setattr(ai_review, "_abandoned_workers", abandoned)
+    monkeypatch.setattr(ai_review, "_active_workers", 0)
     monkeypatch.setattr(ai_review, "_ABANDONED_WORKER_GRACE_SECONDS", 0.05)
     entered = threading.Event()
     release = threading.Event()
@@ -4514,6 +4517,7 @@ def test_run_with_wallclock_abandoned_limit_blocks_new_worker(monkeypatch):
 
     abandoned = [finished_worker, *live_workers]
     monkeypatch.setattr(ai_review, "_abandoned_workers", abandoned)
+    monkeypatch.setattr(ai_review, "_active_workers", 0)
     monkeypatch.setattr(ai_review, "_MAX_ABANDONED_WORKERS", 2)
     fn = mock.Mock(return_value=1)
 
@@ -4548,6 +4552,161 @@ def test_run_with_wallclock_propagates_original_traceback_without_context():
     assert "_outer_worker_call" in frame_names
     assert excinfo.value.__cause__ is None
     assert excinfo.value.__suppress_context__ is True
+
+
+def test_run_with_wallclock_preserves_worker_cause():
+    """worker 内で ``raise ... from cause`` された ``__cause__`` を保持して再送出する。"""
+    cause = RuntimeError("root cause")
+
+    def _inner_chained_failure():
+        try:
+            raise OSError("outer context")
+        except OSError:
+            raise ValueError("inner") from cause
+
+    with pytest.raises(ValueError, match="inner") as excinfo:
+        ai_review._run_with_wallclock(1.0, _inner_chained_failure)
+
+    assert excinfo.value.__cause__ is cause
+    assert excinfo.value.__suppress_context__ is True
+    assert isinstance(excinfo.value.__context__, OSError)
+    tb = excinfo.value.__traceback__
+    frame_names = []
+    while tb is not None:
+        frame_names.append(tb.tb_frame.f_code.co_name)
+        tb = tb.tb_next
+    assert "_inner_chained_failure" in frame_names
+    assert "_run_with_wallclock" in frame_names
+
+
+def test_run_with_wallclock_preserves_wallclock_error_cause():
+    """worker 内で生成した ``_openrouter_wallclock_exceeded`` の ``__cause__`` も消えない。"""
+    prior = ValueError("prior rate limit")
+    expected = ai_review._openrouter_wallclock_exceeded(prior)
+
+    def raise_wallclock():
+        raise expected
+
+    with pytest.raises(ai_review.OpenRouterBudgetExceeded) as excinfo:
+        ai_review._run_with_wallclock(1.0, raise_wallclock)
+    assert excinfo.value is expected
+    assert excinfo.value.__cause__ is prior
+    assert excinfo.value.__suppress_context__ is True
+
+
+def test_generate_with_openrouter_httpx_invalid_json_keeps_cause(monkeypatch):
+    """httpx worker 内の ``json.loads`` 失敗が ``JSONDecodeError`` を ``__cause__`` に保つ。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    ctx = _openrouter_stream_mock({})
+    ctx.__enter__.return_value.iter_bytes.return_value = [b"{broken json"]
+    with mock.patch("httpx.stream", return_value=ctx):
+        with pytest.raises(Exception, match="OpenRouter invalid JSON") as excinfo:
+            ai_review._generate_with_openrouter(
+                "openrouter/free", "p", "s", ["key"], start_time=None, max_attempts=1
+            )
+    assert isinstance(excinfo.value.__cause__, json.JSONDecodeError)
+    assert excinfo.value.__suppress_context__ is True
+
+
+def test_generate_with_openrouter_urllib_worker_cause_preserved(monkeypatch):
+    """urllib worker 内の ``from`` 付き例外が ``_generate_with_openrouter`` 経由でも ``__cause__`` を保つ。"""
+    prior = RuntimeError("previous attempt failed")
+    inner_exc = ai_review._openrouter_wallclock_exceeded(prior)
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+
+    class FailingResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, n=-1):
+            raise inner_exc
+
+    with mock.patch.dict(sys.modules, {"httpx": None}):
+        with mock.patch("urllib.request.urlopen", return_value=FailingResponse()):
+            with pytest.raises(ai_review.OpenRouterBudgetExceeded) as excinfo:
+                ai_review._generate_with_openrouter(
+                    "openrouter/free", "p", "s", ["key"], start_time=None, max_attempts=1
+                )
+    assert excinfo.value is inner_exc
+    assert excinfo.value.__cause__ is prior
+
+
+def test_run_with_wallclock_concurrent_reservation_limit(monkeypatch):
+    """並行呼び出しでも in-flight 予約込みの上限を超えず、完了後に予約が解放される。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(ai_review, "_abandoned_workers", [])
+    monkeypatch.setattr(ai_review, "_active_workers", 0)
+    monkeypatch.setattr(ai_review, "_MAX_ABANDONED_WORKERS", 2)
+
+    release = threading.Event()
+    two_entered = threading.Event()
+    entered_count = 0
+    entered_lock = threading.Lock()
+
+    def blocking():
+        nonlocal entered_count
+        with entered_lock:
+            entered_count += 1
+            if entered_count == 2:
+                two_entered.set()
+        release.wait(5.0)
+        return "ok"
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            first = pool.submit(ai_review._run_with_wallclock, 5.0, blocking)
+            second = pool.submit(ai_review._run_with_wallclock, 5.0, blocking)
+            assert two_entered.wait(2.0)
+            rejected = [
+                pool.submit(ai_review._run_with_wallclock, 5.0, blocking)
+                for _ in range(3)
+            ]
+            for fut in rejected:
+                with pytest.raises(ai_review._WallClockExpired):
+                    fut.result(timeout=2.0)
+            assert entered_count == 2
+            release.set()
+            assert first.result(timeout=2.0) == "ok"
+            assert second.result(timeout=2.0) == "ok"
+        assert ai_review._active_workers == 0
+        assert ai_review._abandoned_workers == []
+    finally:
+        release.set()
+
+
+def test_run_with_wallclock_reservation_released_on_start_failure(monkeypatch):
+    """``worker.start()`` 自体が失敗しても予約カウンタがリークしない。"""
+    monkeypatch.setattr(ai_review, "_abandoned_workers", [])
+    monkeypatch.setattr(ai_review, "_active_workers", 0)
+
+    with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("start failed")):
+        with pytest.raises(RuntimeError, match="start failed"):
+            ai_review._run_with_wallclock(1.0, lambda: 1)
+    assert ai_review._active_workers == 0
+
+
+def test_run_with_wallclock_abandoned_timeout_moves_reservation_to_abandoned(monkeypatch):
+    """タイムアウトで放棄登録された worker は ``_active_workers`` から ``_abandoned_workers`` へ移る。"""
+    abandoned: list[threading.Thread] = []
+    monkeypatch.setattr(ai_review, "_abandoned_workers", abandoned)
+    monkeypatch.setattr(ai_review, "_active_workers", 0)
+    release = threading.Event()
+
+    try:
+        with pytest.raises(ai_review._WallClockExpired):
+            ai_review._run_with_wallclock(0.05, release.wait)
+        assert len(abandoned) == 1
+        assert ai_review._active_workers == 0
+    finally:
+        release.set()
+        for worker in list(abandoned):
+            worker.join(timeout=2.0)
 
 
 def test_generate_with_openrouter_httpx_timeout_clamped_to_remaining(monkeypatch):
@@ -4811,6 +4970,88 @@ def test_generate_with_openrouter_urllib_http_error_body_wallclock_cutoff(monkey
     finally:
         release.set()
         assert exited.wait(2.0)
+
+
+def test_generate_with_openrouter_http_error_cleanup_shutdowns_without_close(monkeypatch):
+    """HTTPError 本文のタイムアウト cleanup はソケット shutdown のみ行い、close は外側 finally に任せる。"""
+    import urllib.error
+
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 0.3)
+    entered = threading.Event()
+    release = threading.Event()
+    sock = mock.MagicMock()
+    close_calls: list[str] = []
+    cleanup_close_counts: list[int] = []
+
+    def blocking_read(n=-1):
+        entered.set()
+        release.wait(5.0)
+        raise OSError("released")
+
+    inner = types.SimpleNamespace(
+        fp=types.SimpleNamespace(raw=types.SimpleNamespace(_sock=sock)),
+        read=blocking_read,
+        close=lambda: close_calls.append("close"),
+    )
+    he = urllib.error.HTTPError("http://example.invalid", 429, "rate", {}, inner)
+    real_run = ai_review._run_with_wallclock
+
+    def run_and_check_cleanup(timeout, fn, *, cleanup=None):
+        def wrapped_cleanup():
+            if cleanup is not None:
+                cleanup()
+            cleanup_close_counts.append(len(close_calls))
+
+        return real_run(timeout, fn, cleanup=wrapped_cleanup)
+
+    monkeypatch.setattr(ai_review, "_run_with_wallclock", run_and_check_cleanup)
+    try:
+        with mock.patch.dict(sys.modules, {"httpx": None}):
+            with mock.patch("urllib.request.urlopen", side_effect=he):
+                with pytest.raises(ai_review.OpenRouterBudgetExceeded):
+                    ai_review._generate_with_openrouter(
+                        "openrouter/free", "p", "s", ["key"], max_attempts=1
+                    )
+        assert entered.is_set()
+        assert cleanup_close_counts and cleanup_close_counts[0] == 0
+        sock.shutdown.assert_called()
+        assert close_calls == ["close"]
+    finally:
+        release.set()
+
+
+def test_generate_with_openrouter_http_error_cleanup_no_socket_closes_once(monkeypatch):
+    """ソケット未取得の HTTPError でも timeout cleanup 単体のフォールバック close は 1 回だけ。"""
+    import urllib.error
+
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 0.3)
+    close_calls: list[str] = []
+    cleanup_close_counts: list[int] = []
+
+    inner = types.SimpleNamespace(
+        read=lambda n=-1: b"",
+        close=lambda: close_calls.append("close"),
+    )
+    he = urllib.error.HTTPError("http://example.invalid", 429, "rate", {}, inner)
+    real_run = ai_review._run_with_wallclock
+
+    def run_and_call_cleanup_only(timeout, fn, *, cleanup=None):
+        # HTTPError 本文読み取りの cleanup を明示的に 1 回呼んで二重 close を検証する。
+        if getattr(fn, "__name__", "") == "_read_error_body":
+            if cleanup is not None:
+                cleanup()
+            cleanup_close_counts.append(len(close_calls))
+        return real_run(timeout, fn, cleanup=cleanup)
+
+    monkeypatch.setattr(ai_review, "_run_with_wallclock", run_and_call_cleanup_only)
+    with mock.patch.dict(sys.modules, {"httpx": None}):
+        with mock.patch("urllib.request.urlopen", side_effect=he):
+            with pytest.raises(Exception, match="OpenRouter API Error 429"):
+                ai_review._generate_with_openrouter(
+                    "openrouter/free", "p", "s", ["key"], start_time=None, max_attempts=1
+                )
+    assert cleanup_close_counts == [1]
+    assert len(close_calls) >= 1
 
 
 def test_generate_with_openrouter_urllib_http_error_body_cutoff_becomes_budget(monkeypatch):
