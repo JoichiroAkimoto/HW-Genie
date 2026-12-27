@@ -564,6 +564,10 @@ class GeminiChainBudgetExceeded(TimeoutError):
         self.last_error = last_error
 
 
+class _GeminiIncompleteResponse(RuntimeError):
+    """同一モデルの残りキーを回さず次モデルへ進める生成不完全例外。"""
+
+
 class OpenRouterBudgetExceeded(TimeoutError):
     """後続フォールバックの予算を守るため OpenRouter 試行を打ち切った例外。
 
@@ -849,6 +853,32 @@ def _generate_with_model_chain(
                 resp = client.models.generate_content(
                     model=chain_name, contents=prompt, config=config
                 )
+                candidates = getattr(resp, "candidates", None) or []
+                finish_reason = (
+                    str(getattr(candidates[0], "finish_reason", "") or "")
+                    if candidates
+                    else ""
+                )
+                finish_label = finish_reason.split(".")[-1].upper()
+                text_err: Exception | None = None
+                try:
+                    resp_text = resp.text
+                except Exception as exc:
+                    text_err = exc
+                    resp_text = None
+                if (
+                    finish_label in ("MAX_TOKENS", "LENGTH")
+                    or not isinstance(resp_text, str)
+                    or not resp_text.strip()
+                ):
+                    detail = f": {text_err}" if text_err is not None else ""
+                    err = _GeminiIncompleteResponse(
+                        f"Gemini returned incomplete response "
+                        f"(finish_reason: {finish_label or 'UNKNOWN'}){detail}"
+                    )
+                    if text_err is not None:
+                        raise err from text_err
+                    raise err
                 try:
                     resp._retry_count = failed_attempts
                 except Exception:
@@ -859,6 +889,10 @@ def _generate_with_model_chain(
                 last_exc = e
                 failed_attempts += 1
                 print(f"Gemini key {idx + 1}/{len(gemini_keys)} failed for {chain_name}: {e}")
+                if isinstance(e, _GeminiIncompleteResponse):
+                    # 出力トークン予算到達・本文欠落は同じモデルとプロンプトで
+                    # 別キーを回しても改善しにくいため、残りキーを飛ばして次モデルへ。
+                    break
         if chain_index < len(chain) - 1:
             print(f"Gemini model {chain_name} failed; trying next model...")
     return None, None, None, None, last_exc
@@ -1245,14 +1279,11 @@ class OpenRouterResponse:
         usage_metadata: _OpenRouterUsage | None = None,
         model_version: str | None = None,
         retry_count: int = 0,
-        truncated: bool = False,
     ) -> None:
         self.text = text
         self.usage_metadata = usage_metadata
         self.model_version = model_version
         self._retry_count = retry_count
-        # finish_reason=length で本文が途中終了した場合に True（実行情報に注記する）
-        self.truncated = truncated
         self.candidates: list = []
 
 
@@ -1833,22 +1864,31 @@ def _generate_with_openrouter(
                 except Exception as pe:
                     raise Exception(f"OpenRouter response parse error: {pe}: {data}") from pe
 
+                usage_raw = data.get("usage") or {}
+                if not isinstance(usage_raw, dict):
+                    usage_raw = {}
+                details_raw = usage_raw.get("completion_tokens_details") or {}
+                details_usage = details_raw if isinstance(details_raw, dict) else {}
+                reasoning_tokens_for_msg = details_usage.get("reasoning_tokens")
+                if str(finish_reason).strip().lower() == "length":
+                    # 途中で切れた本文（例: 途中の APPROVE）をレビューとして採用しない。
+                    err = Exception(
+                        f"OpenRouter returned incomplete content "
+                        f"(finish_reason: length, 出力がトークン予算に達して途中終了; "
+                        f"completion_tokens={usage_raw.get('completion_tokens')}, "
+                        f"reasoning_tokens={reasoning_tokens_for_msg})"
+                    )
+                    err.no_retry = True  # type: ignore[attr-defined]
+                    raise err
                 if not isinstance(text, str) or not text.strip():
-                    if finish_reason == "length":
-                        err = Exception(
-                            "OpenRouter returned empty content "
-                            "(finish_reason: length, 出力がトークン予算に達して途中終了)"
-                        )
-                    else:
-                        err = Exception(
-                            f"OpenRouter returned empty content (finish_reason: {finish_reason or 'none'})"
-                        )
+                    err = Exception(
+                        f"OpenRouter returned empty content (finish_reason: {finish_reason or 'none'})"
+                    )
                     # 空本文は API キーを変えても改善しない。同一モデルの残りキーは
                     # 回さず、呼び出し側のモデル間フォールバックへ委ねる。
                     err.no_retry = True  # type: ignore[attr-defined]
                     raise err
 
-                usage_raw = data.get("usage") or {}
                 prompt_tokens = usage_raw.get("prompt_tokens")
                 if prompt_tokens is None:
                     prompt_tokens = usage_raw.get("prompt_token_count")
@@ -1868,7 +1908,7 @@ def _generate_with_openrouter(
                         completion_tokens = 0
                 # reasoning トークンは completion 予算に含まれるため、実行情報の
                 # 「うち思考」としても表示できるよう保持しておく。
-                completion_details = usage_raw.get("completion_tokens_details") or {}
+                completion_details = details_raw if isinstance(details_raw, dict) else {}
                 reasoning_tokens = completion_details.get("reasoning_tokens")
                 try:
                     thoughts = int(reasoning_tokens) if reasoning_tokens is not None else None
@@ -1885,7 +1925,6 @@ def _generate_with_openrouter(
                     usage_metadata=usage,
                     model_version=model_version,
                     retry_count=attempt,
-                    truncated=(finish_reason == "length"),
                 )
                 # 成功ログ
                 print(f"OpenRouter key {key_idx + 1}/{len(api_keys)} succeeded (model={model_name})")
@@ -2506,7 +2545,6 @@ def build_execution_metadata(
     duration: float = 0.0,
     previous_exec_info: str = "",
     is_truncated: bool = False,
-    response_truncated: bool = False,
     repo: str = "",
     server_url: str = "https://github.com",
     run_id: str | None = None,
@@ -2608,11 +2646,6 @@ def build_execution_metadata(
     # 7. 切り詰め警告
     if is_truncated:
         metadata += "- **ステータス**: ⚠️ 差分が長すぎるため切り詰められました。\n"
-    if response_truncated:
-        metadata += (
-            "- **ステータス**: ⚠️ AI の出力が途中終了しました "
-            "(finish_reason: length)。本文が途中までで終わっている可能性があります。\n"
-        )
 
     if fallback_note:
         metadata += f"- **フォールバック**: {fallback_note}\n"
@@ -3807,7 +3840,6 @@ def main():
             duration=duration,
             previous_exec_info=previous_exec_info,
             is_truncated=is_truncated,
-            response_truncated=getattr(response, "truncated", False) is True,
             repo=repo,
             server_url=server_url,
             run_id=run_id,
