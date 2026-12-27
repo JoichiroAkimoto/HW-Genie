@@ -1598,6 +1598,7 @@ def _generate_with_openrouter(
                     "X-Title": os.environ.get("OPENROUTER_TITLE", "HW-Genie AI Review"),
                 }
 
+                redaction_keys = api_keys.copy()
                 if has_httpx:
                     assert _httpx is not None
 
@@ -1611,6 +1612,7 @@ def _generate_with_openrouter(
                         req_timeout: float = req_timeout,
                         deadline_mono: float = deadline_mono,
                         opened_responses: list[object] = opened_responses,
+                        redaction_keys: list[str] = redaction_keys,
                     ) -> dict:
                         # ``timeout`` is the per-operation I/O cap clamped to
                         # the remaining wall-clock budget; the watchdog timer is
@@ -1656,8 +1658,10 @@ def _generate_with_openrouter(
                                 if time.monotonic() >= deadline_mono:
                                     raise _openrouter_wallclock_exceeded(last_exc)
                                 if status == 429 or 500 <= status < 600:
+                                    # 切り詰め前にマスクし、境界で分断されたキー片も残さない。
+                                    safe_body_text = _redact_secret_text(body_text, redaction_keys)
                                     err = Exception(
-                                        f"OpenRouter API Error {status}: {body_text[:500]}"
+                                        f"OpenRouter API Error {status}: {safe_body_text[:500]}"
                                     )
                                     err.code = status  # type: ignore[attr-defined]
                                     raise err
@@ -1665,8 +1669,9 @@ def _generate_with_openrouter(
                                 try:
                                     data = json.loads(body_text)
                                 except Exception as je:
+                                    safe_body_text = _redact_secret_text(body_text, redaction_keys)
                                     raise Exception(
-                                        f"OpenRouter invalid JSON: {je}: {body_text[:500]}"
+                                        f"OpenRouter invalid JSON: {je}: {safe_body_text[:500]}"
                                     ) from je
                             finally:
                                 _cancel_deadline_timer(timer)
@@ -1708,6 +1713,7 @@ def _generate_with_openrouter(
                         req_timeout: float = req_timeout,
                         deadline_mono: float = deadline_mono,
                         opened_responses: list[object] = opened_responses,
+                        redaction_keys: list[str] = redaction_keys,
                     ) -> dict:
                         with urllib.request.urlopen(req, timeout=req_timeout) as uresp:
                             opened_responses.append(uresp)
@@ -1738,7 +1744,8 @@ def _generate_with_openrouter(
                                 if time.monotonic() >= deadline_mono:
                                     raise _openrouter_wallclock_exceeded(last_exc)
                                 if status == 429 or 500 <= status < 600:
-                                    err = Exception(f"OpenRouter API Error {status}: {body_text[:500]}")
+                                    safe_body_text = _redact_secret_text(body_text, redaction_keys)
+                                    err = Exception(f"OpenRouter API Error {status}: {safe_body_text[:500]}")
                                     err.code = status  # type: ignore[attr-defined]
                                     raise err
                                 data = json.loads(body_text)
@@ -1781,6 +1788,7 @@ def _generate_with_openrouter(
                                     last_exc: Exception | None = last_exc,
                                     he: object = he,
                                     deadline_mono: float = deadline_mono,
+                                    redaction_keys: list[str] = redaction_keys,
                                 ) -> str:
                                     # Error body is small; reads inherit the
                                     # socket timeout clamped to the remaining
@@ -1808,8 +1816,11 @@ def _generate_with_openrouter(
                                         raise _openrouter_wallclock_exceeded(
                                             last_exc if last_exc is not None else he
                                         )
-                                    return b"".join(err_chunks).decode(
-                                        "utf-8", errors="replace"
+                                    return _redact_secret_text(
+                                        b"".join(err_chunks).decode(
+                                            "utf-8", errors="replace"
+                                        ),
+                                        redaction_keys,
                                     )[:500]
 
                                 def _cleanup_error_response(he: object = he) -> None:
@@ -1834,7 +1845,7 @@ def _generate_with_openrouter(
                                             last_exc if last_exc is not None else he
                                         )
                                         raise err from exc
-                                    err_body = str(he)
+                                    err_body = _redact_secret_text(str(he), redaction_keys)[:500]
                                 finally:
                                     _cancel_deadline_timer(timer)
                             finally:
