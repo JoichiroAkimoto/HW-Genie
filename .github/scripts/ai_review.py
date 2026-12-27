@@ -1499,10 +1499,11 @@ def _generate_with_openrouter(
                 )
                 attempt_logged = True
             try:
-                last_exc_snapshot = last_exc
                 opened_responses: list[object] = []
 
-                def _cleanup_opened_responses() -> None:
+                def _cleanup_opened_responses(
+                    opened_responses: list[object] = opened_responses,
+                ) -> None:
                     for opened in list(opened_responses):
                         _shutdown_response_socket(opened)
 
@@ -1529,8 +1530,11 @@ def _generate_with_openrouter(
                 if has_httpx:
                     assert _httpx is not None
 
+                    # Default arguments snapshot loop-body bindings so an abandoned
+                    # worker cannot read values reassigned by a later retry iteration
+                    # (Python's for body shares one function scope).
                     def _request_httpx(
-                        last_exc: Exception | None = last_exc_snapshot,
+                        last_exc: Exception | None = last_exc,
                         payload: dict = payload,
                         headers: dict = headers,
                         req_timeout: float = req_timeout,
@@ -1605,12 +1609,12 @@ def _generate_with_openrouter(
                     except OpenRouterBudgetExceeded:
                         raise
                     except _WallClockExpired as _e:
-                        err = _openrouter_wallclock_exceeded(last_exc_snapshot)
+                        err = _openrouter_wallclock_exceeded(last_exc)
                         raise err from _e
                     except Exception as _e:
                         if time.monotonic() >= deadline_mono:
                             err = _openrouter_wallclock_exceeded(
-                                last_exc_snapshot if last_exc_snapshot is not None else _e
+                                last_exc if last_exc is not None else _e
                             )
                             raise err from _e
                         raise
@@ -1627,7 +1631,7 @@ def _generate_with_openrouter(
                     )
 
                     def _request_urllib(
-                        last_exc: Exception | None = last_exc_snapshot,
+                        last_exc: Exception | None = last_exc,
                         req: object = req,
                         req_timeout: float = req_timeout,
                         deadline_mono: float = deadline_mono,
@@ -1678,7 +1682,7 @@ def _generate_with_openrouter(
                     except OpenRouterBudgetExceeded:
                         raise
                     except _WallClockExpired as _e:
-                        err = _openrouter_wallclock_exceeded(last_exc_snapshot)
+                        err = _openrouter_wallclock_exceeded(last_exc)
                         raise err from _e
                     except Exception as _e:
                         remaining_now = deadline_mono - time.monotonic()
@@ -1686,7 +1690,7 @@ def _generate_with_openrouter(
                             if isinstance(_e, urllib.error.HTTPError):
                                 _close_response_quietly(_e)
                             err = _openrouter_wallclock_exceeded(
-                                last_exc_snapshot if last_exc_snapshot is not None else _e
+                                last_exc if last_exc is not None else _e
                             )
                             raise err from _e
                         # ``isinstance`` branch below handles HTTP error
@@ -1701,7 +1705,7 @@ def _generate_with_openrouter(
                                 timer = _arm_deadline_timer(remaining_now, he)
 
                                 def _read_error_body(
-                                    last_exc: Exception | None = last_exc_snapshot,
+                                    last_exc: Exception | None = last_exc,
                                     he: object = he,
                                     deadline_mono: float = deadline_mono,
                                 ) -> str:
@@ -1735,7 +1739,7 @@ def _generate_with_openrouter(
                                         "utf-8", errors="replace"
                                     )[:500]
 
-                                def _cleanup_error_response() -> None:
+                                def _cleanup_error_response(he: object = he) -> None:
                                     _shutdown_response_socket(he)
                                     _close_response_quietly(he)
 
@@ -1748,14 +1752,14 @@ def _generate_with_openrouter(
                                     )
                                 except _WallClockExpired as exc:
                                     raise _openrouter_wallclock_exceeded(
-                                        last_exc_snapshot if last_exc_snapshot is not None else he
+                                        last_exc if last_exc is not None else he
                                     ) from exc
                                 except OpenRouterBudgetExceeded:
                                     raise
                                 except Exception as exc:
                                     if time.monotonic() >= deadline_mono:
                                         err = _openrouter_wallclock_exceeded(
-                                            last_exc_snapshot if last_exc_snapshot is not None else he
+                                            last_exc if last_exc is not None else he
                                         )
                                         raise err from exc
                                     err_body = str(he)

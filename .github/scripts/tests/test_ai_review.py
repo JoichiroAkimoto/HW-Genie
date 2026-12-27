@@ -4420,8 +4420,10 @@ def test_run_with_wallclock_returns_value_and_propagates_error():
         ai_review._run_with_wallclock(1.0, fatal)
 
 
-def test_run_with_wallclock_times_out_and_cleans_up_worker():
+def test_run_with_wallclock_times_out_and_cleans_up_worker(monkeypatch):
     """_run_with_wallclock は timeout で _WallClockExpired を送出する。"""
+    abandoned: list[threading.Thread] = []
+    monkeypatch.setattr(ai_review, "_abandoned_workers", abandoned)
     entered = threading.Event()
     release = threading.Event()
     exited = threading.Event()
@@ -4441,6 +4443,9 @@ def test_run_with_wallclock_times_out_and_cleans_up_worker():
     finally:
         release.set()
         assert exited.wait(2.0)
+        for worker in list(abandoned):
+            worker.join(timeout=1.0)
+        abandoned.clear()
 
 
 def test_run_with_wallclock_timeout_runs_cleanup_and_reaps_within_grace(monkeypatch):
