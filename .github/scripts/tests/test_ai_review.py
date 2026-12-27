@@ -625,6 +625,72 @@ def test_generate_with_model_chain_returns_last_exc(monkeypatch):
     assert "404" in str(exc)
 
 
+@pytest.mark.parametrize("mode", ["raises_on_text", "partial_text"])
+def test_generate_with_model_chain_treats_max_tokens_as_failure(monkeypatch, mode):
+    """Gemini の MAX_TOKENS（本文空・途中本文の双方）は失敗とし次モデルへ進む。"""
+    class TokenLimitedResponse:
+        candidates = [types.SimpleNamespace(finish_reason="FinishReason.MAX_TOKENS")]
+
+        @property
+        def text(self):
+            if mode == "raises_on_text":
+                raise ValueError("MAX_TOKENS")
+            return "**判定**: 【✅ APPROVE】途中"
+
+    calls = []
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            calls.append(model)
+            if model == "gemini-4-hydrogen":
+                return TokenLimitedResponse()
+            return _FakeResponse("gemini-3.5-flash-lite の完全な本文")
+
+    class FakeClient:
+        def __init__(self, api_key, http_options=None):
+            self.models = FakeModels()
+
+    monkeypatch.setattr(ai_review.genai, "Client", FakeClient)
+    chain = [
+        ("hydrogen", {"name": "gemini-4-hydrogen", "thinking_level": "HIGH"}, "gemini-4-hydrogen"),
+        ("flash-lite", {"name": "gemini-3.5-flash-lite", "thinking_level": "HIGH"}, "gemini-3.5-flash-lite"),
+    ]
+    resp, name, _info, _thinking, exc = ai_review._generate_with_model_chain(
+        chain, ["k1"], "prompt", "system", None
+    )
+    assert exc is None
+    assert name == "gemini-3.5-flash-lite"
+    assert resp.text == "gemini-3.5-flash-lite の完全な本文"
+    assert calls == ["gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+
+
+def test_generate_with_model_chain_all_max_tokens_returns_failure(monkeypatch):
+    """全 Gemini モデルが MAX_TOKENS なら response=None と理由付き例外を返す。"""
+    class TokenLimitedResponse:
+        candidates = [types.SimpleNamespace(finish_reason="MAX_TOKENS")]
+        text = "**判定**: 【✅ APPROVE】途中まで"
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            return TokenLimitedResponse()
+
+    class FakeClient:
+        def __init__(self, api_key, http_options=None):
+            self.models = FakeModels()
+
+    monkeypatch.setattr(ai_review.genai, "Client", FakeClient)
+    chain = [
+        ("hydrogen", {"name": "gemini-4-hydrogen"}, "gemini-4-hydrogen"),
+        ("flash", {"name": "gemini-3.8-flash"}, "gemini-3.8-flash"),
+    ]
+    resp, name, _info, _thinking, exc = ai_review._generate_with_model_chain(
+        chain, ["k1"], "prompt", "system", None
+    )
+    assert resp is None and name is None
+    assert isinstance(exc, RuntimeError)
+    assert "finish_reason: MAX_TOKENS" in str(exc)
+
+
 def test_generate_with_model_chain_sets_http_timeout(monkeypatch):
     """GEMINI_TIMEOUT の上書きが HTTP タイムアウトと境界判定の両方に使われる。"""
     seen_http_options = []
@@ -2483,7 +2549,7 @@ def test_openrouter_fallback_reasoning_uses_openrouter_free_default():
 
 
 def _run_main_gemini_to_openrouter(
-    tmp_path, monkeypatch, additional_context=None, *, response=None
+    tmp_path, monkeypatch, additional_context=None, *, response=None, or_stream_payloads=None, or_requests=None
 ):
     """hydrogen プライマリ + Gemini 全滅 -> OpenRouter 成功を main() で再現する。"""
     _set_review_env(monkeypatch, tmp_path)
@@ -2524,9 +2590,19 @@ def _run_main_gemini_to_openrouter(
                 return_value=(None, None, None, None, Exception("Gemini 全滅")),
             )
         )
-        stack.enter_context(
-            mock.patch.object(ai_review, "_generate_with_openrouter", fake_generate)
-        )
+        if or_stream_payloads is not None:
+            requests = or_requests if or_requests is not None else []
+
+            def fake_stream(*args, **kwargs):
+                idx = len(requests)
+                requests.append(kwargs.get("json") or {})
+                return _openrouter_stream_mock(or_stream_payloads[idx])
+
+            stack.enter_context(mock.patch("httpx.stream", side_effect=fake_stream))
+        else:
+            stack.enter_context(
+                mock.patch.object(ai_review, "_generate_with_openrouter", fake_generate)
+            )
         run_pass = stack.enter_context(
             mock.patch.object(
                 ai_review, "_run_openrouter_pass", wraps=ai_review._run_openrouter_pass
@@ -2581,69 +2657,111 @@ def test_generate_with_openrouter_empty_content_does_not_rotate_keys():
     assert post.call_count == 1
 
 
-def test_run_openrouter_pass_empty_content_skips_keys_of_same_model():
-    """空本文/length なら同一モデルの残りキーを飛ばし、次のモデルへ移る。"""
-    data = {"choices": [{"message": {"content": ""}, "finish_reason": "length"}], "usage": {}}
+@pytest.mark.parametrize(
+    ("content", "finish_reason", "expected"),
+    [
+        ("", "stop", "empty content"),
+        ("", "length", "finish_reason: length"),
+        ("途中までの本文", "length", "finish_reason: length"),
+    ],
+)
+def test_run_openrouter_pass_empty_or_length_skips_keys_of_same_model(
+    content, finish_reason, expected
+):
+    """空本文/length は同一モデルの残りキーを飛ばし、次のモデルへ移る。"""
+    data = {
+        "choices": [{"message": {"content": content}, "finish_reason": finish_reason}],
+        "usage": {},
+    }
     with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)) as post:
         resp, model, used_effort, exc = ai_review._run_openrouter_pass(
             ["model-a", "model-b"], "p", "s", ["k1", "k2", "k3"], None
         )
     assert resp is None and model is None and used_effort is None
-    assert exc is not None and "empty content" in str(exc)
+    assert exc is not None and expected in str(exc)
     assert post.call_count == 2  # モデルごとに 1 回だけ（キー回転なし）
 
 
-def test_generate_with_openrouter_length_finish_reason_marks_truncated():
-    """本文あり + finish_reason=length は本文を保持し truncated を立てる。"""
+@pytest.mark.parametrize("content", ["", "途中までの本文"])
+def test_generate_with_openrouter_length_finish_reason_raises_without_rotation(content):
+    """本文の有無にかかわらず finish_reason=length は生成失敗としキー回転しない。"""
     data = {
-        "choices": [{"message": {"content": "途中までの本文"}, "finish_reason": "length"}],
+        "choices": [{"message": {"content": content}, "finish_reason": "length"}],
         "usage": {},
     }
-    with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)):
-        resp = ai_review._generate_with_openrouter("openrouter/free", "p", "s", ["k"], "high")
-    assert resp.text == "途中までの本文"
-    assert resp.truncated is True
+    with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)) as post:
+        with pytest.raises(Exception, match="finish_reason: length") as excinfo:
+            ai_review._generate_with_openrouter(
+                "openrouter/free", "p", "s", ["k1", "k2"], "high"
+            )
+    assert getattr(excinfo.value, "no_retry", False) is True
+    assert post.call_count == 1
 
 
-def test_generate_with_openrouter_normal_finish_reason_not_truncated():
-    """通常終了なら truncated は False。"""
+def test_generate_with_openrouter_normal_finish_reason_returns_text():
+    """通常終了（stop）なら本文を返す。"""
     data = {
         "choices": [{"message": {"content": "完整な本文"}, "finish_reason": "stop"}],
         "usage": {},
     }
     with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)):
         resp = ai_review._generate_with_openrouter("openrouter/free", "p", "s", ["k"], "high")
-    assert resp.truncated is False
+    assert resp.text == "完整な本文"
 
 
-def test_build_execution_metadata_openrouter_truncated_notice():
-    """途中終了レスポンスは実行情報に注記を出し、平常時は出さない。"""
-    mock_resp = mock.MagicMock()
-    mock_resp.model_version = None
-    mock_resp.usage_metadata = None
-    mock_resp._retry_count = 0
-
-    def build(truncated):
-        return ai_review.build_execution_metadata(
-            model_name="openrouter/free",
-            resolved_model_name="openrouter/free",
-            model_info={"name": "openrouter/free"},
-            response=mock_resp,
-            files_modified_count="N/A",
-            duration=1.0,
-            response_truncated=truncated,
+def test_run_openrouter_pass_falls_back_to_next_model_on_nonempty_length():
+    """本文あり length も失敗扱いとなり、次のモデルの完全な本文を返す。"""
+    length_data = {
+        "choices": [
+            {"message": {"content": "**判定**: 【✅ APPROVE】途中"}, "finish_reason": "length"}
+        ],
+        "usage": {},
+    }
+    ok_data = {
+        "choices": [{"message": {"content": "完全なレビュー本文"}, "finish_reason": "stop"}],
+        "usage": {},
+    }
+    with mock.patch(
+        "httpx.stream",
+        side_effect=[_openrouter_stream_mock(length_data), _openrouter_stream_mock(ok_data)],
+    ) as post:
+        resp, model, _effort, exc = ai_review._run_openrouter_pass(
+            ["model-a", "model-b"], "p", "s", ["k1", "k2"], None
         )
+    assert resp is not None and resp.text == "完全なレビュー本文"
+    assert model == "model-b" and exc is None
+    assert post.call_count == 2
 
-    assert "途中終了" in build(True)
-    assert "途中終了" not in build(False)
 
-
-def test_main_openrouter_fallback_reports_truncated_body(tmp_path, monkeypatch):
-    """フォールバックで途中終了した本文が投稿本文と実行情報の両方に残る。"""
-    response = ai_review.OpenRouterResponse(text="途中本文", truncated=True)
-    _, _, review = _run_main_gemini_to_openrouter(tmp_path, monkeypatch, response=response)
-    assert "途中本文" in review
-    assert "途中終了" in review
+def test_main_openrouter_fallback_discards_partial_length_and_uses_next_pass(
+    tmp_path, monkeypatch
+):
+    """実レスポンス形式の途中本文を破棄し、reasoning なし次パスの完全本文を投稿する。"""
+    length_data = {
+        "choices": [
+            {"message": {"content": "**判定**: 【✅ APPROVE】途中までの本文"}, "finish_reason": "length"}
+        ],
+        "usage": {},
+    }
+    ok_data = {
+        "choices": [
+            {"message": {"content": "- **判定**: 【✅ APPROVE】\n- **要約**: 完全なレビュー本文"}, "finish_reason": "stop"}
+        ],
+        "usage": {},
+    }
+    or_requests: list[dict] = []
+    _, _, review = _run_main_gemini_to_openrouter(
+        tmp_path,
+        monkeypatch,
+        or_stream_payloads=[length_data, ok_data],
+        or_requests=or_requests,
+    )
+    assert "- **判定**: 【✅ APPROVE】" in review
+    assert "完全なレビュー本文" in review
+    assert "途中までの本文" not in review
+    assert len(or_requests) == 2
+    assert or_requests[0].get("reasoning") is not None
+    assert "reasoning" not in or_requests[1]
 
 
 def test_opencode_model_id_validation():
