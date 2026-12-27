@@ -19,6 +19,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -30,6 +33,7 @@ from hw_genie.core.client import (
     HWClient,
     Messages,
     ResponseStatus,
+    get_header,
 )
 from hw_genie.core.library import resolve_name
 from hw_genie.core.utils import display_width, pad
@@ -47,6 +51,8 @@ SKILL_TIER_COLORS = (1, 2, 4, 7)
 MAX_SKILL_TIERS = len(SKILL_TIER_COLORS)
 #: アセンションスキルの ID は 8xxx 台（通常 4 スキルと混ぜない）。
 ASCENSION_SKILL_ID_FLOOR = 8000
+#: `multi skill-up --watch` の既定の周回間隔（分）。
+SKILL_WATCH_DEFAULT_INTERVAL_MINUTES = 10
 
 
 class SkillReadError(Exception):
@@ -109,6 +115,8 @@ class SkillRunResult:
     deficit_before: int | None = None
     #: 実行後（または dry-run の計画後）の残り必要レベル合計。不明なら None。
     deficit_after: int | None = None
+    #: 解放済みスキルの残り必要レベル合計（watch の終了判定用）。不明なら None。
+    spendable_deficit: int | None = None
     #: 実行前の残りポイント。状態読み取りに失敗して不明なら None。
     points_before: int | None = None
     #: 実行後（または dry-run の計画後）の残りポイント。最終再読に失敗したら None。
@@ -121,6 +129,12 @@ class SkillRunResult:
     details: list[str] = field(default_factory=list)
     #: 成功/計画時の短い対象要約（multi サマリーの Note 用）。
     summary: str | None = None
+    #: watch の実行周回数（単発実行は 0）。
+    rounds: int = 0
+    #: watch の終了理由（単発実行は None）。
+    stop_reason: str | None = None
+    #: 周回中にキャンセル指示を受けて書き込みを途中で止めたか。
+    cancelled: bool = False
 
     @property
     def is_failure(self) -> bool:
@@ -547,33 +561,45 @@ def _nothing_reason(snapshot: SkillSnapshot, candidates: list[tuple[HeroSkillSta
     return "nothing to upgrade within limit"
 
 
-def run_skill_up(
+def _record_tracked_changes(
+    keys: Iterable[tuple[int, int]],
+    target_tracker: set[tuple[int, int]] | None,
+    hero_tracker: set[int] | None,
+) -> None:
+    """watch 全体で重複を除く対象スキル・ヒーローの集合へ反映する。"""
+    if target_tracker is not None:
+        target_tracker.update(keys)
+    if hero_tracker is not None:
+        hero_tracker.update(hero_id for hero_id, _skill_id in keys)
+
+
+def _run_skill_up_core(
     client: HWClient,
     account_alias: str | None = None,
     dry_run: bool = False,
     confirm: bool = False,
     limit: int | None = None,
-) -> SkillRunResult:
-    """残りスキルポイントを未 MAX スキルへ自動配分する。
-
-    書き込みは `heroUpgradeSkill` のみ（スキルポイント購入 API は呼ばない）。
-    1 レベル = 1 コールを順次送り、エラー・認証切れ・transport 失敗は即停止する。
-    `max_retries=0` で送り、タイムアウト時に同じスキルアップを重複実行しない。
-    実行後は `userGetInfo` + `heroGetAll` を読み直し、通常スキルの実測変化を
-    RPC 成功回数と照合して実測値を報告する。
-    """
+    *,
+    target_tracker: set[tuple[int, int]] | None = None,
+    hero_tracker: set[int] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> tuple[SkillRunResult, HWAuthError | None]:
+    """1 回分のスキル配分を実行し、認証切れを例外ではなく戻り値で返す。"""
     account = account_alias or "<account>"
     result = SkillRunResult()
     try:
         snapshot = fetch_snapshot(client)
+    except HWAuthError as exc:
+        return result, exc
     except SkillReadError as exc:
         result.error = str(exc)
         print(f"{Emojis.ERROR}[{account}] skill up: state read failed: {exc}")
-        return result
+        return result, None
 
     result.points_before = snapshot.points
     result.gold_before = snapshot.gold
     initial_deficit = total_deficit(snapshot, include_locked=True)
+    initial_spendable = total_deficit(snapshot)
     result.deficit_before = initial_deficit
     candidates = unmaxed_skills(snapshot)
     actions = plan_up(snapshot, limit)
@@ -591,7 +617,8 @@ def run_skill_up(
         result.gold_after = snapshot.gold
         result.gold_spent = 0 if snapshot.gold is not None else None
         result.deficit_after = initial_deficit
-        return result
+        result.spendable_deficit = initial_spendable
+        return result, None
 
     print(
         f"  plan: {planned} level(s) on {len(actions)} skill(s) / {planned_heroes} hero(es) "
@@ -616,12 +643,18 @@ def run_skill_up(
         result.heroes = planned_heroes
         result.points_after = max(0, snapshot.points - planned)
         result.deficit_after = initial_deficit - planned
+        result.spendable_deficit = max(0, initial_spendable - planned)
         result.summary = ", ".join(
             f"{_hero_label(action.hero_id)}:{_skill_label(action.skill_id)} +{action.levels}"
             for action in actions
         )
+        _record_tracked_changes(
+            {(action.hero_id, action.skill_id) for action in actions},
+            target_tracker,
+            hero_tracker,
+        )
         print(f"  {Emojis.INFO}dry-run: nothing executed.")
-        return result
+        return result, None
 
     if not _confirm(
         f"Spend {planned} skill point(s) to upgrade {len(actions)} skill(s)",
@@ -633,15 +666,27 @@ def run_skill_up(
         result.gold_after = snapshot.gold
         result.gold_spent = 0 if snapshot.gold is not None else None
         result.deficit_after = initial_deficit
-        return result
+        result.spendable_deficit = initial_spendable
+        return result, None
 
     confirmed_changes: dict[tuple[int, int], int] = {}
     auth_error: HWAuthError | None = None
     stopped_early = False
+    cancelled = False
     for index, action in enumerate(actions, start=1):
         applied_here = 0
         failed_now = False
+        cancelled_now = False
         for _ in range(action.levels):
+            if should_cancel is not None and should_cancel():
+                cancelled = True
+                cancelled_now = True
+                print(
+                    f"  {Emojis.INFO}[{index}/{len(actions)}] cancelled before upgrading "
+                    f"hero {_hero_label(action.hero_id)} skill {_skill_label(action.skill_id)} "
+                    f"(tier {action.tier}) partial: {applied_here}/{action.levels} level(s) applied."
+                )
+                break
             try:
                 res = client.call(
                     skill_up_payload(action.hero_id, action.tier), max_retries=0
@@ -700,6 +745,8 @@ def run_skill_up(
             )
             failed_now = True
             break
+        if cancelled_now:
+            break
         if failed_now:
             stopped_early = True
             break
@@ -709,6 +756,7 @@ def run_skill_up(
             f"({action.from_level} -> {action.to_level})"
         )
 
+    result.cancelled = cancelled
     result.upgrades = sum(confirmed_changes.values())
     result.targets = len(confirmed_changes)
     result.heroes = len({hero_id for hero_id, _skill_id in confirmed_changes})
@@ -731,10 +779,12 @@ def run_skill_up(
             print(f"  {Emojis.WARNING}final state read failed: {exc}")
     else:
         logger.warning("skill up: skipping final state read after auth error")
+    tracked_keys: set[tuple[int, int]] = set(confirmed_changes)
     if final_snapshot is not None:
         result.points_after = final_snapshot.points
         result.gold_after = final_snapshot.gold
         result.deficit_after = total_deficit(final_snapshot, include_locked=True)
+        result.spendable_deficit = total_deficit(final_snapshot)
         if snapshot.gold is not None and final_snapshot.gold is not None:
             result.gold_spent = max(0, snapshot.gold - final_snapshot.gold)
         measured_changes = _measured_level_changes(snapshot, final_snapshot)
@@ -744,6 +794,7 @@ def run_skill_up(
         result.upgrades = sum(positive_changes.values())
         result.targets = len(positive_changes)
         result.heroes = len({hero_id for hero_id, _skill_id in positive_changes})
+        tracked_keys = set(positive_changes)
         if measured_changes != confirmed_changes:
             detail = (
                 "measured skill changes mismatch: "
@@ -754,6 +805,7 @@ def run_skill_up(
             if result.error is None:
                 result.error = detail
             print(f"  {Emojis.WARNING}{detail}")
+    _record_tracked_changes(tracked_keys, target_tracker, hero_tracker)
     points_after_text = "?" if result.points_after is None else str(result.points_after)
     gold_spent_text = "?" if result.gold_spent is None else f"{result.gold_spent:,}"
     gold_after_text = "?" if result.gold_after is None else f"{result.gold_after:,}"
@@ -769,7 +821,228 @@ def run_skill_up(
         else:
             print(f"  {Emojis.WARNING}Verification failed: {result.error}")
     if auth_error is not None:
-        raise auth_error
+        return result, auth_error
     if final_auth_error is not None:
-        raise final_auth_error
+        return result, final_auth_error
+    return result, None
+
+
+def run_skill_up(
+    client: HWClient,
+    account_alias: str | None = None,
+    dry_run: bool = False,
+    confirm: bool = False,
+    limit: int | None = None,
+) -> SkillRunResult:
+    """残りスキルポイントを未 MAX スキルへ自動配分する。
+
+    書き込みは `heroUpgradeSkill` のみ（スキルポイント購入 API は呼ばない）。
+    1 レベル = 1 コールを順次送り、エラー・認証切れ・transport 失敗は即停止する。
+    `max_retries=0` で送り、タイムアウト時に同じスキルアップを重複実行しない。
+    実行後は `userGetInfo` + `heroGetAll` を読み直し、通常スキルの実測変化を
+    RPC 成功回数と照合して実測値を報告する。
+    """
+    result, auth_error = _run_skill_up_core(
+        client,
+        account_alias=account_alias,
+        dry_run=dry_run,
+        confirm=confirm,
+        limit=limit,
+    )
+    if auth_error is not None:
+        raise auth_error
     return result
+
+
+@dataclass
+class _WatchTracking:
+    """watch 全体で重複を除く対象スキル・ヒーローとゴールド集計の内部状態。"""
+
+    targets: set[tuple[int, int]] = field(default_factory=set)
+    heroes: set[int] = field(default_factory=set)
+    before_initialized: bool = False
+    gold_initialized: bool = False
+    gold_unknown: bool = False
+
+
+def _merge_watch_round(
+    aggregate: SkillRunResult,
+    round_result: SkillRunResult,
+    *,
+    auth_stop: bool,
+    tracking: _WatchTracking | None = None,
+) -> None:
+    """周回結果を watch 全体の集計にマージする。
+
+    状態読み取りに失敗した周回（``points_before is None``）は書き込みが
+    起きていないため、既知の集計値を保持して不明値で上書きしない。
+    書き込み後に最終状態が読めなかった周回（``points_before`` は既知で
+    ``points_after is None``）は、最終状態を不明として上書きする。
+    """
+    has_tracking = tracking is not None
+    if tracking is None:
+        tracking = _WatchTracking()
+    first = aggregate.rounds == 0
+    aggregate.rounds += 1
+    state_read = round_result.points_before is not None
+    if state_read and not tracking.before_initialized:
+        aggregate.deficit_before = round_result.deficit_before
+        aggregate.points_before = round_result.points_before
+        aggregate.gold_before = round_result.gold_before
+        tracking.before_initialized = True
+    elif first:
+        aggregate.deficit_before = round_result.deficit_before
+        aggregate.points_before = round_result.points_before
+        aggregate.gold_before = round_result.gold_before
+    if state_read:
+        if round_result.gold_spent is None:
+            aggregate.gold_spent = None
+            tracking.gold_unknown = True
+        elif tracking.gold_unknown:
+            aggregate.gold_spent = None
+        elif tracking.gold_initialized:
+            aggregate.gold_spent = (aggregate.gold_spent or 0) + round_result.gold_spent
+        else:
+            aggregate.gold_spent = round_result.gold_spent
+            tracking.gold_initialized = True
+        aggregate.deficit_after = round_result.deficit_after
+        aggregate.spendable_deficit = round_result.spendable_deficit
+        aggregate.points_after = round_result.points_after
+        aggregate.gold_after = round_result.gold_after
+    aggregate.upgrades += round_result.upgrades
+    if has_tracking:
+        aggregate.targets = len(tracking.targets)
+        aggregate.heroes = len(tracking.heroes)
+    else:
+        aggregate.targets += round_result.targets
+        aggregate.heroes += round_result.heroes
+    if round_result.summary:
+        aggregate.summary = round_result.summary
+    if not auth_stop:
+        aggregate.failed += round_result.failed
+        if round_result.error:
+            aggregate.error = round_result.error
+        if round_result.details:
+            aggregate.details.extend(round_result.details)
+
+
+def _format_wait_duration(seconds: float) -> str:
+    """待機秒数を切り上げて ``9m`` / ``1m30s`` / ``30s`` 形式にする。"""
+    total = max(0, math.ceil(seconds))
+    minutes, secs = divmod(total, 60)
+    if minutes and secs:
+        return f"{minutes}m{secs}s"
+    if minutes:
+        return f"{minutes}m"
+    return f"{secs}s"
+
+
+def run_skill_up_watch(
+    client: HWClient,
+    account_alias: str | None = None,
+    *,
+    limit: int | None = None,
+    interval_minutes: int = SKILL_WATCH_DEFAULT_INTERVAL_MINUTES,
+    max_runs: int | None = None,
+    refresh_headers: Callable[[], dict[str, str] | None] | None = None,
+    wait: Callable[[float], bool] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    clock: Callable[[], float] | None = None,
+) -> SkillRunResult:
+    """周回間隔ごとにスキル配分を繰り返す。
+
+    各周回の前に ``refresh_headers`` があれば最新セッションへ更新する。
+    認証切れは再試行せず ``stop_reason="session expired"`` で終了する。
+    解放済みの未 MAX スキルがなくなった場合、``max_runs`` 到達時、または
+    キャンセル時も終了する。
+
+    Raises:
+        ValueError: ``interval_minutes`` が 1 未満、または ``max_runs`` が 1 未満の場合。
+    """
+    account = account_alias or "<account>"
+    if interval_minutes < 1:
+        raise ValueError("interval_minutes must be 1 or more")
+    if max_runs is not None and max_runs < 1:
+        raise ValueError("max_runs must be 1 or more")
+    if clock is None:
+        clock = time.monotonic
+    if wait is None or should_stop is None:
+        from hw_genie.runner import is_cancelled, wait_for_cancel
+
+        if wait is None:
+            wait = wait_for_cancel
+        if should_stop is None:
+            should_stop = is_cancelled
+    interval_seconds = interval_minutes * 60.0
+    aggregate = SkillRunResult()
+    tracking = _WatchTracking()
+    while True:
+        if should_stop():
+            aggregate.stop_reason = "cancelled"
+            break
+        round_started = clock()
+        round_label = f"{aggregate.rounds + 1}/{max_runs}" if max_runs is not None else str(aggregate.rounds + 1)
+        print(
+            f"{Emojis.INFO}[{account}] skill watch round {round_label} "
+            f"(every {interval_minutes}m)"
+        )
+        if refresh_headers is not None:
+            fresh = refresh_headers()
+            if isinstance(fresh, dict) and get_header(fresh, "x-auth-token"):
+                client.update_headers(fresh)
+        try:
+            round_result, auth_error = _run_skill_up_core(
+                client,
+                account_alias=account_alias,
+                dry_run=False,
+                confirm=True,
+                limit=limit,
+                target_tracker=tracking.targets,
+                hero_tracker=tracking.heroes,
+                should_cancel=should_stop,
+            )
+        except Exception as exc:  # noqa: BLE001 - keep the watch alive across unexpected failures
+            logger.exception("skill watch: unexpected error in round %s", aggregate.rounds + 1)
+            round_result = SkillRunResult(
+                failed=1,
+                error=str(exc),
+                details=[f"unexpected error: {exc}"],
+            )
+            auth_error = None
+            print(f"  {Emojis.ERROR}[{account}] unexpected error in watch round: {exc}")
+        _merge_watch_round(
+            aggregate, round_result, auth_stop=auth_error is not None, tracking=tracking
+        )
+        aggregate.cancelled = aggregate.cancelled or round_result.cancelled
+        if round_result.cancelled:
+            aggregate.stop_reason = "cancelled"
+            print(f"  {Emojis.INFO}[{account}] cancelled; stopping watch.")
+            break
+        if auth_error is not None:
+            aggregate.stop_reason = "session expired"
+            print(f"  {Emojis.WARNING}[{account}] session expired; stopping watch.")
+            break
+        if round_result.spendable_deficit == 0:
+            aggregate.stop_reason = "nothing left to upgrade"
+            break
+        if max_runs is not None and aggregate.rounds >= max_runs:
+            aggregate.stop_reason = f"max runs reached ({max_runs})"
+            break
+        if should_stop():
+            aggregate.stop_reason = "cancelled"
+            break
+        remaining = round_started + interval_seconds - clock()
+        if remaining > 0:
+            print(
+                f"  {Emojis.INFO}[{account}] waiting {_format_wait_duration(remaining)} "
+                "for the next round..."
+            )
+            if wait(remaining) or should_stop():
+                aggregate.stop_reason = "cancelled"
+                break
+    reason = aggregate.stop_reason or "stopped"
+    print(
+        f"{Emojis.FINISH}[{account}] skill watch done: {aggregate.upgrades} level(s) "
+        f"in {aggregate.rounds} round(s), stopped: {reason}"
+    )
+    return aggregate

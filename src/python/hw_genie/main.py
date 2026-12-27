@@ -39,6 +39,7 @@ from hw_genie.commands.hero_shopping import run_hero_shopping
 from hw_genie.commands.daily_raid import run_daily_raid
 from hw_genie.commands.auth_server import run_server
 from hw_genie.commands.titan_arena import AUTO_RIVAL_SCORE_THRESHOLD
+from hw_genie.commands.hero_skill import SKILL_WATCH_DEFAULT_INTERVAL_MINUTES
 from hw_genie.commands.power_tournament import (
     DEFAULT_TOP as POWER_TOURNAMENT_DEFAULT_TOP,
     MAX_TOP as POWER_TOURNAMENT_MAX_TOP,
@@ -2417,6 +2418,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         reset_cancel,
         seers_game_routine,
         skill_up_routine,
+        skill_up_watch_routine,
         summarize_arena_watch,
         summarize_asgard_raid,
         summarize_asgard_shop,
@@ -2453,6 +2455,9 @@ def cmd_multi(args: argparse.Namespace) -> None:
     accounts = deduped
 
     dry_run = bool(getattr(args, "dry_run", False))
+    _skill_watch = mode == "skill-up" and bool(getattr(args, "watch", False))
+    _skill_interval = getattr(args, "interval", None)
+    _skill_max_runs = getattr(args, "max_runs", None)
     if mode not in (
         "quests",
         "consumable",
@@ -2491,11 +2496,18 @@ def cmd_multi(args: argparse.Namespace) -> None:
     if mode in ("gift-up", "gift-reset", "skill-up") and not dry_run and not getattr(args, "yes", False):
         # multi は非対話なので確認プロンプトが無く、資源は全アカウント分を
         # 一度に動かす。既存モードの `enabled` 相当の明示ゲートとして --yes を要求する。
-        print(
-            f"Error: multi {mode} changes every selected account without asking. "
-            "Add --yes to run it, or --dry-run to see the plan first.",
-            file=sys.stderr,
-        )
+        if _skill_watch:
+            print(
+                f"Error: multi {mode} --watch changes every selected account without asking. "
+                "Add --yes to run it.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Error: multi {mode} changes every selected account without asking. "
+                "Add --yes to run it, or --dry-run to see the plan first.",
+                file=sys.stderr,
+            )
         sys.exit(2)
 
     if mode == "challenge" and not dry_run and not getattr(args, "yes", False):
@@ -2563,6 +2575,28 @@ def cmd_multi(args: argparse.Namespace) -> None:
         if mode == "gift-reset" and _gift_max_power is not None and _gift_max_power < 0:
             print("Error: --max-power must be 0 or more", file=sys.stderr)
             sys.exit(2)
+        if mode == "skill-up":
+            if _skill_watch and dry_run:
+                print(
+                    "Error: --watch cannot be combined with --dry-run",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            if not _skill_watch and _skill_interval is not None:
+                print("Error: --interval requires --watch", file=sys.stderr)
+                sys.exit(2)
+            if not _skill_watch and _skill_max_runs is not None:
+                print("Error: --max-runs requires --watch", file=sys.stderr)
+                sys.exit(2)
+            if _skill_interval is not None and _skill_interval < 1:
+                print(
+                    "Error: --interval must be 1 or more (minutes)",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            if _skill_max_runs is not None and _skill_max_runs < 1:
+                print("Error: --max-runs must be 1 or more", file=sys.stderr)
+                sys.exit(2)
 
     if mode == "invasion":
         if getattr(args, "max_wins", None) is not None and not getattr(args, "farm", False):
@@ -2673,7 +2707,14 @@ def cmd_multi(args: argparse.Namespace) -> None:
         )
         max_parallel = 1 if dry_run else args.parallel
     elif mode == "skill-up":
-        routine = skill_up_routine(limit=_limit, dry_run=dry_run)
+        if _skill_watch:
+            routine = skill_up_watch_routine(
+                limit=_limit,
+                interval_minutes=_skill_interval,
+                max_runs=_skill_max_runs,
+            )
+        else:
+            routine = skill_up_routine(limit=_limit, dry_run=dry_run)
         max_parallel = 1 if dry_run else args.parallel
     elif mode == "toe":
         _max_attempts = getattr(args, "max_attempts", None)
@@ -2833,7 +2874,10 @@ def cmd_multi(args: argparse.Namespace) -> None:
                         routine,
                         accounts=ready_accounts,
                         max_parallel=max_parallel,
-                        cooperative_wait=(mode in ("toe", "asgard-raid", "arena-watch", "invasion")),
+                        cooperative_wait=(
+                            mode in ("toe", "asgard-raid", "arena-watch", "invasion")
+                            or _skill_watch
+                        ),
                     )
                     results.update(worker_results)
                 # Preserve the original (registration/request) account order.
@@ -6279,13 +6323,36 @@ def _build_parser() -> argparse.ArgumentParser:
         multi_sub,
         "skill-up",
         help="Spend leftover skill points for each account (requires --yes)",
-        description="Spend available skill points on unmaxed hero skills for each selected account (never buys skill points).\nWrites to every account without prompting, so a real run requires --yes; --dry-run shows the plan only.",
-        epilog="examples:\n  hw-genie multi skill-up --dry-run\n  hw-genie multi skill-up Alice --yes --limit 3",
+        description="Spend available skill points on unmaxed hero skills for each selected account (never buys skill points).\nWrites to every account without prompting, so a real run requires --yes; --dry-run shows the plan only.\n--watch repeats rounds on an interval until all unlocked skills are maxed, --max-runs is reached, the session expires, or cancelled.",
+        epilog="examples:\n  hw-genie multi skill-up --dry-run\n  hw-genie multi skill-up Alice --yes --limit 3\n  hw-genie multi skill-up Alice --yes --watch --interval 10",
     )
     p_multi_skill_up.add_argument(
         "--limit",
         type=int,
         help="Upgrade at most N skill levels (skill points) per account",
+    )
+    p_multi_skill_up.add_argument(
+        "--watch",
+        action="store_true",
+        help=(
+            "Repeat rounds until all unlocked skills are maxed, --max-runs is reached, "
+            "the session expires, or cancelled (requires --yes; incompatible with --dry-run)"
+        ),
+    )
+    p_multi_skill_up.add_argument(
+        "--interval",
+        type=int,
+        metavar="MINUTES",
+        help=(
+            "Minutes between rounds in --watch mode "
+            f"(1 or more; requires --watch; default: {SKILL_WATCH_DEFAULT_INTERVAL_MINUTES})"
+        ),
+    )
+    p_multi_skill_up.add_argument(
+        "--max-runs",
+        type=int,
+        metavar="N",
+        help="Maximum rounds per account in --watch mode (1 or more; requires --watch; default: unlimited)",
     )
     _execution_group(p_multi_skill_up).add_argument(
         "--yes",

@@ -47,6 +47,23 @@ API が 20 を超える残量を報告した場合も、非負の報告値とし
    uv run hw-genie multi skill-up --dry-run
    uv run hw-genie multi skill-up --yes --parallel 2
    ```
+4. 継続実行（アカウントごとに周回し、既定 10 分間隔）:
+   ```bash
+   uv run hw-genie multi skill-up -a Alice --yes --watch
+   uv run hw-genie multi skill-up --yes --watch --interval 10 --max-runs 12
+   uv run hw-genie multi skill-up -a Alice --yes --watch --limit 1
+   ```
+   `--watch` は各アカウントのワーカー内で周回し、周回のたびに保存済みセッションを
+   再読み込みして `x-auth-token` のローテーションに追従します。終了条件は次のいずれかです。
+   - 解放済みの未 MAX スキルがなくなった（`nothing left to upgrade`）
+   - `--max-runs` 到達（`max runs reached (N)`）
+   - 認証切れ（`session expired`。再試行・再認証ループはせず、そのアカウントの watch を終了）
+   - Ctrl+C によるキャンセル（`cancelled`）
+
+   `--interval` は分単位で 1 以上（既定 10）、`--max-runs` は 1 以上（既定は無制限）。
+   これらは `--watch` と併用必須で、`--dry-run` とは併用できません（exit 2）。
+   認証切れ以外の読み取り/RPC 失敗はその周回の失敗として記録し、次の周回へ継続します
+   （失敗は最終サマリーの `❌ Failed` / `ℹ️ Note` と exit 1 に反映されます）。
 
 ## 引数
 | コマンド | 引数 | 既定 | 説明 |
@@ -56,6 +73,9 @@ API が 20 を超える残量を報告した場合も、非負の報告値とし
 | `skill up` | `--dry-run` | off | 計画表示のみ（`heroUpgradeSkill` は送らない） |
 | `skill up` | `--yes` | off | y/N 確認をスキップ |
 | `multi skill-up` | `--limit` / `--parallel` / `--dry-run` / `--yes` | | 全アカウント対象。書き込みモードは `--yes` なしで exit 2 |
+| `multi skill-up` | `--watch` | off | アカウントごとに周回する継続実行。`--yes` 必須、`--dry-run` と併用不可 |
+| `multi skill-up` | `--interval MINUTES` | 10 | `--watch` の周回間隔（分、1 以上）。スキルポイント回復の 5 分/1 に合わせた既定値 |
+| `multi skill-up` | `--max-runs N` | 無制限 | `--watch` で 1 アカウントが実行する最大周回数（1 以上） |
 
 ## 出力と終了コード
 - `status`: 残りポイント `N/20`（20 超の報告値は `N (natural cap 20)`）、ゴールド、
@@ -69,15 +89,24 @@ API が 20 を超える残量を報告した場合も、非負の報告値とし
   `Verification failed: ...` を表示します（照合不一致は早期停止ではありません）。
   最終再読失敗時は警告を出します。実測のスキル変化が RPC 成功回数と一致しない場合は
   `measured skill changes mismatch` をエラーとして報告します。
-- 書き込み中の認証切れは最終再読を行わず部分結果（適用済みレベル数 `partial: X/Y` を
-  含む）を表示してから失敗にします。最終再読の認証切れも部分結果を表示してから失敗
-  （exit 1）にします。
+- 単発の `skill up` では、書き込み中の認証切れは最終再読を行わず部分結果（適用済みレベル数
+  `partial: X/Y` を含む）を表示してから失敗にします。最終再読の認証切れも部分結果を表示してから
+  失敗（exit 1）にします。
 - 終了コード:
-  - **0**: 計画どおり完了、または実行対象なし（全スキル MAX / 残りポイント 0 /
-    `--dry-run` の計画表示）。対象なしは失敗ではありません。
+  - **0**: 計画どおり完了、または実行対象なし（解放済みの未 MAX スキルなし / 残りポイント 0 /
+    `--dry-run` の計画表示）。対象なしは失敗ではありません。`--watch` では正常終了
+    （`nothing left to upgrade` / `max runs reached (N)` / `cancelled` / `session expired`）も
+    認証切れ以外の失敗がなければ 0 です。
   - **1**: 読み取り失敗、RPC 失敗、実測の照合不一致、確認キャンセル（`skipped by user`）、
-    認証切れ。
-  - **2**: `--limit < 1`、`multi skill-up` の書き込みモードで `--yes` なし。
+    単発の `skill up` の認証切れ。`--watch` では認証切れ以外の失敗が 1 件でも残った場合。
+  - **2**: `--limit < 1`、`--interval < 1`、`--max-runs < 1`、`--watch` と `--dry-run`
+    の併用、`--watch` なしの `--interval` / `--max-runs`、`multi skill-up` の
+    書き込みモードで `--yes` なし。
+- `--watch` の認証切れ（`session expired`）は再試行せず終了し、失敗件数には数えないため
+  exit 0 です。watch 全体の `✅ Done` は周回の合計レベル数、`🔮 Points` / `🧩 Deficit` は
+  最初に状態を読めた周回の実行前と最後に状態を読めた周回の実行後です（書き込み後の再読に
+  失敗した場合は `?`）。書き込み途中のキャンセルは失敗に数えず、適用済みの部分結果を保持して
+  `cancelled` で終了します。
 - **ポイントの購入はしません**。残りポイントが 0 なら何も送りません。ゴールド不足など
   RPC がエラーを返した場合は即停止して部分結果を報告します（ヒーローや tier を
   変えて自動継続はしません）。20 は自然回復上限で、20 を超える報告値もそのまま
@@ -94,7 +123,7 @@ API が 20 を超える残量を報告した場合も、非負の報告値とし
 | `🔮 Points` | 実行前 -> 実行後（dry-run は実行前 -> 計画上の残り）。`skill status` と同じ `N/20` 形式（20 超は `N (natural cap 20)`）、不明なら `?` |
 | `💰 Gold` | 実測消費ゴールド（不明なら `?`、dry-run は `-`） |
 | `❌ Failed` | 失敗した RPC 件数（`result.failed`） |
-| `ℹ️ Note` | 最後の失敗理由（`result.details` の最後、なければ `result.error`、なければ `result.summary`。成功・dry-run の `result.summary` はライブラリのヒーロー名・スキル名を解決し、未登録は ID 表記）。いずれもなければ `-`。32 表示桁で切り詰め、切り詰めた場合は表の下に全文を表示 |
+| `ℹ️ Note` | 最後の失敗理由（`result.details` の最後、なければ `result.error`、なければ `result.stop_reason`（watch の終了理由）、なければ `result.summary`。成功・dry-run の `result.summary` はライブラリのヒーロー名・スキル名を解決し、未登録は ID 表記）。いずれもなければ `-`。32 表示桁で切り詰め、切り詰めた場合は表の下に全文を表示 |
 
 `🧩 Deficit` の未 MAX スキルは通常 4 スキル（tier 1〜4）で、未解放 tier も
 `ヒーロー level - 現在レベル` を不足分として数えます。そのため `skill status` の
@@ -137,7 +166,8 @@ API が 20 を超える残量を報告した場合も、非負の報告値とし
 ## 実装
 - ロジック: `src/python/hw_genie/commands/hero_skill.py`
 - 書き込み RPC: `ApiAction.HERO_UPGRADE_SKILL`（`heroUpgradeSkill`）のみ
-- multi: `runner.skill_up_routine` / `runner.summarize_skill`（結果は `run_logs` に保存）
+- multi: `runner.skill_up_routine` / `runner.skill_up_watch_routine` / `runner.summarize_skill`（結果は `run_logs` に保存）
+- 継続実行: `commands.hero_skill.run_skill_up_watch`（周回・終了判定・集計）
 - API 仕様: `docs/api/UNIT_API.md`（`heroGetAll` / `heroUpgradeSkill`）、
   `docs/api/USER_API.md`（`refillable` id=2）
 

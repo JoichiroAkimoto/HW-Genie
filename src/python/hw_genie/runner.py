@@ -1565,6 +1565,50 @@ def skill_up_routine(
     return run
 
 
+def skill_up_watch_routine(
+    limit: int | None = None,
+    *,
+    interval_minutes: int | None = None,
+    max_runs: int | None = None,
+) -> Callable[[HWClient, str], object]:
+    """Build a routine that keeps spending skill points on an interval.
+
+    Wraps :func:`hw_genie.commands.hero_skill.run_skill_up_watch`. Before each
+    round the stored session headers are reloaded with ``fresh=True`` so a
+    long-running watch follows ``x-auth-token`` rotation; session expiry ends
+    the watch without retrying.
+    """
+    from hw_genie.commands.hero_skill import (
+        SKILL_WATCH_DEFAULT_INTERVAL_MINUTES,
+        run_skill_up_watch,
+    )
+
+    effective_interval = (
+        SKILL_WATCH_DEFAULT_INTERVAL_MINUTES
+        if interval_minutes is None
+        else interval_minutes
+    )
+
+    def run(client: HWClient, account: str) -> object:
+        def refresh_headers() -> dict[str, str] | None:
+            try:
+                return load_session_headers(account, fresh=True)
+            except Exception as exc:  # noqa: BLE001 - auth refresh is best-effort
+                logger.warning("skill watch: session refresh load failed for %s: %s", account, exc)
+                return None
+
+        return run_skill_up_watch(
+            client,
+            account_alias=account,
+            limit=limit,
+            interval_minutes=effective_interval,
+            max_runs=max_runs,
+            refresh_headers=refresh_headers,
+        )
+
+    return run
+
+
 def gift_reset_routine(
     max_power: int | None = None, limit: int | None = None, dry_run: bool = False
 ) -> Callable[[HWClient, str], object]:
@@ -2027,6 +2071,7 @@ def summarize_skill(
             raw_note = (
                 (res.details[-1] if res.details else None)
                 or res.error
+                or res.stop_reason
                 or res.summary
                 or "-"
             )
@@ -3341,6 +3386,7 @@ __all__ = [
     "gift_up_routine",
     "gift_reset_routine",
     "skill_up_routine",
+    "skill_up_watch_routine",
     "arena_watch_routine",
     "toe_routine",
     "summarize_toe",
