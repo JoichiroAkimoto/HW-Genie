@@ -22,6 +22,9 @@ FAKE_UV_BODY = (
     "  exit 0\n"
     "fi\n"
     'if [ "$1" = "run" ]; then\n'
+    '  if [ -n "${FAKE_UV_RUN_EXIT:-}" ]; then\n'
+    '    exit "$FAKE_UV_RUN_EXIT"\n'
+    "  fi\n"
     "  shift\n"
     '  while [ "$#" -gt 0 ] && [ "$1" != "python" ]; do\n'
     "    shift\n"
@@ -253,9 +256,47 @@ def test_setup_worktree_reports_import_source_mismatch(tmp_path):
     origin = (main / "src" / "python" / "hw_genie" / "__init__.py").resolve()
     assert result.returncode == 1
     assert f"hw-genie import: {origin}" in result.stdout
-    assert "hw_genie がこの worktree 以外のソースを指しています" in result.stderr
+    assert "hw_genie がこの worktree の src/python 以外のソースを指しています" in result.stderr
     assert "hw_genie を import できません" not in result.stderr
     assert any("uv sync --locked --group ci" in call for call in _calls(tmp_path / "calls.log"))
+
+
+def test_setup_worktree_reports_worktree_venv_origin_as_mismatch(tmp_path):
+    main, worktree = _make_repositories(tmp_path)
+    (main / ".env").write_text("SECRET=main\n", encoding="utf-8")
+    site_packages = worktree / ".venv" / "lib" / "python3.15" / "site-packages"
+    fake_package = site_packages / "hw_genie"
+    fake_package.mkdir(parents=True)
+    (fake_package / "__init__.py").write_text("", encoding="utf-8")
+
+    result = _run_setup(
+        worktree,
+        tmp_path,
+        extra_env={"PYTHONPATH": str(site_packages)},
+    )
+
+    origin = (fake_package / "__init__.py").resolve()
+    assert result.returncode == 1
+    assert f"hw-genie import: {origin}" in result.stdout
+    assert "hw_genie がこの worktree の src/python 以外のソースを指しています" in result.stderr
+    assert "hw_genie を import できません" not in result.stderr
+
+
+@pytest.mark.parametrize("exit_code", ["2", "3"])
+def test_setup_worktree_reports_generic_import_check_failure(tmp_path, exit_code):
+    main, worktree = _make_repositories(tmp_path)
+    (main / ".env").write_text("SECRET=main\n", encoding="utf-8")
+
+    result = _run_setup(
+        worktree,
+        tmp_path,
+        extra_env={"FAKE_UV_RUN_EXIT": exit_code},
+    )
+
+    assert result.returncode == 1
+    assert f"hw_genie の import 元確認に失敗しました (exit {exit_code})" in result.stderr
+    assert "hw_genie を import できません" not in result.stderr
+    assert "src/python 以外のソースを指しています" not in result.stderr
 
 
 def test_setup_worktree_reports_import_failure(tmp_path):
@@ -277,7 +318,7 @@ def test_setup_worktree_reports_import_failure(tmp_path):
     assert result.returncode == 1
     assert "ImportError: broken package" in result.stderr
     assert "hw_genie を import できません" in result.stderr
-    assert "hw_genie がこの worktree 以外のソースを指しています" not in result.stderr
+    assert "src/python 以外のソースを指しています" not in result.stderr
     assert any("uv sync --locked --group ci" in call for call in _calls(tmp_path / "calls.log"))
 
 
@@ -326,7 +367,7 @@ def test_setup_worktree_rejects_venv_symlink(tmp_path):
 
     assert result.returncode == 1
     assert "unlink .venv" in result.stderr
-    assert not any(call.startswith("uv sync") for call in _calls(tmp_path / "calls.log"))
+    assert not any("uv sync" in call for call in _calls(tmp_path / "calls.log"))
 
 
 def test_setup_worktree_rejects_non_directory_venv(tmp_path):

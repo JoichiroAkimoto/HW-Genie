@@ -154,30 +154,30 @@ try:
     import hw_genie
 except Exception as exc:
     print(f"hw_genie import failed: {type(exc).__name__}: {exc}", file=sys.stderr)
-    sys.exit(2)
+    sys.exit(20)
 
 module_file = getattr(hw_genie, "__file__", None)
 if not module_file:
     print("hw_genie import failed: __file__ is missing", file=sys.stderr)
-    sys.exit(2)
+    sys.exit(20)
 
 origin = pathlib.Path(module_file).resolve()
 print(f"hw-genie import: {origin}")
 try:
     origin.relative_to(root / "src" / "python")
 except ValueError:
-    sys.exit(3)
+    sys.exit(21)
 ' "$worktree_root" || import_status=$?
 
 case "$import_status" in
   0)
     ;;
-  2)
+  20)
     echo "error: hw_genie を import できません。worktree 専用の .venv を削除して scripts/setup_worktree.sh を再実行してください" >&2
     exit 1
     ;;
-  3)
-    echo "error: hw_genie がこの worktree 以外のソースを指しています。worktree 専用の .venv を削除して再実行してください" >&2
+  21)
+    echo "error: hw_genie がこの worktree の src/python 以外のソースを指しています。worktree 専用の .venv を削除して再実行してください" >&2
     exit 1
     ;;
   *)

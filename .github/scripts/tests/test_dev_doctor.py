@@ -1458,7 +1458,7 @@ def test_collect_checks_reports_wrong_worktree_import_origin(tmp_path, monkeypat
     names = _checks_by_name(checks)
 
     assert names["hw-genie 実行元"].status == "error"
-    assert "この worktree 以外のソース" in names["hw-genie 実行元"].message
+    assert "この worktree の src/python 以外のソース" in names["hw-genie 実行元"].message
     assert str(origin) in names["hw-genie 実行元"].message
     assert "setup_worktree.sh" in names["hw-genie 実行元"].hint
 
@@ -1516,7 +1516,8 @@ def test_collect_checks_rejects_import_origin_in_worktree_venv(tmp_path, monkeyp
     names = _checks_by_name(checks)
 
     assert names["hw-genie 実行元"].status == "error"
-    assert "この worktree 以外のソース" in names["hw-genie 実行元"].message
+    assert "この worktree の src/python 以外のソース" in names["hw-genie 実行元"].message
+    assert str(origin) in names["hw-genie 実行元"].message
 
 
 def test_collect_checks_reports_shared_worktree_venv_symlink(tmp_path, monkeypatch):
@@ -1531,4 +1532,19 @@ def test_collect_checks_reports_shared_worktree_venv_symlink(tmp_path, monkeypat
 
     assert names["worktree .venv"].status == "error"
     assert "シンボリックリンク" in names["worktree .venv"].message
+    assert "unlink .venv" in names["worktree .venv"].hint
+
+
+def test_collect_checks_reports_non_directory_worktree_venv(tmp_path, monkeypatch):
+    module = _doctor(monkeypatch)
+    main, worktree = _make_linked_worktree_fixture(tmp_path)
+    (worktree / ".venv").write_text("not a directory\n", encoding="utf-8")
+    monkeypatch.setattr(module, "_module_origin", lambda name: None)
+
+    checks = module.collect_checks(root=worktree, env=_local_env(worktree))
+    names = _checks_by_name(checks)
+
+    assert names["worktree .venv"].status == "error"
+    assert "ディレクトリではない" in names["worktree .venv"].message
+    assert "シンボリックリンク" not in names["worktree .venv"].message
     assert "unlink .venv" in names["worktree .venv"].hint

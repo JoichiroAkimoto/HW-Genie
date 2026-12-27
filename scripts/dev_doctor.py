@@ -546,6 +546,15 @@ def _worktree_checks(root: Path, linked_main: Path | None, env_path: Path) -> li
                 "unlink .venv してから scripts/setup_worktree.sh を実行し worktree 専用の .venv を作成",
             )
         )
+    elif venv_path.exists() and not venv_path.is_dir():
+        checks.append(
+            Check(
+                "worktree .venv",
+                "error",
+                f"ディレクトリではない: {venv_path}",
+                "unlink .venv してから scripts/setup_worktree.sh を実行し worktree 専用の .venv を作成",
+            )
+        )
     return checks
 
 
@@ -705,7 +714,7 @@ def collect_checks(
                     Check(
                         "hw-genie 実行元",
                         "error",
-                        f"この worktree 以外のソースを指している: {module_origin}",
+                        f"この worktree の src/python 以外のソースを指している: {module_origin}",
                         "worktree 専用の .venv を作成し直す（main の .venv を共有しない）: scripts/setup_worktree.sh を実行",
                     )
                 )
