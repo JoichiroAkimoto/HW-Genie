@@ -1357,6 +1357,7 @@ def _run_openrouter_pass(
     *,
     start_time: datetime.datetime | None = None,
     reserve_seconds: float = 0.0,
+    budget_seconds: float | None = None,
 ) -> tuple[OpenRouterResponse | None, str | None, str | None, Exception | None]:
     """OpenRouter のモデル群を順に試行し (response, model, 表示値, last_exc) を返す。
 
@@ -1375,13 +1376,26 @@ def _run_openrouter_pass(
     キー数を掛けたもの）の合計以上あるか確認し、下回る場合は即座に打ち切る
     （Gemini 連鎖と同じ方針）。正確な定義は ``_gemini_chain_reserve_seconds``
     の docstring を参照。
+
+    ``budget_seconds`` を渡すと、全モデル・全パスを通じた総予算（秒）として
+    ``monotonic`` 基準の共有 deadline を張り、残予算を各モデルへ引き渡す。
     """
     last_exc: Exception | None = None
+    pass_deadline_mono = (
+        time.monotonic() + max(0.0, budget_seconds)
+        if budget_seconds is not None
+        else None
+    )
     passes: list[str | None] = [reasoning_effort]
     if reasoning_effort is not None:
         passes.append(None)
     for effort in passes:
         for fb_model in fallback_models:
+            model_budget: float | None = None
+            if pass_deadline_mono is not None:
+                model_budget = pass_deadline_mono - time.monotonic()
+                if model_budget <= 0:
+                    return None, None, None, OpenRouterBudgetExceeded(last_exc)
             if start_time is not None and not _budget_allows(
                 start_time,
                 reserve_seconds + _openrouter_request_reserve(api_keys),
@@ -1399,6 +1413,7 @@ def _run_openrouter_pass(
                     max_attempts=max_attempts,
                     start_time=start_time,
                     reserve_seconds=reserve_seconds,
+                    budget_seconds=model_budget,
                 )
                 return resp, fb_model, display_value, None
             except OpenRouterBudgetExceeded as fe:
@@ -1421,6 +1436,7 @@ def _generate_with_openrouter(
     *,
     start_time: datetime.datetime | None = None,
     reserve_seconds: float = 0.0,
+    budget_seconds: float | None = None,
 ) -> OpenRouterResponse:
     """OpenRouter (OpenAI 互換) 経由で生成を実行する。
 
@@ -1438,6 +1454,8 @@ def _generate_with_openrouter(
             None の場合はパラメータ自体を送らない（2 パス目の再試行）。
         max_attempts: キー回転を含む 1 モデルあたりのリトライ上限。None で
             ``MAX_ATTEMPTS``、下限 1。
+        budget_seconds: この呼び出し全体の壁時予算（秒）。ジョブ残時間による
+            上限と併せて小さい方を deadline に使う。None でジョブ残時間のみ。
 
     Returns:
         ``OpenRouterResponse`` オブジェクト。
@@ -1492,6 +1510,8 @@ def _generate_with_openrouter(
             for a in range(attempts - 1)
         )
         wall_left = request_ceiling + backoff_ceiling - reserve_seconds
+    if budget_seconds is not None:
+        wall_left = min(wall_left, max(0.0, budget_seconds))
     deadline_mono = time.monotonic() + wall_left
 
     for attempt in range(attempts):
@@ -3535,6 +3555,7 @@ def main():
                 max_attempts=or_attempts,
                 start_time=start_time,
                 reserve_seconds=POST_FALLBACK_MARGIN_SECONDS,
+                budget_seconds=or_budget,
             )
             if or_resp is not None:
                 response = or_resp
