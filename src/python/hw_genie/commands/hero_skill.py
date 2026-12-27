@@ -956,13 +956,19 @@ def _merge_watch_round(
     if round_result.summary:
         aggregate.summary = round_result.summary
     aggregate.failed += round_result.failed
+    error_recorded: str | None = None
     if round_result.error:
         aggregate.error = round_result.error
+        error_recorded = round_result.error
     elif round_result.final_read_failed:
         reason = round_result.final_read_error or "unknown"
-        aggregate.error = f"final state read failed: {reason}"
-    if round_result.details:
-        aggregate.details.extend(round_result.details)
+        error_recorded = f"final state read failed: {reason}"
+        aggregate.error = error_recorded
+    details = list(round_result.details)
+    # summarize_skill の Note 列が直近のエラー（details[-1]）を表示するように揃える。
+    if error_recorded and (not details or round_result.final_read_failed):
+        details.append(error_recorded)
+    aggregate.details.extend(details)
 
 
 def _format_wait_duration(seconds: float) -> str:

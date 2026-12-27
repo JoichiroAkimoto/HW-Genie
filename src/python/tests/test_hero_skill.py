@@ -3112,6 +3112,46 @@ def test_run_skill_up_watch_final_read_skill_error_still_fails_after_later_succe
     assert summarize_skill([("Alice", (result, None))]) == 1
 
 
+def test_run_skill_up_watch_note_reflects_latest_failure_across_rounds(
+    mock_client, mock_sleep, capsys
+):
+    from hw_genie.runner import summarize_skill
+
+    """先の周回の失敗が残っていても Note 列に最新のエラー理由を出す。"""
+    client, mock_call = mock_client
+    heroes = _heroes_payload(_hero(1, skills={10: 129, 11: 130, 12: 130, 13: 130}))
+    mock_call.side_effect = [
+        # Round 1: write failure recorded in details, final read succeeds.
+        _res(_state_detail(heroes, points=1, gold=100)),
+        _res({}, status=ResponseStatus.ERROR, error_name="upgrade boom"),
+        _res(_state_detail(heroes, points=1, gold=100)),
+        # Round 2: initial read failure has error only (no round details).
+        _res({}, status=ResponseStatus.ERROR, error_name="init boom"),
+        # Round 3: final read SkillReadError sets final_read_failed.
+        _res(_state_detail(heroes, points=1, gold=100)),
+        _upgrade_ok(),
+        _res({}, status=ResponseStatus.ERROR, error_name="final boom"),
+    ]
+
+    result = run_skill_up_watch(
+        client,
+        account_alias="Alice",
+        limit=1,
+        max_runs=3,
+        wait=lambda seconds: False,
+        should_stop=lambda: False,
+        clock=lambda: 0.0,
+    )
+    capsys.readouterr()
+
+    assert result.error is not None and "final state read failed" in result.error
+    assert result.details[-1] == result.error
+    assert any("init boom" in d for d in result.details)
+    assert summarize_skill([("Alice", (result, None))]) == 1
+    out = capsys.readouterr().out
+    assert "final state read failed" in out
+
+
 def test_run_skill_up_final_read_unexpected_exception_propagates(
     mock_client, mock_sleep
 ):
