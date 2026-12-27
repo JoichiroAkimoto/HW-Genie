@@ -3152,6 +3152,30 @@ def test_run_skill_up_watch_note_reflects_latest_failure_across_rounds(
     assert "final state read failed" in out
 
 
+def test_merge_watch_round_write_error_and_final_read_failure_records_both():
+    from hw_genie.commands.hero_skill import _merge_watch_round
+
+    """同一周回の書き込みエラーと最終再読失敗が両方とも details に重複なく残る。"""
+    aggregate = SkillRunResult()
+    round_result = SkillRunResult(
+        points_before=1,
+        upgrades=1,
+        failed=1,
+        error="write boom",
+        details=["write boom detail"],
+        final_read_failed=True,
+        final_read_error="final boom",
+    )
+    _merge_watch_round(aggregate, round_result)
+
+    assert aggregate.failed == 1
+    assert aggregate.error == "write boom"
+    assert len(aggregate.details) == 2
+    assert aggregate.details[0] == "write boom detail"
+    assert "final state read failed" in aggregate.details[1]
+    assert "final boom" in aggregate.details[1]
+
+
 def test_run_skill_up_final_read_unexpected_exception_propagates(
     mock_client, mock_sleep
 ):
