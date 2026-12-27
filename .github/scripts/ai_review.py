@@ -2099,6 +2099,7 @@ def _run_opencode_subprocess(
     check: bool,
     cwd: str,
     stdin: int,
+    errors: str = "replace",
 ) -> subprocess.CompletedProcess[str]:
     """OpenCode CLI を独立プロセスグループで実行し、後始末を行う。
 
@@ -2117,6 +2118,7 @@ def _run_opencode_subprocess(
         stderr=stderr_target,
         text=text,
         encoding=encoding,
+        errors=errors,
         env=env,
         cwd=cwd,
         stdin=stdin,
@@ -2135,34 +2137,31 @@ def _run_opencode_subprocess(
             pass
 
     readers: list[tuple[threading.Thread, object]] = []
-    if capture_output:
-        for stream, holder in ((proc.stdout, out_holder), (proc.stderr, err_holder)):
-            if stream is not None:
-                reader = threading.Thread(
-                    target=_drain, args=(stream, holder), daemon=True
-                )
-                reader.start()
-                readers.append((reader, stream))
-
     timed_out_exc: subprocess.TimeoutExpired | None = None
     try:
+        if capture_output:
+            for stream, holder in ((proc.stdout, out_holder), (proc.stderr, err_holder)):
+                if stream is not None:
+                    reader = threading.Thread(
+                        target=_drain, args=(stream, holder), daemon=True
+                    )
+                    reader.start()
+                    readers.append((reader, stream))
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired as te:
-            if use_pgid:
-                _kill_process_group_quietly(proc.pid)
-            else:
-                proc.kill()
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                pass
             timed_out_exc = te
     finally:
         if use_pgid:
             # 親プロセス終了後に残った同グループの子プロセスも回収し、
             # パイプを保持している子がいれば解放する。
             _kill_process_group_quietly(proc.pid)
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
         for reader, stream in readers:
             reader.join(timeout=5.0)
             close = getattr(stream, "close", None)
@@ -2172,10 +2171,13 @@ def _run_opencode_subprocess(
                 except OSError:
                     pass
 
-    if timed_out_exc is not None:
-        raise timed_out_exc
     out = out_holder[0] if out_holder else ""
     err = err_holder[0] if err_holder else ""
+    if timed_out_exc is not None:
+        # subprocess.run と同様に打ち切り時点の途中出力を例外へ添付する。
+        timed_out_exc.output = out
+        timed_out_exc.stderr = err
+        raise timed_out_exc
     if check and proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, cmd, output=out, stderr=err)
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout=out, stderr=err)

@@ -221,6 +221,13 @@ jobs:
         run: |
           python .github/scripts/ai_review.py
 
+      # セットアップの検証コマンドを含む OpenCode CLI 残骸をランナー回収前に終了する。
+      # GitHub-hosted runner 上の opencode のみを対象とし、手元の他プロセスは対象外。
+      - name: Clean up leftover OpenCode processes
+        if: always()
+        continue-on-error: true
+        run: pkill -x opencode || true
+
       # コメント投稿が失敗しても生成済みレビューを回収できるようにする
       - name: Upload AI review artifact
         if: always()

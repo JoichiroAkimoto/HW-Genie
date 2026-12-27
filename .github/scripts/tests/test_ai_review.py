@@ -5932,6 +5932,29 @@ def test_generate_with_opencode_shrunk_only_single_attempt(monkeypatch):
     assert "初回失敗のため" not in display
 
 
+def test_run_opencode_subprocess_replaces_invalid_utf8(tmp_path):
+    """非 UTF-8 バイト混入でも出力全体を失わず errors=replace で回収する。"""
+    result = ai_review._run_opencode_subprocess(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write(b'before\\xffafter')",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=10.0,
+        env=os.environ.copy(),
+        check=False,
+        cwd=str(tmp_path),
+        stdin=subprocess.DEVNULL,
+    )
+    assert result.returncode == 0
+    assert "before" in result.stdout
+    assert "after" in result.stdout
+    assert "\ufffd" in result.stdout
+
+
 def _wait_process_gone_or_zombie(pid: int, timeout: float = 3.0) -> bool:
     deadline = time.monotonic() + timeout
     while True:
@@ -5990,22 +6013,24 @@ def test_run_opencode_subprocess_kills_process_group_on_timeout(tmp_path):
         "[sys.executable, '-c', 'import time; time.sleep(60)'], "
         "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)\n"
         f"open({str(pid_file)!r}, 'w', encoding='utf-8').write(str(child.pid))\n"
+        "print('started', flush=True)\n"
         "time.sleep(60)\n"
     )
     started = time.monotonic()
-    with pytest.raises(subprocess.TimeoutExpired):
+    with pytest.raises(subprocess.TimeoutExpired) as excinfo:
         ai_review._run_opencode_subprocess(
             [sys.executable, "-c", script],
             capture_output=True,
             text=True,
             encoding="utf-8",
-            timeout=5.0,
+            timeout=2.0,
             env=os.environ.copy(),
             check=False,
             cwd=str(tmp_path),
             stdin=subprocess.DEVNULL,
         )
-    assert time.monotonic() - started < 12.0
+    assert time.monotonic() - started < 8.0
+    assert "started" in (excinfo.value.stdout or "")
     assert pid_file.exists()
     child_pid = int(pid_file.read_text(encoding="utf-8"))
     assert _wait_process_gone_or_zombie(child_pid)
