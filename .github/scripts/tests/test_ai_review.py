@@ -5499,6 +5499,17 @@ def test_generate_with_openrouter_urllib_http_error_body_read_is_capped_and_clos
     assert closed["value"] is True
 
 
+def test_openrouter_httpx_success_json_does_not_run_redaction(monkeypatch):
+    """正常な 200 JSON 応答ではエラー本文マスクの正規表現処理を走らせない。"""
+    spy = mock.Mock(wraps=ai_review._redact_secret_text)
+    monkeypatch.setattr(ai_review, "_redact_secret_text", spy)
+    data = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}], "usage": {}}
+    with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)):
+        resp = ai_review._generate_with_openrouter("openrouter/free", "p", "s", ["k"], "high")
+    assert resp.text == "ok"
+    spy.assert_not_called()
+
+
 def _boundary_secret_error_body(api_key: str) -> str:
     # 旧実装ではキー先頭 10 文字が 500 文字切り詰めに残る位置に配置し、
     # 切り詰め前マスク後は [REDACTED]（10 文字）が 500 文字内に収まるようにする。
@@ -5592,6 +5603,58 @@ def test_openrouter_urllib_error_body_redacts_before_500_cutoff(
     assert "[REDACTED]" in msg
     out = capsys.readouterr().out
     assert "sk-live" not in out
+
+
+def test_openrouter_urllib_str_http_error_fallback_redacts_before_cutoff(
+    monkeypatch, capsys
+):
+    """HTTPError 本文読み取り失敗時の str(he) フォールバックも切り詰め前マスクを適用する。"""
+    import urllib.error
+
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    api_key = "sk-live-boundary-secret-987"
+
+    class BrokenHTTPError(urllib.error.HTTPError):
+        def __str__(self):
+            return _boundary_secret_error_body(api_key)
+
+    def fail_read(n=-1):
+        raise OSError("error body read failed")
+
+    inner = types.SimpleNamespace(read=fail_read, close=lambda: None)
+    he = BrokenHTTPError("https://example.invalid", 503, "err", {}, inner)
+    with mock.patch.dict(sys.modules, {"httpx": None}):
+        with mock.patch("urllib.request.urlopen", side_effect=he):
+            with pytest.raises(Exception) as excinfo:
+                ai_review._generate_with_openrouter(
+                    "openrouter/free", "p", "s", [api_key], max_attempts=1
+                )
+    msg = str(excinfo.value)
+    assert "sk-live" not in msg
+    assert api_key not in msg
+    assert "[REDACTED]" in msg
+    out = capsys.readouterr().out
+    assert "sk-live" not in out
+
+
+def test_openrouter_error_body_masks_all_configured_keys(monkeypatch, capsys):
+    """実行中キー以外の設定済みキーが本文に含まれても切り詰め前マスクで隠す。"""
+    key_used = "sk-current-request-key-111"
+    other_key = "sk-other-boundary-secret-222"
+    body = _boundary_secret_error_body(other_key)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    with mock.patch("httpx.stream", return_value=_openrouter_status_mock(503, body)) as stream:
+        with pytest.raises(Exception) as excinfo:
+            ai_review._generate_with_openrouter(
+                "openrouter/free", "p", "s", [key_used, other_key], max_attempts=1
+            )
+    msg = str(excinfo.value)
+    assert "sk-other" not in msg and other_key not in msg
+    assert "[REDACTED]" in msg
+    assert stream.call_count == 2  # 2 キーとも試行（本文の他キーと誤認しないこと）
+    out = capsys.readouterr().out
+    assert "sk-other" not in out
 
 
 def test_arm_deadline_timer_shuts_down_socket_without_closing_response():
