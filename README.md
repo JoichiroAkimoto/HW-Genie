@@ -297,6 +297,22 @@ uv sync --locked
 - 有効化後は `uv run` を付けずに直接 `hw-genie` や `pytest`、`ruff` を実行でき、`uv run --locked` での実行も可能です。`.venv` 作成前に direnv が評価された場合は `direnv reload` またはシェル再起動後に有効になります。
 - 初回実行前と依存関係（`pyproject.toml` / `uv.lock`）の更新後は、事前に `uv sync`（Nix 環境では `uv sync --locked`）を一度実行してください。`.github/scripts` のテストも含めた開発環境の同期は[検証](#検証)を参照してください。既存の `.envrc` を手動で作成している場合は、`copy.envrc` の最新版（`.env` の `dotenv` 読み込みを含む）を `.envrc` に反映してください。含まれていないと `TURSO_*` 等が未設定となります。
 
+### worktree での開発
+
+`git worktree` の作業ツリーには `.env` / `.envrc` / `.venv` / `data/` の中身など未追跡・gitignore 対象が無く、Nix / direnv 環境の `uv` や `hw-genie` がそのままでは使えない。worktree のルートで次を実行すると、main worktree の設定を引き継ぎつつ worktree 専用の `.venv` を準備する。
+
+```bash
+./scripts/setup_worktree.sh
+```
+
+- スクリプトは main worktree の `.env` に symlink を張る（`--copy-env` でコピー）。既存の `.env` / `.envrc` は変更しない。
+- `.envrc` は main worktree のもの、無ければ `copy.envrc` からコピーし、`direnv` があれば `direnv allow .` を実行する。
+- `direnv` / `uv` / `nix` の利用可能な経路で `uv sync --locked --group ci` を実行し、`hw_genie` がこの worktree のソースを import することを確認する。`--no-sync` で依存同期と import 元確認を省略できる。
+- 実行後はシェルを開き直すか `direnv reload` して `.venv` を有効化し、`make doctor` と `uv run hw-genie --version` などで確認する。
+- **main worktree の `.venv` や `data/` を共有しない**。`.venv` を共有すると editable install が main のソースを実行し、`data/` を共有すると WAL・ロック・スキーマ差で壊れる恐れがある。worktree のローカル DB は初回の `sync` と任意のコマンド 1 回で初期化される（[db-inspect](.agents/skills/db-inspect/SKILL.md)）。
+- `.env` は main と共有されるため、worktree から書き込むと main に反映される。`.env` に書かれたキーはシェル環境変数より優先される。独立した設定が必要なら `--copy-env` を使う。不要になった worktree では `unlink .env`（コピーの場合は `ls -la .env` で実体を確認してから削除）で解除し、`rm` で main の `.env` を誤削除しないよう注意する。
+- 同じアカウントへの CLI 実行・書き込み・Turso 同期は main / worktree のどちらか 1 箇所に絞る。`pytest` / `ruff` は並行実行してよい。auth-server はポート 8765 を 1 つだけ起動する。
+
 ### Docker での実行 (推奨)
 
 環境構築なしでコンテナを使用して認証サーバーや一括実行を起動できます。以下の `docker` コマンドは、`docker` コマンドがない Podman 環境では `docker` を `podman` に読み替えてください（例: `docker compose` → `podman compose`、`docker run` → `podman run`。Podman Compose プロバイダーが必要です）。

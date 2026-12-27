@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import importlib
+import importlib.util
 import json
 import logging
 import os
@@ -99,6 +100,66 @@ def _module_import_error(module_name: str) -> str | None:
 
 def _module_available(module_name: str) -> bool:
     return _module_import_error(module_name) is None
+
+
+def _module_origin(module_name: str) -> Path | None:
+    """import されるモジュールのファイルパスを返す（取得できなければ None）。"""
+    try:
+        spec = importlib.util.find_spec(module_name)
+    except (ImportError, ValueError):
+        return None
+    origin = getattr(spec, "origin", None) if spec is not None else None
+    if not origin or origin in {"built-in", "frozen"}:
+        return None
+    try:
+        return Path(origin).resolve()
+    except OSError:
+        return None
+
+
+def _linked_worktree_main_root(root: Path) -> Path | None:
+    """linked worktree なら標準レイアウトから main worktree のルートを返す。
+
+    ``.git`` が ``gitdir: <main>/.git/worktrees/<name>`` を指す場合のみ対象にする。
+    submodule（``<main>/.git/modules/<name>``）や separate git dir は None。
+    """
+    marker = root / ".git"
+    if not marker.is_file():
+        return None
+    try:
+        text = marker.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    lines = text.strip().splitlines()
+    if not lines:
+        return None
+    first_line = lines[0].strip()
+    if not first_line.startswith("gitdir:"):
+        return None
+    gitdir = Path(first_line.removeprefix("gitdir:").strip())
+    if not gitdir.is_absolute():
+        gitdir = root / gitdir
+    try:
+        gitdir = gitdir.resolve(strict=False)
+    except OSError:
+        return None
+    if gitdir.parent.name != "worktrees":
+        return None
+    common_dir = gitdir.parent.parent
+    if common_dir.name != ".git":
+        return None
+    main_root = common_dir.parent
+    if not main_root.is_dir():
+        return None
+    return main_root
+
+
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
 
 
 def _uv_version(env: Mapping[str, str] | None = None) -> str | None:
@@ -456,6 +517,36 @@ def _check_data_path(
     return Check(name, "info", f"未作成（初回起動時に自動作成）: {target}")
 
 
+def _worktree_checks(root: Path, linked_main: Path | None, env_path: Path) -> list[Check]:
+    if linked_main is None:
+        return []
+    checks: list[Check] = []
+    if not env_path.exists() and not env_path.is_symlink() and (linked_main / ".env").is_file():
+        checks.append(
+            Check(
+                "worktree .env",
+                "info",
+                f"main worktree に .env があるが、この worktree に .env がない: {env_path}",
+                "scripts/setup_worktree.sh を実行（main worktree の .env を symlink で共有）",
+            )
+        )
+    envrc_path = root / ".envrc"
+    if (
+        not envrc_path.exists()
+        and not envrc_path.is_symlink()
+        and ((linked_main / ".envrc").is_file() or (root / "copy.envrc").is_file())
+    ):
+        checks.append(
+            Check(
+                "worktree .envrc",
+                "info",
+                "なし（direnv を使う場合は作成する）",
+                "scripts/setup_worktree.sh を実行（main worktree の .envrc または copy.envrc をコピー）",
+            )
+        )
+    return checks
+
+
 def collect_checks(
     root: Path = ROOT,
     env: Mapping[str, str] | None = None,
@@ -478,6 +569,7 @@ def collect_checks(
     build_write_config = _write_database_config if write_database_config is None else write_database_config
     resolve_db_path = _resolve_local_db_path if resolve_local_db_path is None else resolve_local_db_path
     writable = _is_writable if is_writable is None else is_writable
+    linked_main_root = _linked_worktree_main_root(root)
 
     actual_python = _current_python_version() if python_version is None else python_version
     actual_python_label = ".".join(str(v) for v in actual_python)
@@ -600,7 +692,24 @@ def collect_checks(
     else:
         checks.append(Check("実行依存", "ok", "requests / fastapi / rich などが利用可能"))
 
+    if linked_main_root is not None:
+        module_origin = _module_origin("hw_genie")
+        if module_origin is not None:
+            resolved_root = root.resolve()
+            if _is_relative_to(module_origin, resolved_root):
+                checks.append(Check("hw-genie 実行元", "ok", str(module_origin)))
+            else:
+                checks.append(
+                    Check(
+                        "hw-genie 実行元",
+                        "error",
+                        f"この worktree 以外のソースを指している: {module_origin}",
+                        "worktree 専用の .venv を作成し直す（main の .venv を共有しない）: scripts/setup_worktree.sh を実行",
+                    )
+                )
+
     env_path = root / ".env"
+    checks.extend(_worktree_checks(root, linked_main_root, env_path))
     dotenv: dict[str, str] = {}
     env_error: str | None = None
     env_error_message = ""
