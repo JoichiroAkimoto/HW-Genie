@@ -3161,8 +3161,17 @@ def test_generate_with_opencode_retries_transient_failure(monkeypatch):
     sleep.assert_called_once_with(ai_review.OPENCODE_RETRY_DELAY)
 
 
-def test_annotation_safe_strips_newlines():
-    assert ai_review._annotation_safe("line1\nline2\rline3") == "line1 line2 line3"
+def test_single_line_truncate_strips_newlines():
+    assert ai_review._single_line_truncate("line1\nline2\rline3") == "line1 line2 line3"
+
+
+def test_workflow_command_safe_escapes_percent_and_newlines():
+    assert (
+        ai_review._workflow_command_safe("100% done\nnext\rline")
+        == "100%25 done next line"
+    )
+    # 既にエスケープ済みに見える文字列も % を二重化して注入を防ぐ。
+    assert ai_review._workflow_command_safe("x%0Ay") == "x%250Ay"
 
 
 def _run_main_default_priority(
@@ -3172,6 +3181,7 @@ def _run_main_default_priority(
     gemini_error=None,
     opencode_error=None,
     openrouter_failure=False,
+    openrouter_error=None,
     existing_comment=None,
     existing_failure=None,
     openrouter_keys=None,
@@ -3241,7 +3251,14 @@ def _run_main_default_priority(
             mock.patch.object(ai_review, "_generate_with_opencode", side_effect=fake_opencode)
         )
         or_result = (
-            (None, None, None, Exception("OpenRouter exhausted"))
+            (
+                None,
+                None,
+                None,
+                openrouter_error
+                if openrouter_error is not None
+                else Exception("OpenRouter exhausted"),
+            )
             if openrouter_failure
             else (
                 ai_review.OpenRouterResponse(text="OR 本文"),
@@ -3363,8 +3380,134 @@ def test_all_providers_fail_still_publishes_review(tmp_path, monkeypatch, capsys
     failure_review = (tmp_path / "review.md").read_text(encoding="utf-8")
     assert "生成に失敗しました" in failure_review
     assert "opencode/deepseek-v4.1-flash-free 失敗" in failure_review
+    assert "最後のプロバイダエラー: `OpenRouter exhausted`" in failure_review
     out = capsys.readouterr().out
     assert "::warning::AI review skipped" in out
+
+
+def test_redact_secret_text_masks_all_configured_secrets():
+    """失敗理由の表示から重複・部分一致を含む設定済みシークレットをすべてマスクする。"""
+    text = "auth failed: abcdef / abc / key1 / key1"
+    assert (
+        ai_review._redact_secret_text(
+            text, ["abc", "abcdef", "key1", "key1", ""]
+        )
+        == "auth failed: [REDACTED] / [REDACTED] / [REDACTED] / [REDACTED]"
+    )
+    # 置換結果 [REDACTED] の一部に一致するシークレットがあっても再置換しない。
+    assert ai_review._redact_secret_text("abcdef", ["abcdef", "ED"]) == "[REDACTED]"
+    # 空白のみの値は本文中の空白を置換しない。
+    assert ai_review._redact_secret_text("a b c", ["   ", "\t"]) == "a b c"
+
+
+def test_markdown_inline_code_handles_backticks_and_padding():
+    """インラインコード化でバッククォートを動的に増やし、端の空白を保つ。"""
+    assert (
+        ai_review._markdown_inline_code("@user [x](https://example.com)")
+        == "`@user [x](https://example.com)`"
+    )
+    assert ai_review._markdown_inline_code("a `b` c") == "``a `b` c``"
+    assert ai_review._markdown_inline_code("`lead") == "`` `lead ``"
+    assert ai_review._markdown_inline_code(" a ") == "`  a  `"
+    assert ai_review._markdown_inline_code(" ") == "` `"
+    assert ai_review._markdown_inline_code("   ") == "`   `"
+    assert ai_review._markdown_inline_code("") == ""
+
+
+def test_all_providers_fail_redacts_secrets_in_review_and_warning(
+    tmp_path, monkeypatch, capsys
+):
+    """全プロバイダ失敗時の失敗理由で設定済みキーを本文・ログの両方でマスクする。"""
+    with pytest.raises(SystemExit) as excinfo:
+        _run_main_default_priority(
+            tmp_path,
+            monkeypatch,
+            gemini_error=Exception("Gemini exhausted"),
+            opencode_error=[RuntimeError("Go failed"), RuntimeError("Free failed")],
+            openrouter_failure=True,
+            openrouter_error=Exception("auth failed 100%: or-key / secret"),
+        )
+    assert excinfo.value.code == 0
+    failure_review = (tmp_path / "review.md").read_text(encoding="utf-8")
+    out = capsys.readouterr().out
+    assert "or-key" not in failure_review
+    assert "secret" not in failure_review
+    assert "auth failed 100%: [REDACTED] / [REDACTED]" in failure_review
+    assert "100%25" not in failure_review
+    assert "[REDACTED]" in failure_review
+    assert "::warning::Last provider error:" in out
+    assert "or-key" not in out
+    assert "secret" not in out
+    assert "100%25" in out
+    assert "[REDACTED]" in out
+
+
+def test_all_providers_fail_wraps_failure_detail_in_inline_code(
+    tmp_path, monkeypatch, capsys
+):
+    """失敗理由の HTML / Markdown 記法をインラインコード内に閉じ込める。"""
+    detail = "@user <b>boom</b> `tick` [x](https://example.com)"
+    with pytest.raises(SystemExit) as excinfo:
+        _run_main_default_priority(
+            tmp_path,
+            monkeypatch,
+            gemini_error=Exception("Gemini exhausted"),
+            opencode_error=[RuntimeError("Go failed"), RuntimeError("Free failed")],
+            openrouter_failure=True,
+            openrouter_error=Exception(detail),
+        )
+    assert excinfo.value.code == 0
+    failure_review = (tmp_path / "review.md").read_text(encoding="utf-8")
+    expected_code = f"``{detail}``"
+    assert f"最後のプロバイダエラー: {expected_code}" in failure_review
+    out = capsys.readouterr().out
+    assert detail in out
+
+
+def test_all_providers_fail_redacts_secret_across_truncation_boundary(
+    tmp_path, monkeypatch, capsys
+):
+    """1000 文字境界をまたぐシークレットでも部分文字列を本文・ログに残さない。"""
+    long_error = "x" * 998 + "or-key"
+    with pytest.raises(SystemExit) as excinfo:
+        _run_main_default_priority(
+            tmp_path,
+            monkeypatch,
+            gemini_error=Exception("Gemini exhausted"),
+            opencode_error=[RuntimeError("Go failed"), RuntimeError("Free failed")],
+            openrouter_failure=True,
+            openrouter_error=Exception(long_error),
+        )
+    assert excinfo.value.code == 0
+    failure_review = (tmp_path / "review.md").read_text(encoding="utf-8")
+    out = capsys.readouterr().out
+    assert "or-k" not in failure_review
+    assert "or-key" not in failure_review
+    assert "x" * 998 + "[R" in failure_review
+    assert "or-k" not in out
+    assert "or-key" not in out
+    assert "x" * 998 + "[R" in out
+
+
+@pytest.mark.parametrize("empty_error", ["", "   ", " " * 1001 + "boom"])
+def test_all_providers_fail_omits_blank_error_detail(
+    tmp_path, monkeypatch, capsys, empty_error
+):
+    """最後のプロバイダエラーが空・空白のみ（切り詰め後を含む）なら見出し行と警告ログを出さない。"""
+    with pytest.raises(SystemExit) as excinfo:
+        _run_main_default_priority(
+            tmp_path,
+            monkeypatch,
+            gemini_error=Exception("Gemini exhausted"),
+            opencode_error=[RuntimeError("Go failed"), RuntimeError("Free failed")],
+            openrouter_failure=True,
+            openrouter_error=Exception(empty_error),
+        )
+    assert excinfo.value.code == 0
+    failure_review = (tmp_path / "review.md").read_text(encoding="utf-8")
+    assert "最後のプロバイダエラー" not in failure_review
+    out = capsys.readouterr().out
+    assert "::warning::Last provider error:" not in out
 
 
 def test_all_providers_fail_and_publish_failed_exits_1(tmp_path, monkeypatch, capsys):
