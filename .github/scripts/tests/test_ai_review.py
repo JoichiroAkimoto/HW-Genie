@@ -4979,6 +4979,7 @@ def test_generate_with_openrouter_http_error_cleanup_shutdowns_without_close(mon
     monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 0.3)
     entered = threading.Event()
     release = threading.Event()
+    exited = threading.Event()
     sock = mock.MagicMock()
     close_calls: list[str] = []
     cleanup_shutdown_deltas: list[int] = []
@@ -4986,7 +4987,10 @@ def test_generate_with_openrouter_http_error_cleanup_shutdowns_without_close(mon
 
     def blocking_read(n=-1):
         entered.set()
-        release.wait(5.0)
+        try:
+            release.wait(5.0)
+        finally:
+            exited.set()
         raise OSError("released")
 
     inner = types.SimpleNamespace(
@@ -5021,6 +5025,7 @@ def test_generate_with_openrouter_http_error_cleanup_shutdowns_without_close(mon
         assert close_calls == ["close"]
     finally:
         release.set()
+        assert exited.wait(2.0)
 
 
 def test_generate_with_openrouter_http_error_cleanup_no_socket_close_counts(monkeypatch):

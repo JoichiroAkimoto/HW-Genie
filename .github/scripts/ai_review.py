@@ -713,7 +713,8 @@ def _run_with_wallclock(
     ``len(_abandoned_workers) + _active_workers`` が上限未満のときだけ
     ``_active_workers`` を 1 増やして in-flight スロットを予約する。
     上限に達している場合はワーカーを起動せず ``_WallClockExpired`` を送出して
-    FD・スレッド枯渇を防ぐ。予約したカウンタは ``finally`` で必ず 1 減らす。
+    FD・スレッド枯渇を防ぐ。予約したカウンタは ``_abandoned_workers`` への登録と
+    同じロック区間で、それ以外の経路では ``finally`` で 1 減らす。
     登録された daemon ワーカーはリクエスト自身の per-operation timeout 等で
     終了するまで残り得る。
     """
@@ -726,6 +727,7 @@ def _run_with_wallclock(
             raise _WallClockExpired("OpenRouter worker concurrency limit reached")
         _active_workers += 1
 
+    released = False
     try:
         result: list[_T] = []
         errors: list[BaseException] = []
@@ -752,6 +754,8 @@ def _run_with_wallclock(
                         w for w in _abandoned_workers if w.is_alive()
                     ]
                     _abandoned_workers.append(worker)
+                    _active_workers -= 1
+                    released = True
             raise _WallClockExpired("OpenRouter wall-clock deadline exceeded")
         if errors:
             exc = errors[0]
@@ -760,8 +764,9 @@ def _run_with_wallclock(
             raise exc.with_traceback(exc.__traceback__) from None
         return result[0]
     finally:
-        with _abandoned_workers_lock:
-            _active_workers -= 1
+        if not released:
+            with _abandoned_workers_lock:
+                _active_workers -= 1
 
 
 class OpenCodeBudgetExceeded(TimeoutError):
@@ -1553,6 +1558,7 @@ def _generate_with_openrouter(
                         headers: dict = headers,
                         req_timeout: float = req_timeout,
                         deadline_mono: float = deadline_mono,
+                        opened_responses: list[object] = opened_responses,
                     ) -> dict:
                         # ``timeout`` is the per-operation I/O cap clamped to
                         # the remaining wall-clock budget; the watchdog timer is
@@ -1649,6 +1655,7 @@ def _generate_with_openrouter(
                         req: object = req,
                         req_timeout: float = req_timeout,
                         deadline_mono: float = deadline_mono,
+                        opened_responses: list[object] = opened_responses,
                     ) -> dict:
                         with urllib.request.urlopen(req, timeout=req_timeout) as uresp:
                             opened_responses.append(uresp)
