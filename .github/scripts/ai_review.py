@@ -67,6 +67,8 @@ OPENROUTER_FALLBACK_MODELS = [
 ]
 # reasoning トークンは completion 予算にカウントされるため、本文が途中終了しないよう倍増。
 OPENROUTER_DEFAULT_MAX_TOKENS = 16000
+# エラー本文は先頭 500 文字だけ使うため、読み取り量をバイト単位で上限化する。
+OPENROUTER_ERROR_BODY_MAX_BYTES = 2048
 
 # ``reasoning.effort`` 非対応の明記モデル。effort の代わりに enabled + exclude を送る。
 # super-vl は既定 chain には無いが、env 上書き・保険用として保持する。
@@ -626,23 +628,39 @@ def _set_response_socket_timeout(resp: object, timeout: float) -> None:
             pass
 
 
+def _close_response_quietly(resp: object) -> None:
+    """レスポンスの ``close()`` を呼ぶ（失敗は無視する）。"""
+    close = getattr(resp, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
 def _arm_deadline_timer(remaining: float, resp: object) -> threading.Timer:
     """deadline 到達時にレスポンスのソケットを shutdown してブロック中の I/O を解放する。"""
 
     def _cutoff() -> None:
         sock = _response_socket(resp)
-        shutdown = getattr(sock, "shutdown", None)
-        if callable(shutdown):
-            try:
-                shutdown(socket.SHUT_RDWR)
-            except Exception:
-                pass
-        close = getattr(resp, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:
-                pass
+        if sock is not None:
+            if isinstance(sock, socket.socket):
+                # SSLSocket.shutdown() は SSL 状態を書き換えるため、
+                # OS レベルの shutdown のみを base class 経由で呼ぶ。
+                try:
+                    socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                return
+            shutdown = getattr(sock, "shutdown", None)
+            if callable(shutdown):
+                try:
+                    shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                return
+        # ソケットを取得できない場合のみフォールバックとして close する。
+        _close_response_quietly(resp)
 
     timer = threading.Timer(max(remaining, 0.0), _cutoff)
     timer.daemon = True
@@ -1495,6 +1513,10 @@ def _generate_with_openrouter(
                             remaining = deadline_mono - time.monotonic()
                             if remaining <= 0:
                                 raise _openrouter_wallclock_exceeded(last_exc)
+                            _set_response_socket_timeout(
+                                uresp,
+                                min(OPENROUTER_TIMEOUT, max(remaining, 0.001)),
+                            )
                             timer = _arm_deadline_timer(remaining, uresp)
                             try:
                                 status = uresp.status
@@ -1524,61 +1546,68 @@ def _generate_with_openrouter(
                     except OpenRouterBudgetExceeded:
                         raise
                     except Exception as _e:
-                        if time.monotonic() >= deadline_mono:
+                        remaining_now = deadline_mono - time.monotonic()
+                        if remaining_now <= 0:
+                            if isinstance(_e, urllib.error.HTTPError):
+                                _close_response_quietly(_e)
                             err = _openrouter_wallclock_exceeded(
                                 last_exc if last_exc is not None else _e
                             )
                             raise err from _e
                         # ``isinstance`` branch below handles HTTP error
-                        # bodies; the wall-clock gate above handled any
-                        # deadline overrun at exception time, and the error-body
-                        # path rechecks elapsed time below.
+                        # bodies using the remaining time computed above.
                         if isinstance(_e, urllib.error.HTTPError):
                             he = _e
-                            err_remaining = deadline_mono - time.monotonic()
-                            if err_remaining <= 0:
-                                raise _openrouter_wallclock_exceeded(
-                                    last_exc if last_exc is not None else he
-                                )
-                            _set_response_socket_timeout(
-                                he,
-                                min(OPENROUTER_TIMEOUT, max(err_remaining, 0.001)),
-                            )
-                            timer = _arm_deadline_timer(err_remaining, he)
-                            err_body = ""
                             try:
-                                # Error body is small; reads inherit the
-                                # socket timeout clamped to the remaining
-                                # wall-clock budget, and the watchdog timer
-                                # covers reads that start before the deadline.
-                                err_chunks: list[bytes] = []
-                                while True:
-                                    chunk = he.read(8192)
-                                    if not chunk:
-                                        break
-                                    err_chunks.append(chunk)
+                                _set_response_socket_timeout(
+                                    he,
+                                    min(OPENROUTER_TIMEOUT, max(remaining_now, 0.001)),
+                                )
+                                timer = _arm_deadline_timer(remaining_now, he)
+                                err_body = ""
+                                try:
+                                    # Error body is small; reads inherit the
+                                    # socket timeout clamped to the remaining
+                                    # wall-clock budget, the watchdog timer
+                                    # covers reads that start before the deadline,
+                                    # and the total read is bounded in bytes.
+                                    err_chunks: list[bytes] = []
+                                    err_total = 0
+                                    while err_total < OPENROUTER_ERROR_BODY_MAX_BYTES:
+                                        chunk = he.read(
+                                            min(
+                                                8192,
+                                                OPENROUTER_ERROR_BODY_MAX_BYTES - err_total,
+                                            )
+                                        )
+                                        if not chunk:
+                                            break
+                                        err_chunks.append(chunk)
+                                        err_total += len(chunk)
+                                        if time.monotonic() >= deadline_mono:
+                                            raise _openrouter_wallclock_exceeded(
+                                                last_exc if last_exc is not None else he
+                                            )
                                     if time.monotonic() >= deadline_mono:
                                         raise _openrouter_wallclock_exceeded(
                                             last_exc if last_exc is not None else he
                                         )
-                                if time.monotonic() >= deadline_mono:
-                                    raise _openrouter_wallclock_exceeded(
-                                        last_exc if last_exc is not None else he
-                                    )
-                                err_body = b"".join(err_chunks).decode(
-                                    "utf-8", errors="replace"
-                                )[:500]
-                            except OpenRouterBudgetExceeded:
-                                raise
-                            except Exception as exc:
-                                if time.monotonic() >= deadline_mono:
-                                    err = _openrouter_wallclock_exceeded(
-                                        last_exc if last_exc is not None else he
-                                    )
-                                    raise err from exc
-                                err_body = str(he)
+                                    err_body = b"".join(err_chunks).decode(
+                                        "utf-8", errors="replace"
+                                    )[:500]
+                                except OpenRouterBudgetExceeded:
+                                    raise
+                                except Exception as exc:
+                                    if time.monotonic() >= deadline_mono:
+                                        err = _openrouter_wallclock_exceeded(
+                                            last_exc if last_exc is not None else he
+                                        )
+                                        raise err from exc
+                                    err_body = str(he)
+                                finally:
+                                    _cancel_deadline_timer(timer)
                             finally:
-                                _cancel_deadline_timer(timer)
+                                _close_response_quietly(he)
                             err = Exception(f"OpenRouter API Error {he.code}: {err_body}")
                             err.code = he.code  # type: ignore[attr-defined]
                             raise err from he
