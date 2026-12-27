@@ -1404,14 +1404,16 @@ def _generate_with_openrouter(
             # Per-key wall-clock gate: do not send the next key once the
             # deadline has past. Uses the fixed deadline (not a recomputed
             # one) so retries cannot extend the wall-clock budget.
-            if time.monotonic() >= deadline_mono:
+            remaining = deadline_mono - time.monotonic()
+            if remaining <= 0:
                 raise _openrouter_wallclock_exceeded(last_exc)
+            req_timeout = min(OPENROUTER_TIMEOUT, max(remaining, 0.001))
             # 送信直前の attempt ログ（key 別成功ログと揃えた形式）。
             # key ゲートを通過した初回キーでのみ出し、ゲート即打ち切り時は出さない。
             if not attempt_logged:
                 print(
                     f"OpenRouter attempt {attempt + 1}/{attempts} "
-                    f"(model={model_name}, timeout={OPENROUTER_TIMEOUT:.1f}s)"
+                    f"(model={model_name}, timeout={req_timeout:.1f}s)"
                 )
                 attempt_logged = True
             try:
@@ -1437,10 +1439,6 @@ def _generate_with_openrouter(
 
                 if has_httpx:
                     assert _httpx is not None
-                    remaining = deadline_mono - time.monotonic()
-                    if remaining <= 0:
-                        raise _openrouter_wallclock_exceeded(last_exc)
-                    req_timeout = min(OPENROUTER_TIMEOUT, max(remaining, 0.001))
                     # ``timeout`` is the per-operation I/O cap clamped to the
                     # remaining wall-clock budget; the watchdog timer is armed
                     # once the response exists and closes it at the deadline so
@@ -1460,10 +1458,24 @@ def _generate_with_openrouter(
                             try:
                                 status = resp.status_code
                                 chunks: list[bytes] = []
+                                body_total = 0
                                 for chunk in resp.iter_bytes():
+                                    if status >= 400:
+                                        remaining_bytes = (
+                                            OPENROUTER_ERROR_BODY_MAX_BYTES - body_total
+                                        )
+                                        if remaining_bytes <= 0:
+                                            break
+                                        chunk = chunk[:remaining_bytes]
                                     chunks.append(chunk)
+                                    body_total += len(chunk)
                                     if time.monotonic() >= deadline_mono:
                                         raise _openrouter_wallclock_exceeded(last_exc)
+                                    if (
+                                        status >= 400
+                                        and body_total >= OPENROUTER_ERROR_BODY_MAX_BYTES
+                                    ):
+                                        break
                                 body_text = b"".join(chunks).decode(
                                     "utf-8", errors="replace"
                                 )
@@ -1504,10 +1516,6 @@ def _generate_with_openrouter(
                         headers=headers,
                         method="POST",
                     )
-                    remaining = deadline_mono - time.monotonic()
-                    if remaining <= 0:
-                        raise _openrouter_wallclock_exceeded(last_exc)
-                    req_timeout = min(OPENROUTER_TIMEOUT, max(remaining, 0.001))
                     try:
                         with urllib.request.urlopen(req, timeout=req_timeout) as uresp:
                             remaining = deadline_mono - time.monotonic()

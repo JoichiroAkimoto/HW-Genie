@@ -4265,6 +4265,78 @@ def test_generate_with_openrouter_urllib_timeout_clamped_to_remaining(monkeypatc
     responses[1].sock.settimeout.assert_called_once_with(50.0)
 
 
+def test_generate_with_openrouter_httpx_error_body_overshoot_is_capped(monkeypatch):
+    """上限を超える単一チャンクでも保持本文を上限バイト数に切り詰める。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 500.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    resp = mock.MagicMock()
+    resp.status_code = 400
+    resp.raise_for_status.return_value = None
+    consumed = {"n": 0}
+
+    def fake_iter_bytes():
+        consumed["n"] += 1
+        yield b"x" * 4096
+        consumed["n"] += 1
+        yield b"y"
+
+    resp.iter_bytes.side_effect = fake_iter_bytes
+    ctx = mock.MagicMock()
+    ctx.__enter__.return_value = resp
+    ctx.__exit__.return_value = False
+    seen = {}
+    real_loads = ai_review.json.loads
+
+    def fake_loads(text):
+        seen["length"] = len(text)
+        return real_loads(text)
+
+    monkeypatch.setattr(ai_review.json, "loads", fake_loads)
+    start = datetime.datetime.now(datetime.timezone.utc)
+    with mock.patch("httpx.stream", return_value=ctx):
+        with pytest.raises(Exception, match="invalid JSON"):
+            ai_review._generate_with_openrouter(
+                "openrouter/free",
+                "p",
+                "s",
+                ["key"],
+                start_time=start,
+                max_attempts=1,
+            )
+    assert consumed["n"] == 1
+    assert seen["length"] == ai_review.OPENROUTER_ERROR_BODY_MAX_BYTES
+
+
+def test_generate_with_openrouter_logs_clamped_timeout(monkeypatch, capsys):
+    """attempt ログには clamp 後の実際の送信 timeout を表示する。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 120.0)
+    monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(ai_review.time, "monotonic", lambda: clock["now"])
+    real_budget_allows = ai_review._budget_allows
+
+    def budget_allows_advancing(*args, **kwargs):
+        # attempt ゲート通過時に deadline（1120）まで残り 50 秒へ進める。
+        clock["now"] = 1070.0
+        return real_budget_allows(*args, **kwargs)
+
+    monkeypatch.setattr(ai_review, "_budget_allows", budget_allows_advancing)
+    ok = _openrouter_stream_mock(
+        {"choices": [{"message": {"content": "ok"}}], "usage": {}}
+    )
+    start = datetime.datetime.now(datetime.timezone.utc)
+    with mock.patch("httpx.stream", return_value=ok) as stream:
+        resp = ai_review._generate_with_openrouter(
+            "openrouter/free", "p", "s", ["key"], start_time=start
+        )
+    assert resp.text == "ok"
+    assert stream.call_args.kwargs["timeout"] == 50.0
+    out = capsys.readouterr().out
+    assert "OpenRouter attempt 1/6 (model=openrouter/free, timeout=50.0s)" in out
+
+
 def test_generate_with_openrouter_urllib_http_error_body_timeout_clamped(monkeypatch):
     """HTTPError 本文読み取り前にソケットタイムアウトを残時間で clamp する。"""
     import urllib.error
