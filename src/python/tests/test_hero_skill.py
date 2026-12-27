@@ -3198,9 +3198,8 @@ def test_run_skill_up_watch_final_read_skill_error_still_fails_after_later_succe
 def test_run_skill_up_watch_note_reflects_latest_failure_across_rounds(
     mock_client, mock_sleep, capsys
 ):
-    from hw_genie.runner import summarize_skill
-
     """先の周回の失敗が残っていても Note 列に最新のエラー理由を出す。"""
+    from hw_genie.runner import summarize_skill
     client, mock_call = mock_client
     heroes = _heroes_payload(_hero(1, skills={10: 129, 11: 130, 12: 130, 13: 130}))
     mock_call.side_effect = [
@@ -3236,9 +3235,8 @@ def test_run_skill_up_watch_note_reflects_latest_failure_across_rounds(
 
 
 def test_merge_watch_round_write_error_and_final_read_failure_records_both():
-    from hw_genie.commands.hero_skill import _merge_watch_round
-
     """同一周回の最終再読失敗を error に採用し、書き込みエラーは details と failed に残す。"""
+    from hw_genie.commands.hero_skill import _merge_watch_round
     aggregate = SkillRunResult()
     round_result = SkillRunResult(
         points_before=1,
