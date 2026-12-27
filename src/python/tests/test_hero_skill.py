@@ -3162,6 +3162,52 @@ def test_run_skill_up_watch_final_read_unexpected_exception_keeps_partial_and_co
     assert result.is_failure
 
 
+def test_run_skill_up_watch_final_read_exception_tracks_confirmed_targets_across_rounds(
+    mock_client, mock_sleep
+):
+    client, mock_call = mock_client
+    snap_one = _heroes_payload(
+        _hero(1, skills={10: 129, 11: 130, 12: 130, 13: 130}),
+        _hero(2, skills={20: 129, 21: 130, 22: 130, 23: 130}),
+    )
+    snap_two = _heroes_payload(
+        _hero(1, skills={10: 130, 11: 130, 12: 130, 13: 130}),
+        _hero(2, skills={20: 129, 21: 130, 22: 130, 23: 130}),
+    )
+    after_two = _heroes_payload(
+        _hero(1, skills={10: 130, 11: 130, 12: 130, 13: 130}),
+        _hero(2, skills={20: 130, 21: 130, 22: 130, 23: 130}),
+    )
+    mock_call.side_effect = [
+        _res(_state_detail(snap_one, points=2, gold=100)),
+        _upgrade_ok(),
+        RuntimeError("final boom"),
+        _res(_state_detail(snap_two, points=1, gold=70)),
+        _upgrade_ok(),
+        _res(_state_detail(after_two, points=0, gold=40)),
+    ]
+
+    result = run_skill_up_watch(
+        client,
+        account_alias="Alice",
+        limit=1,
+        max_runs=2,
+        wait=lambda seconds: False,
+        should_stop=lambda: False,
+        clock=lambda: 0.0,
+    )
+
+    assert result.rounds == 2
+    assert result.upgrades == 2
+    assert result.targets == 2
+    assert result.heroes == 2
+    assert result.points_before == 2
+    assert result.points_after == 0
+    assert result.failed == 1
+    assert result.error is not None and "final boom" in result.error
+    assert result.is_failure
+
+
 def test_skill_up_pending_interrupt_opt_in_only(capsys):
     from hw_genie import runner
     from hw_genie.main import _build_run_log_summary, _run_log_account_failure

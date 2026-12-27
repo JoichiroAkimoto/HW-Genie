@@ -789,7 +789,10 @@ def _run_skill_up_core(
             print(f"  {Emojis.WARNING}final state read failed: {exc}")
         except Exception as exc:
             # 予期せぬ例外は単発の失敗（例外伝播）として扱いつつ、watch が
-            # 確定済みの部分結果を保持できるよう例外に部分結果を添付する。
+            # 確定済みの部分結果と対象スキル・ヒーローを保持できるよう反映して添付する。
+            _record_tracked_changes(
+                set(confirmed_changes), target_tracker, hero_tracker
+            )
             setattr(exc, "partial_result", result)
             raise
     else:
