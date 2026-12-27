@@ -1850,11 +1850,25 @@ def _annotation_safe(text: object) -> str:
 def _redact_secret_text(text: str, secrets: list[str]) -> str:
     """本文中の API キー等のシークレットをマスクする。"""
     # 長いキーを優先し、置換結果（[REDACTED]）が再置換されないよう単一パスで行う。
-    patterns = sorted({s for s in secrets if s}, key=len, reverse=True)
+    # 空白のみの値は本文中の空白を置換してしまうため除外する。
+    patterns = sorted({s for s in secrets if s.strip()}, key=len, reverse=True)
     if not patterns:
         return text
     pattern = "|".join(re.escape(s) for s in patterns)
     return re.sub(pattern, "[REDACTED]", text)
+
+
+def _markdown_inline_code(text: str) -> str:
+    """テキストを Markdown のインラインコードとして安全に埋め込む。"""
+    if not text:
+        return ""
+    runs = [len(m) for m in re.findall(r"`+", text)]
+    fence = "`" * ((max(runs) if runs else 0) + 1)
+    needs_pad = bool(text.strip()) and (
+        text.startswith(("`", " ")) or text.endswith(("`", " "))
+    )
+    pad = " " if needs_pad else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
 
 
 def _strip_ansi(text: str) -> str:
@@ -1884,7 +1898,7 @@ def _sanitize_review_output(text: str, api_key: str) -> str:
         else:
             break
     body = "\n".join(lines[start:end]).strip()
-    return body.replace(api_key, "[REDACTED]") if api_key else body
+    return _redact_secret_text(body, [api_key])
 
 
 def _time_left_seconds(start_time: datetime.datetime) -> float:
@@ -2130,7 +2144,7 @@ def _generate_with_opencode(
                 raise
             if proc.returncode != 0:
                 full_detail = (proc.stderr or proc.stdout or "").strip()
-                detail = full_detail.replace(api_key, "[REDACTED]")[:1000]
+                detail = _redact_secret_text(full_detail, [api_key])[:1000]
                 err = RuntimeError(f"opencode run failed (exit {proc.returncode}): {detail}")
                 last_exc = err
                 if attempt < len(attempts) - 1 and _is_opencode_transient(full_detail):
@@ -3380,7 +3394,7 @@ def main():
             failure_detail = ""
             if safe_error is not None:
                 failure_detail = (
-                    f"\n> 最後のプロバイダエラー: {html.escape(safe_error, quote=False)}"
+                    f"\n> 最後のプロバイダエラー: {_markdown_inline_code(safe_error)}"
                 )
             response = OpenCodeResponse(
                 text=(

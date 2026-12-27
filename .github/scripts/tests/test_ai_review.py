@@ -3371,7 +3371,7 @@ def test_all_providers_fail_still_publishes_review(tmp_path, monkeypatch, capsys
     failure_review = (tmp_path / "review.md").read_text(encoding="utf-8")
     assert "生成に失敗しました" in failure_review
     assert "opencode/deepseek-v4.1-flash-free 失敗" in failure_review
-    assert "最後のプロバイダエラー: OpenRouter exhausted" in failure_review
+    assert "最後のプロバイダエラー: `OpenRouter exhausted`" in failure_review
     out = capsys.readouterr().out
     assert "::warning::AI review skipped" in out
 
@@ -3387,6 +3387,22 @@ def test_redact_secret_text_masks_all_configured_secrets():
     )
     # 置換結果 [REDACTED] の一部に一致するシークレットがあっても再置換しない。
     assert ai_review._redact_secret_text("abcdef", ["abcdef", "ED"]) == "[REDACTED]"
+    # 空白のみの値は本文中の空白を置換しない。
+    assert ai_review._redact_secret_text("a b c", ["   ", "\t"]) == "a b c"
+
+
+def test_markdown_inline_code_handles_backticks_and_padding():
+    """インラインコード化でバッククォートを動的に増やし、端の空白を保つ。"""
+    assert (
+        ai_review._markdown_inline_code("@user [x](https://example.com)")
+        == "`@user [x](https://example.com)`"
+    )
+    assert ai_review._markdown_inline_code("a `b` c") == "``a `b` c``"
+    assert ai_review._markdown_inline_code("`lead") == "`` `lead ``"
+    assert ai_review._markdown_inline_code(" a ") == "`  a  `"
+    assert ai_review._markdown_inline_code(" ") == "` `"
+    assert ai_review._markdown_inline_code("   ") == "`   `"
+    assert ai_review._markdown_inline_code("") == ""
 
 
 def test_all_providers_fail_redacts_secrets_in_review_and_warning(
@@ -3414,10 +3430,11 @@ def test_all_providers_fail_redacts_secrets_in_review_and_warning(
     assert "[REDACTED]" in out
 
 
-def test_all_providers_fail_escapes_html_in_failure_detail(
+def test_all_providers_fail_wraps_failure_detail_in_inline_code(
     tmp_path, monkeypatch, capsys
 ):
-    """失敗理由に含まれる HTML 特殊文字を失敗レビュー本文でエスケープする。"""
+    """失敗理由の HTML / Markdown 記法をインラインコード内に閉じ込める。"""
+    detail = "@user <b>boom</b> `tick` [x](https://example.com)"
     with pytest.raises(SystemExit) as excinfo:
         _run_main_default_priority(
             tmp_path,
@@ -3425,13 +3442,14 @@ def test_all_providers_fail_escapes_html_in_failure_detail(
             gemini_error=Exception("Gemini exhausted"),
             opencode_error=[RuntimeError("Go failed"), RuntimeError("Free failed")],
             openrouter_failure=True,
-            openrouter_error=Exception("<b>boom</b> & more"),
+            openrouter_error=Exception(detail),
         )
     assert excinfo.value.code == 0
     failure_review = (tmp_path / "review.md").read_text(encoding="utf-8")
-    assert "&lt;b&gt;boom&lt;/b&gt; &amp; more" in failure_review
+    expected_code = f"``{detail}``"
+    assert f"最後のプロバイダエラー: {expected_code}" in failure_review
     out = capsys.readouterr().out
-    assert "<b>boom</b> & more" in out
+    assert detail in out
 
 
 def test_all_providers_fail_redacts_secret_across_truncation_boundary(
