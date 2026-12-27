@@ -1830,7 +1830,7 @@ def _opencode_variant(model_info: dict, effort: str | None) -> tuple[str | None,
         if OPENCODE_VARIANT_RE.match(requested):
             return requested, f"{requested} （--effort 指定）"
         print(
-            f"::warning::Unsafe --effort {_annotation_safe(requested)} was ignored; "
+            f"::warning::Unsafe --effort {_workflow_command_safe(requested)} was ignored; "
             "using the model default."
         )
         requested = None
@@ -1845,6 +1845,12 @@ def _opencode_variant(model_info: dict, effort: str | None) -> tuple[str | None,
 def _annotation_safe(text: object) -> str:
     """GitHub Actions のアノテーション用に改行を無害化する。"""
     return str(text).replace("\r", " ").replace("\n", " ")[:1000]
+
+
+def _workflow_command_safe(text: object) -> str:
+    """GitHub Actions の workflow command 用に % と改行をエスケープする。"""
+    safe = str(text).replace("\r", " ").replace("\n", " ")
+    return safe[:1000].replace("%", "%25")
 
 
 def _redact_secret_text(text: str, secrets: list[str]) -> str:
@@ -3157,7 +3163,7 @@ def main():
                 # タイムアウト等）は既定の Gemini 連鎖へ落としてレビューを止めない。
                 print(
                     "::warning::OpenCode review failed "
-                    f"({_annotation_safe(oe)}); falling back to Gemini/OpenRouter."
+                    f"({_workflow_command_safe(oe)}); falling back to Gemini/OpenRouter."
                 )
                 reset_to_gemini_chain()
                 print(f"Using model (fallback): {model_key} ({model_name})")
@@ -3312,7 +3318,7 @@ def main():
                     break
                 print(
                     "::warning::OpenCode fallback failed "
-                    f"({_annotation_safe(oe)}); trying next model."
+                    f"({_workflow_command_safe(oe)}); trying next model."
                 )
 
         # 3) 最後に OpenRouter の無料モデルへフォールバック
@@ -3386,10 +3392,12 @@ def main():
             safe_error: str | None = None
             if last_exc is not None:
                 # 切り詰めより先にマスクし、境界をまたぐシークレットも漏らさない。
-                safe_error = _annotation_safe(
-                    _redact_secret_text(str(last_exc), secrets)
+                redacted_error = _redact_secret_text(str(last_exc), secrets)
+                safe_error = _annotation_safe(redacted_error)
+                print(
+                    f"::warning::Last provider error: "
+                    f"{_workflow_command_safe(redacted_error)}"
                 )
-                print(f"::warning::Last provider error: {safe_error}")
             print("::warning::All providers failed; publishing a failure review comment.")
             failure_detail = ""
             if safe_error is not None:

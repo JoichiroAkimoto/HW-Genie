@@ -3165,6 +3165,15 @@ def test_annotation_safe_strips_newlines():
     assert ai_review._annotation_safe("line1\nline2\rline3") == "line1 line2 line3"
 
 
+def test_workflow_command_safe_escapes_percent_and_newlines():
+    assert (
+        ai_review._workflow_command_safe("100% done\nnext\rline")
+        == "100%25 done next line"
+    )
+    # 既にエスケープ済みに見える文字列も % を二重化して注入を防ぐ。
+    assert ai_review._workflow_command_safe("x%0Ay") == "x%250Ay"
+
+
 def _run_main_default_priority(
     tmp_path,
     monkeypatch,
@@ -3416,17 +3425,20 @@ def test_all_providers_fail_redacts_secrets_in_review_and_warning(
             gemini_error=Exception("Gemini exhausted"),
             opencode_error=[RuntimeError("Go failed"), RuntimeError("Free failed")],
             openrouter_failure=True,
-            openrouter_error=Exception("auth failed: or-key / secret"),
+            openrouter_error=Exception("auth failed 100%: or-key / secret"),
         )
     assert excinfo.value.code == 0
     failure_review = (tmp_path / "review.md").read_text(encoding="utf-8")
     out = capsys.readouterr().out
     assert "or-key" not in failure_review
     assert "secret" not in failure_review
+    assert "auth failed 100%: [REDACTED] / [REDACTED]" in failure_review
+    assert "100%25" not in failure_review
     assert "[REDACTED]" in failure_review
     assert "::warning::Last provider error:" in out
     assert "or-key" not in out
     assert "secret" not in out
+    assert "100%25" in out
     assert "[REDACTED]" in out
 
 
