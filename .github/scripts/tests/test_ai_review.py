@@ -3551,6 +3551,28 @@ def test_openrouter_fallback_budget_trims_models_and_attempts(
     assert "OpenCode 予算不足 → OpenRouter" in review
 
 
+@pytest.mark.parametrize(("time_left", "expected_budget"), [(600.0, 300.0), (200.0, 170.0)])
+def test_main_openrouter_fallback_passes_total_budget_seconds(
+    tmp_path, monkeypatch, time_left, expected_budget
+):
+    """main の OpenRouter フォールバックは or_budget を総予算として渡す。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_FALLBACK_BUDGET", 300.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: time_left)
+    or_calls = []
+    with pytest.raises(SystemExit) as excinfo:
+        _run_main_default_priority(
+            tmp_path,
+            monkeypatch,
+            gemini_error=Exception("Gemini exhausted"),
+            opencode_error=[RuntimeError("Go failed"), RuntimeError("Free failed")],
+            openrouter_failure=True,
+            or_calls=or_calls,
+        )
+    assert excinfo.value.code == 0
+    assert len(or_calls) == 1
+    assert or_calls[0][1]["budget_seconds"] == expected_budget
+
+
 def test_opencode_budget_exhausted_without_openrouter_keys_reports_timeout_end(
     tmp_path, monkeypatch
 ):
@@ -3937,6 +3959,71 @@ def test_run_openrouter_pass_forwards_budget_kwargs():
     assert calls == ["a"]
     assert seen_kwargs["start_time"] is start
     assert seen_kwargs["reserve_seconds"] == 42.0
+
+
+def test_run_openrouter_pass_total_budget_is_shared_across_models(monkeypatch):
+    """budget_seconds は全モデル・全パスで共有し、尽きたら次モデルを試さない。"""
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(ai_review.time, "monotonic", lambda: clock["now"])
+    seen: list[float | None] = []
+
+    def fake_generate(model, prompt, sys_instr, keys, reasoning_effort=None, **kwargs):
+        seen.append(kwargs.get("budget_seconds"))
+        clock["now"] += 5.0
+        raise Exception(f"{model} failed")
+
+    with mock.patch.object(ai_review, "_generate_with_openrouter", fake_generate):
+        resp, model, used_effort, exc = ai_review._run_openrouter_pass(
+            ["a", "b"],
+            "p",
+            "s",
+            ["k"],
+            "high",
+            budget_seconds=3.0,
+        )
+    assert resp is None and model is None and used_effort is None
+    assert seen == [3.0]
+    assert isinstance(exc, ai_review.OpenRouterBudgetExceeded)
+    assert isinstance(exc.last_error, Exception)
+    assert "a failed" in str(exc.last_error)
+
+
+def test_generate_with_openrouter_budget_seconds_caps_wallclock(monkeypatch):
+    """ジョブ残時間が長くても budget_seconds で応答取得の壁時超過を打ち切る。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
+    monkeypatch.setattr(ai_review, "_time_left_seconds", lambda _s: 600.0)
+    entered = threading.Event()
+    release = threading.Event()
+    exited = threading.Event()
+
+    def hanging_stream(*args, **kwargs):
+        entered.set()
+        try:
+            release.wait(5.0)
+        finally:
+            exited.set()
+        raise AssertionError("stream should have been released")
+
+    started = time.monotonic()
+    try:
+        with mock.patch("httpx.stream", side_effect=hanging_stream) as stream:
+            with pytest.raises(ai_review.OpenRouterBudgetExceeded) as excinfo:
+                ai_review._generate_with_openrouter(
+                    "openrouter/free",
+                    "p",
+                    "s",
+                    ["key"],
+                    start_time=datetime.datetime.now(datetime.timezone.utc),
+                    max_attempts=1,
+                    budget_seconds=0.3,
+                )
+        assert time.monotonic() - started < 2.0
+        assert entered.wait(1.5)
+        assert stream.call_count == 1
+        assert isinstance(excinfo.value.last_error, TimeoutError)
+    finally:
+        release.set()
+        assert exited.wait(2.0)
 
 
 def test_run_openrouter_pass_builtin_timeouterror_is_normal_error():
