@@ -55,12 +55,39 @@ if [ "$git_dir" = "$git_common_dir" ]; then
   exit 1
 fi
 
-main_root=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
+worktree_list=$(git worktree list --porcelain)
+first_record_is_bare=0
+while IFS= read -r line; do
+  if [ -z "$line" ]; then
+    break
+  fi
+  if [ "$line" = "bare" ]; then
+    first_record_is_bare=1
+  fi
+done <<EOF
+$worktree_list
+EOF
+if [ "$first_record_is_bare" -eq 1 ]; then
+  echo "error: main worktree が bare リポジトリです。通常の main worktree から linked worktree を作成して実行してください" >&2
+  exit 1
+fi
+main_root=$(printf '%s\n' "$worktree_list" | sed -n '1s/^worktree //p')
 if [ -z "$main_root" ] || [ ! -d "$main_root" ]; then
   echo "error: main worktree を特定できません" >&2
   exit 1
 fi
 main_root=$(cd "$main_root" && pwd -P)
+
+if [ "$DO_SYNC" -eq 1 ]; then
+  if [ -L .venv ]; then
+    echo "error: .venv がシンボリックリンクです。main worktree の .venv を共有しないため unlink .venv してから再実行してください" >&2
+    exit 1
+  fi
+  if [ -e .venv ] && [ ! -d .venv ]; then
+    echo "error: .venv がディレクトリではありません。unlink .venv してから再実行してください" >&2
+    exit 1
+  fi
+fi
 
 if [ -L .env ] && [ ! -e .env ]; then
   echo "error: .env が壊れたシンボリックリンクです。unlink .env してから再実行してください" >&2
@@ -127,15 +154,6 @@ run_in_project_env() {
     return 1
   fi
 }
-
-if [ -L .venv ]; then
-  echo "error: .venv がシンボリックリンクです。main worktree の .venv を共有しないため unlink .venv してから再実行してください" >&2
-  exit 1
-fi
-if [ -e .venv ] && [ ! -d .venv ]; then
-  echo "error: .venv がディレクトリではありません。unlink .venv してから再実行してください" >&2
-  exit 1
-fi
 
 echo "… worktree 専用の .venv を uv sync --locked --group ci で準備します"
 if ! run_in_project_env uv sync --locked --group ci; then

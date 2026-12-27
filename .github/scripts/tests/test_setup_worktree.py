@@ -154,9 +154,13 @@ def test_setup_worktree_links_env_copies_envrc_and_syncs(tmp_path):
     assert env_path.resolve() == (main / ".env").resolve()
     assert (worktree / ".envrc").read_text(encoding="utf-8") == "# custom main envrc\n"
     calls = _calls(tmp_path / "calls.log")
+    resolved_worktree = worktree.resolve()
     assert "direnv allow ." in calls
-    assert f"direnv exec {worktree} uv sync --locked --group ci" in calls
-    assert any(call.startswith(f"direnv exec {worktree} uv run --locked --group ci python -c") for call in calls)
+    assert f"direnv exec {resolved_worktree} uv sync --locked --group ci" in calls
+    assert any(
+        call.startswith(f"direnv exec {resolved_worktree} uv run --locked --group ci python -c")
+        for call in calls
+    )
     assert "完了:" in result.stdout
 
 
@@ -360,6 +364,7 @@ def test_setup_worktree_rejects_directory_envrc(tmp_path):
 def test_setup_worktree_rejects_venv_symlink(tmp_path):
     main, worktree = _make_repositories(tmp_path)
     (main / ".env").write_text("SECRET=main\n", encoding="utf-8")
+    (main / ".envrc").write_text("# main envrc\n", encoding="utf-8")
     (main / ".venv").mkdir()
     (worktree / ".venv").symlink_to(main / ".venv")
 
@@ -367,12 +372,18 @@ def test_setup_worktree_rejects_venv_symlink(tmp_path):
 
     assert result.returncode == 1
     assert "unlink .venv" in result.stderr
-    assert not any("uv sync" in call for call in _calls(tmp_path / "calls.log"))
+    assert not (worktree / ".env").exists()
+    assert not (worktree / ".env").is_symlink()
+    assert not (worktree / ".envrc").exists()
+    calls = _calls(tmp_path / "calls.log")
+    assert not any("uv sync" in call for call in calls)
+    assert not any(call.startswith("direnv allow") for call in calls)
 
 
 def test_setup_worktree_rejects_non_directory_venv(tmp_path):
     main, worktree = _make_repositories(tmp_path)
     (main / ".env").write_text("SECRET=main\n", encoding="utf-8")
+    (main / ".envrc").write_text("# main envrc\n", encoding="utf-8")
     (worktree / ".venv").write_text("not a directory\n", encoding="utf-8")
 
     result = _run_setup(worktree, tmp_path)
@@ -380,7 +391,64 @@ def test_setup_worktree_rejects_non_directory_venv(tmp_path):
     assert result.returncode == 1
     assert ".venv がディレクトリではありません" in result.stderr
     assert "unlink .venv" in result.stderr
-    assert not any("uv sync" in call for call in _calls(tmp_path / "calls.log"))
+    assert not (worktree / ".env").exists()
+    assert not (worktree / ".env").is_symlink()
+    assert not (worktree / ".envrc").exists()
+    calls = _calls(tmp_path / "calls.log")
+    assert not any("uv sync" in call for call in calls)
+    assert not any(call.startswith("direnv allow") for call in calls)
+
+
+def test_setup_worktree_no_sync_skips_venv_check(tmp_path):
+    main, worktree = _make_repositories(tmp_path)
+    (main / ".env").write_text("SECRET=main\n", encoding="utf-8")
+    (main / ".venv").mkdir()
+    (worktree / ".venv").symlink_to(main / ".venv")
+
+    result = _run_setup(worktree, tmp_path, "--no-sync")
+
+    assert result.returncode == 0, result.stderr
+    assert (worktree / ".env").is_symlink()
+    assert "--no-sync" in result.stdout
+
+
+def test_setup_worktree_rejects_bare_main_repository(tmp_path):
+    source = tmp_path / "source"
+    (source / "scripts").mkdir(parents=True)
+    shutil.copy2(SCRIPT, source / "scripts" / "setup_worktree.sh")
+    (source / "copy.envrc").write_text("# template envrc\n", encoding="utf-8")
+    fake_package = source / "src" / "python" / "hw_genie"
+    fake_package.mkdir(parents=True)
+    (fake_package / "__init__.py").write_text("", encoding="utf-8")
+    _run_git("init", "-b", "main", cwd=source)
+    _run_git("config", "user.email", "test@example.com", cwd=source)
+    _run_git("config", "user.name", "Test User", cwd=source)
+    _run_git("add", ".", cwd=source)
+    _run_git("commit", "-m", "init", cwd=source)
+    bare = tmp_path / "bare.git"
+    _run_git("clone", "--bare", str(source), str(bare), cwd=tmp_path)
+    (bare / ".env").write_text("SECRET=bare\n", encoding="utf-8")
+    worktree = tmp_path / "wt"
+    _run_git(
+        f"--git-dir={bare}",
+        "worktree",
+        "add",
+        "-b",
+        "feature",
+        str(worktree),
+        "main",
+        cwd=tmp_path,
+    )
+
+    result = _run_setup(worktree, tmp_path)
+
+    assert result.returncode == 1
+    assert "main worktree が bare リポジトリです" in result.stderr
+    assert not (worktree / ".env").exists()
+    assert not (worktree / ".env").is_symlink()
+    assert not (worktree / ".envrc").exists()
+    calls = _calls(tmp_path / "calls.log")
+    assert not any(call.startswith("uv ") or " uv " in call for call in calls)
 
 
 def test_setup_worktree_help_prints_usage(tmp_path):
@@ -523,9 +591,16 @@ def test_setup_worktree_without_direnv_uses_uv_or_nix(tmp_path, tool):
 
     assert result.returncode == 0, result.stderr
     calls = _calls(log)
+    resolved_worktree = worktree.resolve()
     if tool == "uv":
         assert "uv sync --locked --group ci" in calls
         assert any(call.startswith("uv run --locked --group ci python -c") for call in calls)
     else:
-        assert any(call.startswith(f"nix develop {worktree} --command uv sync --locked --group ci") for call in calls)
-        assert any(call.startswith(f"nix develop {worktree} --command uv run --locked --group ci python -c") for call in calls)
+        assert any(
+            call.startswith(f"nix develop {resolved_worktree} --command uv sync --locked --group ci")
+            for call in calls
+        )
+        assert any(
+            call.startswith(f"nix develop {resolved_worktree} --command uv run --locked --group ci python -c")
+            for call in calls
+        )

@@ -1433,10 +1433,13 @@ def _make_linked_worktree_fixture(tmp_path: Path) -> tuple[Path, Path]:
 def test_collect_checks_reports_linked_worktree_environment_hints(tmp_path, monkeypatch):
     module = _doctor(monkeypatch)
     main, worktree = _make_linked_worktree_fixture(tmp_path)
-    origin = worktree / "src" / "python" / "hw_genie" / "__init__.py"
-    monkeypatch.setattr(module, "_module_origin", lambda name: origin)
+    origin = (worktree / "src" / "python" / "hw_genie" / "__init__.py").resolve()
 
-    checks = module.collect_checks(root=worktree, env=_local_env(worktree))
+    checks = module.collect_checks(
+        root=worktree,
+        env=_local_env(worktree),
+        module_origin_check=lambda name: origin,
+    )
     names = _checks_by_name(checks)
 
     assert names["worktree .env"].status == "info"
@@ -1451,10 +1454,13 @@ def test_collect_checks_reports_linked_worktree_environment_hints(tmp_path, monk
 def test_collect_checks_reports_wrong_worktree_import_origin(tmp_path, monkeypatch):
     module = _doctor(monkeypatch)
     main, worktree = _make_linked_worktree_fixture(tmp_path)
-    origin = main / "src" / "python" / "hw_genie" / "__init__.py"
-    monkeypatch.setattr(module, "_module_origin", lambda name: origin)
+    origin = (main / "src" / "python" / "hw_genie" / "__init__.py").resolve()
 
-    checks = module.collect_checks(root=worktree, env=_local_env(worktree))
+    checks = module.collect_checks(
+        root=worktree,
+        env=_local_env(worktree),
+        module_origin_check=lambda name: origin,
+    )
     names = _checks_by_name(checks)
 
     assert names["hw-genie 実行元"].status == "error"
@@ -1465,9 +1471,12 @@ def test_collect_checks_reports_wrong_worktree_import_origin(tmp_path, monkeypat
 
 def test_collect_checks_does_not_add_worktree_hints_outside_worktree(tmp_path, monkeypatch):
     module = _doctor(monkeypatch)
-    monkeypatch.setattr(module, "_module_origin", lambda name: None)
 
-    checks = module.collect_checks(root=tmp_path, env=_local_env(tmp_path))
+    checks = module.collect_checks(
+        root=tmp_path,
+        env=_local_env(tmp_path),
+        module_origin_check=lambda name: None,
+    )
     names = _checks_by_name(checks)
 
     assert "worktree .env" not in names
@@ -1481,10 +1490,13 @@ def test_collect_checks_skips_worktree_hints_when_env_and_envrc_exist(tmp_path, 
     (main / ".envrc").write_text("# main envrc\n", encoding="utf-8")
     (worktree / ".env").symlink_to(main / ".env")
     (worktree / ".envrc").write_text("# worktree envrc\n", encoding="utf-8")
-    origin = worktree / "src" / "python" / "hw_genie" / "__init__.py"
-    monkeypatch.setattr(module, "_module_origin", lambda name: origin)
+    origin = (worktree / "src" / "python" / "hw_genie" / "__init__.py").resolve()
 
-    checks = module.collect_checks(root=worktree, env=_local_env(worktree))
+    checks = module.collect_checks(
+        root=worktree,
+        env=_local_env(worktree),
+        module_origin_check=lambda name: origin,
+    )
     names = _checks_by_name(checks)
 
     assert "worktree .env" not in names
@@ -1497,9 +1509,12 @@ def test_collect_checks_worktree_envrc_hint_uses_main_envrc_without_copy_envrc(t
     main, worktree = _make_linked_worktree_fixture(tmp_path)
     (worktree / "copy.envrc").unlink()
     (main / ".envrc").write_text("# main envrc\n", encoding="utf-8")
-    monkeypatch.setattr(module, "_module_origin", lambda name: None)
 
-    checks = module.collect_checks(root=worktree, env=_local_env(worktree))
+    checks = module.collect_checks(
+        root=worktree,
+        env=_local_env(worktree),
+        module_origin_check=lambda name: None,
+    )
     names = _checks_by_name(checks)
 
     assert names["worktree .envrc"].status == "info"
@@ -1509,10 +1524,15 @@ def test_collect_checks_worktree_envrc_hint_uses_main_envrc_without_copy_envrc(t
 def test_collect_checks_rejects_import_origin_in_worktree_venv(tmp_path, monkeypatch):
     module = _doctor(monkeypatch)
     main, worktree = _make_linked_worktree_fixture(tmp_path)
-    origin = worktree / ".venv" / "lib" / "python3.15" / "site-packages" / "hw_genie" / "__init__.py"
-    monkeypatch.setattr(module, "_module_origin", lambda name: origin)
+    origin = (
+        worktree / ".venv" / "lib" / "python3.15" / "site-packages" / "hw_genie" / "__init__.py"
+    ).resolve()
 
-    checks = module.collect_checks(root=worktree, env=_local_env(worktree))
+    checks = module.collect_checks(
+        root=worktree,
+        env=_local_env(worktree),
+        module_origin_check=lambda name: origin,
+    )
     names = _checks_by_name(checks)
 
     assert names["hw-genie 実行元"].status == "error"
@@ -1525,9 +1545,12 @@ def test_collect_checks_reports_shared_worktree_venv_symlink(tmp_path, monkeypat
     main, worktree = _make_linked_worktree_fixture(tmp_path)
     (main / ".venv").mkdir()
     (worktree / ".venv").symlink_to(main / ".venv")
-    monkeypatch.setattr(module, "_module_origin", lambda name: None)
 
-    checks = module.collect_checks(root=worktree, env=_local_env(worktree))
+    checks = module.collect_checks(
+        root=worktree,
+        env=_local_env(worktree),
+        module_origin_check=lambda name: None,
+    )
     names = _checks_by_name(checks)
 
     assert names["worktree .venv"].status == "error"
@@ -1539,12 +1562,75 @@ def test_collect_checks_reports_non_directory_worktree_venv(tmp_path, monkeypatc
     module = _doctor(monkeypatch)
     main, worktree = _make_linked_worktree_fixture(tmp_path)
     (worktree / ".venv").write_text("not a directory\n", encoding="utf-8")
-    monkeypatch.setattr(module, "_module_origin", lambda name: None)
 
-    checks = module.collect_checks(root=worktree, env=_local_env(worktree))
+    checks = module.collect_checks(
+        root=worktree,
+        env=_local_env(worktree),
+        module_origin_check=lambda name: None,
+    )
     names = _checks_by_name(checks)
 
     assert names["worktree .venv"].status == "error"
     assert "ディレクトリではない" in names["worktree .venv"].message
     assert "シンボリックリンク" not in names["worktree .venv"].message
     assert "unlink .venv" in names["worktree .venv"].hint
+
+
+def test_collect_checks_falls_back_to_database_module_origin(tmp_path, monkeypatch):
+    module = _doctor(monkeypatch)
+    main, worktree = _make_linked_worktree_fixture(tmp_path)
+    fallback_origin = (
+        worktree / "src" / "python" / "hw_genie" / "core" / "database.py"
+    ).resolve()
+    requested: list[str] = []
+
+    def origin_for(name: str) -> Path | None:
+        requested.append(name)
+        if name == "hw_genie.core.database":
+            return fallback_origin
+        return None
+
+    checks = module.collect_checks(
+        root=worktree,
+        env=_local_env(worktree),
+        module_origin_check=origin_for,
+    )
+    names = _checks_by_name(checks)
+
+    assert requested == ["hw_genie", "hw_genie.core.database"]
+    assert names["hw-genie 実行元"].status == "ok"
+    assert str(fallback_origin) in names["hw-genie 実行元"].message
+
+
+def test_collect_checks_reports_undeterminable_worktree_origin_when_db_module_available(
+    tmp_path, monkeypatch
+):
+    module = _doctor(monkeypatch)
+    main, worktree = _make_linked_worktree_fixture(tmp_path)
+
+    checks = module.collect_checks(
+        root=worktree,
+        env=_local_env(worktree),
+        module_origin_check=lambda name: None,
+    )
+    names = _checks_by_name(checks)
+
+    assert names["hw-genie DB モジュール"].status == "ok"
+    assert names["hw-genie 実行元"].status == "error"
+    assert "ファイルパスを特定できない" in names["hw-genie 実行元"].message
+
+
+def test_collect_checks_skips_origin_check_when_db_module_unavailable(tmp_path, monkeypatch):
+    module = _doctor(monkeypatch)
+    main, worktree = _make_linked_worktree_fixture(tmp_path)
+
+    checks = module.collect_checks(
+        root=worktree,
+        env=_local_env(worktree),
+        module_check=lambda name: name != "hw_genie.core.database",
+        module_origin_check=lambda name: None,
+    )
+    names = _checks_by_name(checks)
+
+    assert names["hw-genie DB モジュール"].status == "error"
+    assert "hw-genie 実行元" not in names

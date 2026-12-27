@@ -299,19 +299,19 @@ uv sync --locked
 
 ### worktree での開発
 
-`git worktree` の作業ツリーには `.env` / `.envrc` / `.venv` / `data/` の中身など未追跡・gitignore 対象が無く、Nix / direnv 環境の `uv` や `hw-genie` がそのままでは使えない。worktree のルートで次を実行すると、main worktree の設定を引き継ぎつつ worktree 専用の `.venv` を準備する。
+`git worktree` の作業ツリーには `.env` / `.envrc` / `.venv` / `data/` の中身など未追跡・gitignore 対象がありません。そのため Nix / direnv 環境の `uv` や `hw-genie` はそのままでは使えません。worktree のルートで次を実行すると、main worktree の設定を引き継ぎつつ worktree 専用の `.venv` を準備します。
 
 ```bash
 ./scripts/setup_worktree.sh
 ```
 
-- スクリプトは main worktree の `.env` に symlink を張る（`--copy-env` でコピー）。既存の `.env` / `.envrc` は変更しない。
-- `.envrc` は main worktree のもの、無ければ `copy.envrc` からコピーし、`direnv` があれば `direnv allow .` を実行する。
-- `direnv` / `uv` / `nix` の利用可能な経路で `uv sync --locked --group ci` を実行し、`hw_genie` がこの worktree のソースを import することを確認する。`--no-sync` で依存同期と import 元確認を省略できる。
-- 実行後はシェルを開き直すか `direnv reload` して `.venv` を有効化し、`make doctor` と `uv run hw-genie --version` などで確認する。
-- **main worktree の `.venv` や `data/` を共有しない**。`.venv` を共有すると editable install が main のソースを実行し、`data/` を共有すると WAL・ロック・スキーマ差で壊れる恐れがある。worktree のローカル DB は初回の `sync` と任意のコマンド 1 回で初期化される（[db-inspect](.agents/skills/db-inspect/SKILL.md)）。
-- `.env` は main と共有されるため、worktree から書き込むと main に反映される。`.env` に書かれたキーはシェル環境変数より優先される。独立した設定が必要なら `--copy-env` を使う。不要になった worktree では `unlink .env`（コピーの場合は `ls -la .env` で実体を確認してから削除）で解除し、`rm` で main の `.env` を誤削除しないよう注意する。
-- main / worktree の並行実行・アカウント単位の制約は [AGENTS.md](AGENTS.md)（複数アカウント・複数タスク）を参照。
+- スクリプトは main worktree の `.env` に symlink を張ります（`--copy-env` でコピー）。既存の `.env` / `.envrc` は変更しません。
+- `.envrc` は main worktree のもの、無ければ `copy.envrc` からコピーし、`direnv` があれば `direnv allow .` を実行します。
+- `direnv` / `uv` / `nix` の利用可能な経路で `uv sync --locked --group ci` を実行し、`hw_genie` がこの worktree のソースを import することを確認します。`--no-sync` で依存同期と import 元確認を省略できます。
+- 実行後はシェルを開き直すか `direnv reload` して `.venv` を有効化し、`make doctor` と `uv run hw-genie --version` などで確認してください。
+- **main worktree の `.venv` や `data/` を共有しないでください**。`.venv` を共有すると editable install が main のソースを実行し、`data/` を共有すると WAL・ロック・スキーマ差で壊れる恐れがあります。worktree のローカル DB は初回の `sync` と任意のコマンド 1 回で初期化されます（[db-inspect](.agents/skills/db-inspect/SKILL.md)）。
+- `.env` は main と共有されるため、worktree から書き込むと main に反映されます。`.env` に書かれたキーはシェル環境変数より優先されます。独立した設定が必要なら `--copy-env` を使ってください。不要になった worktree では `unlink .env`（コピーの場合は `ls -la .env` で実体を確認してから削除）で解除し、`rm` で main の `.env` を誤削除しないよう注意してください。
+- main / worktree の並行実行・アカウント単位の制約は [AGENTS.md](AGENTS.md)（複数アカウント・複数タスク）を参照してください。
 
 ### Docker での実行 (推奨)
 

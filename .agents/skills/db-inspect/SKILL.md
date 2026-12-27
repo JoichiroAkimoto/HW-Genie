@@ -9,7 +9,7 @@ description: HW-Genie のデータベース（Turso クラウド / ローカル�
 
 - 本プロジェクトのルートディレクトリにいること
 - `.env` に `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`、またはリモート URL 形式の `DATABASE_URL` が設定されていること（通常は既に設定済み）
-- **worktree / 新規クローンで動かす場合**: `.env` は `.gitignore` 済みのため checkout に含まれない。main worktree の `.env` へのシンボリックリンクを貼るか、環境変数として注入する（`.env` が存在すると `.env` に記載された `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` が優先されるため、これらを注入で上書きするのは `.env` が無い場合のみ。`.env` に無いキーは注入可能。下記「worktree での準備」）
+- **worktree / 新規クローンで動かす場合**: `.env` は `.gitignore` 済みのため checkout に含まれない。linked worktree では `./scripts/setup_worktree.sh` を実行するか main worktree の `.env` へのシンボリックリンクを張る。新規クローンでは `.env.example` から `.env` を作成するか環境変数として注入する（`.env` が存在すると `.env` に記載された `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` が優先されるため、これらを注入で上書きするのは `.env` が無い場合のみ。`.env` に無いキーは注入可能。下記「worktree / 新規クローンでの準備」）
 
 ## DB 構成
 
@@ -25,10 +25,10 @@ Turso Cloud (hw-genie-db)  ←→  ローカルレプリカ
 | `accounts` | プレイヤーアカウント情報（レベル、ゴールド、エネルギー等） |
 | `account_configs` | アカウント別の Key-Value 設定（認証ヘッダー、レイド状態等） |
 
-## worktree での準備
+## worktree / 新規クローンでの準備
 
-`git worktree` の作業ツリーには `.env` が無いため、worktree のルートで `./scripts/setup_worktree.sh` を実行するか、main worktree の `.env` に symlink を張ってください。セットアップ手順と注意点は [README の worktree での開発](../../../README.md#worktree-での開発) を参照してください。
-
+- **linked worktree**: 作業ツリーには `.env` が無いため、worktree のルートで `./scripts/setup_worktree.sh` を実行するか、main worktree の `.env` に symlink を張ってください。セットアップ手順と注意点は [README の worktree での開発](../../../README.md#worktree-での開発) を参照してください。
+- **新規クローン**: リポジトリルートで `.env.example` をコピーして `.env` を作成するか、必要な環境変数（`TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` またはリモート URL 形式の `DATABASE_URL`）をシェルから注入してください。手順は [README のクイックスタート](../../../README.md#クイックスタート) を参照してください。
 - `core/database.py` は `.env` に記載されたキーのみを `os.environ` に上書きします（`.env` 読み込み処理）。そのため symlink / コピーした `.env` が存在する場合、`.env` 記載のキー（`DATABASE_URL` / `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` 等）はシェルから上書きしても効きません。独立した設定を使う場合は `--copy-env` または `cp` でコピーした `.env` を直接編集してください。一方、`.env` に載っていないキー（例: `TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` / `TURSO_SYNC_INTERVAL`）は `.env` が存在してもシェルから注入できます。
 - `find_pkg_root`（`core/utils.py`、`PKG_ROOT` として公開）は worktree の `.git` ファイル（`gitdir:` ポインタ）にも対応しているため、リンクを貼れば DB パス解決は worktree 内で正しく動きます。
 

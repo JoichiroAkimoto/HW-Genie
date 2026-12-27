@@ -563,6 +563,7 @@ def collect_checks(
     env: Mapping[str, str] | None = None,
     *,
     module_check: Callable[[str], bool] | None = None,
+    module_origin_check: Callable[[str], Path | None] | None = None,
     uv_check: Callable[[Mapping[str, str] | None], str | None] | None = None,
     uv_python_check: Callable[[str, Mapping[str, str] | None], bool | None] | None = None,
     database_config: Callable[[Mapping[str, str]], tuple[str, Mapping[str, Any]]] | None = None,
@@ -574,6 +575,7 @@ def collect_checks(
     checks: list[Check] = []
     current_env = os.environ if env is None else env
     check_module = _module_available if module_check is None else module_check
+    get_module_origin = _module_origin if module_origin_check is None else module_origin_check
     get_uv_version = _uv_version if uv_check is None else uv_check
     check_uv_python = _uv_python_available if uv_python_check is None else uv_python_check
     build_config = _database_config if database_config is None else database_config
@@ -704,7 +706,9 @@ def collect_checks(
         checks.append(Check("実行依存", "ok", "requests / fastapi / rich などが利用可能"))
 
     if linked_main_root is not None:
-        module_origin = _module_origin("hw_genie")
+        module_origin = get_module_origin("hw_genie")
+        if module_origin is None:
+            module_origin = get_module_origin("hw_genie.core.database")
         if module_origin is not None:
             src_root = root.resolve() / "src" / "python"
             if module_origin.is_relative_to(src_root):
@@ -718,6 +722,15 @@ def collect_checks(
                         "worktree 専用の .venv を作成し直す（main の .venv を共有しない）: scripts/setup_worktree.sh を実行",
                     )
                 )
+        elif check_module("hw_genie.core.database"):
+            checks.append(
+                Check(
+                    "hw-genie 実行元",
+                    "error",
+                    "hw_genie のファイルパスを特定できない",
+                    "worktree 専用の .venv を作成し直す（main の .venv を共有しない）: scripts/setup_worktree.sh を実行",
+                )
+            )
 
     env_path = root / ".env"
     checks.extend(_worktree_checks(root, linked_main_root, env_path))
