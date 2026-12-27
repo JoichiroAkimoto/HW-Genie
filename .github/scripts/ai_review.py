@@ -12,8 +12,10 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
+from typing import TypeVar
 from urllib.parse import quote
 
 from google import genai
@@ -672,6 +674,41 @@ def _cancel_deadline_timer(timer: threading.Timer) -> None:
     """deadline タイマーを停止し、発火中のコールバック完了を待つ。"""
     timer.cancel()
     timer.join(timeout=1.0)
+
+
+_T = TypeVar("_T")
+
+
+class _WallClockExpired(Exception):
+    """応答ヘッダ到着前を含むリクエスト待機の壁時超過を通知する内部例外。"""
+
+
+def _run_with_wallclock(timeout: float, fn: Callable[[], _T]) -> _T:
+    """daemon スレッドで fn を実行し、指定秒数の壁時超過で呼び出し元の待機を打ち切る。
+
+    httpx の per-operation timeout や urllib の各ホップは単一の wall-clock
+    上限ではないため、レスポンスヘッダ到着前の接続・送信待ちも含めて
+    呼び出し元は deadline で待機をやめ例外を受け取る。打ち切ったワーカーは
+    daemon として残り、リクエスト自身の per-operation timeout 等で終了する
+    まで継続し得る（watchdog はレスポンス取得後のみ）。
+    """
+    result: list[_T] = []
+    errors: list[BaseException] = []
+
+    def _target() -> None:
+        try:
+            result.append(fn())
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=_target, daemon=True)
+    worker.start()
+    worker.join(timeout=max(timeout, 0.0))
+    if worker.is_alive():
+        raise _WallClockExpired("OpenRouter wall-clock deadline exceeded")
+    if errors:
+        raise errors[0]
+    return result[0]
 
 
 class OpenCodeBudgetExceeded(TimeoutError):
@@ -1368,10 +1405,13 @@ def _generate_with_openrouter(
     # Per-operation I/O cap vs wall-clock deadline (per
     # ``_generate_with_openrouter`` call): each request's ``timeout`` is
     # clamped to the remaining deadline (bounded above by
-    # ``OPENROUTER_TIMEOUT`` per I/O operation), so response acquisition is
-    # bounded per operation rather than by a single hard deadline. Once a
-    # response exists, the deadline is rechecked, a watchdog timer shuts down
-    # its socket at the deadline (so blocked reads cannot run past it), and
+    # ``OPENROUTER_TIMEOUT`` per I/O operation). Response acquisition
+    # (connect/send/headers) runs under ``_run_with_wallclock`` so the caller's
+    # wait is cut off at the deadline. An abandoned worker is left as a daemon
+    # and may continue until its own per-operation timeouts finish; the socket
+    # watchdog is armed only after response headers arrive. Once headers
+    # arrive, the deadline is rechecked, the watchdog timer shuts down the
+    # socket at the deadline (so blocked reads cannot run past it), and
     # chunked reads check it after every chunk. The deadline gates all
     # attempts and keys of this call and is computed once from time-left here
     # so per-attempt / per-key gates share one monotonic reference.
@@ -1439,11 +1479,19 @@ def _generate_with_openrouter(
 
                 if has_httpx:
                     assert _httpx is not None
-                    # ``timeout`` is the per-operation I/O cap clamped to the
-                    # remaining wall-clock budget; the watchdog timer is armed
-                    # once the response exists and closes it at the deadline so
-                    # blocked reads are cut off even between chunks.
-                    try:
+
+                    def _request_httpx(
+                        last_exc: Exception | None = last_exc,
+                        payload: dict = payload,
+                        headers: dict = headers,
+                        req_timeout: float = req_timeout,
+                        deadline_mono: float = deadline_mono,
+                    ) -> dict:
+                        # ``timeout`` is the per-operation I/O cap clamped to
+                        # the remaining wall-clock budget; the watchdog timer is
+                        # armed once the response exists and closes it at the
+                        # deadline so blocked reads are cut off even between
+                        # chunks.
                         with _httpx.stream(
                             "POST",
                             OPENROUTER_API_URL,
@@ -1496,8 +1544,18 @@ def _generate_with_openrouter(
                                     ) from je
                             finally:
                                 _cancel_deadline_timer(timer)
+                        return data
+
+                    try:
+                        data = _run_with_wallclock(
+                            max(0.001, deadline_mono - time.monotonic()),
+                            _request_httpx,
+                        )
                     except OpenRouterBudgetExceeded:
                         raise
+                    except _WallClockExpired as _e:
+                        err = _openrouter_wallclock_exceeded(last_exc)
+                        raise err from _e
                     except Exception as _e:
                         if time.monotonic() >= deadline_mono:
                             err = _openrouter_wallclock_exceeded(
@@ -1516,7 +1574,13 @@ def _generate_with_openrouter(
                         headers=headers,
                         method="POST",
                     )
-                    try:
+
+                    def _request_urllib(
+                        last_exc: Exception | None = last_exc,
+                        req: object = req,
+                        req_timeout: float = req_timeout,
+                        deadline_mono: float = deadline_mono,
+                    ) -> dict:
                         with urllib.request.urlopen(req, timeout=req_timeout) as uresp:
                             remaining = deadline_mono - time.monotonic()
                             if remaining <= 0:
@@ -1551,8 +1615,18 @@ def _generate_with_openrouter(
                                 data = json.loads(body_text)
                             finally:
                                 _cancel_deadline_timer(timer)
+                        return data
+
+                    try:
+                        data = _run_with_wallclock(
+                            max(0.001, deadline_mono - time.monotonic()),
+                            _request_urllib,
+                        )
                     except OpenRouterBudgetExceeded:
                         raise
+                    except _WallClockExpired as _e:
+                        err = _openrouter_wallclock_exceeded(last_exc)
+                        raise err from _e
                     except Exception as _e:
                         remaining_now = deadline_mono - time.monotonic()
                         if remaining_now <= 0:
@@ -1572,8 +1646,12 @@ def _generate_with_openrouter(
                                     min(OPENROUTER_TIMEOUT, max(remaining_now, 0.001)),
                                 )
                                 timer = _arm_deadline_timer(remaining_now, he)
-                                err_body = ""
-                                try:
+
+                                def _read_error_body(
+                                    last_exc: Exception | None = last_exc,
+                                    he: object = he,
+                                    deadline_mono: float = deadline_mono,
+                                ) -> str:
                                     # Error body is small; reads inherit the
                                     # socket timeout clamped to the remaining
                                     # wall-clock budget, the watchdog timer
@@ -1600,9 +1678,20 @@ def _generate_with_openrouter(
                                         raise _openrouter_wallclock_exceeded(
                                             last_exc if last_exc is not None else he
                                         )
-                                    err_body = b"".join(err_chunks).decode(
+                                    return b"".join(err_chunks).decode(
                                         "utf-8", errors="replace"
                                     )[:500]
+
+                                err_body = ""
+                                try:
+                                    err_body = _run_with_wallclock(
+                                        max(0.001, deadline_mono - time.monotonic()),
+                                        _read_error_body,
+                                    )
+                                except _WallClockExpired as exc:
+                                    raise _openrouter_wallclock_exceeded(
+                                        last_exc if last_exc is not None else he
+                                    ) from exc
                                 except OpenRouterBudgetExceeded:
                                     raise
                                 except Exception as exc:

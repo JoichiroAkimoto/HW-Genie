@@ -8,6 +8,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import types
 from contextlib import ExitStack
@@ -4332,6 +4333,116 @@ def test_generate_with_openrouter_urllib_wallclock_cutoff(monkeypatch):
             assert chunked.read_calls == 1
 
 
+def test_generate_with_openrouter_httpx_pre_header_wallclock_cutoff(monkeypatch):
+    """応答ヘッダ到着前にブロックしても wall-clock 超過で呼び出し元を打ち切る。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 0.3)
+    entered = threading.Event()
+    release = threading.Event()
+    exited = threading.Event()
+
+    def hanging_stream(*args, **kwargs):
+        entered.set()
+        try:
+            release.wait(5.0)
+        finally:
+            exited.set()
+        raise AssertionError("stream should have been released after cutoff")
+
+    started = time.monotonic()
+    try:
+        with mock.patch("httpx.stream", side_effect=hanging_stream) as stream:
+            with pytest.raises(ai_review.OpenRouterBudgetExceeded) as excinfo:
+                ai_review._generate_with_openrouter(
+                    "openrouter/free", "p", "s", ["key"], max_attempts=1
+                )
+        assert time.monotonic() - started < 2.0
+        assert entered.wait(1.5)
+        assert stream.call_count == 1
+        assert isinstance(excinfo.value.last_error, TimeoutError)
+        assert isinstance(excinfo.value.__cause__, ai_review._WallClockExpired)
+    finally:
+        release.set()
+        assert exited.wait(2.0)
+
+
+def test_generate_with_openrouter_urllib_pre_header_wallclock_cutoff(monkeypatch):
+    """urllib 経路でも応答待ちのブロックを wall-clock 超過で打ち切る。"""
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 0.3)
+    entered = threading.Event()
+    release = threading.Event()
+    exited = threading.Event()
+
+    def hanging_urlopen(*args, **kwargs):
+        entered.set()
+        try:
+            release.wait(5.0)
+        finally:
+            exited.set()
+        raise AssertionError("urlopen should have been released after cutoff")
+
+    started = time.monotonic()
+    try:
+        with mock.patch.dict(sys.modules, {"httpx": None}):
+            with mock.patch(
+                "urllib.request.urlopen", side_effect=hanging_urlopen
+            ) as urlopen:
+                with pytest.raises(ai_review.OpenRouterBudgetExceeded) as excinfo:
+                    ai_review._generate_with_openrouter(
+                        "openrouter/free", "p", "s", ["key"], max_attempts=1
+                    )
+        assert time.monotonic() - started < 2.0
+        assert entered.wait(1.5)
+        assert urlopen.call_count == 1
+        assert isinstance(excinfo.value.last_error, TimeoutError)
+        assert isinstance(excinfo.value.__cause__, ai_review._WallClockExpired)
+    finally:
+        release.set()
+        assert exited.wait(2.0)
+
+
+def test_run_with_wallclock_returns_value_and_propagates_error():
+    """_run_with_wallclock は正常値を返し、worker の例外を再送出する。"""
+    assert ai_review._run_with_wallclock(1.0, lambda: 42) == 42
+
+    def fail():
+        raise ValueError("boom")
+
+    with pytest.raises(ValueError, match="boom"):
+        ai_review._run_with_wallclock(1.0, fail)
+
+    class Fatal(BaseException):
+        pass
+
+    def fatal():
+        raise Fatal("fatal")
+
+    with pytest.raises(Fatal, match="fatal"):
+        ai_review._run_with_wallclock(1.0, fatal)
+
+
+def test_run_with_wallclock_times_out_and_cleans_up_worker():
+    """_run_with_wallclock は timeout で _WallClockExpired を送出する。"""
+    entered = threading.Event()
+    release = threading.Event()
+    exited = threading.Event()
+
+    def block():
+        entered.set()
+        try:
+            release.wait(5.0)
+        finally:
+            exited.set()
+        return 1
+
+    try:
+        with pytest.raises(ai_review._WallClockExpired):
+            ai_review._run_with_wallclock(0.2, block)
+        assert entered.wait(1.5)
+    finally:
+        release.set()
+        assert exited.wait(2.0)
+
+
 def test_generate_with_openrouter_httpx_timeout_clamped_to_remaining(monkeypatch):
     """残時間が OPENROUTER_TIMEOUT より短いリクエストは timeout を残時間で clamp する。"""
     monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
@@ -4541,6 +4652,58 @@ def test_generate_with_openrouter_httpx_response_after_deadline_aborts(monkeypat
             )
     assert stream.call_count == 1
     ctx.__enter__.return_value.iter_bytes.assert_not_called()
+
+
+def test_generate_with_openrouter_urllib_http_error_body_wallclock_cutoff(monkeypatch):
+    """HTTPError 本文読み取りのブロックも wall-clock 超過で打ち切る。"""
+    import urllib.error
+
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 0.3)
+    entered = threading.Event()
+    release = threading.Event()
+    exited = threading.Event()
+    closed = {"value": False}
+
+    def blocking_read(n=-1):
+        entered.set()
+        try:
+            release.wait(5.0)
+        finally:
+            exited.set()
+        raise OSError("released")
+
+    inner = types.SimpleNamespace(
+        read=blocking_read,
+        close=lambda: closed.update(value=True),
+    )
+    he = urllib.error.HTTPError("http://example.invalid", 429, "rate", {}, inner)
+    timers = []
+    real_arm_deadline_timer = ai_review._arm_deadline_timer
+
+    def recording_timer(seconds, resp):
+        timer = real_arm_deadline_timer(seconds, resp)
+        timers.append(timer)
+        return timer
+
+    monkeypatch.setattr(ai_review, "_arm_deadline_timer", recording_timer)
+    started = time.monotonic()
+    try:
+        with mock.patch.dict(sys.modules, {"httpx": None}):
+            with mock.patch("urllib.request.urlopen", side_effect=he):
+                with pytest.raises(ai_review.OpenRouterBudgetExceeded) as excinfo:
+                    ai_review._generate_with_openrouter(
+                        "openrouter/free", "p", "s", ["key"], max_attempts=1
+                    )
+        assert time.monotonic() - started < 2.0
+        assert entered.wait(1.5)
+        assert excinfo.value.last_error is he
+        assert isinstance(excinfo.value.__cause__, ai_review._WallClockExpired)
+        assert closed["value"] is True
+        assert timers
+        assert all(timer.finished.is_set() for timer in timers)
+    finally:
+        release.set()
+        assert exited.wait(2.0)
 
 
 def test_generate_with_openrouter_urllib_http_error_body_cutoff_becomes_budget(monkeypatch):
