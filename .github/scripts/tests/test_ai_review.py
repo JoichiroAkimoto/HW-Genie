@@ -3161,8 +3161,8 @@ def test_generate_with_opencode_retries_transient_failure(monkeypatch):
     sleep.assert_called_once_with(ai_review.OPENCODE_RETRY_DELAY)
 
 
-def test_annotation_safe_strips_newlines():
-    assert ai_review._annotation_safe("line1\nline2\rline3") == "line1 line2 line3"
+def test_single_line_truncate_strips_newlines():
+    assert ai_review._single_line_truncate("line1\nline2\rline3") == "line1 line2 line3"
 
 
 def test_workflow_command_safe_escapes_percent_and_newlines():
@@ -3493,7 +3493,7 @@ def test_all_providers_fail_redacts_secret_across_truncation_boundary(
 def test_all_providers_fail_omits_blank_error_detail(
     tmp_path, monkeypatch, capsys, empty_error
 ):
-    """最後のプロバイダエラーが空・空白のみなら本文の見出し行を出さない。"""
+    """最後のプロバイダエラーが空・空白のみなら本文の見出し行と警告ログを出さない。"""
     with pytest.raises(SystemExit) as excinfo:
         _run_main_default_priority(
             tmp_path,
@@ -3507,7 +3507,7 @@ def test_all_providers_fail_omits_blank_error_detail(
     failure_review = (tmp_path / "review.md").read_text(encoding="utf-8")
     assert "最後のプロバイダエラー" not in failure_review
     out = capsys.readouterr().out
-    assert "::warning::Last provider error:" in out
+    assert "::warning::Last provider error:" not in out
 
 
 def test_all_providers_fail_and_publish_failed_exits_1(tmp_path, monkeypatch, capsys):

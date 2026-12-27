@@ -1842,7 +1842,7 @@ def _opencode_variant(model_info: dict, effort: str | None) -> tuple[str | None,
     return variant, f"{variant} {annotation}{note}".strip()
 
 
-def _annotation_safe(text: object) -> str:
+def _single_line_truncate(text: object) -> str:
     """ログ・Markdown 本文用に改行を空白化し 1000 文字に切り詰める。
 
     GitHub Actions の workflow command には ``_workflow_command_safe`` を使う。
@@ -2918,14 +2918,14 @@ def main():
     comment_model = _parse_comment_option(additional_context, "model")
     if comment_model:
         if not _is_safe_comment_option(comment_model):
-            print(f"Error: unsafe --model value '{_annotation_safe(comment_model)}'.", file=sys.stderr)
+            print(f"Error: unsafe --model value '{_single_line_truncate(comment_model)}'.", file=sys.stderr)
             sys.exit(1)
         model_key = comment_model
     thinking_effort = _parse_comment_option(additional_context, "effort")
     if thinking_effort:
         if not _is_safe_comment_option(thinking_effort):
             print(
-                f"Error: unsafe --effort value '{_annotation_safe(thinking_effort)}'.",
+                f"Error: unsafe --effort value '{_single_line_truncate(thinking_effort)}'.",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -3397,11 +3397,12 @@ def main():
                 # 切り詰めより先にマスクし、境界をまたぐシークレットも漏らさない。
                 redacted_error = _redact_secret_text(str(last_exc), secrets)
                 # Markdown 本文では % を保持する（workflow command は別途エスケープ）。
-                safe_error = _annotation_safe(redacted_error)
-                print(
-                    f"::warning::Last provider error: "
-                    f"{_workflow_command_safe(redacted_error)}"
-                )
+                safe_error = _single_line_truncate(redacted_error)
+                if redacted_error.strip():
+                    print(
+                        f"::warning::Last provider error: "
+                        f"{_workflow_command_safe(redacted_error)}"
+                    )
             print("::warning::All providers failed; publishing a failure review comment.")
             failure_detail = ""
             if safe_error and safe_error.strip():
