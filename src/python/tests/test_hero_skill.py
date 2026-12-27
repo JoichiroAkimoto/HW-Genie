@@ -2792,9 +2792,6 @@ def test_merge_watch_round_final_read_skipped_gold_depends_on_upgrades():
         SkillRunResult(
             points_before=2,
             deficit_before=2,
-            spendable_deficit=2,
-            points_after=2,
-            deficit_after=2,
             final_read_skipped=True,
         ),
         tracking=tracking,
