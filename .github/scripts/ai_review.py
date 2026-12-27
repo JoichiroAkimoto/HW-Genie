@@ -5,6 +5,7 @@ import io
 import json
 import os
 import random
+import signal
 import re
 import socket
 import subprocess
@@ -2076,6 +2077,110 @@ def _strip_ansi(text: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
 
 
+def _kill_process_group_quietly(pgid: int) -> None:
+    """独立プロセスグループを強制終了する（POSIX で killpg がある場合のみ）。"""
+    killpg = getattr(os, "killpg", None)
+    if killpg is None:
+        return
+    try:
+        killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _run_opencode_subprocess(
+    cmd: list[str],
+    *,
+    capture_output: bool,
+    text: bool,
+    encoding: str,
+    timeout: float,
+    env: dict[str, str],
+    check: bool,
+    cwd: str,
+    stdin: int,
+) -> subprocess.CompletedProcess[str]:
+    """OpenCode CLI を独立プロセスグループで実行し、後始末を行う。
+
+    OpenCode CLI 本体終了後も子プロセスが残る場合（孤児プロセス）を防ぐため、
+    独立セッションで起動し、正常終了後・タイムアウト時ともにプロセスグループを
+    終了する。stdout/stderr は別スレッドで継続的に読み取り、残存子プロセスが
+    パイプを継承しても親の正常終了検知や出力回収を妨げないようにする。
+    ``subprocess.run`` 互換の引数を受け取り結果を返す。
+    """
+    stdout_target = subprocess.PIPE if capture_output else None
+    stderr_target = subprocess.PIPE if capture_output else None
+    use_pgid = hasattr(os, "killpg")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=stdout_target,
+        stderr=stderr_target,
+        text=text,
+        encoding=encoding,
+        env=env,
+        cwd=cwd,
+        stdin=stdin,
+        start_new_session=use_pgid,
+    )
+    out_holder: list[str] = []
+    err_holder: list[str] = []
+
+    def _drain(stream: object, holder: list[str]) -> None:
+        read = getattr(stream, "read", None)
+        if not callable(read):
+            return
+        try:
+            holder.append(read())
+        except (OSError, ValueError):
+            pass
+
+    readers: list[tuple[threading.Thread, object]] = []
+    if capture_output:
+        for stream, holder in ((proc.stdout, out_holder), (proc.stderr, err_holder)):
+            if stream is not None:
+                reader = threading.Thread(
+                    target=_drain, args=(stream, holder), daemon=True
+                )
+                reader.start()
+                readers.append((reader, stream))
+
+    timed_out_exc: subprocess.TimeoutExpired | None = None
+    try:
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as te:
+            if use_pgid:
+                _kill_process_group_quietly(proc.pid)
+            else:
+                proc.kill()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+            timed_out_exc = te
+    finally:
+        if use_pgid:
+            # 親プロセス終了後に残った同グループの子プロセスも回収し、
+            # パイプを保持している子がいれば解放する。
+            _kill_process_group_quietly(proc.pid)
+        for reader, stream in readers:
+            reader.join(timeout=5.0)
+            close = getattr(stream, "close", None)
+            if not reader.is_alive() and callable(close):
+                try:
+                    close()
+                except OSError:
+                    pass
+
+    if timed_out_exc is not None:
+        raise timed_out_exc
+    out = out_holder[0] if out_holder else ""
+    err = err_holder[0] if err_holder else ""
+    if check and proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=out, stderr=err)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=out, stderr=err)
+
+
 def _is_review_output_valid(text: str) -> bool:
     """レビュー本文としての契約（判定セクション）を満たすか。"""
     return "**判定**" in text and "**要約**" in text and (
@@ -2321,7 +2426,7 @@ def _generate_with_opencode(
                 OPENCODE_PROMPT,
             ]
             try:
-                proc = subprocess.run(
+                proc = _run_opencode_subprocess(
                     cmd,
                     capture_output=True,
                     text=True,
