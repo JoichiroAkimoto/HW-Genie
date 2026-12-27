@@ -1847,6 +1847,14 @@ def _annotation_safe(text: object) -> str:
     return str(text).replace("\r", " ").replace("\n", " ")[:1000]
 
 
+def _redact_secret_text(text: str, secrets: list[str]) -> str:
+    """本文中の API キー等のシークレットをマスクする。"""
+    # 短いキーが長いキーの一部の場合に後半が残らないよう長いものから置換する。
+    for secret in sorted({s for s in secrets if s}, key=len, reverse=True):
+        text = text.replace(secret, "[REDACTED]")
+    return text
+
+
 def _strip_ansi(text: str) -> str:
     """CLI の進捗表示／色付けを本文から除去する。"""
     return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
@@ -3358,13 +3366,24 @@ def main():
 
         if response is None:
             # 全プロバイダが使えない場合もレビューを残す（投稿が失われないようにする）。
+            secrets = [*gemini_keys, *openrouter_keys, opencode_key]
+            safe_error: str | None = None
             if last_exc is not None:
-                print(f"::warning::Last provider error: {_annotation_safe(last_exc)}")
+                # 切り詰めより先にマスクし、境界をまたぐシークレットも漏らさない。
+                safe_error = _annotation_safe(
+                    _redact_secret_text(str(last_exc), secrets)
+                )
+                print(f"::warning::Last provider error: {safe_error}")
             print("::warning::All providers failed; publishing a failure review comment.")
+            failure_detail = ""
+            if safe_error is not None:
+                failure_detail = f"\n> 最後のプロバイダエラー: {safe_error}"
             response = OpenCodeResponse(
                 text=(
                     "> [!CAUTION]\n> AI レビューの生成に失敗しました。\n> "
-                    "時間予算の不足または全プロバイダの失敗が原因です。Actions ログを確認してください。\n"
+                    "時間予算の不足または全プロバイダの失敗が原因です。"
+                    f"{failure_detail}\n"
+                    "> Actions ログを確認してください。\n"
                 )
             )
             used_opencode = False

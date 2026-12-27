@@ -3172,6 +3172,7 @@ def _run_main_default_priority(
     gemini_error=None,
     opencode_error=None,
     openrouter_failure=False,
+    openrouter_error=None,
     existing_comment=None,
     existing_failure=None,
     openrouter_keys=None,
@@ -3241,7 +3242,14 @@ def _run_main_default_priority(
             mock.patch.object(ai_review, "_generate_with_opencode", side_effect=fake_opencode)
         )
         or_result = (
-            (None, None, None, Exception("OpenRouter exhausted"))
+            (
+                None,
+                None,
+                None,
+                openrouter_error
+                if openrouter_error is not None
+                else Exception("OpenRouter exhausted"),
+            )
             if openrouter_failure
             else (
                 ai_review.OpenRouterResponse(text="OR 本文"),
@@ -3363,8 +3371,70 @@ def test_all_providers_fail_still_publishes_review(tmp_path, monkeypatch, capsys
     failure_review = (tmp_path / "review.md").read_text(encoding="utf-8")
     assert "生成に失敗しました" in failure_review
     assert "opencode/deepseek-v4.1-flash-free 失敗" in failure_review
+    assert "最後のプロバイダエラー: OpenRouter exhausted" in failure_review
     out = capsys.readouterr().out
     assert "::warning::AI review skipped" in out
+
+
+def test_redact_secret_text_masks_all_configured_secrets():
+    """失敗理由の表示から重複・部分一致を含む設定済みシークレットをすべてマスクする。"""
+    text = "auth failed: abcdef / abc / key1 / key1"
+    assert (
+        ai_review._redact_secret_text(
+            text, ["abc", "abcdef", "key1", "key1", ""]
+        )
+        == "auth failed: [REDACTED] / [REDACTED] / [REDACTED] / [REDACTED]"
+    )
+
+
+def test_all_providers_fail_redacts_secrets_in_review_and_warning(
+    tmp_path, monkeypatch, capsys
+):
+    """全プロバイダ失敗時の失敗理由で設定済みキーを本文・ログの両方でマスクする。"""
+    with pytest.raises(SystemExit) as excinfo:
+        _run_main_default_priority(
+            tmp_path,
+            monkeypatch,
+            gemini_error=Exception("Gemini exhausted"),
+            opencode_error=[RuntimeError("Go failed"), RuntimeError("Free failed")],
+            openrouter_failure=True,
+            openrouter_error=Exception("auth failed: or-key / secret"),
+        )
+    assert excinfo.value.code == 0
+    failure_review = (tmp_path / "review.md").read_text(encoding="utf-8")
+    out = capsys.readouterr().out
+    assert "or-key" not in failure_review
+    assert "secret" not in failure_review
+    assert "[REDACTED]" in failure_review
+    assert "::warning::Last provider error:" in out
+    assert "or-key" not in out
+    assert "secret" not in out
+    assert "[REDACTED]" in out
+
+
+def test_all_providers_fail_redacts_secret_across_truncation_boundary(
+    tmp_path, monkeypatch, capsys
+):
+    """1000 文字境界をまたぐシークレットでも部分文字列を本文・ログに残さない。"""
+    long_error = "x" * 998 + "or-key"
+    with pytest.raises(SystemExit) as excinfo:
+        _run_main_default_priority(
+            tmp_path,
+            monkeypatch,
+            gemini_error=Exception("Gemini exhausted"),
+            opencode_error=[RuntimeError("Go failed"), RuntimeError("Free failed")],
+            openrouter_failure=True,
+            openrouter_error=Exception(long_error),
+        )
+    assert excinfo.value.code == 0
+    failure_review = (tmp_path / "review.md").read_text(encoding="utf-8")
+    out = capsys.readouterr().out
+    assert "or-k" not in failure_review
+    assert "or-key" not in failure_review
+    assert "x" * 998 + "[R" in failure_review
+    assert "or-k" not in out
+    assert "or-key" not in out
+    assert "x" * 998 + "[R" in out
 
 
 def test_all_providers_fail_and_publish_failed_exits_1(tmp_path, monkeypatch, capsys):
