@@ -194,6 +194,14 @@ jobs:
           (cd "$d" && "$HOME/.opencode/bin/opencode" debug config | grep -F '"effect": "deny"') \
             || reject "OpenCode CLI did not accept the tool-deny config"
 
+      - name: Clean up setup OpenCode processes
+        if: always()
+        continue-on-error: true
+        run: |
+          pkill -x opencode || true
+          sleep 1
+          pkill -9 -x opencode || true
+
       - name: Add OpenCode CLI to PATH
         # キャッシュヒット時もインストール時も同じパスを通す。
         run: echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
@@ -222,11 +230,14 @@ jobs:
           python .github/scripts/ai_review.py
 
       # セットアップの検証コマンドを含む OpenCode CLI 残骸をランナー回収前に終了する。
-      # GitHub-hosted runner 上の opencode のみを対象とし、手元の他プロセスは対象外。
+      # GitHub-hosted runner 上のみで SIGTERM の後に SIGKILL まで行い確実に回収する。
       - name: Clean up leftover OpenCode processes
         if: always()
         continue-on-error: true
-        run: pkill -x opencode || true
+        run: |
+          pkill -x opencode || true
+          sleep 1
+          pkill -9 -x opencode || true
 
       # コメント投稿が失敗しても生成済みレビューを回収できるようにする
       - name: Upload AI review artifact

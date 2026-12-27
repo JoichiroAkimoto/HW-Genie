@@ -413,6 +413,31 @@ def test_workflow_verifies_cli_install():
     assert 'if [ ! -x "$bin" ]; then' in workflow
 
 
+def test_workflow_cleans_up_leftover_opencode_processes():
+    """レビュー前後の cleanup ステップが SIGTERM→待機→SIGKILL を実行する。"""
+    path = os.path.join(os.path.dirname(__file__), "..", "..", "workflows", "ai-pr-reviewer.yml")
+    with open(path, encoding="utf-8") as f:
+        workflow = yaml.safe_load(f)
+    steps = next(
+        job["steps"]
+        for job in workflow["jobs"].values()
+        if any(step.get("name") == "Run AI Review" for step in job.get("steps", []))
+    )
+    names = [step.get("name") for step in steps]
+    run_idx = names.index("Run AI Review")
+    before_idx = names.index("Clean up setup OpenCode processes")
+    after_idx = names.index("Clean up leftover OpenCode processes")
+    assert before_idx < run_idx < after_idx
+    for idx in (before_idx, after_idx):
+        step = steps[idx]
+        assert step["if"] == "always()"
+        assert step["continue-on-error"] is True
+        run = step["run"]
+        assert run.index("pkill -x opencode || true") < run.index("sleep 1") < run.index(
+            "pkill -9 -x opencode || true"
+        )
+
+
 def test_manual_opencode_action_uses_latest():
     path = os.path.join(os.path.dirname(__file__), "..", "..", "workflows", "opencode.yml")
     with open(path, encoding="utf-8") as f:
@@ -5941,7 +5966,6 @@ def test_run_opencode_subprocess_replaces_invalid_utf8(tmp_path):
             "import sys; sys.stdout.buffer.write(b'before\\xffafter')",
         ],
         capture_output=True,
-        text=True,
         encoding="utf-8",
         timeout=10.0,
         env=os.environ.copy(),
@@ -5953,6 +5977,15 @@ def test_run_opencode_subprocess_replaces_invalid_utf8(tmp_path):
     assert "before" in result.stdout
     assert "after" in result.stdout
     assert "\ufffd" in result.stdout
+
+
+def test_kill_process_group_quietly_ignores_non_positive_pgid(monkeypatch):
+    """pgid が 0 以下なら killpg を呼ばない（誤って自グループを殺さない）。"""
+    calls = []
+    monkeypatch.setattr(ai_review.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)))
+    ai_review._kill_process_group_quietly(0)
+    ai_review._kill_process_group_quietly(-1)
+    assert calls == []
 
 
 def _wait_process_gone_or_zombie(pid: int, timeout: float = 3.0) -> bool:
@@ -5989,7 +6022,6 @@ def test_run_opencode_subprocess_kills_leftover_child_on_exit(tmp_path):
     result = ai_review._run_opencode_subprocess(
         [sys.executable, "-c", script],
         capture_output=True,
-        text=True,
         encoding="utf-8",
         timeout=10.0,
         env=os.environ.copy(),
@@ -6012,7 +6044,8 @@ def test_run_opencode_subprocess_kills_process_group_on_timeout(tmp_path):
         "child = subprocess.Popen("
         "[sys.executable, '-c', 'import time; time.sleep(60)'], "
         "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)\n"
-        f"open({str(pid_file)!r}, 'w', encoding='utf-8').write(str(child.pid))\n"
+        f"with open({str(pid_file)!r}, 'w', encoding='utf-8') as f:\n"
+        "    f.write(str(child.pid))\n"
         "print('started', flush=True)\n"
         "time.sleep(60)\n"
     )
@@ -6021,7 +6054,6 @@ def test_run_opencode_subprocess_kills_process_group_on_timeout(tmp_path):
         ai_review._run_opencode_subprocess(
             [sys.executable, "-c", script],
             capture_output=True,
-            text=True,
             encoding="utf-8",
             timeout=2.0,
             env=os.environ.copy(),

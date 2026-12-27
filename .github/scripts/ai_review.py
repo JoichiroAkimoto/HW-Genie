@@ -5,8 +5,8 @@ import io
 import json
 import os
 import random
-import signal
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -2079,6 +2079,8 @@ def _strip_ansi(text: str) -> str:
 
 def _kill_process_group_quietly(pgid: int) -> None:
     """独立プロセスグループを強制終了する（POSIX で killpg がある場合のみ）。"""
+    if pgid <= 0:
+        return
     killpg = getattr(os, "killpg", None)
     if killpg is None:
         return
@@ -2092,7 +2094,6 @@ def _run_opencode_subprocess(
     cmd: list[str],
     *,
     capture_output: bool,
-    text: bool,
     encoding: str,
     timeout: float,
     env: dict[str, str],
@@ -2105,9 +2106,9 @@ def _run_opencode_subprocess(
 
     OpenCode CLI 本体終了後も子プロセスが残る場合（孤児プロセス）を防ぐため、
     独立セッションで起動し、正常終了後・タイムアウト時ともにプロセスグループを
-    終了する。stdout/stderr は別スレッドで継続的に読み取り、残存子プロセスが
-    パイプを継承しても親の正常終了検知や出力回収を妨げないようにする。
-    ``subprocess.run`` 互換の引数を受け取り結果を返す。
+    終了する。stdout/stderr は別スレッドでバイトチャンク単位に継続読み取りし、
+    残存子プロセスがパイプを継承しても親の正常終了検知や出力回収を妨げないようにする。
+    stdout/stderr は ``encoding`` / ``errors`` で復号した文字列として返す。
     """
     stdout_target = subprocess.PIPE if capture_output else None
     stderr_target = subprocess.PIPE if capture_output else None
@@ -2116,23 +2117,26 @@ def _run_opencode_subprocess(
         cmd,
         stdout=stdout_target,
         stderr=stderr_target,
-        text=text,
-        encoding=encoding,
-        errors=errors,
+        text=False,
         env=env,
         cwd=cwd,
         stdin=stdin,
         start_new_session=use_pgid,
     )
-    out_holder: list[str] = []
-    err_holder: list[str] = []
+    out_holder: list[bytes] = []
+    err_holder: list[bytes] = []
 
-    def _drain(stream: object, holder: list[str]) -> None:
-        read = getattr(stream, "read", None)
-        if not callable(read):
+    def _drain(stream: object, holder: list[bytes]) -> None:
+        read1 = getattr(stream, "read1", None)
+        read_chunk = read1 if callable(read1) else getattr(stream, "read", None)
+        if not callable(read_chunk):
             return
         try:
-            holder.append(read())
+            while True:
+                chunk = read_chunk(65536)
+                if not chunk:
+                    break
+                holder.append(chunk)
         except (OSError, ValueError):
             pass
 
@@ -2171,8 +2175,8 @@ def _run_opencode_subprocess(
                 except OSError:
                     pass
 
-    out = out_holder[0] if out_holder else ""
-    err = err_holder[0] if err_holder else ""
+    out = b"".join(out_holder).decode(encoding, errors=errors)
+    err = b"".join(err_holder).decode(encoding, errors=errors)
     if timed_out_exc is not None:
         # subprocess.run と同様に打ち切り時点の途中出力を例外へ添付する。
         timed_out_exc.output = out
@@ -2431,7 +2435,6 @@ def _generate_with_opencode(
                 proc = _run_opencode_subprocess(
                     cmd,
                     capture_output=True,
-                    text=True,
                     encoding="utf-8",
                     timeout=OPENCODE_TIMEOUT,
                     env=env,
