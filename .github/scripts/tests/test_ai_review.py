@@ -656,11 +656,12 @@ def test_generate_with_model_chain_treats_max_tokens_as_failure(monkeypatch, mod
         ("flash-lite", {"name": "gemini-3.5-flash-lite", "thinking_level": "HIGH"}, "gemini-3.5-flash-lite"),
     ]
     resp, name, _info, _thinking, exc = ai_review._generate_with_model_chain(
-        chain, ["k1"], "prompt", "system", None
+        chain, ["k1", "k2"], "prompt", "system", None
     )
     assert exc is None
     assert name == "gemini-3.5-flash-lite"
     assert resp.text == "gemini-3.5-flash-lite の完全な本文"
+    # MAX_TOKENS は同一モデルの別キーでは改善しないため、hydrogen を 2 回呼ばない。
     assert calls == ["gemini-4-hydrogen", "gemini-3.5-flash-lite"]
 
 
@@ -689,6 +690,35 @@ def test_generate_with_model_chain_all_max_tokens_returns_failure(monkeypatch):
     assert resp is None and name is None
     assert isinstance(exc, RuntimeError)
     assert "finish_reason: MAX_TOKENS" in str(exc)
+
+
+def test_generate_with_model_chain_preserves_text_error_reason(monkeypatch):
+    """Gemini で text 読み取り例外の原因を last_exc のメッセージと __cause__ に残す。"""
+    class EmptyResponse:
+        candidates = [types.SimpleNamespace(finish_reason="STOP")]
+
+        @property
+        def text(self):
+            raise ValueError("blocked empty response")
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            return EmptyResponse()
+
+    class FakeClient:
+        def __init__(self, api_key, http_options=None):
+            self.models = FakeModels()
+
+    monkeypatch.setattr(ai_review.genai, "Client", FakeClient)
+    chain = [("hydrogen", {"name": "gemini-4-hydrogen"}, "gemini-4-hydrogen")]
+    resp, _name, _info, _thinking, exc = ai_review._generate_with_model_chain(
+        chain, ["k1", "k2"], "prompt", "system", None
+    )
+    assert resp is None
+    assert "finish_reason: STOP" in str(exc)
+    assert "blocked empty response" in str(exc)
+    assert isinstance(exc.__cause__, ValueError)
+    assert "blocked empty response" in str(exc.__cause__)
 
 
 def test_generate_with_model_chain_sets_http_timeout(monkeypatch):
@@ -2682,12 +2712,20 @@ def test_run_openrouter_pass_empty_or_length_skips_keys_of_same_model(
     assert post.call_count == 2  # モデルごとに 1 回だけ（キー回転なし）
 
 
-@pytest.mark.parametrize("content", ["", "途中までの本文"])
-def test_generate_with_openrouter_length_finish_reason_raises_without_rotation(content):
-    """本文の有無にかかわらず finish_reason=length は生成失敗としキー回転しない。"""
+@pytest.mark.parametrize(
+    ("content", "finish_reason"),
+    [("", "length"), ("途中までの本文", "length"), ("途中", " LENGTH ")],
+)
+def test_generate_with_openrouter_length_finish_reason_raises_without_rotation(
+    content, finish_reason
+):
+    """本文の有無・大小文字にかかわらず finish_reason=length は生成失敗としキー回転しない。"""
     data = {
-        "choices": [{"message": {"content": content}, "finish_reason": "length"}],
-        "usage": {},
+        "choices": [{"message": {"content": content}, "finish_reason": finish_reason}],
+        "usage": {
+            "completion_tokens": 16000,
+            "completion_tokens_details": {"reasoning_tokens": 14500},
+        },
     }
     with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)) as post:
         with pytest.raises(Exception, match="finish_reason: length") as excinfo:
@@ -2695,18 +2733,20 @@ def test_generate_with_openrouter_length_finish_reason_raises_without_rotation(c
                 "openrouter/free", "p", "s", ["k1", "k2"], "high"
             )
     assert getattr(excinfo.value, "no_retry", False) is True
+    assert "completion_tokens=16000" in str(excinfo.value)
+    assert "reasoning_tokens=14500" in str(excinfo.value)
     assert post.call_count == 1
 
 
 def test_generate_with_openrouter_normal_finish_reason_returns_text():
     """通常終了（stop）なら本文を返す。"""
     data = {
-        "choices": [{"message": {"content": "完整な本文"}, "finish_reason": "stop"}],
+        "choices": [{"message": {"content": "完全な本文"}, "finish_reason": "stop"}],
         "usage": {},
     }
     with mock.patch("httpx.stream", return_value=_openrouter_stream_mock(data)):
         resp = ai_review._generate_with_openrouter("openrouter/free", "p", "s", ["k"], "high")
-    assert resp.text == "完整な本文"
+    assert resp.text == "完全な本文"
 
 
 def test_run_openrouter_pass_falls_back_to_next_model_on_nonempty_length():
