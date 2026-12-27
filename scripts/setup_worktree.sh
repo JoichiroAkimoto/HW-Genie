@@ -87,6 +87,12 @@ if [ "$DO_SYNC" -eq 1 ]; then
     echo "error: .venv がディレクトリではありません。unlink .venv してから再実行してください" >&2
     exit 1
   fi
+  if ! command -v direnv >/dev/null 2>&1 \
+    && ! command -v uv >/dev/null 2>&1 \
+    && ! command -v nix >/dev/null 2>&1; then
+    echo "error: direnv / uv / nix のいずれも利用できません。direnv か uv を用意してください" >&2
+    exit 1
+  fi
 fi
 
 if [ -L .env ] && [ ! -e .env ]; then

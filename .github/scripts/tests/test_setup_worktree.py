@@ -554,6 +554,10 @@ def test_setup_worktree_reports_when_no_runner_is_available(tmp_path):
 
     assert result.returncode == 1
     assert "direnv / uv / nix のいずれも利用できません" in result.stderr
+    assert not (worktree / ".env").exists()
+    assert not (worktree / ".env").is_symlink()
+    assert not (worktree / ".envrc").exists()
+    assert not (tmp_path / "calls.log").exists()
 
 
 @pytest.mark.parametrize("tool", ["uv", "nix"])
