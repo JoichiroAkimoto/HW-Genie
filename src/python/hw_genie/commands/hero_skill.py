@@ -901,11 +901,21 @@ def _merge_watch_round(
     （``?``）として上書きする。特に ``SkillReadError`` で再読失敗した周回
     （``final_read_failed=True``）は、watch ではその周回の失敗として
     ``aggregate.error`` に反映し ``is_failure=True``（exit 1 対象）にする。
+    同一周回で書き込みエラーと最終再読失敗が両方起きた場合は、後に発生した
+    最終再読失敗を ``aggregate.error``（``final state read failed: ...``）とし、
+    ``details[-1]`` と一致させる（Note 列と ``run_logs`` の ``error`` の整合）。
+    書き込みエラーの理由は ``details`` と ``failed`` 件数に残し、``details`` が
+    空の場合は ``round_result.error`` を ``details`` にも追記する。
     書き込み中の認証切れで最終再読をスキップした周回
     （``final_read_skipped=True``）は、確定した RPC 成功レベル数から
     ``points_after`` と ``deficit_after`` を周回開始時の値からの差分として
-    推定して反映し、``gold_after``・累計 ``gold_spent``・``spendable_deficit``
-    は前周回までの確定値を維持する（未確定なら ``None`` のまま ``?`` 表示）。
+    推定して反映し、``spendable_deficit`` は前周回までの確定値を維持する。
+    ゴールドは書き込みの有無で分け、``upgrades == 0`` なら残高・消費が変化して
+    いないため ``gold_after``・累計 ``gold_spent`` も前周回までの確定値を維持する。
+    ``upgrades > 0`` ならレベル単価が未確定のため ``gold_after``・累計 ``gold_spent``
+    を ``None``（``?``）とし、累計 ``gold_spent`` は後続の周回が成功しても ``?``
+    のままにする（``gold_after`` は後続の周回で実測できれば更新される）。
+    いずれも未確定なら ``None`` のまま ``?`` 表示になる。
     認証切れによる終了でも、その周回までに記録された認証以外の失敗
     （``failed``・``error``・``details``）は常に集計へ反映する。
     """
@@ -931,6 +941,10 @@ def _merge_watch_round(
             aggregate.deficit_after = max(
                 0, round_result.deficit_before - round_result.upgrades
             )
+        if round_result.upgrades > 0:
+            aggregate.gold_after = None
+            aggregate.gold_spent = None
+            tracking.gold_unknown = True
     elif state_read:
         if round_result.gold_spent is None:
             aggregate.gold_spent = None
@@ -965,8 +979,7 @@ def _merge_watch_round(
     if round_result.final_read_failed:
         reason = round_result.final_read_error or "unknown"
         final_error = f"final state read failed: {reason}"
-        if round_result.error is None:
-            aggregate.error = final_error
+        aggregate.error = final_error
         details.append(final_error)
     aggregate.details.extend(details)
 
@@ -1002,10 +1015,10 @@ def run_skill_up_watch(
     コアの予期せぬ例外（``HWAuthError`` を除く）はその周回の失敗（``failed``・
     ``error`` 記録、``is_failure=True``）として記録し、次の周回へ継続する。
     書き込み後の最終再読で ``SkillReadError`` になった周回も after 値を ``?``
-    として周回失敗に記録する。書き込み中の認証切れで最終再読をスキップした
-    周回の after 値・累計ゴールドの扱いは ``_merge_watch_round`` の docstring
-    のとおり。解放済みの未 MAX スキルがなくなった場合、``max_runs`` 到達時、
-    またはキャンセル時も終了する。
+    として周回失敗に記録する。各周回の after 値・ゴールド・エラーの集計
+    ルール（最終再読スキップ時や書き込みエラーと最終再読失敗の併発時を含む）は
+    ``_merge_watch_round`` の docstring のとおり。解放済みの未 MAX スキルが
+    なくなった場合、``max_runs`` 到達時、またはキャンセル時も終了する。
 
     Raises:
         ValueError: ``interval_minutes`` が 1 未満、または ``max_runs`` が 1 未満の場合。

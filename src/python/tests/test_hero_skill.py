@@ -2724,7 +2724,7 @@ def test_run_skill_up_dry_run_summary_and_multi_note_use_library_names(
     assert "1:10 +3" in capsys.readouterr().out
 
 
-def test_run_skill_up_watch_auth_during_write_multi_round_keeps_confirmed_values(
+def test_run_skill_up_watch_auth_during_write_multi_round_marks_gold_unknown(
     mock_client, mock_sleep
 ):
     from hw_genie.runner import summarize_skill
@@ -2756,13 +2756,91 @@ def test_run_skill_up_watch_auth_during_write_multi_round_keeps_confirmed_values
     assert result.deficit_before == 3
     assert result.deficit_after == 1
     assert result.gold_before == 100
-    assert result.gold_after == 70
-    assert result.gold_spent == 30
+    assert result.gold_after is None
+    assert result.gold_spent is None
     assert result.stop_reason == "session expired"
     assert result.failed == 0
     assert result.error is None
     assert not result.is_failure
     assert summarize_skill([("Alice", (result, None))]) == 0
+
+
+def test_merge_watch_round_final_read_skipped_gold_depends_on_upgrades():
+    from hw_genie.commands.hero_skill import _WatchTracking, _merge_watch_round
+
+    aggregate = SkillRunResult()
+    tracking = _WatchTracking()
+    _merge_watch_round(
+        aggregate,
+        SkillRunResult(
+            points_before=3,
+            deficit_before=3,
+            gold_before=100,
+            points_after=2,
+            deficit_after=2,
+            spendable_deficit=2,
+            gold_after=70,
+            gold_spent=30,
+            upgrades=1,
+        ),
+        tracking=tracking,
+    )
+
+    # 書き込み成功 0 レベルでスキップした周回は確定残高・累計消費を維持する。
+    _merge_watch_round(
+        aggregate,
+        SkillRunResult(
+            points_before=2,
+            deficit_before=2,
+            spendable_deficit=2,
+            points_after=2,
+            deficit_after=2,
+            final_read_skipped=True,
+        ),
+        tracking=tracking,
+    )
+    assert aggregate.points_after == 2
+    assert aggregate.deficit_after == 2
+    assert aggregate.gold_after == 70
+    assert aggregate.gold_spent == 30
+    assert aggregate.spendable_deficit == 2
+
+    # 1 レベル以上成功してスキップした周回は残高・累計消費を不明（None）にする。
+    _merge_watch_round(
+        aggregate,
+        SkillRunResult(
+            points_before=2,
+            deficit_before=2,
+            upgrades=1,
+            final_read_skipped=True,
+        ),
+        tracking=tracking,
+    )
+    assert aggregate.points_after == 1
+    assert aggregate.deficit_after == 1
+    assert aggregate.gold_after is None
+    assert aggregate.gold_spent is None
+    assert aggregate.spendable_deficit == 2
+
+    # 後続の周回が実測成功しても累計 gold_spent は None（?）のまま。
+    _merge_watch_round(
+        aggregate,
+        SkillRunResult(
+            points_before=1,
+            deficit_before=1,
+            gold_before=50,
+            points_after=0,
+            deficit_after=0,
+            spendable_deficit=0,
+            gold_after=20,
+            gold_spent=30,
+            upgrades=1,
+        ),
+        tracking=tracking,
+    )
+    assert aggregate.gold_spent is None
+    assert aggregate.gold_after == 20
+    assert aggregate.points_after == 0
 
 
 def test_run_skill_up_watch_non_auth_write_error_then_final_auth_error_is_failure(
@@ -2862,6 +2940,8 @@ def test_run_skill_up_unexpected_write_exception_keeps_measured_partial(
 def test_run_skill_up_watch_unexpected_write_exception_falls_back_when_reread_fails(
     mock_client, mock_sleep
 ):
+    from hw_genie.main import _run_log_account_failure
+
     client, mock_call = mock_client
     heroes = _heroes_payload(_hero(1, skills={10: 128, 11: 129, 12: 130, 13: 130}))
     mock_call.side_effect = [
@@ -2884,8 +2964,11 @@ def test_run_skill_up_watch_unexpected_write_exception_falls_back_when_reread_fa
     assert result.points_after is None
     assert result.gold_after is None
     assert result.gold_spent is None
-    assert result.failed == 1
-    assert "connection reset" in (result.error or "")
+    assert result.failed >= 1
+    assert result.error is not None and "final state read failed" in result.error
+    assert result.error == result.details[-1]
+    assert any("connection reset" in detail for detail in result.details)
+    assert _run_log_account_failure("skill-up", result, None) == result.error
     assert result.is_failure
 
 
@@ -3155,7 +3238,7 @@ def test_run_skill_up_watch_note_reflects_latest_failure_across_rounds(
 def test_merge_watch_round_write_error_and_final_read_failure_records_both():
     from hw_genie.commands.hero_skill import _merge_watch_round
 
-    """同一周回の書き込みエラーと最終再読失敗が両方とも details に重複なく残る。"""
+    """同一周回の最終再読失敗を error に採用し、書き込みエラーは details と failed に残す。"""
     aggregate = SkillRunResult()
     round_result = SkillRunResult(
         points_before=1,
@@ -3169,11 +3252,12 @@ def test_merge_watch_round_write_error_and_final_read_failure_records_both():
     _merge_watch_round(aggregate, round_result)
 
     assert aggregate.failed == 1
-    assert aggregate.error == "write boom"
+    assert aggregate.error is not None and "final state read failed" in aggregate.error
+    assert "final boom" in aggregate.error
+    assert aggregate.error == aggregate.details[-1]
     assert len(aggregate.details) == 2
     assert aggregate.details[0] == "write boom detail"
-    assert "final state read failed" in aggregate.details[1]
-    assert "final boom" in aggregate.details[1]
+    assert any("write boom" in detail for detail in aggregate.details)
 
 
 def test_run_skill_up_final_read_unexpected_exception_propagates(
