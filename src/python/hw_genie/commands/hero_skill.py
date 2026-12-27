@@ -135,6 +135,8 @@ class SkillRunResult:
     stop_reason: str | None = None
     #: 周回中にキャンセル指示を受けて書き込みを途中で止めたか。
     cancelled: bool = False
+    #: 書き込み中の認証切れにより最終状態の再読を実行しなかったか。
+    final_read_skipped: bool = False
 
     @property
     def is_failure(self) -> bool:
@@ -693,17 +695,26 @@ def _run_skill_up_core(
                 )
             except HWAuthError as exc:
                 auth_error = exc
-                result.failed += 1
-                detail = (
-                    f"hero {_hero_label(action.hero_id)} skill {_skill_label(action.skill_id)} "
-                    f"(tier {action.tier}) partial: {applied_here}/{action.levels} (auth error)"
-                )
-                result.details.append(detail)
-                result.error = detail
                 print(
                     f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {_hero_label(action.hero_id)} "
                     f"skill {_skill_label(action.skill_id)} (tier {action.tier}): "
                     f"partial: {applied_here}/{action.levels} level(s) applied; auth error; stopping."
+                )
+                failed_now = True
+                break
+            except Exception as exc:  # noqa: BLE001 - record unexpected write failure and keep confirmed partial results
+                error_text = str(exc) or type(exc).__name__
+                result.failed += 1
+                detail = (
+                    f"hero {_hero_label(action.hero_id)} skill {_skill_label(action.skill_id)} (tier {action.tier}) "
+                    f"partial: {applied_here}/{action.levels} ({error_text})"
+                )
+                result.details.append(detail)
+                result.error = f"hero {_hero_label(action.hero_id)} skill {_skill_label(action.skill_id)}: {error_text}"
+                print(
+                    f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {_hero_label(action.hero_id)} "
+                    f"skill {_skill_label(action.skill_id)} (tier {action.tier}): "
+                    f"{applied_here}/{action.levels} level(s) applied ({error_text}); stopping."
                 )
                 failed_now = True
                 break
@@ -717,13 +728,6 @@ def _run_skill_up_core(
             error_name = error_name or "unknown"
             if error_name in AUTH_ERROR_NAMES:
                 auth_error = HWAuthError(Messages.AUTH_ERROR)
-                result.failed += 1
-                detail = (
-                    f"hero {_hero_label(action.hero_id)} skill {_skill_label(action.skill_id)} "
-                    f"(tier {action.tier}) partial: {applied_here}/{action.levels} (auth error)"
-                )
-                result.details.append(detail)
-                result.error = f"hero {_hero_label(action.hero_id)} skill {_skill_label(action.skill_id)}: {error_name}"
                 print(
                     f"  {Emojis.ERROR}[{index}/{len(actions)}] hero {_hero_label(action.hero_id)} "
                     f"skill {_skill_label(action.skill_id)} (tier {action.tier}): "
@@ -774,10 +778,11 @@ def _run_skill_up_core(
             final_auth_error = exc
             logger.warning("skill up: final state read failed: %s", exc)
             print(f"  {Emojis.WARNING}final state read failed: {exc}")
-        except SkillReadError as exc:
+        except Exception as exc:  # noqa: BLE001 - report unknown after values when the final read fails
             logger.warning("skill up: final state read failed: %s", exc)
             print(f"  {Emojis.WARNING}final state read failed: {exc}")
     else:
+        result.final_read_skipped = True
         logger.warning("skill up: skipping final state read after auth error")
     tracked_keys: set[tuple[int, int]] = set(confirmed_changes)
     if final_snapshot is not None:
@@ -869,15 +874,21 @@ def _merge_watch_round(
     aggregate: SkillRunResult,
     round_result: SkillRunResult,
     *,
-    auth_stop: bool,
     tracking: _WatchTracking | None = None,
 ) -> None:
     """周回結果を watch 全体の集計にマージする。
 
     状態読み取りに失敗した周回（``points_before is None``）は書き込みが
     起きていないため、既知の集計値を保持して不明値で上書きしない。
-    書き込み後に最終状態が読めなかった周回（``points_before`` は既知で
-    ``points_after is None``）は、最終状態を不明として上書きする。
+    書き込み後に最終状態の再読を実行して失敗した周回は、最終状態を不明
+    （``?``）として上書きする。
+    書き込み中の認証切れで最終再読をスキップした周回
+    （``final_read_skipped=True``）は、確定した RPC 成功レベル数から
+    ``points_after`` と ``deficit_after`` を周回開始時の値からの差分として
+    推定して反映し、``gold_after``・累計 ``gold_spent``・``spendable_deficit``
+    は前周回までの確定値を維持する（未確定なら ``None`` のまま ``?`` 表示）。
+    認証切れによる終了でも、その周回までに記録された認証以外の失敗
+    （``failed``・``error``・``details``）は常に集計へ反映する。
     """
     has_tracking = tracking is not None
     if tracking is None:
@@ -894,7 +905,14 @@ def _merge_watch_round(
         aggregate.deficit_before = round_result.deficit_before
         aggregate.points_before = round_result.points_before
         aggregate.gold_before = round_result.gold_before
-    if state_read:
+    if state_read and round_result.final_read_skipped:
+        assert round_result.points_before is not None
+        aggregate.points_after = max(0, round_result.points_before - round_result.upgrades)
+        if round_result.deficit_before is not None:
+            aggregate.deficit_after = max(
+                0, round_result.deficit_before - round_result.upgrades
+            )
+    elif state_read:
         if round_result.gold_spent is None:
             aggregate.gold_spent = None
             tracking.gold_unknown = True
@@ -918,12 +936,11 @@ def _merge_watch_round(
         aggregate.heroes += round_result.heroes
     if round_result.summary:
         aggregate.summary = round_result.summary
-    if not auth_stop:
-        aggregate.failed += round_result.failed
-        if round_result.error:
-            aggregate.error = round_result.error
-        if round_result.details:
-            aggregate.details.extend(round_result.details)
+    aggregate.failed += round_result.failed
+    if round_result.error:
+        aggregate.error = round_result.error
+    if round_result.details:
+        aggregate.details.extend(round_result.details)
 
 
 def _format_wait_duration(seconds: float) -> str:
@@ -952,9 +969,13 @@ def run_skill_up_watch(
     """周回間隔ごとにスキル配分を繰り返す。
 
     各周回の前に ``refresh_headers`` があれば最新セッションへ更新する。
-    認証切れは再試行せず ``stop_reason="session expired"`` で終了する。
-    解放済みの未 MAX スキルがなくなった場合、``max_runs`` 到達時、または
-    キャンセル時も終了する。
+    セッション更新を含む認証切れ（``HWAuthError``）は再試行せず失敗件数にも
+    数えず ``stop_reason="session expired"`` で即終了する。セッション更新や
+    コア処理外の予期せぬ例外はその周回の失敗（``failed=1``・``error`` 記録、
+    ``is_failure=True``）として記録し、次の周回へ継続する。書き込み中の認証切れで
+    最終再読をスキップした周回の after 値・累計ゴールドの扱いは
+    ``_merge_watch_round`` の docstring のとおり。解放済みの未 MAX スキルが
+    なくなった場合、``max_runs`` 到達時、またはキャンセル時も終了する。
 
     Raises:
         ValueError: ``interval_minutes`` が 1 未満、または ``max_runs`` が 1 未満の場合。
@@ -986,11 +1007,11 @@ def run_skill_up_watch(
             f"{Emojis.INFO}[{account}] skill watch round {round_label} "
             f"(every {interval_minutes}m)"
         )
-        if refresh_headers is not None:
-            fresh = refresh_headers()
-            if isinstance(fresh, dict) and get_header(fresh, "x-auth-token"):
-                client.update_headers(fresh)
         try:
+            if refresh_headers is not None:
+                fresh = refresh_headers()
+                if isinstance(fresh, dict) and get_header(fresh, "x-auth-token"):
+                    client.update_headers(fresh)
             round_result, auth_error = _run_skill_up_core(
                 client,
                 account_alias=account_alias,
@@ -1001,18 +1022,21 @@ def run_skill_up_watch(
                 hero_tracker=tracking.heroes,
                 should_cancel=should_stop,
             )
+        except HWAuthError as exc:
+            logger.warning("skill watch: auth error before round completion: %s", exc)
+            aggregate.stop_reason = "session expired"
+            print(f"  {Emojis.WARNING}[{account}] session expired; stopping watch.")
+            break
         except Exception as exc:  # noqa: BLE001 - keep the watch alive across unexpected failures
             logger.exception("skill watch: unexpected error in round %s", aggregate.rounds + 1)
             round_result = SkillRunResult(
                 failed=1,
-                error=str(exc),
+                error=str(exc) or type(exc).__name__,
                 details=[f"unexpected error: {exc}"],
             )
             auth_error = None
             print(f"  {Emojis.ERROR}[{account}] unexpected error in watch round: {exc}")
-        _merge_watch_round(
-            aggregate, round_result, auth_stop=auth_error is not None, tracking=tracking
-        )
+        _merge_watch_round(aggregate, round_result, tracking=tracking)
         aggregate.cancelled = aggregate.cancelled or round_result.cancelled
         if round_result.cancelled:
             aggregate.stop_reason = "cancelled"

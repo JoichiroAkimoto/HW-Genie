@@ -2172,8 +2172,10 @@ def _is_interrupted_account(mode: str, result: object | None, err: BaseException
     among cancellation-derived outcomes, ok judgement accepts only
     cancelled-slot results (unresolved-cancel remains failed). The runner's dedicated pending-interrupt marker sets the flag in
     every mode, but ok judgement accepts it only in ToE / Invasion /
-    ``asgard-raid`` (other modes are failed with ``interrupted=True``). Plain
-    worker ``InterruptedError`` is a real failure for ``asgard-raid``.
+    ``asgard-raid``, and in ``skill-up --watch`` when ``allow_pending_interrupt``
+    is passed to the failure helpers (otherwise pending markers are failed
+    with ``interrupted=True``). Plain worker ``InterruptedError`` is a real
+    failure for ``asgard-raid`` and ``skill-up``.
     Details: ``.agents/skills/asgard-raid/SKILL.md``.
     """
     if _is_pending_interrupt_exc(err):
@@ -2972,7 +2974,12 @@ def cmd_multi(args: argparse.Namespace) -> None:
                         mode="up" if mode == "gift-up" else "reset",
                     )
                 elif mode == "skill-up":
-                    failed = summarize_skill(results.items(), dry_run=dry_run)
+                    if _skill_watch:
+                        failed = summarize_skill(
+                            results.items(), dry_run=dry_run, allow_pending_interrupt=True
+                        )
+                    else:
+                        failed = summarize_skill(results.items(), dry_run=dry_run)
                 elif mode == "toe":
                     failed = summarize_toe(results.items())
                 else:
@@ -3024,8 +3031,8 @@ def cmd_multi(args: argparse.Namespace) -> None:
         # Cooperative 1st-press stop: the mid-run summary was already
         # printed inside the capture above. Cooperative cancellation maps to
         # ok where the mode/timing allows it (ToE/Invasion, asgard-raid
-        # cancelled slots before sending, and asgard-raid pending-interrupt
-        # markers), while asgard-raid unresolved-end verification cancels are
+        # cancelled slots before sending, and asgard-raid or skill-up --watch
+        # pending-interrupt markers), while asgard-raid unresolved-end verification cancels are
         # failed (ok=False) with interrupted=True, and worker-originated plain
         # InterruptedError is a real failure in asgard-raid and other
         # non-compatible modes (ToE/Invasion accept interrupt-shaped errors as
@@ -3045,7 +3052,12 @@ def cmd_multi(args: argparse.Namespace) -> None:
         # modes stays a real failure via the mode gate.
         summary_error: str | None = None
         try:
-            account_logs, _ = _build_run_log_summary(mode, results)
+            if _skill_watch:
+                account_logs, _ = _build_run_log_summary(
+                    mode, results, allow_pending_interrupt=True
+                )
+            else:
+                account_logs, _ = _build_run_log_summary(mode, results)
         except Exception as exc:
             account_logs = []
             summary_error = str(exc) or type(exc).__name__
@@ -3097,7 +3109,12 @@ def cmd_multi(args: argparse.Namespace) -> None:
             sys.exit(exit_code)
         return
     try:
-        account_logs, error_summary = _build_run_log_summary(mode, results)
+        if _skill_watch:
+            account_logs, error_summary = _build_run_log_summary(
+                mode, results, allow_pending_interrupt=True
+            )
+        else:
+            account_logs, error_summary = _build_run_log_summary(mode, results)
     except Exception as exc:
         summary_error = str(exc) or type(exc).__name__
         error_summary = f"failed to build run log summary: {summary_error}"
@@ -3129,7 +3146,11 @@ def cmd_multi(args: argparse.Namespace) -> None:
 
 
 def _run_log_account_failure(
-    mode: str, result: object | None, err: BaseException | None
+    mode: str,
+    result: object | None,
+    err: BaseException | None,
+    *,
+    allow_pending_interrupt: bool = False,
 ) -> str | None:
     """Return the failure reason for one account's run-log entry, or None when ok.
 
@@ -3138,17 +3159,20 @@ def _run_log_account_failure(
     the independent ``interrupted`` flag; ok compatibility applies to
     ToE/Invasion interrupt-shaped errors, ``asgard-raid`` cancelled-before-send
     results, and pending-interrupt markers only in ToE / Invasion /
-    ``asgard-raid``. Pending markers in other modes are failed with
-    ``interrupted=True``. ``asgard-raid`` unresolved-end cancellation is
-    failed with ``interrupted=True`` and a plain worker ``InterruptedError``
-    is failed with ``interrupted=False``. Exceptions report their first
-    message line. Full ``asgard-raid`` timing rules:
+    ``asgard-raid`` or when ``allow_pending_interrupt=True`` (e.g.
+    ``multi skill-up --watch`` cooperative cancel). Pending markers in other
+    modes are failed with ``interrupted=True``. ``asgard-raid`` unresolved-end
+    cancellation is failed with ``interrupted=True`` and a plain worker
+    ``InterruptedError`` is failed with ``interrupted=False``. Exceptions
+    report their first message line. Full ``asgard-raid`` timing rules:
     ``.agents/skills/asgard-raid/SKILL.md``.
     """
     if err is not None:
         if mode in ("toe", "invasion") and _is_toe_interrupt_exc(err):
             return None
-        if mode == "asgard-raid" and _is_pending_interrupt_exc(err):
+        if _is_pending_interrupt_exc(err) and (
+            mode == "asgard-raid" or allow_pending_interrupt
+        ):
             return None
         message = str(err).strip().splitlines()
         return message[0] if message else type(err).__name__
@@ -3330,6 +3354,8 @@ def _run_log_account_warnings(mode: str, result: object | None) -> int:
 def _build_run_log_summary(
     mode: str,
     results: dict[str, tuple[object | None, BaseException | None]],
+    *,
+    allow_pending_interrupt: bool = False,
 ) -> tuple[list[dict], str | None]:
     """Build the per-account summary list and error summary for ``run_logs``.
 
@@ -3341,12 +3367,15 @@ def _build_run_log_summary(
     extra JSON key in the stored ``accounts`` payload). The ``N`` in ``"N
     account(s) failed"`` counts entries with ``ok: false`` (one per failed
     account in ``results`` order); ``ok: true`` entries — including clean
-    cooperative cancels — are excluded.
+    cooperative cancels — are excluded. ``allow_pending_interrupt=True``
+    treats the runner's pending-interrupt marker as ok (``skill-up --watch``).
     """
     entries: list[dict] = []
     failed_accounts: list[str] = []
     for account, (res, err) in results.items():
-        reason = _run_log_account_failure(mode, res, err)
+        reason = _run_log_account_failure(
+            mode, res, err, allow_pending_interrupt=allow_pending_interrupt
+        )
         interrupted = _is_interrupted_account(mode, res, err)
         entry: dict = {
             "account": account,

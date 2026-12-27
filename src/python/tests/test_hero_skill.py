@@ -1360,6 +1360,14 @@ def test_run_skill_up_watch_auth_during_write_keeps_partial_upgrade(
     assert result.error is None
     assert result.failed == 0
     assert not result.is_failure
+    assert result.points_before == 2
+    assert result.points_after == 1
+    assert result.deficit_before == 2
+    assert result.deficit_after == 1
+    # Gold cost of the partial upgrade cannot be known without a re-read, so
+    # the unmeasured first-round values stay unknown rather than fabricated.
+    assert result.gold_after is None
+    assert result.gold_spent is None
 
 
 def test_run_skill_up_watch_continues_after_state_read_failure(
@@ -2693,3 +2701,410 @@ def test_run_skill_up_dry_run_summary_and_multi_note_use_library_names(
     capsys.readouterr()
     assert summarize_skill([("Alice", (fallback, None))], dry_run=True) == 0
     assert "1:10 +3" in capsys.readouterr().out
+
+
+def test_run_skill_up_watch_auth_during_write_multi_round_keeps_confirmed_values(
+    mock_client, mock_sleep
+):
+    from hw_genie.runner import summarize_skill
+
+    client, mock_call = mock_client
+    heroes = _heroes_payload(_hero(1, skills={10: 127, 11: 130, 12: 130, 13: 130}))
+    after_one = _heroes_payload(_hero(1, skills={10: 128, 11: 130, 12: 130, 13: 130}))
+    mock_call.side_effect = [
+        _res(_state_detail(heroes, points=1, gold=100)),
+        _upgrade_ok(),
+        _res(_state_detail(after_one, points=0, gold=70)),
+        _res(_state_detail(after_one, points=3, gold=70)),
+        _upgrade_ok(),
+        HWAuthError("expired"),
+    ]
+
+    result = run_skill_up_watch(
+        client,
+        account_alias="Alice",
+        wait=lambda seconds: False,
+        should_stop=lambda: False,
+        clock=lambda: 0.0,
+    )
+
+    assert result.rounds == 2
+    assert result.upgrades == 2
+    assert result.points_before == 1
+    assert result.points_after == 2
+    assert result.deficit_before == 3
+    assert result.deficit_after == 1
+    assert result.gold_before == 100
+    assert result.gold_after == 70
+    assert result.gold_spent == 30
+    assert result.stop_reason == "session expired"
+    assert result.failed == 0
+    assert result.error is None
+    assert not result.is_failure
+    assert summarize_skill([("Alice", (result, None))]) == 0
+
+
+def test_run_skill_up_watch_non_auth_write_error_then_final_auth_error_is_failure(
+    mock_client, mock_sleep
+):
+    from hw_genie.main import _run_log_account_failure
+    from hw_genie.runner import summarize_skill
+
+    client, mock_call = mock_client
+    heroes = _heroes_payload(_hero(1, skills={10: 128, 11: 130, 12: 130, 13: 130}))
+    mock_call.side_effect = [
+        _res(_state_detail(heroes, points=2, gold=100)),
+        _upgrade_error("NotEnough"),
+        HWAuthError("expired"),
+    ]
+
+    result = run_skill_up_watch(
+        client,
+        account_alias="Alice",
+        wait=lambda seconds: False,
+        should_stop=lambda: False,
+        clock=lambda: 0.0,
+    )
+
+    assert result.rounds == 1
+    assert result.stop_reason == "session expired"
+    assert result.failed == 1
+    assert "NotEnough" in (result.error or "")
+    assert result.details
+    assert result.is_failure
+    assert summarize_skill([("Alice", (result, None))]) == 1
+    assert _run_log_account_failure("skill-up", result, None) is not None
+
+
+def test_run_skill_up_watch_unexpected_write_exception_keeps_measured_partial(
+    mock_client, mock_sleep
+):
+    client, mock_call = mock_client
+    heroes = _heroes_payload(_hero(1, skills={10: 128, 11: 129, 12: 130, 13: 130}))
+    after = _heroes_payload(_hero(1, skills={10: 129, 11: 129, 12: 130, 13: 130}))
+    mock_call.side_effect = [
+        _res(_state_detail(heroes, points=2, gold=100)),
+        _upgrade_ok(),
+        RuntimeError("connection reset"),
+        _res(_state_detail(after, points=1, gold=70)),
+    ]
+
+    result = run_skill_up_watch(
+        client,
+        account_alias="Alice",
+        max_runs=1,
+        wait=lambda seconds: False,
+        should_stop=lambda: False,
+        clock=lambda: 0.0,
+    )
+
+    assert result.rounds == 1
+    assert result.upgrades == 1
+    assert result.targets == 1
+    assert result.heroes == 1
+    assert result.points_before == 2
+    assert result.points_after == 1
+    assert result.gold_before == 100
+    assert result.gold_after == 70
+    assert result.gold_spent == 30
+    assert result.failed == 1
+    assert result.error is not None and "connection reset" in result.error
+    assert result.stop_reason == "max runs reached (1)"
+    assert result.is_failure
+    assert len(_write_calls(mock_call)) == 2
+
+
+def test_run_skill_up_unexpected_write_exception_keeps_measured_partial(
+    mock_client, mock_sleep
+):
+    client, mock_call = mock_client
+    heroes = _heroes_payload(_hero(1, skills={10: 128, 11: 129, 12: 130, 13: 130}))
+    after = _heroes_payload(_hero(1, skills={10: 129, 11: 129, 12: 130, 13: 130}))
+    mock_call.side_effect = [
+        _res(_state_detail(heroes, points=2, gold=100)),
+        _upgrade_ok(),
+        RuntimeError("connection reset"),
+        _res(_state_detail(after, points=1, gold=70)),
+    ]
+
+    result = run_skill_up(client, account_alias="Alice", confirm=True)
+
+    assert result.upgrades == 1
+    assert result.gold_spent == 30
+    assert result.points_after == 1
+    assert result.gold_after == 70
+    assert result.failed == 1
+    assert result.error is not None and "connection reset" in result.error
+    assert result.is_failure
+
+
+def test_run_skill_up_watch_unexpected_write_exception_falls_back_when_reread_fails(
+    mock_client, mock_sleep
+):
+    client, mock_call = mock_client
+    heroes = _heroes_payload(_hero(1, skills={10: 128, 11: 129, 12: 130, 13: 130}))
+    mock_call.side_effect = [
+        _res(_state_detail(heroes, points=2, gold=100)),
+        _upgrade_ok(),
+        RuntimeError("connection reset"),
+        _res({}, status=ResponseStatus.ERROR, error_name="read boom"),
+    ]
+
+    result = run_skill_up_watch(
+        client,
+        account_alias="Alice",
+        max_runs=1,
+        wait=lambda seconds: False,
+        should_stop=lambda: False,
+        clock=lambda: 0.0,
+    )
+
+    assert result.upgrades == 1
+    assert result.points_after is None
+    assert result.gold_after is None
+    assert result.gold_spent is None
+    assert result.failed == 1
+    assert "connection reset" in (result.error or "")
+    assert result.is_failure
+
+
+def test_run_skill_up_watch_refresh_auth_error_stops_session_expired(
+    mock_client, mock_sleep
+):
+    client, mock_call = mock_client
+
+    def refresh():
+        raise HWAuthError("expired")
+
+    result = run_skill_up_watch(
+        client,
+        account_alias="Alice",
+        refresh_headers=refresh,
+        wait=lambda seconds: False,
+        should_stop=lambda: False,
+        clock=lambda: 0.0,
+    )
+
+    assert result.rounds == 0
+    assert result.stop_reason == "session expired"
+    assert result.failed == 0
+    assert result.error is None
+    assert not result.is_failure
+    assert mock_call.call_count == 0
+
+
+def test_run_skill_up_watch_refresh_auth_error_on_later_round_keeps_prior_round(
+    mock_client, mock_sleep
+):
+    client, mock_call = mock_client
+    heroes = _heroes_payload(_hero(1, skills={10: 128, 11: 130, 12: 130, 13: 130}))
+    after = _heroes_payload(_hero(1, skills={10: 129, 11: 130, 12: 130, 13: 130}))
+    mock_call.side_effect = [
+        _res(_state_detail(heroes, points=1, gold=100)),
+        _upgrade_ok(),
+        _res(_state_detail(after, points=0, gold=70)),
+    ]
+    calls = {"count": 0}
+
+    def refresh():
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise HWAuthError("expired")
+        return {"x-auth-token": "t1"}
+
+    result = run_skill_up_watch(
+        client,
+        account_alias="Alice",
+        refresh_headers=refresh,
+        wait=lambda seconds: False,
+        should_stop=lambda: False,
+        clock=lambda: 0.0,
+    )
+
+    assert result.rounds == 1
+    assert result.upgrades == 1
+    assert result.points_after == 0
+    assert result.gold_spent == 30
+    assert result.stop_reason == "session expired"
+    assert result.failed == 0
+    assert not result.is_failure
+    assert len(_write_calls(mock_call)) == 1
+
+
+def test_run_skill_up_watch_refresh_runtime_error_fails_round_and_continues(
+    mock_client, mock_sleep
+):
+    from hw_genie.runner import summarize_skill
+
+    client, mock_call = mock_client
+    heroes = _heroes_payload(_hero(1, skills={10: 129, 11: 130, 12: 130, 13: 130}))
+    after = _heroes_payload(_hero(1, skills={10: 130, 11: 130, 12: 130, 13: 130}))
+    mock_call.side_effect = [
+        _res(_state_detail(heroes, points=1, gold=100)),
+        _upgrade_ok(),
+        _res(_state_detail(after, points=0, gold=70)),
+    ]
+    calls = {"count": 0}
+
+    def refresh():
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("db down")
+        return {"x-auth-token": "t2"}
+
+    result = run_skill_up_watch(
+        client,
+        account_alias="Alice",
+        refresh_headers=refresh,
+        wait=lambda seconds: False,
+        should_stop=lambda: False,
+        clock=lambda: 0.0,
+    )
+
+    assert result.rounds == 2
+    assert result.failed == 1
+    assert result.error == "db down"
+    assert result.upgrades == 1
+    assert result.points_after == 0
+    assert result.gold_spent == 30
+    assert result.stop_reason == "nothing left to upgrade"
+    assert result.is_failure
+    assert client.headers["x-auth-token"] == "t2"
+    assert summarize_skill([("Alice", (result, None))]) == 1
+
+
+def test_skill_up_watch_routine_refresh_auth_error_reraises_into_watch(
+    monkeypatch, mock_sleep
+):
+    from hw_genie import runner
+    from hw_genie.core.client import HWClient
+
+    def auth_boom(account, fresh=False):
+        raise HWAuthError("expired")
+
+    monkeypatch.setattr(runner, "load_session_headers", auth_boom)
+    client = HWClient({"x-auth-token": "old-token"})
+
+    result = runner.skill_up_watch_routine(interval_minutes=5)(client, "Alice")
+
+    assert isinstance(result, SkillRunResult)
+    assert result.stop_reason == "session expired"
+    assert result.rounds == 0
+    assert not result.is_failure
+
+
+def test_skill_up_pending_interrupt_opt_in_only(capsys):
+    from hw_genie import runner
+    from hw_genie.main import _build_run_log_summary, _run_log_account_failure
+    from hw_genie.runner import _PendingInterruptError
+
+    marker = _PendingInterruptError()
+    assert _run_log_account_failure("skill-up", None, marker) == "interrupted by user"
+    assert (
+        _run_log_account_failure(
+            "skill-up", None, marker, allow_pending_interrupt=True
+        )
+        is None
+    )
+    results = {"Bob": (None, marker)}
+    entries, summary = _build_run_log_summary(
+        "skill-up", results, allow_pending_interrupt=True
+    )
+    assert entries == [
+        {"account": "Bob", "ok": True, "error": None, "interrupted": True}
+    ]
+    assert summary is None
+
+    assert runner.summarize_skill([("Bob", (None, marker))]) == 1
+    assert (
+        runner.summarize_skill(
+            [("Bob", (None, marker))], allow_pending_interrupt=True
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "❌ Failed (1): Bob" in out
+    assert "❌ Failed (" not in out.split("❌ Failed (1): Bob")[-1]
+
+
+def test_multi_skill_up_watch_ctrl_c_parallel_one_cooperative_cancel_exits_zero(
+    monkeypatch, capsys
+):
+    import threading
+    import time
+
+    from hw_genie import main, runner
+
+    runner.reset_cancel()
+    accounts = ["Alice", "Bob", "Carol"]
+    started = threading.Event()
+    records = {}
+
+    try:
+        def fake_watch_routine(**kwargs):
+            def run(client, account):
+                started.set()
+                deadline = time.monotonic() + 5.0
+                while not runner.is_cancelled() and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                return SkillRunResult(
+                    upgrades=1,
+                    targets=1,
+                    heroes=1,
+                    points_before=2,
+                    points_after=1,
+                    gold_before=100,
+                    gold_after=70,
+                    gold_spent=30,
+                    rounds=1,
+                    stop_reason="cancelled",
+                    cancelled=True,
+                )
+
+            return run
+
+        def interrupting_as_completed(futures, *args, **kwargs):
+            # Deliver one Ctrl+C on the main thread once the single running
+            # worker is in flight (pending futures have not started).
+            if not started.wait(timeout=5.0):
+                raise AssertionError("worker did not start in time")
+            raise KeyboardInterrupt()
+
+        monkeypatch.setattr(main, "_preflight_multi_accounts", lambda accs: (list(accs), {}))
+        monkeypatch.setattr(runner, "load_session_headers", lambda acc, fresh=False: {"x-auth-token": "t"})
+        monkeypatch.setattr(runner, "skill_up_watch_routine", fake_watch_routine)
+        monkeypatch.setattr(runner, "as_completed", interrupting_as_completed)
+        monkeypatch.setattr(
+            "hw_genie.core.run_log.record_run_log", lambda **k: records.update(k)
+        )
+
+        main.cmd_multi(
+            _multi_skill_args(
+                yes=True, watch=True, parallel=1, accounts=list(accounts)
+            )
+        )
+
+        assert records["mode"] == "skill-up"
+        assert records["status"] == "ok"
+        assert records["exit_code"] == 0
+        assert records["error_summary"] is None
+        entries = {e["account"]: e for e in records["accounts"]}
+        assert set(entries) == set(accounts)
+        assert entries["Alice"] == {
+            "account": "Alice",
+            "ok": True,
+            "error": None,
+            "interrupted": False,
+        }
+        for pending in ("Bob", "Carol"):
+            assert entries[pending] == {
+                "account": pending,
+                "ok": True,
+                "error": None,
+                "interrupted": True,
+            }
+        out = capsys.readouterr().out
+        assert "❌ Failed (" not in out
+        assert "interrupted" in out
+    finally:
+        runner.reset_cancel()
