@@ -2108,7 +2108,7 @@ def _run_opencode_subprocess(
     独立セッションで起動し、正常終了後・タイムアウト時ともにプロセスグループを
     終了する。stdout/stderr は別スレッドでバイトチャンク単位に継続読み取りし、
     残存子プロセスがパイプを継承しても親の正常終了検知や出力回収を妨げないようにする。
-    stdout/stderr は ``encoding`` / ``errors`` で復号した文字列として返す。
+    ``capture_output=True`` のとき stdout/stderr を ``encoding`` / ``errors`` で復号して返す。
     """
     stdout_target = subprocess.PIPE if capture_output else None
     stderr_target = subprocess.PIPE if capture_output else None
@@ -2175,8 +2175,8 @@ def _run_opencode_subprocess(
                 except OSError:
                     pass
 
-    out = b"".join(out_holder).decode(encoding, errors=errors)
-    err = b"".join(err_holder).decode(encoding, errors=errors)
+    out = b"".join(out_holder).decode(encoding, errors=errors) if capture_output else None
+    err = b"".join(err_holder).decode(encoding, errors=errors) if capture_output else None
     if timed_out_exc is not None:
         # subprocess.run と同様に打ち切り時点の途中出力を例外へ添付する。
         timed_out_exc.output = out

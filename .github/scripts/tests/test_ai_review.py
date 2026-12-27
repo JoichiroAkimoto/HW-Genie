@@ -414,7 +414,7 @@ def test_workflow_verifies_cli_install():
 
 
 def test_workflow_cleans_up_leftover_opencode_processes():
-    """レビュー前後の cleanup ステップが SIGTERM→待機→SIGKILL を実行する。"""
+    """レビュー前後の cleanup は github-hosted のみで SIGTERM→待機→SIGKILL を実行する。"""
     path = os.path.join(os.path.dirname(__file__), "..", "..", "workflows", "ai-pr-reviewer.yml")
     with open(path, encoding="utf-8") as f:
         workflow = yaml.safe_load(f)
@@ -430,10 +430,12 @@ def test_workflow_cleans_up_leftover_opencode_processes():
     assert before_idx < run_idx < after_idx
     for idx in (before_idx, after_idx):
         step = steps[idx]
-        assert step["if"] == "always()"
+        assert "always()" in step["if"]
+        assert "runner.environment == 'github-hosted'" in step["if"]
         assert step["continue-on-error"] is True
         run = step["run"]
-        assert run.index("pkill -x opencode || true") < run.index("sleep 1") < run.index(
+        assert "if pkill -x opencode; then" in run
+        assert run.index("if pkill -x opencode; then") < run.index("sleep 1") < run.index(
             "pkill -9 -x opencode || true"
         )
 
@@ -5955,6 +5957,23 @@ def test_generate_with_opencode_shrunk_only_single_attempt(monkeypatch):
     assert resp._retry_count == 0
     assert "前段失敗・残時間制約のため" in display
     assert "初回失敗のため" not in display
+
+
+def test_run_opencode_subprocess_without_capture_returns_none_streams(tmp_path):
+    """capture_output=False では subprocess.run と同様に stdout/stderr が None になる。"""
+    result = ai_review._run_opencode_subprocess(
+        [sys.executable, "-c", "pass"],
+        capture_output=False,
+        encoding="utf-8",
+        timeout=10.0,
+        env=os.environ.copy(),
+        check=False,
+        cwd=str(tmp_path),
+        stdin=subprocess.DEVNULL,
+    )
+    assert result.returncode == 0
+    assert result.stdout is None
+    assert result.stderr is None
 
 
 def test_run_opencode_subprocess_replaces_invalid_utf8(tmp_path):
