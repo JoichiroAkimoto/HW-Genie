@@ -6,6 +6,7 @@ import json
 import os
 import random
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -2076,6 +2077,116 @@ def _strip_ansi(text: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
 
 
+def _kill_process_group_quietly(pgid: int) -> None:
+    """独立プロセスグループを強制終了する（POSIX で killpg がある場合のみ）。"""
+    if pgid <= 0:
+        return
+    killpg = getattr(os, "killpg", None)
+    if killpg is None:
+        return
+    try:
+        killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _run_opencode_subprocess(
+    cmd: list[str],
+    *,
+    capture_output: bool,
+    encoding: str,
+    timeout: float,
+    env: dict[str, str],
+    check: bool,
+    cwd: str,
+    stdin: int,
+    errors: str = "replace",
+) -> subprocess.CompletedProcess[str]:
+    """OpenCode CLI を独立プロセスグループで実行し、後始末を行う。
+
+    OpenCode CLI 本体終了後も子プロセスが残る場合（孤児プロセス）を防ぐため、
+    独立セッションで起動し、正常終了後・タイムアウト時ともにプロセスグループを
+    終了する。stdout/stderr は別スレッドでバイトチャンク単位に継続読み取りし、
+    残存子プロセスがパイプを継承しても親の正常終了検知や出力回収を妨げないようにする。
+    ``capture_output=True`` のとき stdout/stderr を ``encoding`` / ``errors`` で復号して返す。
+    """
+    stdout_target = subprocess.PIPE if capture_output else None
+    stderr_target = subprocess.PIPE if capture_output else None
+    use_pgid = hasattr(os, "killpg")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=stdout_target,
+        stderr=stderr_target,
+        text=False,
+        env=env,
+        cwd=cwd,
+        stdin=stdin,
+        start_new_session=use_pgid,
+    )
+    out_holder: list[bytes] = []
+    err_holder: list[bytes] = []
+
+    def _drain(stream: object, holder: list[bytes]) -> None:
+        read1 = getattr(stream, "read1", None)
+        read_chunk = read1 if callable(read1) else getattr(stream, "read", None)
+        if not callable(read_chunk):
+            return
+        try:
+            while True:
+                chunk = read_chunk(65536)
+                if not chunk:
+                    break
+                holder.append(chunk)
+        except (OSError, ValueError):
+            pass
+
+    readers: list[tuple[threading.Thread, object]] = []
+    timed_out_exc: subprocess.TimeoutExpired | None = None
+    try:
+        if capture_output:
+            for stream, holder in ((proc.stdout, out_holder), (proc.stderr, err_holder)):
+                if stream is not None:
+                    reader = threading.Thread(
+                        target=_drain, args=(stream, holder), daemon=True
+                    )
+                    reader.start()
+                    readers.append((reader, stream))
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as te:
+            timed_out_exc = te
+    finally:
+        if use_pgid:
+            # 親プロセス終了後に残った同グループの子プロセスも回収し、
+            # パイプを保持している子がいれば解放する。
+            _kill_process_group_quietly(proc.pid)
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+        for reader, stream in readers:
+            reader.join(timeout=5.0)
+            close = getattr(stream, "close", None)
+            if not reader.is_alive() and callable(close):
+                try:
+                    close()
+                except OSError:
+                    pass
+
+    out = b"".join(out_holder).decode(encoding, errors=errors) if capture_output else None
+    err = b"".join(err_holder).decode(encoding, errors=errors) if capture_output else None
+    if timed_out_exc is not None:
+        # subprocess.run と同様に打ち切り時点の途中出力を例外へ添付する。
+        timed_out_exc.output = out
+        timed_out_exc.stderr = err
+        raise timed_out_exc
+    if check and proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=out, stderr=err)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=out, stderr=err)
+
+
 def _is_review_output_valid(text: str) -> bool:
     """レビュー本文としての契約（判定セクション）を満たすか。"""
     return "**判定**" in text and "**要約**" in text and (
@@ -2321,10 +2432,9 @@ def _generate_with_opencode(
                 OPENCODE_PROMPT,
             ]
             try:
-                proc = subprocess.run(
+                proc = _run_opencode_subprocess(
                     cmd,
                     capture_output=True,
-                    text=True,
                     encoding="utf-8",
                     timeout=OPENCODE_TIMEOUT,
                     env=env,

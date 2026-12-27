@@ -413,6 +413,33 @@ def test_workflow_verifies_cli_install():
     assert 'if [ ! -x "$bin" ]; then' in workflow
 
 
+def test_workflow_cleans_up_leftover_opencode_processes():
+    """レビュー前後の cleanup は github-hosted のみで SIGTERM→待機→SIGKILL を実行する。"""
+    path = os.path.join(os.path.dirname(__file__), "..", "..", "workflows", "ai-pr-reviewer.yml")
+    with open(path, encoding="utf-8") as f:
+        workflow = yaml.safe_load(f)
+    steps = next(
+        job["steps"]
+        for job in workflow["jobs"].values()
+        if any(step.get("name") == "Run AI Review" for step in job.get("steps", []))
+    )
+    names = [step.get("name") for step in steps]
+    run_idx = names.index("Run AI Review")
+    before_idx = names.index("Clean up setup OpenCode processes")
+    after_idx = names.index("Clean up leftover OpenCode processes")
+    assert before_idx < run_idx < after_idx
+    for idx in (before_idx, after_idx):
+        step = steps[idx]
+        assert "always()" in step["if"]
+        assert "runner.environment == 'github-hosted'" in step["if"]
+        assert step["continue-on-error"] is True
+        run = step["run"]
+        assert "if pkill -x opencode; then" in run
+        assert run.index("if pkill -x opencode; then") < run.index("sleep 1") < run.index(
+            "pkill -9 -x opencode || true"
+        )
+
+
 def test_manual_opencode_action_uses_latest():
     path = os.path.join(os.path.dirname(__file__), "..", "..", "workflows", "opencode.yml")
     with open(path, encoding="utf-8") as f:
@@ -2781,7 +2808,7 @@ def test_generate_with_opencode_passes_variant_and_attached_prompt(monkeypatch):
             stderr="",
         )
 
-    monkeypatch.setattr(ai_review.subprocess, "run", fake_run)
+    monkeypatch.setattr(ai_review, "_run_opencode_subprocess", fake_run)
     info = _prod_model_config()["opencode-deepseek-free"]
     resp, display = _generate_with_opencode(
         "opencode/deepseek-v4.1-flash-free", "【差分】xyz", "system instruction", "max", info
@@ -2839,8 +2866,7 @@ def test_generate_with_opencode_empty_output_raises(monkeypatch):
     monkeypatch.setenv("OPENCODE_API_KEY", "secret")
     monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
     monkeypatch.setattr(
-        ai_review.subprocess,
-        "run",
+        ai_review, "_run_opencode_subprocess",
         lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
     )
     info = _prod_model_config()["opencode-hy4-free"]
@@ -2854,7 +2880,7 @@ def test_generate_with_opencode_retries_invalid_output(monkeypatch):
     bad = subprocess.CompletedProcess([], 0, stdout="\x1b[2KInstalling...\n", stderr="")
     seen = []
     run = mock.Mock(side_effect=lambda cmd, **kwargs: _record_opencode_call(cmd, kwargs, seen, bad))
-    monkeypatch.setattr(ai_review.subprocess, "run", run)
+    monkeypatch.setattr(ai_review, "_run_opencode_subprocess", run)
     monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
     info = _prod_model_config()["opencode-deepseek-free"]
     with pytest.raises(RuntimeError, match="empty or invalid output"):
@@ -3123,8 +3149,7 @@ def test_generate_with_opencode_redacts_api_key(monkeypatch):
     monkeypatch.setenv("OPENCODE_API_KEY", "oc_sk_test_123")
     stdout = "Installing...\n**判定**: 【✅ APPROVE】\n**要約**: key=oc_sk_test_123\n"
     monkeypatch.setattr(
-        ai_review.subprocess,
-        "run",
+        ai_review, "_run_opencode_subprocess",
         lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr=""),
     )
     info = _prod_model_config()["opencode-hy4-free"]
@@ -3145,7 +3170,7 @@ def test_generate_with_opencode_retries_transient_failure(monkeypatch):
     run = mock.Mock(
         side_effect=_capturing_opencode_run([transient, success], seen)
     )
-    monkeypatch.setattr(ai_review.subprocess, "run", run)
+    monkeypatch.setattr(ai_review, "_run_opencode_subprocess", run)
     sleep = mock.Mock()
     monkeypatch.setattr(ai_review.time, "sleep", sleep)
 
@@ -4223,7 +4248,7 @@ def test_generate_with_opencode_budget_boundary_and_none(monkeypatch):
     success = subprocess.CompletedProcess(
         [], 0, stdout="**判定**: 【✅ APPROVE】\n**要約**: ok\n", stderr=""
     )
-    monkeypatch.setattr(ai_review.subprocess, "run", lambda cmd, **kwargs: success)
+    monkeypatch.setattr(ai_review, "_run_opencode_subprocess", lambda cmd, **kwargs: success)
     info = _prod_model_config()["opencode-deepseek-free"]
     start = datetime.datetime.now()
     # 等号ケース: left == reserve + OPENCODE_TIMEOUT
@@ -5629,7 +5654,7 @@ def test_generate_with_opencode_respects_time_budget(monkeypatch):
     monkeypatch.setattr(ai_review, "_time_left_seconds", lambda start: 10.0)
     start = datetime.datetime.now()
     info = _prod_model_config()["opencode-deepseek-free"]
-    with mock.patch("ai_review.subprocess.run") as run:
+    with mock.patch("ai_review._run_opencode_subprocess") as run:
         with pytest.raises(ai_review.OpenCodeBudgetExceeded):
             _generate_with_opencode(
                 "opencode/deepseek-v4.1-flash-free",
@@ -5649,7 +5674,7 @@ def test_generate_with_opencode_retry_sleep_respects_budget(monkeypatch):
     seen = []
     timeout = subprocess.TimeoutExpired(["opencode"], ai_review.OPENCODE_TIMEOUT)
     run = mock.Mock(side_effect=_capturing_opencode_run([timeout, timeout], seen))
-    monkeypatch.setattr(ai_review.subprocess, "run", run)
+    monkeypatch.setattr(ai_review, "_run_opencode_subprocess", run)
     sleep = mock.Mock()
     monkeypatch.setattr(ai_review.time, "sleep", sleep)
     info = _prod_model_config()["opencode-deepseek-free"]
@@ -5742,7 +5767,7 @@ def test_generate_with_opencode_does_not_retry_auth_error(monkeypatch):
             stdout="",
         )
     )
-    monkeypatch.setattr(ai_review.subprocess, "run", run)
+    monkeypatch.setattr(ai_review, "_run_opencode_subprocess", run)
     monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
     info = _prod_model_config()["opencode-deepseek-free"]
     with pytest.raises(RuntimeError, match="401") as excinfo:
@@ -5758,7 +5783,7 @@ def test_generate_with_opencode_retries_timeout_once_then_raises(monkeypatch):
     timeout = subprocess.TimeoutExpired(["opencode"], ai_review.OPENCODE_TIMEOUT)
     seen = []
     run = mock.Mock(side_effect=_capturing_opencode_run([timeout, timeout], seen))
-    monkeypatch.setattr(ai_review.subprocess, "run", run)
+    monkeypatch.setattr(ai_review, "_run_opencode_subprocess", run)
     sleep = mock.Mock()
     monkeypatch.setattr(ai_review.time, "sleep", sleep)
     info = _prod_model_config()["opencode-deepseek-free"]
@@ -5789,7 +5814,7 @@ def test_generate_with_opencode_timeout_retries_shrunk_prompt(monkeypatch):
             cmd, 0, stdout="**判定**: 【✅ APPROVE】\n**要約**: ok\n", stderr=""
         )
 
-    monkeypatch.setattr(ai_review.subprocess, "run", fake_run)
+    monkeypatch.setattr(ai_review, "_run_opencode_subprocess", fake_run)
     info = _prod_model_config()["opencode-deepseek-free"]
     resp, display = _generate_with_opencode(
         "opencode/deepseek-v4.1-flash-free", "x" * 2000, "s", None, info
@@ -5822,8 +5847,7 @@ def test_generate_with_opencode_timeout_shrinks_only_diff_section(monkeypatch):
         [], 0, stdout="**判定**: 【✅ APPROVE】\n**要約**: ok\n", stderr=""
     )
     monkeypatch.setattr(
-        ai_review.subprocess,
-        "run",
+        ai_review, "_run_opencode_subprocess",
         _capturing_opencode_run([timeout, success], seen),
     )
     info = _prod_model_config()["opencode-deepseek-free"]
@@ -5862,8 +5886,7 @@ def test_generate_with_opencode_small_prompt_retry_display(monkeypatch):
         [], 0, stdout="**判定**: 【✅ APPROVE】\n**要約**: ok\n", stderr=""
     )
     monkeypatch.setattr(
-        ai_review.subprocess,
-        "run",
+        ai_review, "_run_opencode_subprocess",
         _capturing_opencode_run([timeout, success], seen),
     )
     info = _prod_model_config()["opencode-deepseek-free"]
@@ -5888,8 +5911,7 @@ def test_generate_with_opencode_variant_downgrade_on_retry(monkeypatch):
         seen = []
         timeout = subprocess.TimeoutExpired(["opencode"], ai_review.OPENCODE_TIMEOUT)
         monkeypatch.setattr(
-            ai_review.subprocess,
-            "run",
+            ai_review, "_run_opencode_subprocess",
             _capturing_opencode_run([timeout, success], seen),
         )
         _generate_with_opencode(model_name, "x" * 2000, "s", effort, info)
@@ -5922,7 +5944,7 @@ def test_generate_with_opencode_shrunk_only_single_attempt(monkeypatch):
         [], 0, stdout="**判定**: 【✅ APPROVE】\n**要約**: ok\n", stderr=""
     )
     monkeypatch.setattr(
-        ai_review.subprocess, "run", _capturing_opencode_run([success], seen)
+        ai_review, "_run_opencode_subprocess", _capturing_opencode_run([success], seen)
     )
     info = _prod_model_config()["opencode-deepseek-free"]
     resp, display = _generate_with_opencode(
@@ -5935,6 +5957,134 @@ def test_generate_with_opencode_shrunk_only_single_attempt(monkeypatch):
     assert resp._retry_count == 0
     assert "前段失敗・残時間制約のため" in display
     assert "初回失敗のため" not in display
+
+
+def test_run_opencode_subprocess_without_capture_returns_none_streams(tmp_path):
+    """capture_output=False では subprocess.run と同様に stdout/stderr が None になる。"""
+    result = ai_review._run_opencode_subprocess(
+        [sys.executable, "-c", "pass"],
+        capture_output=False,
+        encoding="utf-8",
+        timeout=10.0,
+        env=os.environ.copy(),
+        check=False,
+        cwd=str(tmp_path),
+        stdin=subprocess.DEVNULL,
+    )
+    assert result.returncode == 0
+    assert result.stdout is None
+    assert result.stderr is None
+
+
+def test_run_opencode_subprocess_replaces_invalid_utf8(tmp_path):
+    """非 UTF-8 バイト混入でも出力全体を失わず errors=replace で回収する。"""
+    result = ai_review._run_opencode_subprocess(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write(b'before\\xffafter')",
+        ],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=10.0,
+        env=os.environ.copy(),
+        check=False,
+        cwd=str(tmp_path),
+        stdin=subprocess.DEVNULL,
+    )
+    assert result.returncode == 0
+    assert "before" in result.stdout
+    assert "after" in result.stdout
+    assert "\ufffd" in result.stdout
+
+
+def test_kill_process_group_quietly_ignores_non_positive_pgid(monkeypatch):
+    """pgid が 0 以下なら killpg を呼ばない（誤って自グループを殺さない）。"""
+    calls = []
+    monkeypatch.setattr(ai_review.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)))
+    ai_review._kill_process_group_quietly(0)
+    ai_review._kill_process_group_quietly(-1)
+    assert calls == []
+
+
+def _wait_process_gone_or_zombie(pid: int, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            pass
+        out = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+        ).stdout.strip()
+        if not out or out.startswith("Z"):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="POSIX killpg is required")
+def test_run_opencode_subprocess_kills_leftover_child_on_exit(tmp_path):
+    """正常終了した OpenCode CLI が残した同グループの子プロセスを回収する。"""
+    # 子プロセスには stdout/stderr を継承させ、パイプが開いたままでも親の終了と
+    # 出力回収を妨げないことを確認する。
+    script = (
+        "import subprocess, sys\n"
+        "child = subprocess.Popen("
+        "[sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "print(child.pid, flush=True)\n"
+    )
+    started = time.monotonic()
+    result = ai_review._run_opencode_subprocess(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=10.0,
+        env=os.environ.copy(),
+        check=False,
+        cwd=str(tmp_path),
+        stdin=subprocess.DEVNULL,
+    )
+    assert time.monotonic() - started < 5.0
+    assert result.returncode == 0
+    child_pid = int(result.stdout.strip())
+    assert _wait_process_gone_or_zombie(child_pid)
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="POSIX killpg is required")
+def test_run_opencode_subprocess_kills_process_group_on_timeout(tmp_path):
+    """タイムアウト時に親と同グループの子プロセスを終了し TimeoutExpired を送出する。"""
+    pid_file = tmp_path / "child.pid"
+    script = (
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen("
+        "[sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)\n"
+        f"with open({str(pid_file)!r}, 'w', encoding='utf-8') as f:\n"
+        "    f.write(str(child.pid))\n"
+        "print('started', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired) as excinfo:
+        ai_review._run_opencode_subprocess(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            encoding="utf-8",
+            timeout=2.0,
+            env=os.environ.copy(),
+            check=False,
+            cwd=str(tmp_path),
+            stdin=subprocess.DEVNULL,
+        )
+    assert time.monotonic() - started < 8.0
+    assert "started" in (excinfo.value.stdout or "")
+    assert pid_file.exists()
+    child_pid = int(pid_file.read_text(encoding="utf-8"))
+    assert _wait_process_gone_or_zombie(child_pid)
 
 
 def test_execution_metadata_shrunk_retry_label():
