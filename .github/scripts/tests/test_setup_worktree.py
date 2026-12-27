@@ -347,6 +347,8 @@ def test_setup_worktree_rejects_dangling_envrc_symlink(tmp_path):
     assert result.returncode == 1
     assert "壊れたシンボリックリンク" in result.stderr
     assert (worktree / ".envrc").is_symlink()
+    assert not (worktree / ".env").exists()
+    assert not (worktree / ".env").is_symlink()
 
 
 def test_setup_worktree_rejects_directory_envrc(tmp_path):
@@ -359,6 +361,8 @@ def test_setup_worktree_rejects_directory_envrc(tmp_path):
     assert result.returncode == 1
     assert ".envrc が通常ファイルではありません" in result.stderr
     assert (worktree / ".envrc").is_dir()
+    assert not (worktree / ".env").exists()
+    assert not (worktree / ".env").is_symlink()
 
 
 def test_setup_worktree_rejects_venv_symlink(tmp_path):

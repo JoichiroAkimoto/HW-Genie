@@ -1623,14 +1623,20 @@ def test_collect_checks_reports_undeterminable_worktree_origin_when_db_module_av
 def test_collect_checks_skips_origin_check_when_db_module_unavailable(tmp_path, monkeypatch):
     module = _doctor(monkeypatch)
     main, worktree = _make_linked_worktree_fixture(tmp_path)
+    module_calls: list[str] = []
+
+    def module_available(name: str) -> bool:
+        module_calls.append(name)
+        return name != "hw_genie.core.database"
 
     checks = module.collect_checks(
         root=worktree,
         env=_local_env(worktree),
-        module_check=lambda name: name != "hw_genie.core.database",
+        module_check=module_available,
         module_origin_check=lambda name: None,
     )
     names = _checks_by_name(checks)
 
     assert names["hw-genie DB モジュール"].status == "error"
     assert "hw-genie 実行元" not in names
+    assert module_calls.count("hw_genie.core.database") == 1

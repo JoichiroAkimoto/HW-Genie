@@ -648,7 +648,8 @@ def collect_checks(
     else:
         checks.append(Check("uv", "ok", uv_version))
 
-    if check_module("hw_genie.core.database"):
+    db_module_available = check_module("hw_genie.core.database")
+    if db_module_available:
         checks.append(Check("hw-genie DB モジュール", "ok", "hw_genie.core.database を import 可能"))
     else:
         checks.append(
@@ -722,7 +723,7 @@ def collect_checks(
                         "worktree 専用の .venv を作成し直す（main の .venv を共有しない）: scripts/setup_worktree.sh を実行",
                     )
                 )
-        elif check_module("hw_genie.core.database"):
+        elif db_module_available:
             checks.append(
                 Check(
                     "hw-genie 実行元",

@@ -97,6 +97,15 @@ if [ -e .env ] && [ ! -f .env ]; then
   echo "error: .env が通常ファイルではありません" >&2
   exit 1
 fi
+if [ -L .envrc ] && [ ! -e .envrc ]; then
+  echo "error: .envrc が壊れたシンボリックリンクです。unlink .envrc してから再実行してください" >&2
+  exit 1
+fi
+if [ -e .envrc ] && [ ! -f .envrc ]; then
+  echo "error: .envrc が通常ファイルではありません" >&2
+  exit 1
+fi
+
 if [ -e .env ]; then
   echo "ok: .env は既存のため変更しません"
 elif [ ! -f "$main_root/.env" ]; then
@@ -109,14 +118,6 @@ else
   echo "ok: main worktree の .env にシンボリックリンクを張りました"
 fi
 
-if [ -L .envrc ] && [ ! -e .envrc ]; then
-  echo "error: .envrc が壊れたシンボリックリンクです。unlink .envrc してから再実行してください" >&2
-  exit 1
-fi
-if [ -e .envrc ] && [ ! -f .envrc ]; then
-  echo "error: .envrc が通常ファイルではありません" >&2
-  exit 1
-fi
 if [ -e .envrc ]; then
   echo "ok: .envrc は既存のため変更しません"
 elif [ -f "$main_root/.envrc" ]; then
