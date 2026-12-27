@@ -1650,6 +1650,7 @@ def test_library_cli_sync_and_status_json(monkeypatch, capsys, tmp_path):
     assert synced["initialized"] is True
     assert synced["locale"] == "ja"
     assert synced["counts"] == {"consumable": 1, "hero": 1, "heroMaster": 1}
+    assert synced["total"] == 2
     assert synced["cache"] == str(library.cache_path())
     assert synced["source"]["lib_file"] == str(lib_path.resolve())
 
@@ -1658,6 +1659,7 @@ def test_library_cli_sync_and_status_json(monkeypatch, capsys, tmp_path):
     assert status["initialized"] is True
     assert status["locale"] == "ja"
     assert status["counts"] == {"consumable": 1, "hero": 1, "heroMaster": 1}
+    assert status["total"] == 2
     assert status["cache"] == str(library.cache_path())
     assert init_calls == []
 
@@ -1768,6 +1770,11 @@ def test_library_cli_summary_deduplicates_only_subset_categories(monkeypatch, ca
     out = capsys.readouterr().out
     assert "Library ready (locale=ja, 2 names)" in out
     assert "names : consumable: 1 | hero: 1 | heroMaster: 1 | pet: 1" in out
+
+    main(["library", "status", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["counts"] == {"consumable": 1, "hero": 1, "heroMaster": 1, "pet": 1}
+    assert payload["total"] == 2
 
 
 def test_library_cli_status_corrupt_cache_falls_back(monkeypatch, capsys):

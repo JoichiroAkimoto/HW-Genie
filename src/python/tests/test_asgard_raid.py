@@ -7716,7 +7716,7 @@ def test_cooperative_sigint_tolerates_signal_install_failure(monkeypatch):
     assert runner.is_cancelled() is False
 
 
-def test_cooperative_sigint_getsignal_failure_skips_restore(monkeypatch):
+def test_cooperative_sigint_getsignal_failure_skips_install(monkeypatch):
     import signal
 
     from hw_genie import main, runner
@@ -7729,8 +7729,7 @@ def test_cooperative_sigint_getsignal_failure_skips_restore(monkeypatch):
     monkeypatch.setattr(signal, "getsignal", _fail_getsignal)
     with main._cooperative_sigint("stop"):
         assert runner.is_cancelled() is False
-    assert len(installed) == 1
-    assert callable(installed[0])
+    assert installed == []
     assert runner.is_cancelled() is False
 
 
@@ -7749,9 +7748,7 @@ def test_cooperative_sigint_getsignal_failure_forced_abort_skips_restore(monkeyp
         with main._cooperative_sigint("stop"):
             main._force_abort_sigint({"forced": False})
     assert exc.value.code == 130
-    assert len(installed) == 2
-    assert callable(installed[0])
-    assert installed[1] is signal.SIG_DFL
+    assert installed == [signal.SIG_DFL]
     assert runner.is_cancelled() is False
 
 

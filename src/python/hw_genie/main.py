@@ -596,6 +596,17 @@ def cmd_inventory(args: argparse.Namespace) -> None:
         print(json.dumps(raw, indent=2))
 
 
+def _distinct_library_name_count(info: "LibraryInfo") -> int:
+    """Count unique names; heroMaster / pet are subsets of the merged hero category."""
+    return len(
+        {
+            ("hero" if category in ("heroMaster", "pet") else category, key)
+            for category, entries in info.names.items()
+            for key in entries
+        }
+    )
+
+
 def _print_library_summary(info: "LibraryInfo", *, as_json: bool = False) -> None:
     from hw_genie.core.library import cache_path
 
@@ -607,19 +618,14 @@ def _print_library_summary(info: "LibraryInfo", *, as_json: bool = False) -> Non
             "source": info.source,
             "cache": str(cache_path()),
             "counts": {category: len(entries) for category, entries in sorted(info.names.items())},
+            "total": _distinct_library_name_count(info),
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
     counts = " | ".join(
         f"{category}: {len(entries)}" for category, entries in sorted(info.names.items())
     )
-    distinct_names = len(
-        {
-            ("hero" if category in ("heroMaster", "pet") else category, key)
-            for category, entries in info.names.items()
-            for key in entries
-        }
-    )
+    distinct_names = _distinct_library_name_count(info)
     print(f"{Emojis.SUCCESS}Library ready (locale={info.locale}, {distinct_names} names)")
     print(f"  cache : {cache_path()}")
     if info.fetched_at:
@@ -828,9 +834,9 @@ def _cooperative_sigint(message: str) -> Iterator[None]:
     1回目の SIGINT は ``KeyboardInterrupt`` を送出せず ``request_cancel()`` のみ
     行うため、進行中の ``start`` / ``end`` RPC を中断させず完了させてから停止
     境界でキャンセルする。2回目の SIGINT は ``SIG_DFL`` を戻してから
-    ``SystemExit(130)`` で即時中断する。元のハンドラを取得できた場合は終了時に
-    元のハンドラ（強制中断時は ``SIG_DFL``）を復元し、共有キャンセルフラグは
-    必ずリセットする。
+    ``SystemExit(130)`` で即時中断する。元のハンドラを取得できた場合のみ
+    自ハンドラをインストールし、終了時に元のハンドラ（強制中断時は
+    ``SIG_DFL``）を復元する。共有キャンセルフラグは必ずリセットする。
     """
     from hw_genie.runner import request_cancel, reset_cancel
 
@@ -857,7 +863,8 @@ def _cooperative_sigint(message: str) -> Iterator[None]:
             return
         _force_abort_sigint(state)
 
-    _install_sigint(_sigint_handler)
+    if has_orig_sigint:
+        _install_sigint(_sigint_handler)
     try:
         yield
     finally:
