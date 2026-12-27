@@ -343,6 +343,16 @@ def test_multi_mode_defaults(parser):
     assert skill_up.limit is None
     assert skill_up.yes is False
     assert skill_up.dry_run is False
+    assert skill_up.watch is False
+    assert skill_up.interval is None
+    assert skill_up.max_runs is None
+    skill_up_watch = _parse(
+        parser,
+        ["multi", "skill-up", "--watch", "--interval", "5", "--max-runs", "3"],
+    )
+    assert skill_up_watch.watch is True
+    assert skill_up_watch.interval == 5
+    assert skill_up_watch.max_runs == 3
     asgard_raid = _parse(parser, ["multi", "asgard-raid"])
     assert asgard_raid.yes is False
     assert asgard_raid.dry_run is False
@@ -832,7 +842,7 @@ def test_epilog_examples_parse(parser):
             tokens = shlex.split(_strip_trailing_comment(stripped))
             assert tokens and tokens[0] == "hw-genie"
             examples.append((sub.prog, tokens[1:]))
-    assert len(examples) == 104
+    assert len(examples) == 105
     failures = []
     for prog, argv in examples:
         try:

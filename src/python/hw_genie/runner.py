@@ -1565,6 +1565,48 @@ def skill_up_routine(
     return run
 
 
+def skill_up_watch_routine(
+    limit: int | None = None,
+    *,
+    interval_minutes: int | None = None,
+    max_runs: int | None = None,
+) -> Callable[[HWClient, str], object]:
+    """Build a routine that keeps spending skill points on an interval.
+
+    Wraps :func:`hw_genie.commands.hero_skill.run_skill_up_watch`. Before each
+    round the stored session headers are reloaded with ``fresh=True`` so a
+    long-running watch follows ``x-auth-token`` rotation. Reload exceptions
+    propagate to ``run_skill_up_watch``: ``HWAuthError`` ends the watch as
+    ``session expired`` without retrying, and other exceptions are recorded
+    as a failed round while the watch continues to the next round.
+    """
+    from hw_genie.commands.hero_skill import (
+        SKILL_WATCH_DEFAULT_INTERVAL_MINUTES,
+        run_skill_up_watch,
+    )
+
+    effective_interval = (
+        SKILL_WATCH_DEFAULT_INTERVAL_MINUTES
+        if interval_minutes is None
+        else interval_minutes
+    )
+
+    def run(client: HWClient, account: str) -> object:
+        def refresh_headers() -> dict[str, str] | None:
+            return load_session_headers(account, fresh=True)
+
+        return run_skill_up_watch(
+            client,
+            account_alias=account,
+            limit=limit,
+            interval_minutes=effective_interval,
+            max_runs=max_runs,
+            refresh_headers=refresh_headers,
+        )
+
+    return run
+
+
 def gift_reset_routine(
     max_power: int | None = None, limit: int | None = None, dry_run: bool = False
 ) -> Callable[[HWClient, str], object]:
@@ -1999,6 +2041,8 @@ def _render_skill_table(rows: list[list[str]], statuses: Sequence[str]) -> str:
 def summarize_skill(
     results: Iterable[tuple[str, tuple[object | None, BaseException | None]]],
     dry_run: bool = False,
+    *,
+    allow_pending_interrupt: bool = False,
 ) -> int:
     """Print a per-account hero skill summary table and return failed count.
 
@@ -2008,9 +2052,11 @@ def summarize_skill(
     (``?`` for an unknown side such as a state-read or final re-read failure),
     and ``Gold`` shows measured spend (``?`` if unknown, ``-`` in dry-run).
     Accounts whose routine raised, whose result reports an error, or whose
-    result has failed RPCs count as failed. ``Account`` and ``Done`` are
-    colored green (success), yellow (partial: some levels upgraded and the
-    account failed), or red (failed). ``Note`` is truncated to
+    result has failed RPCs count as failed. When ``allow_pending_interrupt``
+    is True (``multi skill-up --watch``), the runner's cooperative-cancel
+    pending marker is counted as ok with note ``interrupted``. ``Account`` and
+    ``Done`` are colored green (success), yellow (partial: some levels
+    upgraded and the account failed), or red (failed). ``Note`` is truncated to
     :data:`_SKILL_NOTE_MAX_WIDTH` display columns; the full text is printed
     under the table when truncated.
     """
@@ -2023,10 +2069,15 @@ def summarize_skill(
     statuses: list[str] = []
     truncated_notes: list[tuple[str, str]] = []
     for account, (res, err) in results:
-        if err is None and isinstance(res, SkillRunResult):
+        if allow_pending_interrupt and _is_pending_interrupt_exc(err):
+            ok += 1
+            rows.append([account, "0", "-", "-", "-", "0", "interrupted"])
+            statuses.append("ok")
+        elif err is None and isinstance(res, SkillRunResult):
             raw_note = (
                 (res.details[-1] if res.details else None)
                 or res.error
+                or res.stop_reason
                 or res.summary
                 or "-"
             )
@@ -3341,6 +3392,7 @@ __all__ = [
     "gift_up_routine",
     "gift_reset_routine",
     "skill_up_routine",
+    "skill_up_watch_routine",
     "arena_watch_routine",
     "toe_routine",
     "summarize_toe",

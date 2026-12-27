@@ -2755,13 +2755,14 @@ examples:
 ## `hw-genie multi skill-up`
 
 ```text
-usage: hw-genie multi skill-up [-h] [--limit LIMIT] [--yes] [--dry-run] [--parallel PARALLEL]
-                               [--debug] [--quiet]
+usage: hw-genie multi skill-up [-h] [--limit LIMIT] [--watch] [--interval MINUTES] [--max-runs N]
+                               [--yes] [--dry-run] [--parallel PARALLEL] [--debug] [--quiet]
                                [accounts ...]
 
 Spend available skill points on unmaxed hero skills for each selected account (never buys skill
 points). Writes to every account without prompting, so a real run requires --yes; --dry-run shows
-the plan only.
+the plan only. --watch repeats rounds on an interval until all unlocked skills are maxed, --max-runs
+is reached, the session expires, or cancelled.
 
 positional arguments:
   accounts              Optional account aliases to limit the run (default: all)
@@ -2769,6 +2770,13 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --limit LIMIT         Upgrade at most N skill levels (skill points) per account
+  --watch               Repeat rounds until all unlocked skills are maxed, --max-runs is reached,
+                        the session expires, or cancelled (requires --yes; incompatible with --dry-
+                        run)
+  --interval MINUTES    Minutes between rounds in --watch mode (1 or more; requires --watch;
+                        default: 10)
+  --max-runs N          Maximum rounds per account in --watch mode (1 or more; requires --watch;
+                        default: unlimited)
 
 execution control:
   --yes                 Required to run without confirmation on every selected account
@@ -2786,6 +2794,7 @@ common options:
 examples:
   hw-genie multi skill-up --dry-run
   hw-genie multi skill-up Alice --yes --limit 3
+  hw-genie multi skill-up Alice --yes --watch --interval 10
 ```
 
 ## `hw-genie multi challenge`

@@ -44,7 +44,7 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 - **Invasion**（開発中・実験的）: チャプター1 を Titan / Hero イベント自動判定でエンブレム選択・動的検出したストールショップでのフラグメント購入・ボス戦まで自動で1セット実行。Hero は高 power 英雄を優先編成し、ボス戦はゲームエンジン（Dev userscript ブリッジ）で server-valid な `progress` を計算。`--farm` で章完了・ライフ切れ・同じボスへの3連敗・編成不能・最終ボス手前停止/サレンダー後に章を再エントリーして、イベント勝利数クエストの残り勝利数まで周回可能（`--max-wins N` は `--farm` 必須でクエスト進捗を読まずに N 勝追加、省略時はクエスト完了なら残り0で即終了、quest progress を判定できない場合のみ59勝）。`--battle-delay`（既定30秒）でサーバーの速度検知を回避し、`multi invasion` と最終ボス手前の停止/サレンダーにも対応（`--dry-run` / `--chapter-id` / `--stop-before-last` / `--surrender-before-last` / `--max-wins` / `--engine`）。**ボス戦の `--engine hybrid` は通常版 userscript では動作せず、Dev userscript（auth-server + 1.0.40 以降）が必要**です。Dev 版の干渉リスクは [Dev userscript（ToE / Invasion 用・開発中）](#dev-userscript) を参照してください。[invasion](.agents/skills/invasion/SKILL.md)
 - **Power Tournament**: Hero / Titan を自動判定し、グループ上位 N 名（既定3）と受取可能な報酬を表示・受取（`--dry-run` / `--top N`）。[power-tournament](.agents/skills/power-tournament/SKILL.md)
 - **Element Gift**: 未 MAX を power 降順に 1 体ずつ MAX（レベル 30 = 65,150 コイン）まで上げ続ける `gift up` と、低 power ヒーローのギフトを drop してコインを全額回収する `gift reset`。[element-gift](.agents/skills/element-gift/SKILL.md)
-- **Hero Skill Up**: 残りのスキルポイント（`userGetInfo` の `refillable` id=2、自然回復上限 20。20 超の報告値もそのまま消費）を未 MAX スキルへ自動配分する `skill status` / `skill up`（ポイント購入は行わず、`heroUpgradeSkill` のみ送信）。実行後は状態を再読し、実測のスキル変化を RPC 成功回数と照合して報告する。`multi skill-up` は全アカウント一括（書き込みは **`--yes` 必須**）。[hero-skill](.agents/skills/hero-skill/SKILL.md)
+- **Hero Skill Up**: 残りのスキルポイント（`userGetInfo` の `refillable` id=2、自然回復上限 20。20 超の報告値もそのまま消費）を未 MAX スキルへ自動配分する `skill status` / `skill up`（ポイント購入は行わず、`heroUpgradeSkill` のみ送信）。実行後は状態を再読し、実測のスキル変化を RPC 成功回数と照合して報告する。`multi skill-up` は全アカウント一括（書き込みは **`--yes` 必須**）で、`--watch` を付けると既定 10 分間隔（`--interval` 分）で継続実行し、解放済みの未 MAX スキルがなくなった時点・`--max-runs` 到達・セッション切れ・キャンセルで終了します。[hero-skill](.agents/skills/hero-skill/SKILL.md)
 - **Consumable**: 所持 consumable の在庫確認（`hw-genie inventory`）と、登録済みアイテムの一括全消費（`consumable run`。1000 上限は分割、マトリョーシカ系は残りが無くなるまで自動反復、`--dry-run` 可）。[consumable](.agents/skills/consumable/SKILL.md)
 - **Library**: ゲームマスタ（Library ID 名称）を CDN の index URL またはローカル JSON から `data/library.json` へキャッシュし、クエスト報酬・ショップ・インベントリ・スキルアップ等の ID 表示をアイテム名・ヒーロー名・スキル名に解決します（`hw-genie library sync` / `library status`。未取得 ID は ID 表示へフォールバック）。[library](.agents/skills/library/SKILL.md)
 - **Guild Chat**: ギルドチャット、Area of Conquest（AoC）、個人チャット（PM）の履歴を表形式と要約で表示（`--type` / `--count` / `--raw` / `--json`）。[guild-chat](.agents/skills/guild-chat/SKILL.md) / [docs/api/CHAT_API.md](docs/api/CHAT_API.md)
@@ -189,6 +189,7 @@ uv run hw-genie multi gift-up --yes --parallel 2
 uv run hw-genie multi gift-reset --yes --max-power 100000
 uv run hw-genie multi asgard-raid --yes
 uv run hw-genie multi skill-up --yes
+uv run hw-genie multi skill-up --yes --watch  # 既定 10 分間隔で継続（--interval MINUTES / --max-runs N）
 uv run hw-genie multi challenge --yes
 
 # --dry-run 非対応（実行すると実操作になる）: daily / full / asgard-shop / toe / battle
