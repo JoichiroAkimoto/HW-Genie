@@ -5,12 +5,35 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "scripts" / "setup_worktree.sh"
+
+FAKE_UV_BODY = (
+    'echo "uv $*" >> "$FAKE_LOG"\n'
+    'if [ "$1" = "sync" ]; then\n'
+    '  if [ "${FAKE_UV_FAIL_SYNC:-0}" = "1" ]; then\n'
+    "    exit 1\n"
+    "  fi\n"
+    "  exit 0\n"
+    "fi\n"
+    'if [ "$1" = "run" ]; then\n'
+    "  shift\n"
+    '  while [ "$#" -gt 0 ] && [ "$1" != "python" ]; do\n'
+    "    shift\n"
+    "  done\n"
+    '  if [ "$#" -eq 0 ]; then\n'
+    "    exit 1\n"
+    "  fi\n"
+    "  shift\n"
+    '  exec "${FAKE_PYTHON:-python3}" "$@"\n'
+    "fi\n"
+    "exit 0\n"
+)
 
 
 def _run_git(*args: str, cwd: Path) -> None:
@@ -29,6 +52,9 @@ def _make_repositories(tmp_path: Path) -> tuple[Path, Path]:
     (main / "scripts").mkdir(parents=True)
     shutil.copy2(SCRIPT, main / "scripts" / "setup_worktree.sh")
     (main / "copy.envrc").write_text("# template envrc\n", encoding="utf-8")
+    fake_package = main / "src" / "python" / "hw_genie"
+    fake_package.mkdir(parents=True)
+    (fake_package / "__init__.py").write_text("", encoding="utf-8")
     _run_git("init", "-b", "main", cwd=main)
     _run_git("config", "user.email", "test@example.com", cwd=main)
     _run_git("config", "user.name", "Test User", cwd=main)
@@ -46,32 +72,36 @@ def _write_executable(path: Path, body: str) -> None:
 
 def _make_fake_tools(tmp_path: Path) -> tuple[Path, Path]:
     fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
+    fake_bin.mkdir(exist_ok=True)
     log = tmp_path / "calls.log"
     _write_executable(
         fake_bin / "direnv",
         'echo "direnv $*" >> "$FAKE_LOG"\n'
+        'if [ "$1" = "allow" ]; then\n'
+        '  if [ "${FAKE_DIRENV_FAIL_ALLOW:-0}" = "1" ]; then\n'
+        "    exit 1\n"
+        "  fi\n"
+        "  exit 0\n"
+        "fi\n"
         'if [ "$1" = "exec" ]; then\n'
         "  shift 2\n"
         '  exec "$@"\n'
         "fi\n"
         "exit 0\n",
     )
-    _write_executable(
-        fake_bin / "uv",
-        'echo "uv $*" >> "$FAKE_LOG"\n'
-        'if [ "$1" = "sync" ]; then\n'
-        "  exit 0\n"
-        "fi\n"
-        'if [ "$1" = "run" ]; then\n'
-        '  if [ "${FAKE_UV_FAIL_RUN:-0}" = "1" ]; then\n'
-        "    exit 1\n"
-        "  fi\n"
-        "  exit 0\n"
-        "fi\n"
-        "exit 0\n",
-    )
+    _write_executable(fake_bin / "uv", FAKE_UV_BODY)
     return fake_bin, log
+
+
+def _make_restricted_bin(tmp_path: Path) -> Path:
+    restricted_bin = tmp_path / "restricted-bin"
+    restricted_bin.mkdir()
+    for name in ("bash", "git", "sed", "cp", "ln", "pwd", "env"):
+        executable = shutil.which(name)
+        assert executable is not None
+        (restricted_bin / name).symlink_to(executable)
+    (restricted_bin / "python3").symlink_to(sys.executable)
+    return restricted_bin
 
 
 def _run_setup(
@@ -87,6 +117,8 @@ def _run_setup(
     env = os.environ.copy()
     env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
     env["FAKE_LOG"] = str(log)
+    env["FAKE_PYTHON"] = sys.executable
+    env["PYTHONPATH"] = str(worktree / "src" / "python")
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
@@ -212,10 +244,40 @@ def test_setup_worktree_reports_import_source_mismatch(tmp_path):
     main, worktree = _make_repositories(tmp_path)
     (main / ".env").write_text("SECRET=main\n", encoding="utf-8")
 
-    result = _run_setup(worktree, tmp_path, extra_env={"FAKE_UV_FAIL_RUN": "1"})
+    result = _run_setup(
+        worktree,
+        tmp_path,
+        extra_env={"PYTHONPATH": str(main / "src" / "python")},
+    )
+
+    origin = (main / "src" / "python" / "hw_genie" / "__init__.py").resolve()
+    assert result.returncode == 1
+    assert f"hw-genie import: {origin}" in result.stdout
+    assert "hw_genie がこの worktree 以外のソースを指しています" in result.stderr
+    assert "hw_genie を import できません" not in result.stderr
+    assert any("uv sync --locked --group ci" in call for call in _calls(tmp_path / "calls.log"))
+
+
+def test_setup_worktree_reports_import_failure(tmp_path):
+    main, worktree = _make_repositories(tmp_path)
+    (main / ".env").write_text("SECRET=main\n", encoding="utf-8")
+    broken = tmp_path / "broken"
+    (broken / "hw_genie").mkdir(parents=True)
+    (broken / "hw_genie" / "__init__.py").write_text(
+        "raise ImportError('broken package')\n",
+        encoding="utf-8",
+    )
+
+    result = _run_setup(
+        worktree,
+        tmp_path,
+        extra_env={"PYTHONPATH": str(broken)},
+    )
 
     assert result.returncode == 1
-    assert "hw_genie がこの worktree 以外のソースを指しています" in result.stderr
+    assert "ImportError: broken package" in result.stderr
+    assert "hw_genie を import できません" in result.stderr
+    assert "hw_genie がこの worktree 以外のソースを指しています" not in result.stderr
     assert any("uv sync --locked --group ci" in call for call in _calls(tmp_path / "calls.log"))
 
 
@@ -242,6 +304,114 @@ def test_setup_worktree_rejects_dangling_envrc_symlink(tmp_path):
     assert (worktree / ".envrc").is_symlink()
 
 
+def test_setup_worktree_rejects_directory_envrc(tmp_path):
+    main, worktree = _make_repositories(tmp_path)
+    (main / ".env").write_text("SECRET=main\n", encoding="utf-8")
+    (worktree / ".envrc").mkdir()
+
+    result = _run_setup(worktree, tmp_path)
+
+    assert result.returncode == 1
+    assert ".envrc が通常ファイルではありません" in result.stderr
+    assert (worktree / ".envrc").is_dir()
+
+
+def test_setup_worktree_rejects_venv_symlink(tmp_path):
+    main, worktree = _make_repositories(tmp_path)
+    (main / ".env").write_text("SECRET=main\n", encoding="utf-8")
+    (main / ".venv").mkdir()
+    (worktree / ".venv").symlink_to(main / ".venv")
+
+    result = _run_setup(worktree, tmp_path)
+
+    assert result.returncode == 1
+    assert "unlink .venv" in result.stderr
+    assert not any(call.startswith("uv sync") for call in _calls(tmp_path / "calls.log"))
+
+
+def test_setup_worktree_rejects_non_directory_venv(tmp_path):
+    main, worktree = _make_repositories(tmp_path)
+    (main / ".env").write_text("SECRET=main\n", encoding="utf-8")
+    (worktree / ".venv").write_text("not a directory\n", encoding="utf-8")
+
+    result = _run_setup(worktree, tmp_path)
+
+    assert result.returncode == 1
+    assert ".venv がディレクトリではありません" in result.stderr
+    assert "unlink .venv" in result.stderr
+    assert not any("uv sync" in call for call in _calls(tmp_path / "calls.log"))
+
+
+def test_setup_worktree_help_prints_usage(tmp_path):
+    main, worktree = _make_repositories(tmp_path)
+
+    result = _run_setup(worktree, tmp_path, "--help")
+
+    assert result.returncode == 0
+    assert "Usage:" in result.stdout
+
+
+def test_setup_worktree_warns_when_envrc_source_missing(tmp_path):
+    main, worktree = _make_repositories(tmp_path)
+    (main / ".env").write_text("SECRET=main\n", encoding="utf-8")
+    (worktree / "copy.envrc").unlink()
+
+    result = _run_setup(worktree, tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert not (worktree / ".envrc").exists()
+    assert "warning: .envrc の作成元が見つからない" in result.stderr
+
+
+def test_setup_worktree_reports_direnv_allow_failure(tmp_path):
+    main, worktree = _make_repositories(tmp_path)
+    (main / ".env").write_text("SECRET=main\n", encoding="utf-8")
+
+    result = _run_setup(worktree, tmp_path, extra_env={"FAKE_DIRENV_FAIL_ALLOW": "1"})
+
+    assert result.returncode == 1
+    assert "direnv allow . に失敗しました" in result.stderr
+    calls = _calls(tmp_path / "calls.log")
+    assert "direnv allow ." in calls
+    assert not any(call.startswith("direnv exec") for call in calls)
+
+
+def test_setup_worktree_reports_uv_sync_failure(tmp_path):
+    main, worktree = _make_repositories(tmp_path)
+    (main / ".env").write_text("SECRET=main\n", encoding="utf-8")
+
+    result = _run_setup(worktree, tmp_path, extra_env={"FAKE_UV_FAIL_SYNC": "1"})
+
+    assert result.returncode == 1
+    assert "uv sync --locked --group ci に失敗しました" in result.stderr
+    calls = _calls(tmp_path / "calls.log")
+    assert any("uv sync --locked --group ci" in call for call in calls)
+    assert not any("uv run" in call for call in calls)
+
+
+def test_setup_worktree_is_idempotent(tmp_path):
+    main, worktree = _make_repositories(tmp_path)
+    (main / ".env").write_text("SECRET=main\n", encoding="utf-8")
+    (main / ".envrc").write_text("# main envrc\n", encoding="utf-8")
+
+    first = _run_setup(worktree, tmp_path)
+    assert first.returncode == 0, first.stderr
+    env_link = worktree / ".env"
+    envrc = worktree / ".envrc"
+    assert env_link.is_symlink()
+    envrc_inode = envrc.stat().st_ino
+
+    second = _run_setup(worktree, tmp_path)
+
+    assert second.returncode == 0, second.stderr
+    assert env_link.is_symlink()
+    assert env_link.resolve() == (main / ".env").resolve()
+    assert envrc.stat().st_ino == envrc_inode
+    assert envrc.read_text(encoding="utf-8") == "# main envrc\n"
+    assert "ok: .env は既存のため変更しません" in second.stdout
+    assert "ok: .envrc は既存のため変更しません" in second.stdout
+
+
 def test_setup_worktree_rejects_unknown_option(tmp_path):
     main, worktree = _make_repositories(tmp_path)
 
@@ -251,33 +421,40 @@ def test_setup_worktree_rejects_unknown_option(tmp_path):
     assert "不明な引数" in result.stderr
 
 
+def test_setup_worktree_reports_when_no_runner_is_available(tmp_path):
+    main, worktree = _make_repositories(tmp_path)
+    (main / ".env").write_text("SECRET=main\n", encoding="utf-8")
+    restricted_bin = _make_restricted_bin(tmp_path)
+    env = os.environ.copy()
+    env["PATH"] = str(restricted_bin)
+    env["FAKE_LOG"] = str(tmp_path / "calls.log")
+
+    result = subprocess.run(
+        ["bash", str(worktree / "scripts" / "setup_worktree.sh")],
+        cwd=worktree,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert "direnv / uv / nix のいずれも利用できません" in result.stderr
+
+
 @pytest.mark.parametrize("tool", ["uv", "nix"])
 def test_setup_worktree_without_direnv_uses_uv_or_nix(tmp_path, tool):
     main, worktree = _make_repositories(tmp_path)
     (main / ".env").write_text("SECRET=main\n", encoding="utf-8")
-    restricted_bin = tmp_path / "restricted-bin"
-    restricted_bin.mkdir()
-    for name in ("bash", "git", "sed", "cp", "ln", "pwd", "env"):
-        executable = shutil.which(name)
-        assert executable is not None
-        (restricted_bin / name).symlink_to(executable)
+    restricted_bin = _make_restricted_bin(tmp_path)
     log = tmp_path / "calls.log"
     if tool == "uv":
-        _write_executable(
-            restricted_bin / "uv",
-            'echo "uv $*" >> "$FAKE_LOG"\n'
-            'if [ "$1" = "run" ]; then exit 0; fi\n'
-            "exit 0\n",
-        )
+        _write_executable(restricted_bin / "uv", FAKE_UV_BODY)
     else:
         uv_dir = tmp_path / "nix-shell-bin"
         uv_dir.mkdir()
-        _write_executable(
-            uv_dir / "uv",
-            'echo "uv $*" >> "$FAKE_LOG"\n'
-            'if [ "$1" = "run" ]; then exit 0; fi\n'
-            "exit 0\n",
-        )
+        _write_executable(uv_dir / "uv", FAKE_UV_BODY)
         _write_executable(
             restricted_bin / "nix",
             'echo "nix $*" >> "$FAKE_LOG"\n'
@@ -290,6 +467,7 @@ def test_setup_worktree_without_direnv_uses_uv_or_nix(tmp_path, tool):
     env = os.environ.copy()
     env["PATH"] = str(restricted_bin)
     env["FAKE_LOG"] = str(log)
+    env["PYTHONPATH"] = str(worktree / "src" / "python")
     if tool == "nix":
         env["FAKE_UV_DIR"] = str(tmp_path / "nix-shell-bin")
     result = subprocess.run(

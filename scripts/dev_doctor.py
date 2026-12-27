@@ -154,14 +154,6 @@ def _linked_worktree_main_root(root: Path) -> Path | None:
     return main_root
 
 
-def _is_relative_to(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True
-
-
 def _uv_version(env: Mapping[str, str] | None = None) -> str | None:
     current_env = os.environ if env is None else env
     path = current_env.get("PATH", "")
@@ -544,6 +536,16 @@ def _worktree_checks(root: Path, linked_main: Path | None, env_path: Path) -> li
                 "scripts/setup_worktree.sh を実行（main worktree の .envrc または copy.envrc をコピー）",
             )
         )
+    venv_path = root / ".venv"
+    if venv_path.is_symlink():
+        checks.append(
+            Check(
+                "worktree .venv",
+                "error",
+                f"シンボリックリンクになっている（main worktree の .venv を共有しない）: {venv_path}",
+                "unlink .venv してから scripts/setup_worktree.sh を実行し worktree 専用の .venv を作成",
+            )
+        )
     return checks
 
 
@@ -695,8 +697,8 @@ def collect_checks(
     if linked_main_root is not None:
         module_origin = _module_origin("hw_genie")
         if module_origin is not None:
-            resolved_root = root.resolve()
-            if _is_relative_to(module_origin, resolved_root):
+            src_root = root.resolve() / "src" / "python"
+            if module_origin.is_relative_to(src_root):
                 checks.append(Check("hw-genie 実行元", "ok", str(module_origin)))
             else:
                 checks.append(

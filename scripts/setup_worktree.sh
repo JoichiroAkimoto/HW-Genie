@@ -86,6 +86,10 @@ if [ -L .envrc ] && [ ! -e .envrc ]; then
   echo "error: .envrc が壊れたシンボリックリンクです。unlink .envrc してから再実行してください" >&2
   exit 1
 fi
+if [ -e .envrc ] && [ ! -f .envrc ]; then
+  echo "error: .envrc が通常ファイルではありません" >&2
+  exit 1
+fi
 if [ -e .envrc ]; then
   echo "ok: .envrc は既存のため変更しません"
 elif [ -f "$main_root/.envrc" ]; then
@@ -124,24 +128,62 @@ run_in_project_env() {
   fi
 }
 
-echo "… worktree 専用の .venv を uv sync --locked --group ci で準備します"
-run_in_project_env uv sync --locked --group ci
+if [ -L .venv ]; then
+  echo "error: .venv がシンボリックリンクです。main worktree の .venv を共有しないため unlink .venv してから再実行してください" >&2
+  exit 1
+fi
+if [ -e .venv ] && [ ! -d .venv ]; then
+  echo "error: .venv がディレクトリではありません。unlink .venv してから再実行してください" >&2
+  exit 1
+fi
 
-if ! run_in_project_env uv run --locked --group ci python -c '
+echo "… worktree 専用の .venv を uv sync --locked --group ci で準備します"
+if ! run_in_project_env uv sync --locked --group ci; then
+  echo "error: uv sync --locked --group ci に失敗しました。Python / uv 環境とネットワークを確認してください" >&2
+  exit 1
+fi
+
+import_status=0
+run_in_project_env uv run --locked --group ci python -c '
 import pathlib
 import sys
-import hw_genie
 
 root = pathlib.Path(sys.argv[1]).resolve()
-origin = pathlib.Path(hw_genie.__file__).resolve()
+
+try:
+    import hw_genie
+except Exception as exc:
+    print(f"hw_genie import failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+    sys.exit(2)
+
+module_file = getattr(hw_genie, "__file__", None)
+if not module_file:
+    print("hw_genie import failed: __file__ is missing", file=sys.stderr)
+    sys.exit(2)
+
+origin = pathlib.Path(module_file).resolve()
 print(f"hw-genie import: {origin}")
 try:
     origin.relative_to(root / "src" / "python")
 except ValueError:
-    sys.exit(1)
-' "$worktree_root"; then
-  echo "error: hw_genie がこの worktree 以外のソースを指しています。worktree 専用の .venv を削除して再実行してください" >&2
-  exit 1
-fi
+    sys.exit(3)
+' "$worktree_root" || import_status=$?
+
+case "$import_status" in
+  0)
+    ;;
+  2)
+    echo "error: hw_genie を import できません。worktree 専用の .venv を削除して scripts/setup_worktree.sh を再実行してください" >&2
+    exit 1
+    ;;
+  3)
+    echo "error: hw_genie がこの worktree 以外のソースを指しています。worktree 専用の .venv を削除して再実行してください" >&2
+    exit 1
+    ;;
+  *)
+    echo "error: hw_genie の import 元確認に失敗しました (exit ${import_status})。worktree 専用の .venv を削除して scripts/setup_worktree.sh を再実行してください" >&2
+    exit 1
+    ;;
+esac
 
 echo "完了: この worktree で uv run hw-genie ... を実行できます。シェルを開き直すか direnv reload して .venv を有効化してください"

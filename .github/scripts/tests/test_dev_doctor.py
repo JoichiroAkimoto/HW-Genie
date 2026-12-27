@@ -1473,3 +1473,62 @@ def test_collect_checks_does_not_add_worktree_hints_outside_worktree(tmp_path, m
     assert "worktree .env" not in names
     assert "worktree .envrc" not in names
     assert "hw-genie 実行元" not in names
+
+
+def test_collect_checks_skips_worktree_hints_when_env_and_envrc_exist(tmp_path, monkeypatch):
+    module = _doctor(monkeypatch)
+    main, worktree = _make_linked_worktree_fixture(tmp_path)
+    (main / ".envrc").write_text("# main envrc\n", encoding="utf-8")
+    (worktree / ".env").symlink_to(main / ".env")
+    (worktree / ".envrc").write_text("# worktree envrc\n", encoding="utf-8")
+    origin = worktree / "src" / "python" / "hw_genie" / "__init__.py"
+    monkeypatch.setattr(module, "_module_origin", lambda name: origin)
+
+    checks = module.collect_checks(root=worktree, env=_local_env(worktree))
+    names = _checks_by_name(checks)
+
+    assert "worktree .env" not in names
+    assert "worktree .envrc" not in names
+    assert names["hw-genie 実行元"].status == "ok"
+
+
+def test_collect_checks_worktree_envrc_hint_uses_main_envrc_without_copy_envrc(tmp_path, monkeypatch):
+    module = _doctor(monkeypatch)
+    main, worktree = _make_linked_worktree_fixture(tmp_path)
+    (worktree / "copy.envrc").unlink()
+    (main / ".envrc").write_text("# main envrc\n", encoding="utf-8")
+    monkeypatch.setattr(module, "_module_origin", lambda name: None)
+
+    checks = module.collect_checks(root=worktree, env=_local_env(worktree))
+    names = _checks_by_name(checks)
+
+    assert names["worktree .envrc"].status == "info"
+    assert "setup_worktree.sh" in names["worktree .envrc"].hint
+
+
+def test_collect_checks_rejects_import_origin_in_worktree_venv(tmp_path, monkeypatch):
+    module = _doctor(monkeypatch)
+    main, worktree = _make_linked_worktree_fixture(tmp_path)
+    origin = worktree / ".venv" / "lib" / "python3.15" / "site-packages" / "hw_genie" / "__init__.py"
+    monkeypatch.setattr(module, "_module_origin", lambda name: origin)
+
+    checks = module.collect_checks(root=worktree, env=_local_env(worktree))
+    names = _checks_by_name(checks)
+
+    assert names["hw-genie 実行元"].status == "error"
+    assert "この worktree 以外のソース" in names["hw-genie 実行元"].message
+
+
+def test_collect_checks_reports_shared_worktree_venv_symlink(tmp_path, monkeypatch):
+    module = _doctor(monkeypatch)
+    main, worktree = _make_linked_worktree_fixture(tmp_path)
+    (main / ".venv").mkdir()
+    (worktree / ".venv").symlink_to(main / ".venv")
+    monkeypatch.setattr(module, "_module_origin", lambda name: None)
+
+    checks = module.collect_checks(root=worktree, env=_local_env(worktree))
+    names = _checks_by_name(checks)
+
+    assert names["worktree .venv"].status == "error"
+    assert "シンボリックリンク" in names["worktree .venv"].message
+    assert "unlink .venv" in names["worktree .venv"].hint

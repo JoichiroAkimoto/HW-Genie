@@ -311,7 +311,7 @@ uv sync --locked
 - 実行後はシェルを開き直すか `direnv reload` して `.venv` を有効化し、`make doctor` と `uv run hw-genie --version` などで確認する。
 - **main worktree の `.venv` や `data/` を共有しない**。`.venv` を共有すると editable install が main のソースを実行し、`data/` を共有すると WAL・ロック・スキーマ差で壊れる恐れがある。worktree のローカル DB は初回の `sync` と任意のコマンド 1 回で初期化される（[db-inspect](.agents/skills/db-inspect/SKILL.md)）。
 - `.env` は main と共有されるため、worktree から書き込むと main に反映される。`.env` に書かれたキーはシェル環境変数より優先される。独立した設定が必要なら `--copy-env` を使う。不要になった worktree では `unlink .env`（コピーの場合は `ls -la .env` で実体を確認してから削除）で解除し、`rm` で main の `.env` を誤削除しないよう注意する。
-- 同じアカウントへの CLI 実行・書き込み・Turso 同期は main / worktree のどちらか 1 箇所に絞る。`pytest` / `ruff` は並行実行してよい。auth-server はポート 8765 を 1 つだけ起動する。
+- main / worktree の並行実行・アカウント単位の制約は [AGENTS.md](AGENTS.md)（複数アカウント・複数タスク）を参照。
 
 ### Docker での実行 (推奨)
 
