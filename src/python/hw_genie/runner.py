@@ -1575,10 +1575,10 @@ def skill_up_watch_routine(
 
     Wraps :func:`hw_genie.commands.hero_skill.run_skill_up_watch`. Before each
     round the stored session headers are reloaded with ``fresh=True`` so a
-    long-running watch follows ``x-auth-token`` rotation. ``HWAuthError`` from
-    the reload is re-raised so session expiry ends the watch without retrying;
-    other reload exceptions are logged and return ``None`` so the round runs
-    with the current client headers.
+    long-running watch follows ``x-auth-token`` rotation. Reload exceptions
+    propagate to ``run_skill_up_watch``: ``HWAuthError`` ends the watch as
+    ``session expired`` without retrying, and other exceptions are recorded
+    as a failed round while the watch continues to the next round.
     """
     from hw_genie.commands.hero_skill import (
         SKILL_WATCH_DEFAULT_INTERVAL_MINUTES,
@@ -1593,13 +1593,7 @@ def skill_up_watch_routine(
 
     def run(client: HWClient, account: str) -> object:
         def refresh_headers() -> dict[str, str] | None:
-            try:
-                return load_session_headers(account, fresh=True)
-            except HWAuthError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - non-auth refresh load failures keep current headers
-                logger.warning("skill watch: session refresh load failed for %s: %s", account, exc)
-                return None
+            return load_session_headers(account, fresh=True)
 
         return run_skill_up_watch(
             client,

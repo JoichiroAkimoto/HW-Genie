@@ -137,6 +137,10 @@ class SkillRunResult:
     cancelled: bool = False
     #: 書き込み中の認証切れにより最終状態の再読を実行しなかったか。
     final_read_skipped: bool = False
+    #: 最終状態の再読が `SkillReadError` で失敗したか（単発では失敗判定にしない）。
+    final_read_failed: bool = False
+    #: 最終状態の再読失敗の理由（`final_read_failed` が True のときに設定）。
+    final_read_error: str | None = None
 
     @property
     def is_failure(self) -> bool:
@@ -778,9 +782,16 @@ def _run_skill_up_core(
             final_auth_error = exc
             logger.warning("skill up: final state read failed: %s", exc)
             print(f"  {Emojis.WARNING}final state read failed: {exc}")
-        except Exception as exc:  # noqa: BLE001 - report unknown after values when the final read fails
+        except SkillReadError as exc:
+            result.final_read_failed = True
+            result.final_read_error = str(exc) or type(exc).__name__
             logger.warning("skill up: final state read failed: %s", exc)
             print(f"  {Emojis.WARNING}final state read failed: {exc}")
+        except Exception as exc:
+            # 予期せぬ例外は単発の失敗（例外伝播）として扱いつつ、watch が
+            # 確定済みの部分結果を保持できるよう例外に部分結果を添付する。
+            setattr(exc, "partial_result", result)
+            raise
     else:
         result.final_read_skipped = True
         logger.warning("skill up: skipping final state read after auth error")
@@ -845,7 +856,10 @@ def run_skill_up(
     1 レベル = 1 コールを順次送り、エラー・認証切れ・transport 失敗は即停止する。
     `max_retries=0` で送り、タイムアウト時に同じスキルアップを重複実行しない。
     実行後は `userGetInfo` + `heroGetAll` を読み直し、通常スキルの実測変化を
-    RPC 成功回数と照合して実測値を報告する。
+    RPC 成功回数と照合して実測値を報告する。最終再読の `SkillReadError` は
+    after 値を不明（`None`）・`final_read_failed=True` として返し（単発の
+    失敗判定には含めない）、認証切れは `HWAuthError`、その他の予期せぬ例外は
+    例外をそのまま送出する。
     """
     result, auth_error = _run_skill_up_core(
         client,
@@ -881,7 +895,9 @@ def _merge_watch_round(
     状態読み取りに失敗した周回（``points_before is None``）は書き込みが
     起きていないため、既知の集計値を保持して不明値で上書きしない。
     書き込み後に最終状態の再読を実行して失敗した周回は、最終状態を不明
-    （``?``）として上書きする。
+    （``?``）として上書きする。特に ``SkillReadError`` で再読失敗した周回
+    （``final_read_failed=True``）は、watch ではその周回の失敗として
+    ``aggregate.error`` に反映し ``is_failure=True``（exit 1 対象）にする。
     書き込み中の認証切れで最終再読をスキップした周回
     （``final_read_skipped=True``）は、確定した RPC 成功レベル数から
     ``points_after`` と ``deficit_after`` を周回開始時の値からの差分として
@@ -939,6 +955,9 @@ def _merge_watch_round(
     aggregate.failed += round_result.failed
     if round_result.error:
         aggregate.error = round_result.error
+    elif round_result.final_read_failed:
+        reason = round_result.final_read_error or "unknown"
+        aggregate.error = f"final state read failed: {reason}"
     if round_result.details:
         aggregate.details.extend(round_result.details)
 
@@ -971,11 +990,13 @@ def run_skill_up_watch(
     各周回の前に ``refresh_headers`` があれば最新セッションへ更新する。
     セッション更新を含む認証切れ（``HWAuthError``）は再試行せず失敗件数にも
     数えず ``stop_reason="session expired"`` で即終了する。セッション更新や
-    コア処理外の予期せぬ例外はその周回の失敗（``failed=1``・``error`` 記録、
-    ``is_failure=True``）として記録し、次の周回へ継続する。書き込み中の認証切れで
-    最終再読をスキップした周回の after 値・累計ゴールドの扱いは
-    ``_merge_watch_round`` の docstring のとおり。解放済みの未 MAX スキルが
-    なくなった場合、``max_runs`` 到達時、またはキャンセル時も終了する。
+    コアの予期せぬ例外（``HWAuthError`` を除く）はその周回の失敗（``failed``・
+    ``error`` 記録、``is_failure=True``）として記録し、次の周回へ継続する。
+    書き込み後の最終再読で ``SkillReadError`` になった周回も after 値を ``?``
+    として周回失敗に記録する。書き込み中の認証切れで最終再読をスキップした
+    周回の after 値・累計ゴールドの扱いは ``_merge_watch_round`` の docstring
+    のとおり。解放済みの未 MAX スキルがなくなった場合、``max_runs`` 到達時、
+    またはキャンセル時も終了する。
 
     Raises:
         ValueError: ``interval_minutes`` が 1 未満、または ``max_runs`` が 1 未満の場合。
@@ -1029,11 +1050,20 @@ def run_skill_up_watch(
             break
         except Exception as exc:  # noqa: BLE001 - keep the watch alive across unexpected failures
             logger.exception("skill watch: unexpected error in round %s", aggregate.rounds + 1)
-            round_result = SkillRunResult(
-                failed=1,
-                error=str(exc) or type(exc).__name__,
-                details=[f"unexpected error: {exc}"],
-            )
+            error_text = str(exc) or type(exc).__name__
+            partial = getattr(exc, "partial_result", None)
+            if isinstance(partial, SkillRunResult):
+                partial.failed += 1
+                if not partial.error:
+                    partial.error = error_text
+                partial.details.append(f"unexpected error: {exc}")
+                round_result = partial
+            else:
+                round_result = SkillRunResult(
+                    failed=1,
+                    error=error_text,
+                    details=[f"unexpected error: {exc}"],
+                )
             auth_error = None
             print(f"  {Emojis.ERROR}[{account}] unexpected error in watch round: {exc}")
         _merge_watch_round(aggregate, round_result, tracking=tracking)
