@@ -4981,6 +4981,7 @@ def test_generate_with_openrouter_http_error_cleanup_shutdowns_without_close(mon
     release = threading.Event()
     sock = mock.MagicMock()
     close_calls: list[str] = []
+    cleanup_shutdown_deltas: list[int] = []
     cleanup_close_counts: list[int] = []
 
     def blocking_read(n=-1):
@@ -4998,8 +4999,10 @@ def test_generate_with_openrouter_http_error_cleanup_shutdowns_without_close(mon
 
     def run_and_check_cleanup(timeout, fn, *, cleanup=None):
         def wrapped_cleanup():
-            if cleanup is not None:
-                cleanup()
+            assert cleanup is not None
+            before = sock.shutdown.call_count
+            cleanup()
+            cleanup_shutdown_deltas.append(sock.shutdown.call_count - before)
             cleanup_close_counts.append(len(close_calls))
 
         return real_run(timeout, fn, cleanup=wrapped_cleanup)
@@ -5013,15 +5016,15 @@ def test_generate_with_openrouter_http_error_cleanup_shutdowns_without_close(mon
                         "openrouter/free", "p", "s", ["key"], max_attempts=1
                     )
         assert entered.is_set()
+        assert cleanup_shutdown_deltas and cleanup_shutdown_deltas[0] > 0
         assert cleanup_close_counts and cleanup_close_counts[0] == 0
-        sock.shutdown.assert_called()
         assert close_calls == ["close"]
     finally:
         release.set()
 
 
-def test_generate_with_openrouter_http_error_cleanup_no_socket_closes_once(monkeypatch):
-    """ソケット未取得の HTTPError でも timeout cleanup 単体のフォールバック close は 1 回だけ。"""
+def test_generate_with_openrouter_http_error_cleanup_no_socket_close_counts(monkeypatch):
+    """ソケット未取得時は cleanup のフォールバック close 1 回と外側 finally の 1 回に収まる。"""
     import urllib.error
 
     monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 0.3)
@@ -5030,16 +5033,23 @@ def test_generate_with_openrouter_http_error_cleanup_no_socket_closes_once(monke
 
     inner = types.SimpleNamespace(
         read=lambda n=-1: b"",
-        close=lambda: close_calls.append("close"),
+        close=lambda: None,
     )
     he = urllib.error.HTTPError("http://example.invalid", 429, "rate", {}, inner)
+    original_close = he.close
+
+    def recording_close():
+        close_calls.append("close")
+        original_close()
+
+    he.close = recording_close  # type: ignore[method-assign]
     real_run = ai_review._run_with_wallclock
 
     def run_and_call_cleanup_only(timeout, fn, *, cleanup=None):
-        # HTTPError 本文読み取りの cleanup を明示的に 1 回呼んで二重 close を検証する。
+        # HTTPError 本文読み取りの cleanup を 1 回実行し、フォールバック close の回数を記録する。
         if getattr(fn, "__name__", "") == "_read_error_body":
-            if cleanup is not None:
-                cleanup()
+            assert cleanup is not None
+            cleanup()
             cleanup_close_counts.append(len(close_calls))
         return real_run(timeout, fn, cleanup=cleanup)
 
@@ -5051,7 +5061,7 @@ def test_generate_with_openrouter_http_error_cleanup_no_socket_closes_once(monke
                     "openrouter/free", "p", "s", ["key"], start_time=None, max_attempts=1
                 )
     assert cleanup_close_counts == [1]
-    assert len(close_calls) >= 1
+    assert close_calls == ["close", "close"]
 
 
 def test_generate_with_openrouter_urllib_http_error_body_cutoff_becomes_budget(monkeypatch):

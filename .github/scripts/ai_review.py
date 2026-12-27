@@ -1464,12 +1464,11 @@ def _generate_with_openrouter(
     # sockets of any opened responses and the worker gets a short grace period
     # to exit. Workers still alive after grace are tracked as abandoned daemons
     # (and new workers are refused once the combined abandoned and in-flight
-    # worker limit is reached); they
-    # may continue until their own per-operation timeouts finish. The socket
-    # watchdog is armed only after response headers arrive. Once headers
-    # arrive, the deadline is rechecked, the watchdog timer shuts down the
-    # socket at the deadline (so blocked reads cannot run past it), and
-    # chunked reads check it after every chunk. The deadline gates all
+    # worker limit is reached); they may continue until their own per-operation
+    # timeouts finish. The socket watchdog is armed only after response headers
+    # arrive. Once headers arrive, the deadline is rechecked, the watchdog timer
+    # shuts down the socket at the deadline (so blocked reads cannot run past it),
+    # and chunked reads check it after every chunk. The deadline gates all
     # attempts and keys of this call and is computed once from time-left here
     # so per-attempt / per-key gates share one monotonic reference.
     # ``start_time is None`` has no job clock to derive it from, so it falls
