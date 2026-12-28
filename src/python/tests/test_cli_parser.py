@@ -842,7 +842,7 @@ def test_epilog_examples_parse(parser):
             tokens = shlex.split(_strip_trailing_comment(stripped))
             assert tokens and tokens[0] == "hw-genie"
             examples.append((sub.prog, tokens[1:]))
-    assert len(examples) == 105
+    assert len(examples) == 106
     failures = []
     for prog, argv in examples:
         try:
@@ -1649,7 +1649,8 @@ def test_library_cli_sync_and_status_json(monkeypatch, capsys, tmp_path):
     synced = json.loads(capsys.readouterr().out)
     assert synced["initialized"] is True
     assert synced["locale"] == "ja"
-    assert synced["counts"] == {"consumable": 1, "hero": 1}
+    assert synced["counts"] == {"consumable": 1, "hero": 1, "heroMaster": 1}
+    assert synced["total"] == 2
     assert synced["cache"] == str(library.cache_path())
     assert synced["source"]["lib_file"] == str(lib_path.resolve())
 
@@ -1657,7 +1658,8 @@ def test_library_cli_sync_and_status_json(monkeypatch, capsys, tmp_path):
     status = json.loads(capsys.readouterr().out)
     assert status["initialized"] is True
     assert status["locale"] == "ja"
-    assert status["counts"] == {"consumable": 1, "hero": 1}
+    assert status["counts"] == {"consumable": 1, "hero": 1, "heroMaster": 1}
+    assert status["total"] == 2
     assert status["cache"] == str(library.cache_path())
     assert init_calls == []
 
@@ -1718,15 +1720,62 @@ def test_library_cli_sync_and_status_text(monkeypatch, capsys, tmp_path):
     )
     sync_out = capsys.readouterr().out
     assert "Library ready (locale=ja, 2 names)" in sync_out
-    assert "names : consumable: 1 | hero: 1" in sync_out
+    assert "names : consumable: 1 | hero: 1 | heroMaster: 1" in sync_out
     assert f"cache : {library.cache_path()}" in sync_out
     assert f"lib_file: {lib_path.resolve()}" in sync_out
 
     main(["library", "status"])
     status_out = capsys.readouterr().out
     assert "Library ready (locale=ja, 2 names)" in status_out
-    assert "names : consumable: 1 | hero: 1" in status_out
+    assert "names : consumable: 1 | hero: 1 | heroMaster: 1" in status_out
     assert init_calls == []
+
+
+def test_library_cli_summary_deduplicates_only_subset_categories(monkeypatch, capsys, tmp_path):
+    _patch_main_for_library(monkeypatch)
+    lib_path = tmp_path / "lib.json"
+    locale_path = tmp_path / "ja.json"
+    lib_path.write_text(
+        json.dumps(
+            {
+                "hero": {"17": {"id": 17}},
+                "pet": {"17": {"id": 17}},
+                "inventoryItem": {"consumable": {"17": {"id": 17}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    locale_path.write_text(
+        json.dumps(
+            {
+                "LIB_HERO_NAME_17": "Mojo",
+                "LIB_CONSUMABLE_NAME_17": "Mojo",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    main(
+        [
+            "library",
+            "sync",
+            "--lib-file",
+            str(lib_path),
+            "--locale-file",
+            str(locale_path),
+            "--locale",
+            "ja",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert "Library ready (locale=ja, 2 names)" in out
+    assert "names : consumable: 1 | hero: 1 | heroMaster: 1 | pet: 1" in out
+
+    main(["library", "status", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["counts"] == {"consumable": 1, "hero": 1, "heroMaster": 1, "pet": 1}
+    assert payload["total"] == 2
+
 
 def test_library_cli_status_corrupt_cache_falls_back(monkeypatch, capsys):
     from hw_genie.core import library

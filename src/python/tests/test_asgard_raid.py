@@ -42,13 +42,24 @@ from hw_genie.commands.asgard_raid import (
     validate_pet,
     validate_slot,
     validate_team,
+    validate_team_library_ids,
 )
-from hw_genie.core.client import HWAuthError, ResponseStatus
+from hw_genie.core.client import Emojis, HWAuthError, ResponseStatus
+from hw_genie.core.library import LibraryInfo
 from hw_genie.core.session_manager import SessionManager
 from hw_genie.runner import _PendingInterruptError, summarize_asgard_raid
 
 # start / end / reward calls are spaced with client.sleep(); keep tests fast.
 pytestmark = pytest.mark.usefixtures("mock_sleep")
+
+
+@pytest.fixture(autouse=True)
+def _reset_runner_cancel_state():
+    from hw_genie import runner
+
+    runner.reset_cancel()
+    yield
+    runner.reset_cancel()
 
 
 def _register_alice(player_id: str = "11111111") -> None:
@@ -7358,6 +7369,7 @@ def test_cli_run_cancelled_skip_exits_zero(monkeypatch, capsys):
 
 def test_cli_team_set_list_and_remove(monkeypatch, capsys):
     _register_alice()
+    monkeypatch.setattr("hw_genie.commands.asgard_raid.load_library", lambda: None)
     _invoke_main(
         [
             "hw-genie",
@@ -7459,7 +7471,7 @@ def _patch_run_cli(monkeypatch, fake_run, session_calls=None):
 def test_cli_run_keyboard_interrupt_exits_130_without_rewards(
     mock_client, monkeypatch, capsys
 ):
-    """単体 asgard-raid run の Ctrl+C は即中断 (exit 130) で報酬を受け取らない。"""
+    """単体 asgard-raid run で `KeyboardInterrupt` が送出された場合は即中断 (exit 130) で報酬を受け取らない。"""
     client, mock_call = _setup_single_slot(mock_client)
     mock_call.side_effect = [
         _ok(_info(attempts=5)),
@@ -7584,3 +7596,965 @@ def test_run_shows_library_names_in_start_line(mock_client, capsys):
         "51 (Hero FiftyOne), 72 (Hero SeventyTwo)] pet=6005 (Pet Five) "
         "favor=50 (Hero Fifty)=6005 (Pet Five))"
     ) in out
+
+
+# --- single-run cooperative Ctrl+C ----------------------------------------
+
+
+def _trigger_sigint():
+    import signal
+
+    handler = signal.getsignal(signal.SIGINT)
+    assert callable(handler), "expected an installed SIGINT handler"
+    handler(signal.SIGINT, None)
+
+
+def _patch_sigint(monkeypatch, *, original=None):
+    """Install fake signal.getsignal/signal.signal and return (installed, state)."""
+    import signal
+
+    if original is None:
+        original = signal.SIG_DFL
+    installed: list = []
+    state = {"current": original}
+    monkeypatch.setattr(signal, "getsignal", lambda sig: state["current"])
+
+    def fake_signal(sig, handler):
+        installed.append(handler)
+        state["current"] = handler
+        return None
+
+    monkeypatch.setattr(signal, "signal", fake_signal)
+    return installed, state
+
+
+def test_cooperative_sigint_first_press_requests_cancel_without_raising(monkeypatch, capsys):
+    import signal
+
+    from hw_genie import main, runner
+
+    installed, state = _patch_sigint(monkeypatch)
+    runner.request_cancel()
+    with main._cooperative_sigint("stopping after current battle..."):
+        assert runner.is_cancelled() is False
+        assert callable(state["current"])
+        _trigger_sigint()
+        assert runner.is_cancelled() is True
+    assert runner.is_cancelled() is False
+    assert installed[-1] is signal.SIG_DFL
+    out = capsys.readouterr().out
+    assert "stopping after current battle..." in out
+    assert "forced abort." not in out
+
+
+def test_cooperative_sigint_restores_custom_handler_on_normal_exit(monkeypatch):
+    from hw_genie import main, runner
+
+    def custom_handler(signum, frame):
+        return None
+
+    installed, state = _patch_sigint(monkeypatch, original=custom_handler)
+    with main._cooperative_sigint("stop"):
+        assert callable(state["current"])
+        assert state["current"] is not custom_handler
+    assert state["current"] is custom_handler
+    assert installed[-1] is custom_handler
+    assert runner.is_cancelled() is False
+
+
+def test_cooperative_sigint_second_press_forces_sig_dfl_and_exit_130(monkeypatch, capsys):
+    import signal
+
+    from hw_genie import main, runner
+
+    def custom_handler(signum, frame):
+        return None
+
+    installed, state = _patch_sigint(monkeypatch, original=custom_handler)
+    with main._cooperative_sigint("stop now"):
+        handler = state["current"]
+        assert callable(handler)
+        handler(signal.SIGINT, None)
+        assert runner.is_cancelled() is True
+        with pytest.raises(SystemExit) as exc:
+            handler(signal.SIGINT, None)
+        assert exc.value.code == 130
+        assert state["current"] is signal.SIG_DFL
+    # A forced abort keeps SIG_DFL installed so a later Ctrl+C during shutdown
+    # cannot raise KeyboardInterrupt inside atexit.
+    assert installed[-1] is signal.SIG_DFL
+    assert runner.is_cancelled() is False
+    assert "forced abort." in capsys.readouterr().out
+
+
+def test_cooperative_sigint_restores_state_on_exception(monkeypatch):
+    import signal
+
+    from hw_genie import main, runner
+
+    installed, _ = _patch_sigint(monkeypatch)
+    with pytest.raises(RuntimeError, match="boom"):
+        with main._cooperative_sigint("stop"):
+            _trigger_sigint()
+            raise RuntimeError("boom")
+    assert installed[-1] is signal.SIG_DFL
+    assert runner.is_cancelled() is False
+
+
+def test_cooperative_sigint_tolerates_signal_install_failure(monkeypatch):
+    import signal
+
+    from hw_genie import main, runner
+
+    def _fail(*args, **kwargs):
+        raise ValueError("signal only works in main thread")
+
+    monkeypatch.setattr(signal, "getsignal", _fail)
+    monkeypatch.setattr(signal, "signal", _fail)
+    with main._cooperative_sigint("stop"):
+        assert runner.is_cancelled() is False
+    assert runner.is_cancelled() is False
+
+
+def test_cooperative_sigint_getsignal_failure_skips_install(monkeypatch):
+    import signal
+
+    from hw_genie import main, runner
+
+    installed, _ = _patch_sigint(monkeypatch)
+
+    def _fail_getsignal(*args, **kwargs):
+        raise ValueError("signal only works in main thread")
+
+    monkeypatch.setattr(signal, "getsignal", _fail_getsignal)
+    with main._cooperative_sigint("stop"):
+        assert runner.is_cancelled() is False
+    assert installed == []
+    assert runner.is_cancelled() is False
+
+
+def test_cooperative_sigint_getsignal_failure_forced_abort_skips_restore(monkeypatch):
+    import signal
+
+    from hw_genie import main, runner
+
+    installed, _ = _patch_sigint(monkeypatch)
+
+    def _fail_getsignal(*args, **kwargs):
+        raise ValueError("signal only works in main thread")
+
+    monkeypatch.setattr(signal, "getsignal", _fail_getsignal)
+    with pytest.raises(SystemExit) as exc:
+        with main._cooperative_sigint("stop"):
+            main._force_abort_sigint({"forced": False})
+    assert exc.value.code == 130
+    assert installed == [signal.SIG_DFL]
+    assert runner.is_cancelled() is False
+
+
+def _patch_run_client(monkeypatch, client):
+    monkeypatch.setattr("hw_genie.main.HWClient", lambda headers: client)
+    monkeypatch.setattr(
+        "hw_genie.main._ensure_session",
+        lambda args, account=None: {"x-auth-token": "test"},
+    )
+
+
+def _rpc(name: str, response, *, before=None, during=None):
+    """Describe one expected RPC; ``before``/``during`` fire before returning the response."""
+    return (name, response, before, during)
+
+
+def _rpc_sequence(monkeypatch, client, mock_call, steps):
+    """Dispatch RPCs strictly in the given order, running before/during hooks."""
+    index = {"i": 0}
+
+    def fake_call(payload, **kwargs):
+        i = index["i"]
+        assert i < len(steps), f"unexpected extra RPC #{i}"
+        expected_name, response, before, during = steps[i]
+        index["i"] += 1
+        actual_name = payload["calls"][0]["name"]
+        assert actual_name == expected_name, (
+            f"RPC #{i}: expected {expected_name}, got {actual_name}"
+        )
+        if before is not None:
+            before()
+        if during is not None:
+            during()
+        return response
+
+    mock_call.side_effect = fake_call
+    _patch_run_client(monkeypatch, client)
+    return index
+
+
+def test_cli_run_sigint_between_start_and_end_stops_cleanly(
+    mock_client, monkeypatch, capsys
+):
+    """1st Ctrl+C between start and end: end is sent, next slot skipped (cancelled), rewards claimed, exit 0."""
+    import signal
+
+    from hw_genie import runner
+
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    set_asgard_raid_team("Alice", _team(slot=3, enabled=False, heroes=(1, 2, 3, 4, 5)))
+    installed, state = _patch_sigint(monkeypatch)
+    index = _rpc_sequence(
+        monkeypatch,
+        client,
+        mock_call,
+        [
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+            _rpc(
+                "clanRaid_startBossBattle",
+                _ok(_start_detail()),
+                before=_trigger_sigint,
+            ),
+            _rpc("clanRaid_endBossBattle", _ok(_end_detail(10, "r1"))),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=4, damage=10))),
+        ],
+    )
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"], monkeypatch
+    )
+    assert result is None
+    assert index["i"] == 6
+    out = capsys.readouterr().out
+    assert "slot 1: damage=" in out
+    assert "slot 2: skipped (cancelled)" in out
+    assert "slot 3: skipped (disabled)" not in out
+    assert "stopping after current battle..." in out
+    assert "Interrupted by user (Ctrl+C); stopped cleanly." in out
+    assert "Total battle damage: 10" in out
+    assert runner.is_cancelled() is False
+    assert installed[-1] is signal.SIG_DFL
+    assert state["current"] is signal.SIG_DFL
+
+
+def test_cli_run_sigint_before_team_loop_records_cancelled_skip(
+    mock_client, monkeypatch, capsys
+):
+    """1st Ctrl+C during initial getInfo: slot 1 is skipped (cancelled), no start/end sent, rewards claimed."""
+    import signal
+
+    from hw_genie import runner
+
+    client, mock_call = _setup_single_slot(mock_client)
+    installed, state = _patch_sigint(monkeypatch)
+    index = _rpc_sequence(
+        monkeypatch,
+        client,
+        mock_call,
+        [
+            _rpc(
+                "clanRaid_getInfo", _ok(_info(attempts=5)), before=_trigger_sigint
+            ),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+        ],
+    )
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"], monkeypatch
+    )
+    assert result is None
+    assert index["i"] == 4
+    out = capsys.readouterr().out
+    assert "slot 1: skipped (cancelled)" in out
+    assert "Interrupted by user (Ctrl+C); stopped cleanly." in out
+    assert runner.is_cancelled() is False
+    assert installed[-1] is signal.SIG_DFL
+    assert state["current"] is signal.SIG_DFL
+
+
+def test_cli_run_sigint_during_unresolved_verification_exits_1(
+    mock_client, monkeypatch, capsys
+):
+    """Cancel at unresolved-end verification boundary records error and exits 1 with rewards claimed."""
+    import signal
+
+    from hw_genie import runner
+
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    installed, state = _patch_sigint(monkeypatch)
+    index = _rpc_sequence(
+        monkeypatch,
+        client,
+        mock_call,
+        [
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+            _rpc("clanRaid_startBossBattle", _ok(_start_detail())),
+            _rpc(
+                "clanRaid_endBossBattle",
+                _ok(_end_detail(0, "", after_invalid=False)),
+                before=_trigger_sigint,
+            ),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+        ],
+    )
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"],
+        monkeypatch,
+        expect_exit=True,
+    )
+    assert result.value.code == 1
+    assert index["i"] == 6
+    out, err = capsys.readouterr()
+    assert "slot 1: ERROR cancelled after unresolved end" in out
+    assert "cancelled after unresolved end" in err
+    assert "stopped cleanly" not in out
+    assert "slot 2: skipped" not in out
+    assert runner.is_cancelled() is False
+    assert installed[-1] is signal.SIG_DFL
+    assert state["current"] is signal.SIG_DFL
+
+
+def test_cli_run_sigint_during_verification_rpc_exits_1_without_retry(
+    mock_client, monkeypatch, capsys
+):
+    """Cancel while waiting for the verification getInfo is an unresolved-end error; no retry start is sent."""
+    import signal
+
+    client, mock_call = _setup_single_slot(mock_client)
+    installed, state = _patch_sigint(monkeypatch)
+    index = _rpc_sequence(
+        monkeypatch,
+        client,
+        mock_call,
+        [
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+            _rpc("clanRaid_startBossBattle", _ok(_start_detail())),
+            _rpc("clanRaid_endBossBattle", _ok(_end_detail(0, "", after_invalid=False))),
+            _rpc(
+                "clanRaid_getInfo",
+                _ok(_info(attempts=5)),
+                during=_trigger_sigint,
+            ),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+        ],
+    )
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"],
+        monkeypatch,
+        expect_exit=True,
+    )
+    assert result.value.code == 1
+    assert index["i"] == 7
+    out, err = capsys.readouterr()
+    assert "slot 1: ERROR cancelled after unresolved end" in out
+    assert "cancelled after unresolved end" in err
+    assert installed[-1] is signal.SIG_DFL
+    assert state["current"] is signal.SIG_DFL
+
+
+def test_cli_run_sigint_after_verification_result_received_exits_1_without_retry(
+    mock_client, monkeypatch, capsys
+):
+    """Cancel after the verification getInfo result is received records an unresolved-end error without detail."""
+    import signal
+
+    import hw_genie.commands.asgard_raid as asgard_raid
+    from hw_genie import runner
+
+    client, mock_call = _setup_single_slot(mock_client)
+    real_fetch = asgard_raid._fetch_boss_attempts
+
+    def fetch_then_cancel(*args, **kwargs):
+        attempts = real_fetch(*args, **kwargs)
+        _trigger_sigint()
+        return attempts
+
+    monkeypatch.setattr(asgard_raid, "_fetch_boss_attempts", fetch_then_cancel)
+    installed, state = _patch_sigint(monkeypatch)
+    index = _rpc_sequence(
+        monkeypatch,
+        client,
+        mock_call,
+        [
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+            _rpc("clanRaid_startBossBattle", _ok(_start_detail())),
+            _rpc("clanRaid_endBossBattle", _ok(_end_detail(0, "", after_invalid=False))),
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+        ],
+    )
+
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"],
+        monkeypatch,
+        expect_exit=True,
+    )
+
+    assert result.value.code == 1
+    assert index["i"] == 7
+    out, err = capsys.readouterr()
+    assert "slot 1: ERROR cancelled after unresolved end" in out
+    assert "cancelled after unresolved end" in err
+    assert "cancelled after unresolved end (" not in err
+    assert "retrying" not in out
+    assert "clanRaid_startBossBattle" not in [
+        call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list[3:]
+    ]
+    assert runner.is_cancelled() is False
+    assert installed[-1] is signal.SIG_DFL
+    assert state["current"] is signal.SIG_DFL
+
+
+def test_cli_run_sigint_after_retry_decision_skips_retry_and_exits_0(
+    mock_client, monkeypatch, capsys
+):
+    """Cancel after retry decision records skipped (cancelled) on retry boundary and exits 0."""
+    import signal
+
+    import hw_genie.commands.asgard_raid as asgard_raid
+    from hw_genie import runner
+
+    client, mock_call = _setup_single_slot(mock_client)
+    set_asgard_raid_team("Alice", _team(slot=2, heroes=(13, 46, 40, 64, 29)))
+    real_verify = asgard_raid._verify_unresolved_end
+
+    def verify_then_cancel(*args, **kwargs):
+        team_result = real_verify(*args, **kwargs)
+        if team_result is None:
+            _trigger_sigint()
+        return team_result
+
+    monkeypatch.setattr(asgard_raid, "_verify_unresolved_end", verify_then_cancel)
+    installed, state = _patch_sigint(monkeypatch)
+    index = _rpc_sequence(
+        monkeypatch,
+        client,
+        mock_call,
+        [
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+            _rpc("clanRaid_startBossBattle", _ok(_start_detail())),
+            _rpc("clanRaid_endBossBattle", _ok(_end_detail(0, "", after_invalid=False))),
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_farmRatingReward", _reward_ok()),
+            _rpc("clanRaid_getInfo", _ok(_info(attempts=5))),
+        ],
+    )
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"], monkeypatch
+    )
+    assert result is None
+    assert index["i"] == 7
+    out = capsys.readouterr().out
+    assert "cancelled; stopping before slot 1 retry." in out
+    assert "slot 1: skipped (cancelled)" in out
+    assert "Interrupted by user (Ctrl+C); stopped cleanly." in out
+    assert runner.is_cancelled() is False
+    assert installed[-1] is signal.SIG_DFL
+    assert state["current"] is signal.SIG_DFL
+
+
+def test_cli_run_second_sigint_forces_exit_130(monkeypatch, capsys):
+    import signal
+
+    from hw_genie import runner
+
+    _register_alice()
+
+    def fake_run(client, **kwargs):
+        _trigger_sigint()
+        _trigger_sigint()
+        return AsgardRaidRunResult(boss="maestro", dry_run=False)
+
+    _patch_run_cli(monkeypatch, fake_run)
+    installed, state = _patch_sigint(monkeypatch)
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice"],
+        monkeypatch,
+        expect_exit=True,
+    )
+    assert result.value.code == 130
+    out, err = capsys.readouterr()
+    assert "forced abort." in out
+    assert "Unexpected Error" not in err
+    assert runner.is_cancelled() is False
+    # A forced abort keeps SIG_DFL installed so a later Ctrl+C during
+    # shutdown cannot raise KeyboardInterrupt inside atexit.
+    assert installed[-1] is signal.SIG_DFL
+    assert state["current"] is signal.SIG_DFL
+
+
+def test_cli_run_dry_run_unaffected_by_cooperative_sigint(monkeypatch, capsys):
+    import signal
+
+    from hw_genie import runner
+
+    _register_alice()
+    _patch_run_cli(
+        monkeypatch,
+        lambda client, **kwargs: AsgardRaidRunResult(boss="maestro", dry_run=True),
+    )
+    installed, state = _patch_sigint(monkeypatch)
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "run", "-a", "Alice", "--dry-run"],
+        monkeypatch,
+    )
+    assert result is None
+    assert installed == []
+    assert state["current"] is signal.SIG_DFL
+    assert runner.is_cancelled() is False
+    out = capsys.readouterr().out
+    assert "stopped cleanly" not in out
+    assert "stopping after current battle" not in out
+
+
+# --- import-log boss auto-detection ---------------------------------------
+
+
+def _import_log_single() -> dict:
+    return {
+        "11111111": {
+            "b1": _battle_entry(100, [1, 2, 3, 4, 5], 6002, {1: 6001}, 1001, 10),
+        }
+    }
+
+
+def test_import_teams_from_log_auto_detects_osh(mock_client, capsys):
+    client, mock_call = mock_client
+    _register_alice()
+    mock_call.side_effect = [
+        _ok(_info(maestro=False)),
+        _ok({"response": {"id": "11111111"}}),
+        _ok({"response": _import_log_single()}),
+    ]
+
+    result = import_teams_from_log(client, account_alias="Alice")
+
+    assert result.boss == "osh"
+    assert result.imported_slots == [1]
+    assert [team.slot for team in list_asgard_raid_teams("Alice", "osh")] == [1]
+    assert list_asgard_raid_teams("Alice", "maestro") == []
+    names = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert names == ["clanRaid_getInfo", "userGetInfo", "clanRaid_logBoss"]
+    assert "Auto-detected current Asgard boss: osh (Osh)." in capsys.readouterr().out
+
+
+def test_import_teams_from_log_auto_detects_maestro(mock_client, capsys):
+    client, mock_call = mock_client
+    _register_alice()
+    mock_call.side_effect = [
+        _ok(_info(maestro=True)),
+        _ok({"response": _import_log_single()}),
+    ]
+
+    result = import_teams_from_log(client, account_alias="Alice", user_id="11111111")
+
+    assert result.boss == "maestro"
+    assert result.imported_slots == [1]
+    assert [team.slot for team in list_asgard_raid_teams("Alice", "maestro")] == [1]
+    names = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert names == ["clanRaid_getInfo", "clanRaid_logBoss"]
+    assert "Auto-detected current Asgard boss: maestro (Maestro)." in capsys.readouterr().out
+
+
+def test_import_teams_from_log_auto_detect_failure_does_not_read_log(mock_client):
+    client, mock_call = mock_client
+    _register_alice()
+    mock_call.side_effect = [_ok({"response": {"shop": {"6": {"buffId": 999}}}})]
+
+    with pytest.raises(AsgardRaidError, match=r"--boss osh or --boss maestro"):
+        import_teams_from_log(client, account_alias="Alice")
+
+    assert mock_call.call_count == 1
+    assert mock_call.call_args_list[0].args[0]["calls"][0]["name"] == "clanRaid_getInfo"
+    assert list_asgard_raid_teams("Alice") == []
+
+
+def test_import_teams_from_log_explicit_boss_skips_get_info(mock_client):
+    client, mock_call = mock_client
+    _register_alice()
+    mock_call.side_effect = [_ok({"response": _import_log_single()})]
+
+    result = import_teams_from_log(
+        client, account_alias="Alice", boss="osh", user_id="11111111"
+    )
+
+    assert result.imported_slots == [1]
+    assert mock_call.call_count == 1
+    assert mock_call.call_args_list[0].args[0]["calls"][0]["name"] == "clanRaid_logBoss"
+
+
+def test_cli_import_log_without_boss_auto_detects(mock_client, monkeypatch, capsys):
+    from hw_genie.main import _build_parser
+
+    client, mock_call = mock_client
+    _register_alice()
+    assert (
+        _build_parser().parse_args(
+            ["asgard-raid", "team", "import-log", "-a", "Alice"]
+        ).boss
+        is None
+    )
+    mock_call.side_effect = [
+        _ok(_info(maestro=True)),
+        _ok({"response": _import_log_single()}),
+    ]
+    _patch_run_client(monkeypatch, client)
+
+    result = _invoke_main(
+        [
+            "hw-genie",
+            "asgard-raid",
+            "team",
+            "import-log",
+            "-a",
+            "Alice",
+            "--user-id",
+            "11111111",
+        ],
+        monkeypatch,
+    )
+
+    assert result is None
+    assert "Auto-detected current Asgard boss: maestro (Maestro)." in capsys.readouterr().out
+    assert [team.slot for team in list_asgard_raid_teams("Alice", "maestro")] == [1]
+    names = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert names == ["clanRaid_getInfo", "clanRaid_logBoss"]
+
+
+def test_cli_import_log_without_boss_fails_when_week_undetectable(
+    mock_client, monkeypatch, capsys
+):
+    client, mock_call = mock_client
+    _register_alice()
+    mock_call.side_effect = [_ok({"response": {"shop": {"6": {"buffId": 999}}}})]
+    _patch_run_client(monkeypatch, client)
+
+    result = _invoke_main(
+        ["hw-genie", "asgard-raid", "team", "import-log", "-a", "Alice"],
+        monkeypatch,
+        expect_exit=True,
+    )
+
+    assert result.value.code == 1
+    assert "--boss osh or --boss maestro" in capsys.readouterr().err
+    names = [call.args[0]["calls"][0]["name"] for call in mock_call.call_args_list]
+    assert names == ["clanRaid_getInfo"]
+    assert list_asgard_raid_teams("Alice") == []
+
+
+# --- team set Library ID validation ---------------------------------------
+
+
+def _library_info() -> LibraryInfo:
+    heroes = (50, 60, 58, 51, 72, 13, 46, 40, 64, 29)
+    return LibraryInfo(
+        names={
+            "hero": {str(hero): f"Hero {hero}" for hero in heroes},
+            "heroMaster": {str(hero): f"Hero {hero}" for hero in heroes},
+            "pet": {"6005": "Pet 6005"},
+        },
+        locale="en",
+        fetched_at="",
+        source={},
+    )
+
+
+def test_validate_team_library_ids_accepts_known_ids():
+    validate_team_library_ids(_team(slot=1), library=_library_info())
+
+
+def test_validate_team_library_ids_rejects_unknown_hero_pet_and_patron():
+    info = _library_info()
+    with pytest.raises(AsgardRaidError, match=r"unknown hero IDs: \[9001, 9999\]"):
+        validate_team_library_ids(
+            _team(slot=1, heroes=(50, 9999, 9001, 51, 72)), library=info
+        )
+    with pytest.raises(AsgardRaidError, match=r"unknown pet/patron IDs: \[7007\]"):
+        validate_team_library_ids(_team(slot=1, pet=7007), library=info)
+    with pytest.raises(AsgardRaidError, match=r"unknown pet/patron IDs: \[7008\]"):
+        validate_team_library_ids(_team(slot=1, favor={50: 7008}), library=info)
+
+
+def test_validate_team_library_ids_rejects_cross_category_ids():
+    heroes = (50, 60, 58, 51, 72)
+    info = LibraryInfo(
+        names={
+            "hero": {
+                **{str(hero): f"Hero {hero}" for hero in heroes},
+                "4000": "Titan 4000",
+                "6000": "Pet 6000",
+            },
+            "heroMaster": {str(hero): f"Hero {hero}" for hero in heroes},
+            "pet": {"6000": "Pet 6000"},
+        },
+        locale="en",
+        fetched_at="",
+        source={},
+    )
+    with pytest.raises(AsgardRaidError, match=r"unknown hero IDs: \[6000\]"):
+        validate_team_library_ids(
+            _team(slot=1, heroes=(50, 60, 58, 51, 6000)), library=info
+        )
+    with pytest.raises(AsgardRaidError, match=r"unknown hero IDs: \[4000\]"):
+        validate_team_library_ids(
+            _team(slot=1, heroes=(50, 60, 58, 51, 4000)), library=info
+        )
+    with pytest.raises(AsgardRaidError, match=r"unknown pet/patron IDs: \[50\]"):
+        validate_team_library_ids(
+            _team(slot=1, pet=50, favor={50: 6000}), library=info
+        )
+    with pytest.raises(AsgardRaidError, match=r"unknown pet/patron IDs: \[50\]"):
+        validate_team_library_ids(
+            _team(slot=1, pet=6000, favor={50: 50}), library=info
+        )
+    validate_team_library_ids(
+        _team(slot=1, heroes=heroes, pet=6000, favor={50: 6000}), library=info
+    )
+
+
+LIBRARY_CATEGORY_WARNINGS = {
+    ("pet", "heroMaster"): (
+        "Library cache lacks dedicated pet and hero master categories; "
+        "using the merged hero map for those checks."
+    ),
+    ("pet",): (
+        "Library cache lacks a dedicated pet category; "
+        "using the merged hero map for pet/patron checks."
+    ),
+    ("heroMaster",): (
+        "Library cache lacks a dedicated hero master category; "
+        "using the merged hero map for hero checks."
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "missing_categories",
+    [("pet",), ("heroMaster",), ("pet", "heroMaster")],
+)
+def test_validate_team_library_ids_missing_category_keys_warns(
+    capsys, missing_categories
+):
+    heroes = (50, 60, 58, 51, 72)
+    names = {
+        "hero": {
+            **{str(hero): f"Hero {hero}" for hero in heroes},
+            "6000": "Pet 6000",
+        },
+        "pet": {"6000": "Pet 6000"},
+        "heroMaster": {str(hero): f"Hero {hero}" for hero in heroes},
+    }
+    for category in missing_categories:
+        del names[category]
+    info = LibraryInfo(
+        names=names,
+        locale="en",
+        fetched_at="",
+        source={},
+    )
+    validate_team_library_ids(
+        _team(slot=1, heroes=heroes, pet=6000, favor={50: 6000}), library=info
+    )
+    out = capsys.readouterr().out
+    assert Emojis.WARNING in out
+    assert LIBRARY_CATEGORY_WARNINGS[missing_categories] in out
+    assert "merged hero map" in out
+    assert "library sync" in out
+    assert out.count(Emojis.WARNING) == 1
+    assert "contains no hero names" not in out
+    if "pet" not in missing_categories:
+        assert "lacks a dedicated pet category" not in out
+    if "heroMaster" not in missing_categories:
+        assert "lacks a dedicated hero master category" not in out
+
+
+@pytest.mark.parametrize(
+    "empty_categories",
+    [("pet",), ("heroMaster",), ("pet", "heroMaster")],
+)
+def test_validate_team_library_ids_empty_category_maps_warns(capsys, empty_categories):
+    heroes = (50, 60, 58, 51, 72)
+    names = {
+        "hero": {
+            **{str(hero): f"Hero {hero}" for hero in heroes},
+            "6000": "Pet 6000",
+        },
+        "pet": {"6000": "Pet 6000"},
+        "heroMaster": {str(hero): f"Hero {hero}" for hero in heroes},
+    }
+    for category in empty_categories:
+        names[category] = {}
+    info = LibraryInfo(
+        names=names,
+        locale="en",
+        fetched_at="",
+        source={},
+    )
+    validate_team_library_ids(
+        _team(slot=1, heroes=heroes, pet=6000, favor={50: 6000}), library=info
+    )
+    out = capsys.readouterr().out
+    assert Emojis.WARNING in out
+    assert LIBRARY_CATEGORY_WARNINGS[empty_categories] in out
+    assert "merged hero map" in out
+    assert "library sync" in out
+    assert out.count(Emojis.WARNING) == 1
+    assert "contains no hero names" not in out
+    if "pet" not in empty_categories:
+        assert "lacks a dedicated pet category" not in out
+    if "heroMaster" not in empty_categories:
+        assert "lacks a dedicated hero master category" not in out
+
+
+@pytest.mark.parametrize("empty_pet", [True, False])
+def test_validate_team_library_ids_missing_pet_without_pet_ids_does_not_warn(
+    capsys, empty_pet
+):
+    heroes = (50, 60, 58, 51, 72)
+    names = {
+        "hero": {
+            **{str(hero): f"Hero {hero}" for hero in heroes},
+            "6000": "Pet 6000",
+        },
+        "heroMaster": {str(hero): f"Hero {hero}" for hero in heroes},
+    }
+    if empty_pet:
+        names["pet"] = {}
+    info = LibraryInfo(names=names, locale="en", fetched_at="", source={})
+    validate_team_library_ids(
+        _team(slot=1, heroes=heroes, pet=None, favor={}), library=info
+    )
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        {},
+        {
+            "hero": {},
+            "heroMaster": {str(hero): f"Hero {hero}" for hero in (50, 60, 58, 51, 72)},
+            "pet": {"6000": "Pet 6000"},
+        },
+    ],
+)
+def test_validate_team_library_ids_empty_hero_names_skips_validation(capsys, names):
+    info = LibraryInfo(names=names, locale="en", fetched_at="", source={})
+    validate_team_library_ids(
+        _team(slot=1, heroes=(50, 9999, 58, 51, 72), pet=7007, favor={50: 7008}),
+        library=info,
+    )
+    out = capsys.readouterr().out
+    assert out.count(Emojis.WARNING) == 1
+    assert "Library cache contains no hero names" in out
+    assert "skipping hero/pet" in out
+    assert "library sync" in out
+
+
+def test_validate_team_library_ids_missing_cache_warns_and_skips(capsys):
+    validate_team_library_ids(_team(slot=1), library=None)
+    out = capsys.readouterr().out
+    assert "Library cache unavailable" in out
+    assert "library sync" in out
+
+
+def test_cli_team_set_valid_library_ids_saves(monkeypatch, capsys):
+    _register_alice()
+    monkeypatch.setattr(
+        "hw_genie.commands.asgard_raid.load_library", lambda: _library_info()
+    )
+    _invoke_main(
+        [
+            "hw-genie", "asgard-raid", "team", "set", "1", "--boss", "maestro",
+            "-a", "Alice", "--heroes", "50", "60", "58", "51", "72",
+            "--pet", "6005", "--favor", "50=6005",
+        ],
+        monkeypatch,
+    )
+    assert list_asgard_raid_teams("Alice", "maestro") == [_team(slot=1)]
+    assert "Saved maestro slot 1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        (["--heroes", "50", "60", "58", "51", "9999"], "unknown hero IDs: [9999]"),
+        (
+            ["--heroes", "50", "60", "58", "51", "72", "--pet", "7007"],
+            "unknown pet/patron IDs: [7007]",
+        ),
+        (
+            ["--heroes", "50", "60", "58", "51", "72", "--favor", "50=7008"],
+            "unknown pet/patron IDs: [7008]",
+        ),
+    ],
+)
+def test_cli_team_set_unknown_library_ids_rejected(
+    monkeypatch, capsys, extra, expected
+):
+    _register_alice()
+    monkeypatch.setattr(
+        "hw_genie.commands.asgard_raid.load_library", lambda: _library_info()
+    )
+    result = _invoke_main(
+        [
+            "hw-genie", "asgard-raid", "team", "set", "1", "--boss", "maestro",
+            "-a", "Alice", *extra,
+        ],
+        monkeypatch,
+        expect_exit=True,
+    )
+    assert result.value.code == 1
+    assert expected in capsys.readouterr().err
+    assert list_asgard_raid_teams("Alice", "maestro") == []
+
+
+def test_cli_team_set_invalid_favor_hero_rejected_before_library_cache(monkeypatch, capsys):
+    from hw_genie.main import cmd_asgard_raid_team_set
+
+    _register_alice()
+
+    def _fail_load_library(*args, **kwargs):
+        raise AssertionError("load_library must not be called")
+
+    monkeypatch.setattr(
+        "hw_genie.commands.asgard_raid.load_library", _fail_load_library
+    )
+    args = SimpleNamespace(
+        account="Alice",
+        boss="maestro",
+        slot="1",
+        heroes=[50, 60, 58, 51, 72],
+        pet=None,
+        favor=["13=6005"],
+        disabled=False,
+        memo=None,
+    )
+    with pytest.raises(AsgardRaidError, match="Favor heroes must be part of the team"):
+        cmd_asgard_raid_team_set(args)
+    assert capsys.readouterr().out == ""
+    assert list_asgard_raid_teams("Alice", "maestro") == []
+
+
+def test_cli_team_set_missing_library_cache_warns_and_saves(monkeypatch, capsys):
+    _register_alice()
+    monkeypatch.setattr("hw_genie.commands.asgard_raid.load_library", lambda: None)
+    _invoke_main(
+        [
+            "hw-genie", "asgard-raid", "team", "set", "1", "--boss", "maestro",
+            "-a", "Alice", "--heroes", "50", "60", "58", "51", "72",
+            "--pet", "6005", "--favor", "50=6005",
+        ],
+        monkeypatch,
+    )
+    out = capsys.readouterr().out
+    assert "Library cache unavailable" in out
+    assert "Saved maestro slot 1" in out
+    assert list_asgard_raid_teams("Alice", "maestro") == [_team(slot=1)]

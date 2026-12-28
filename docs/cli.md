@@ -493,7 +493,8 @@ usage: hw-genie asgard-raid team set [-h] --boss {osh,maestro}
                                      slot
 
 Create or update one Asgard boss-battle team. Exactly five hero IDs are required; the team is stored
-locally and no battle is sent.
+locally and no battle is sent. Hero, pet, and patron IDs are checked against the Library cache when
+available.
 
 positional arguments:
   slot                  Team slot (1-5)
@@ -569,16 +570,17 @@ common options:
 ## `hw-genie asgard-raid team import-log`
 
 ```text
-usage: hw-genie asgard-raid team import-log [-h] --boss {osh,maestro} [--user-id USER_ID]
+usage: hw-genie asgard-raid team import-log [-h] [--boss {osh,maestro}] [--user-id USER_ID]
                                             [--overwrite] [--latest] [--dry-run] [--account ACCOUNT]
                                             [--debug] [--quiet]
 
-Rebuild Asgard boss-battle teams from clanRaid_logBoss history. --dry-run shows the reconstructed
-teams without writing; --overwrite replaces existing slots.
+Rebuild Asgard boss-battle teams from clanRaid_logBoss history. When --boss is omitted, the current
+boss is auto-detected from clanRaid_getInfo (errors if the week cannot be detected). --dry-run shows
+the reconstructed teams without writing; --overwrite replaces existing slots.
 
 options:
   -h, --help            show this help message and exit
-  --boss {osh,maestro}  Boss key
+  --boss {osh,maestro}  Boss key (default: auto-detect from the current week's clanRaid_getInfo)
   --user-id USER_ID     Game player ID to import (default: this account via userGetInfo)
   --latest              With more than 5 battles, use the 5 most recent instead of erroring
 
@@ -595,7 +597,8 @@ common options:
                         --debug is also given)
 
 examples:
-  hw-genie asgard-raid team import-log --boss osh -a Alice --dry-run
+  hw-genie asgard-raid team import-log -a Alice --dry-run
+  hw-genie asgard-raid team import-log --boss osh -a Alice
 ```
 
 ## `hw-genie asgard-raid run`

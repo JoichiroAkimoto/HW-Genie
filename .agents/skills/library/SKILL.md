@@ -33,5 +33,6 @@ description: HW-Genie の Library ID（アイテム・ヒーロー・スキル�
 ## キャッシュ仕様
 - 保存先: `data/library.json`（ローカルキャッシュ。Turso には同期しません）。
 - 内容: カテゴリ別 `ID → 名称` の正規化マップ、locale、取得日時、取得元 URL/ファイルパス。
+- `library status --json` / `library sync --json` はカテゴリ別件数 `counts` に加え、`heroMaster` / `pet` と `hero` の ID 重複を除いた `total` を返します。
 - 破損時は警告を 1 回出して ID 表示へフォールバックします（CLI は落ちません）。未作成時は警告なしで ID 表示へフォールバックします。
 - index エントリの `size` / `md5` を検証してから保存します。ネットワーク・検証エラー時は既存キャッシュを変更しません。
