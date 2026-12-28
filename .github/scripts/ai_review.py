@@ -29,7 +29,7 @@ FAILURE_MARKER = "<!-- ai-review-failure-comment -->"
 REVIEW_HEADER_RE = re.compile(r"^#{1,4}\s*🤖\s*AI\s*コードレビュー\s*\n*", re.MULTILINE)
 
 # 総試行回数 = 初回 + リトライ 5 回（要件: 「最大 5 回リトライ」）。
-# このリトライ/バックオフは _generate_with_retry と OpenRouter パスにのみ適用される。
+# このリトライ/バックオフは OpenRouter パスにのみ適用される。
 # Gemini のモデル連鎖 (_generate_with_model_chain) は待機せず即座に次のモデルへ落ちる。
 MAX_ATTEMPTS = 6
 # 5xx 用バックオフ初期値（秒）。リトライごとに倍々になる。
@@ -859,7 +859,7 @@ def _generate_with_model_chain(
                     if candidates
                     else ""
                 )
-                finish_label = finish_reason.split(".")[-1].upper()
+                finish_label = finish_reason.strip().split(".")[-1].strip().upper()
                 text_err: Exception | None = None
                 try:
                     resp_text = resp.text
@@ -1080,45 +1080,6 @@ def _get_thinking_level_display(thinking_config: types.ThinkingConfig | None) ->
     if "." in level:
         level = level.split(".")[-1]
     return level
-
-
-def _generate_with_retry(client, model_name: str, prompt: str, config):
-    """Gemini API 呼び出しをリトライ付きで実行する。
-
-    429（レート制限）は初期 30 秒＋ジッター付きの指数バックオフ（上限 120 秒）、
-    5xx は初期 5 秒の倍々でリトライする（最大 MAX_ATTEMPTS - 1 回のリトライ）。
-    リトライ対象外のエラー、または最終試行失敗時は例外を送出する。
-
-    Returns:
-        generate_content のレスポンスオブジェクト。
-    """
-    for attempt in range(MAX_ATTEMPTS):
-        try:
-            resp = client.models.generate_content(
-                model=model_name, contents=prompt, config=config
-            )
-            try:
-                resp._retry_count = attempt
-            except Exception:
-                pass
-            return resp
-        except Exception as e:
-            retryable, code = _is_retryable_api_error(e)
-            if not retryable or attempt >= MAX_ATTEMPTS - 1:
-                raise
-            if code == 429:
-                delay = min(RETRY_DELAY_429 * (2**attempt), RETRY_MAX_DELAY_429) + random.uniform(0, 5)
-                print(
-                    f"Gemini API 429 (Rate limited). Retrying in {delay:.1f}s... "
-                    f"(Attempt {attempt + 1}/{MAX_ATTEMPTS})"
-                )
-            else:
-                delay = RETRY_DELAY_5XX * (2**attempt)
-                print(
-                    f"Gemini API Error ({e}). Retrying in {delay}s... "
-                    f"(Attempt {attempt + 1}/{MAX_ATTEMPTS})"
-                )
-            time.sleep(delay)
 
 
 def _collect_gemini_keys() -> list[str]:
@@ -1497,6 +1458,7 @@ def _generate_with_openrouter(
     """
     if not api_keys:
         raise ValueError("No OpenRouter API keys provided")
+    redaction_keys = api_keys.copy()
 
     # httpx 利用可否を事前判定
     try:
@@ -1598,7 +1560,6 @@ def _generate_with_openrouter(
                     "X-Title": os.environ.get("OPENROUTER_TITLE", "HW-Genie AI Review"),
                 }
 
-                redaction_keys = api_keys.copy()
                 if has_httpx:
                     assert _httpx is not None
 

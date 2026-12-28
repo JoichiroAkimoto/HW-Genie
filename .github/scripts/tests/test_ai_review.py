@@ -529,15 +529,6 @@ class _CodeError(Exception):
         self.code = code
 
 
-def _fake_client(*exceptions):
-    """指定した順に例外を送出し、その後 _FakeResponse を返す fake client。"""
-    return mock.Mock(
-        models=mock.Mock(
-            generate_content=mock.Mock(side_effect=[*exceptions, _FakeResponse()])
-        )
-    )
-
-
 def test_generate_with_model_chain_falls_back(monkeypatch):
     calls = []
 
@@ -625,11 +616,21 @@ def test_generate_with_model_chain_returns_last_exc(monkeypatch):
     assert "404" in str(exc)
 
 
-@pytest.mark.parametrize("mode", ["raises_on_text", "partial_text"])
-def test_generate_with_model_chain_treats_max_tokens_as_failure(monkeypatch, mode):
-    """Gemini の MAX_TOKENS（本文空・途中本文の双方）は失敗とし次モデルへ進む。"""
+@pytest.mark.parametrize(
+    ("mode", "finish_reason"),
+    [
+        ("raises_on_text", "FinishReason.MAX_TOKENS"),
+        ("partial_text", "MAX_TOKENS"),
+        ("partial_text", " FinishReason.MAX_TOKENS "),
+        ("partial_text", "  MAX_TOKENS  "),
+    ],
+)
+def test_generate_with_model_chain_treats_max_tokens_as_failure(
+    monkeypatch, mode, finish_reason
+):
+    """Gemini の MAX_TOKENS（本文空・途中本文・前後空白付き）は失敗とし次モデルへ進む。"""
     class TokenLimitedResponse:
-        candidates = [types.SimpleNamespace(finish_reason="FinishReason.MAX_TOKENS")]
+        candidates = [types.SimpleNamespace(finish_reason=finish_reason)]
 
         @property
         def text(self):
@@ -665,10 +666,15 @@ def test_generate_with_model_chain_treats_max_tokens_as_failure(monkeypatch, mod
     assert calls == ["gemini-4-hydrogen", "gemini-3.5-flash-lite"]
 
 
-def test_generate_with_model_chain_all_max_tokens_returns_failure(monkeypatch):
+@pytest.mark.parametrize(
+    "finish_reason", ["MAX_TOKENS", " FinishReason.MAX_TOKENS ", "  MAX_TOKENS  "]
+)
+def test_generate_with_model_chain_all_max_tokens_returns_failure(
+    monkeypatch, finish_reason
+):
     """全 Gemini モデルが MAX_TOKENS なら response=None と理由付き例外を返す。"""
     class TokenLimitedResponse:
-        candidates = [types.SimpleNamespace(finish_reason="MAX_TOKENS")]
+        candidates = [types.SimpleNamespace(finish_reason=finish_reason)]
         text = "**判定**: 【✅ APPROVE】途中まで"
 
     class FakeModels:
@@ -937,131 +943,12 @@ def test_generate_with_model_chain_stops_before_next_model_when_budget_drops(mon
     assert "429" in str(exc)
 
 
-def test_generate_with_retry_succeeds_first_try():
-    client = _fake_client()
-    resp = ai_review._generate_with_retry(client, "model", "prompt", None)
-    assert resp.text == "ok"
-    assert client.models.generate_content.call_count == 1
-
-
-def test_generate_with_retry_retries_429():
-    client = _fake_client(Exception("429 Too Many Requests"))
-    with mock.patch("ai_review.time.sleep") as mock_sleep, mock.patch(
-        "ai_review.random.uniform", return_value=0.5
-    ):
-        resp = ai_review._generate_with_retry(client, "model", "prompt", None)
-    assert resp.text == "ok"
-    # 1 回目の失敗で 30s + ジッター 0.5s → 2 回目で成功
-    assert client.models.generate_content.call_count == 2
-    mock_sleep.assert_called_once_with(30.5)
-
-
-def test_generate_with_retry_429_exponential_backoff_and_jitter():
-    client = _fake_client(
-        Exception("429 Too Many Requests"),
-        Exception("429 Too Many Requests"),
-        Exception("429 Too Many Requests"),
-    )
-    with mock.patch("ai_review.time.sleep") as mock_sleep, mock.patch(
-        "ai_review.random.uniform", return_value=1.0
-    ):
-        resp = ai_review._generate_with_retry(client, "model", "prompt", None)
-    assert resp.text == "ok"
-    assert client.models.generate_content.call_count == 4
-    # 30s → 60s → 120s（各 + ジッター 1.0s）
-    assert mock_sleep.call_args_list == [
-        mock.call(31.0),
-        mock.call(61.0),
-        mock.call(121.0),
-    ]
-
-
-def test_generate_with_retry_retries_5xx():
-    client = _fake_client(Exception("503 Service Unavailable"))
-    with mock.patch("ai_review.time.sleep") as mock_sleep:
-        resp = ai_review._generate_with_retry(client, "model", "prompt", None)
-    assert resp.text == "ok"
-    assert client.models.generate_content.call_count == 2
-    mock_sleep.assert_called_once_with(5)
-
-
-def test_generate_with_retry_5xx_exponential_backoff():
-    client = _fake_client(
-        Exception("502 Bad Gateway"),
-        Exception("503 Service Unavailable"),
-    )
-    with mock.patch("ai_review.time.sleep") as mock_sleep:
-        resp = ai_review._generate_with_retry(client, "model", "prompt", None)
-    assert resp.text == "ok"
-    assert client.models.generate_content.call_count == 3
-    # 5s → 10s
-    assert mock_sleep.call_args_list == [mock.call(5), mock.call(10)]
-
-
-def test_generate_with_retry_raises_on_non_retryable():
-    client = _fake_client(Exception("400 Bad Request"))
-    with mock.patch("ai_review.time.sleep") as mock_sleep:
-        with pytest.raises(Exception, match="400 Bad Request"):
-            ai_review._generate_with_retry(client, "model", "prompt", None)
-    assert client.models.generate_content.call_count == 1
-    mock_sleep.assert_not_called()
-
-
-def test_generate_with_retry_raises_after_max_retries():
-    client = mock.Mock(
-        models=mock.Mock(
-            generate_content=mock.Mock(
-                side_effect=Exception("503 Service Unavailable")
-            )
-        )
-    )
-    with mock.patch("ai_review.time.sleep"):
-        with pytest.raises(Exception, match="503 Service Unavailable"):
-            ai_review._generate_with_retry(client, "model", "prompt", None)
-    # 初回 + 5 回リトライの計 6 試行で打ち切る
-    assert client.models.generate_content.call_count == ai_review.MAX_ATTEMPTS
-
-
 def test_is_retryable_api_error_by_code():
     """HTTP ステータスコード（e.code）でリトライ可否を判定する。"""
     assert ai_review._is_retryable_api_error(_CodeError(429)) == (True, 429)
     assert ai_review._is_retryable_api_error(_CodeError(500)) == (True, 500)
     assert ai_review._is_retryable_api_error(_CodeError(503)) == (True, 503)
     assert ai_review._is_retryable_api_error(_CodeError(400)) == (False, None)
-
-
-def test_generate_with_retry_429_backoff_capped():
-    """429 バックオフは上限（120 秒）で cap される。"""
-    client = _fake_client(
-        Exception("429 Too Many Requests"),
-        Exception("429 Too Many Requests"),
-        Exception("429 Too Many Requests"),
-        Exception("429 Too Many Requests"),
-    )
-    with mock.patch("ai_review.time.sleep") as mock_sleep, mock.patch(
-        "ai_review.random.uniform", return_value=0.0
-    ):
-        resp = ai_review._generate_with_retry(client, "model", "prompt", None)
-    assert resp.text == "ok"
-    # 30 → 60 → 120（cap）→ 120（cap）→ 成功
-    assert mock_sleep.call_args_list == [
-        mock.call(30.0),
-        mock.call(60.0),
-        mock.call(120.0),
-        mock.call(120.0),
-    ]
-
-
-def test_generate_with_retry_uses_error_code():
-    """e.code 属性を持つ例外はコードで判定してリトライする。"""
-    client = _fake_client(_CodeError(429))
-    with mock.patch("ai_review.time.sleep") as mock_sleep, mock.patch(
-        "ai_review.random.uniform", return_value=0.0
-    ):
-        resp = ai_review._generate_with_retry(client, "model", "prompt", None)
-    assert resp.text == "ok"
-    assert client.models.generate_content.call_count == 2
-    mock_sleep.assert_called_once_with(30)
 
 
 def test_is_retryable_api_error_message_fallback():
@@ -5643,6 +5530,7 @@ def test_openrouter_error_body_masks_all_configured_keys(monkeypatch, capsys):
     key_used = "sk-current-request-key-111"
     other_key = "sk-other-boundary-secret-222"
     body = _boundary_secret_error_body(other_key)
+    monkeypatch.setattr(ai_review, "OPENROUTER_TIMEOUT", 60.0)
     monkeypatch.setattr(ai_review.time, "sleep", mock.Mock())
     with mock.patch("httpx.stream", return_value=_openrouter_status_mock(503, body)) as stream:
         with pytest.raises(Exception) as excinfo:
