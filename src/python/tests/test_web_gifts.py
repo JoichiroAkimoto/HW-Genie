@@ -1386,6 +1386,72 @@ def test_auxiliary_normalizes_bare_urls_with_nx_source_and_preserves_query():
     )
 
 
+def test_auxiliary_long_bare_url_falls_back_to_canonical_url():
+    base = "https://www.hero-wars.com/?gift_id=LONG_AUX&pad="
+    long_url = base + "a" * (1020 - len(base))
+    assert len(long_url) <= 1024
+    assert len(long_url) + len("nx_source=group_posting&") > 1024
+    html = (
+        '<li class="gift-item">'
+        f'<a href="{long_url}">long</a>'
+        "</li>"
+        '<li class="gift-item">'
+        '<a href="https://www.hero-wars.com/?gift_id=AUX_OK">ok</a>'
+        "</li>"
+    )
+    parsed = {g.gift_id: g for g in parse_levvvel_html(html, now=NOW)}
+    assert set(parsed) == {"LONG_AUX", "AUX_OK"}
+    assert parsed["LONG_AUX"].url == (
+        "https://www.hero-wars.com/?nx_source=group_posting&gift_id=LONG_AUX"
+    )
+    assert parsed["AUX_OK"].url == (
+        "https://www.hero-wars.com/?nx_source=group_posting&gift_id=AUX_OK"
+    )
+
+
+def test_auxiliary_facebook_payload_without_nx_source_is_normalized():
+    import urllib.parse
+
+    payload = json.dumps({"gift_id": "AUX_FB_PAYLOAD"}, separators=(",", ":"))
+    fb_url = (
+        "https://www.facebook.com/gaming/play/1701433570146040/"
+        "?context_type=SOLO&source=fb_gg_url&payload="
+        + urllib.parse.quote(payload, safe="")
+    )
+    html = f'<li class="gift-item"><a href="{fb_url}">fb</a></li>'
+    parsed = parse_levvvel_html(html, now=NOW)
+    assert len(parsed) == 1
+    assert parsed[0].platform == "facebook"
+    assert parsed[0].gift_id == "AUX_FB_PAYLOAD"
+    assert parsed[0].url == fb_url.replace(
+        "?", "?nx_source=group_posting&", 1
+    )
+
+
+def test_parse_community_posts_skips_bare_urls_while_auxiliary_extracts_them():
+    payload = {
+        "data": [
+            {
+                "attributes": {
+                    "title": "Marker Required",
+                    "body": [
+                        {
+                            "data": {
+                                "text": (
+                                    "https://www.hero-wars.com/?gift_id=COMM_BARE "
+                                    "https://www.hero-wars.com/?nx_source=group_posting&gift_id=COMM_OK"
+                                )
+                            }
+                        }
+                    ],
+                }
+            }
+        ]
+    }
+    parsed = parse_community_posts(payload, now=NOW)
+    assert {g.gift_id for g in parsed} == {"COMM_OK"}
+
+
 def test_parse_community_posts_resolves_expiry_per_url():
     payload = {
         "data": [

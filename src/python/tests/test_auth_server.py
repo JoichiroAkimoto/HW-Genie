@@ -1171,6 +1171,10 @@ class TestWebGifts:
         )
         assert rejected.status_code == 400
         assert "nx_source" in rejected.json()["detail"]
+        from hw_genie.core.database import WebGift, get_session_local
+
+        with get_session_local()() as db:
+            assert db.get(WebGift, ("facebook", "FB_NO_NX")) is None
 
         accepted = client.post(
             "/gifts/observe",

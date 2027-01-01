@@ -540,17 +540,20 @@ def _strip_url_trailing_punctuation(url: str) -> str:
     return url.rstrip(URL_TRAILING_PUNCTUATION)
 
 
-def _validated_url_gift_id(url: str) -> str | None:
-    """Return the single valid gift id in an official gift URL, else ``None``.
+def _validated_url_gift_id(url: str, *, require_marker: bool = True) -> str | None:
+    """Return the single valid gift id in an allowed gift URL, else ``None``.
 
-    URLs without an official ``nx_source`` marker are ignored.
+    When ``require_marker`` is true, URLs without an official ``nx_source``
+    marker are ignored.
     """
     try:
         validated = validate_gift_url(url)
         parsed = urllib.parse.urlparse(validated)
         host = (parsed.hostname or "").lower()
         platform = PLATFORM_BY_HOST.get(host)
-        if platform is None or not _has_official_source_marker(validated, platform):
+        if platform is None:
+            return None
+        if require_marker and not _has_official_source_marker(validated, platform):
             return None
         gift_ids = _gift_ids_from_url(parsed, host)
         if len(gift_ids) != 1:
@@ -561,19 +564,22 @@ def _validated_url_gift_id(url: str) -> str | None:
 
 
 def _extract_gift_url_entries(
-    text: str, *, already_unescaped: bool = False
+    text: str,
+    *,
+    already_unescaped: bool = False,
+    require_marker: bool = True,
 ) -> list[tuple[int, int, str]]:
     """Return unique ``(start, end, url)`` gift URL matches in ``text``."""
     unescaped = text if already_unescaped else html_module.unescape(text)
     raw_entries: list[tuple[int, int, str]] = []
     for match in _HREF_RE.finditer(unescaped):
         candidate = _strip_url_trailing_punctuation(match.group(1).strip())
-        if _validated_url_gift_id(candidate) is None:
+        if _validated_url_gift_id(candidate, require_marker=require_marker) is None:
             continue
         raw_entries.append((match.start(), match.end(), candidate))
     for match in re.finditer(r"https://[^\s\"'<>]+", unescaped):
         candidate = _strip_url_trailing_punctuation(match.group(0))
-        if _validated_url_gift_id(candidate) is None:
+        if _validated_url_gift_id(candidate, require_marker=require_marker) is None:
             continue
         raw_entries.append((match.start(), match.end(), candidate))
     raw_entries.sort(key=lambda entry: (entry[0], entry[1]))
@@ -976,7 +982,7 @@ def _parse_auxiliary_html(
         for match in _ANY_GIFT_ID_RE.finditer(unescaped)
     ]
     for start, end, url in _extract_gift_url_entries(
-        unescaped, already_unescaped=True
+        unescaped, already_unescaped=True, require_marker=False
     ):
         url_gift_id = gift_id_from_url(url)
         if not url_gift_id:
@@ -1009,7 +1015,21 @@ def _parse_auxiliary_html(
         url = _with_nx_source(
             raw_url, platform, default_nx_source=default_nx_source
         )
-        url = validate_gift_url(url, platform, gift_id=gift_id)
+        try:
+            url = validate_gift_url(url, platform, gift_id=gift_id)
+        except ValueError:
+            host = PLATFORM_GIFT_HOSTS[platform]
+            canonical_url = (
+                f"https://{host}/"
+                f"?nx_source={urllib.parse.quote(default_nx_source, safe='')}"
+                f"&gift_id={urllib.parse.quote(gift_id, safe='')}"
+            )
+            try:
+                url = validate_gift_url(
+                    canonical_url, platform, gift_id=gift_id
+                )
+            except ValueError:
+                continue
         if (platform, gift_id) in seen:
             continue
         seen.add((platform, gift_id))
