@@ -6195,7 +6195,7 @@ def _build_parser() -> argparse.ArgumentParser:
         web_gift_sub,
         "status",
         help="Show pending Web Gift links for an account",
-        description='Sync the catalog (unless --dry-run) and show valid, unclaimed Web Gift links for the account.\nSource failures (including all sources failing) are warnings only: the stored catalog is still shown and the command exits 0. Other errors (account resolution, sync DB writes, catalog reads, etc.) exit 1.\n--raw prints the result as JSON.',
+        description='Sync the catalog (unless --dry-run) and show valid, unclaimed Web Gift links for the account.\nSource failures (including all sources failing) and best-effort retention/pruning warnings are warnings only: the stored catalog is still shown and the command exits 0. Other errors (account resolution, catalog upsert failures, unexpected sync failures, catalog reads, etc.) exit 1.\n--raw prints the result as JSON.',
         epilog="examples:\n  hw-genie web-gift status -a Alice\n  hw-genie web-gift status -a Alice --raw",
     )
     _execution_group(p_web_gift_status).add_argument(
@@ -6588,7 +6588,7 @@ def _build_parser() -> argparse.ArgumentParser:
         multi_sub,
         "web-gift",
         help="Show pending Web Gift links for each account",
-        description="Sync the Web Gift catalog once and show valid, unclaimed links for each selected account.\nSource failures (including all sources failing) are warnings only: the stored catalog is still shown and the command exits 0. Other errors (account resolution, sync DB writes, catalog reads, etc.) exit 1.\n--dry-run reads the stored catalog without syncing or writing.",
+        description="Sync the Web Gift catalog once and show valid, unclaimed links for each selected account.\nSource failures (including all sources failing) and best-effort retention/pruning warnings are warnings only: the stored catalog is still shown and the command exits 0. Other errors (account resolution, catalog upsert failures, unexpected sync failures, catalog reads, etc.) exit 1.\n--dry-run reads the stored catalog without syncing or writing.",
         epilog="examples:\n  hw-genie multi web-gift --dry-run\n  hw-genie multi web-gift Alice",
     )
     _execution_group(p_multi_web_gift).add_argument(

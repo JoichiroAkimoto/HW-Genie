@@ -1456,6 +1456,74 @@ def test_auxiliary_does_not_fallback_to_canonical_on_non_length_validation_error
         assert parse_levvvel_html(html, now=NOW) == []
 
 
+def test_auxiliary_normalizes_duplicate_top_level_nx_source():
+    html = (
+        '<li class="gift-item">'
+        '<a href="https://www.hero-wars.com/?nx_source=one&nx_source=two&gift_id=AUX_DUP">'
+        "dup</a></li>"
+    )
+    parsed = parse_levvvel_html(html, now=NOW)
+    assert len(parsed) == 1
+    assert parsed[0].url == (
+        "https://www.hero-wars.com/?gift_id=AUX_DUP&nx_source=one"
+    )
+
+
+def test_auxiliary_normalizes_facebook_payload_nx_source_markers():
+    import urllib.parse
+
+    def encoded_payload(payload: dict) -> str:
+        return urllib.parse.quote(
+            json.dumps(payload, separators=(",", ":")), safe=""
+        )
+
+    def parse_fb_url(url: str) -> str:
+        html = f'<li class="gift-item"><a href="{url}">fb</a></li>'
+        parsed = parse_levvvel_html(html, now=NOW)
+        assert len(parsed) == 1
+        assert parsed[0].platform == "facebook"
+        return parsed[0].url
+
+    for raw_marker in ("", "   "):
+        payload = {"nx_source": raw_marker, "gift_id": "FB_EMPTY"}
+        url = "https://www.facebook.com/?payload=" + encoded_payload(payload)
+        normalized = parse_fb_url(url)
+        expected_payload = {"nx_source": "group_posting", "gift_id": "FB_EMPTY"}
+        assert normalized == (
+            "https://www.facebook.com/?payload="
+            + encoded_payload(expected_payload)
+        )
+
+    payload_nonempty = {"nx_source": "from_payload", "gift_id": "FB_PAYLOAD"}
+    payload_url = "https://www.facebook.com/?payload=" + encoded_payload(
+        payload_nonempty
+    )
+    assert parse_fb_url(
+        "https://www.facebook.com/?nx_source=&payload="
+        + encoded_payload(payload_nonempty)
+    ) == payload_url
+    assert parse_fb_url(
+        "https://www.facebook.com/?nx_source=from_top&payload="
+        + encoded_payload(payload_nonempty)
+    ) == payload_url
+    assert parse_fb_url(
+        "https://www.facebook.com/?nx_source=from_top&payload="
+        + encoded_payload({"nx_source": "  ", "gift_id": "FB_PAYLOAD"})
+    ) == (
+        "https://www.facebook.com/?payload="
+        + encoded_payload({"nx_source": "from_top", "gift_id": "FB_PAYLOAD"})
+    )
+
+    normal_payload = {"nx_source": "group_posting", "gift_id": "FB_NORMAL"}
+    normal_payload_url = (
+        "https://www.facebook.com/?payload=" + encoded_payload(normal_payload)
+    )
+    assert parse_fb_url(normal_payload_url) == normal_payload_url
+
+    normal_top = "https://www.facebook.com/?nx_source=group_posting&gift_id=FB_TOP"
+    assert parse_fb_url(normal_top) == normal_top
+
+
 def test_auxiliary_facebook_payload_without_nx_source_is_normalized():
     import urllib.parse
 

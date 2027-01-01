@@ -1150,11 +1150,32 @@ export function createGiftObserver(deps: {
   const logFn = deps.log ?? (() => {});
   const timeoutMs = deps.claimTimeoutMs ?? CLAIM_TIMEOUT_MS;
   let sawActiveRegistration = false;
+  let batchDepth = 0;
+  let pendingActiveClaimChange = false;
 
-  const notifyActiveClaimChange = (): void => {
+  const emitActiveClaimChange = (): void => {
+    pendingActiveClaimChange = false;
     try {
       deps.onActiveClaimChange?.();
     } catch {}
+  };
+  const notifyActiveClaimChange = (): void => {
+    if (batchDepth > 0) {
+      pendingActiveClaimChange = true;
+      return;
+    }
+    emitActiveClaimChange();
+  };
+  const runBatched = (fn: () => void): void => {
+    batchDepth += 1;
+    try {
+      fn();
+    } finally {
+      batchDepth -= 1;
+      if (batchDepth === 0 && pendingActiveClaimChange) {
+        emitActiveClaimChange();
+      }
+    }
   };
   const writeActiveClaimAndNotify = (claim: ActiveGiftClaim): void => {
     writeActiveClaim(deps.session, claim);
@@ -1205,127 +1226,131 @@ export function createGiftObserver(deps: {
 
   return {
     handleApiResponse(_status, responseText, request) {
-      sawActiveRegistration = false;
-      try {
-        const observation = extractGiftObservation(responseText, request?.body);
-        if (!observation) return;
-        let active = readActiveClaim(deps.session);
-        if (active && !activeClaimMatchesCurrentUser(active, deps.local)) {
-          clearActiveClaimAndNotify();
-          active = null;
-        }
-        if (observation.registration) {
-          const reg = observation.registration;
-          const regGiftId =
-            reg.giftId && isValidGiftId(reg.giftId) ? reg.giftId : null;
-          if (!reg.ok && active) {
-            if (!regGiftId || regGiftId === active.gift_id) {
-              const err = reg.errorName || "registration error";
-              const errorAccount = active.account || deps.getAccount();
-              const errorPlatform = active.platform || "web";
-              const errorSource = sourceForOrigin(active.origin);
-              clearActiveClaimAndNotify();
-              sawActiveRegistration = false;
-              logFn(`Gift ${active.gift_id}: error (${err})`);
-              try {
-                void deps.report({
-                  giftId: active.gift_id,
-                  status: "error",
-                  error: err,
-                  platform: errorPlatform,
-                  account: errorAccount,
-                  url: active.url,
-                  source: errorSource,
-                });
-              } catch {}
-              return;
+      runBatched(() => {
+        sawActiveRegistration = false;
+        try {
+          const observation = extractGiftObservation(responseText, request?.body);
+          if (!observation) return;
+          let active = readActiveClaim(deps.session);
+          if (active && !activeClaimMatchesCurrentUser(active, deps.local)) {
+            clearActiveClaimAndNotify();
+            active = null;
+          }
+          if (observation.registration) {
+            const reg = observation.registration;
+            const regGiftId =
+              reg.giftId && isValidGiftId(reg.giftId) ? reg.giftId : null;
+            if (!reg.ok && active) {
+              if (!regGiftId || regGiftId === active.gift_id) {
+                const err = reg.errorName || "registration error";
+                const errorAccount = active.account || deps.getAccount();
+                const errorPlatform = active.platform || "web";
+                const errorSource = sourceForOrigin(active.origin);
+                clearActiveClaimAndNotify();
+                sawActiveRegistration = false;
+                logFn(`Gift ${active.gift_id}: error (${err})`);
+                try {
+                  void deps.report({
+                    giftId: active.gift_id,
+                    status: "error",
+                    error: err,
+                    platform: errorPlatform,
+                    account: errorAccount,
+                    url: active.url,
+                    source: errorSource,
+                  });
+                } catch {}
+                return;
+              }
             }
-          }
-          if (
-            reg.ok &&
-            regGiftId &&
-            (active === null || active.gift_id !== regGiftId)
-          ) {
-            const account = deps.getAccount();
-            if (account) {
-              const url = observeUrlForGift(deps.location, regGiftId);
-              const platform = platformForObserveUrl(url);
-              active = {
-                account,
-                userId: currentGiftUserId(deps.local),
-                platform,
-                gift_id: regGiftId,
-                url,
-                started_at: nowFn(),
-                baseline: readMailBaseline(deps.local, account),
-                origin: "registration",
-              };
-              writeActiveClaimAndNotify(active);
-              try {
-                deps.observe?.({
-                  giftId: regGiftId,
-                  platform,
-                  url,
-                  source: "registration",
-                  account,
-                });
-              } catch {}
-            }
-          }
-          if (active && regGiftId && regGiftId === active.gift_id) {
-            sawActiveRegistration = true;
-          }
-        }
-        if (observation.mails) {
-          if (active) {
-            const rawRegGift = observation.registration?.giftId ?? null;
-            const regGift =
-              rawRegGift && isValidGiftId(rawRegGift) ? rawRegGift : null;
             if (
-              regGift === null ||
-              regGift === active.gift_id ||
-              sawActiveRegistration
+              reg.ok &&
+              regGiftId &&
+              (active === null || active.gift_id !== regGiftId)
             ) {
-              resolveActiveClaim(active, observation.mails);
+              const account = deps.getAccount();
+              if (account) {
+                const url = observeUrlForGift(deps.location, regGiftId);
+                const platform = platformForObserveUrl(url);
+                active = {
+                  account,
+                  userId: currentGiftUserId(deps.local),
+                  platform,
+                  gift_id: regGiftId,
+                  url,
+                  started_at: nowFn(),
+                  baseline: readMailBaseline(deps.local, account),
+                  origin: "registration",
+                };
+                writeActiveClaimAndNotify(active);
+                try {
+                  deps.observe?.({
+                    giftId: regGiftId,
+                    platform,
+                    url,
+                    source: "registration",
+                    account,
+                  });
+                } catch {}
+              }
             }
-          } else {
-            const account = deps.getAccount();
-            if (account) {
-              writeMailBaseline(deps.local, account, freebieMailKeys(observation.mails));
+            if (active && regGiftId && regGiftId === active.gift_id) {
+              sawActiveRegistration = true;
             }
           }
+          if (observation.mails) {
+            if (active) {
+              const rawRegGift = observation.registration?.giftId ?? null;
+              const regGift =
+                rawRegGift && isValidGiftId(rawRegGift) ? rawRegGift : null;
+              if (
+                regGift === null ||
+                regGift === active.gift_id ||
+                sawActiveRegistration
+              ) {
+                resolveActiveClaim(active, observation.mails);
+              }
+            } else {
+              const account = deps.getAccount();
+              if (account) {
+                writeMailBaseline(deps.local, account, freebieMailKeys(observation.mails));
+              }
+            }
+          }
+        } catch (e) {
+          logFn(`Gift observation ignored: ${String(e)}`);
         }
-      } catch (e) {
-        logFn(`Gift observation ignored: ${String(e)}`);
-      }
+      });
     },
     checkTimeout(nowMs) {
-      const active = readActiveClaim(deps.session);
-      if (!active) return;
-      if (!activeClaimMatchesCurrentUser(active, deps.local)) {
+      runBatched(() => {
+        const active = readActiveClaim(deps.session);
+        if (!active) return;
+        if (!activeClaimMatchesCurrentUser(active, deps.local)) {
+          clearActiveClaimAndNotify();
+          sawActiveRegistration = false;
+          return;
+        }
+        const now = nowMs ?? nowFn();
+        if (now - active.started_at < timeoutMs) return;
+        const account = active.account || deps.getAccount();
+        const platform = active.platform || "web";
         clearActiveClaimAndNotify();
         sawActiveRegistration = false;
-        return;
-      }
-      const now = nowMs ?? nowFn();
-      if (now - active.started_at < timeoutMs) return;
-      const account = active.account || deps.getAccount();
-      const platform = active.platform || "web";
-      clearActiveClaimAndNotify();
-      sawActiveRegistration = false;
-      logFn(`Gift ${active.gift_id}: observation timed out`);
-      const source = sourceForOrigin(active.origin);
-      try {
-        void deps.report({
-          giftId: active.gift_id,
-          status: "error",
-          error: "gift result observation timed out",
-          platform,
-          account,
-          url: active.url,
-          source,
-        });
-      } catch {}
+        logFn(`Gift ${active.gift_id}: observation timed out`);
+        const source = sourceForOrigin(active.origin);
+        try {
+          void deps.report({
+            giftId: active.gift_id,
+            status: "error",
+            error: "gift result observation timed out",
+            platform,
+            account,
+            url: active.url,
+            source,
+          });
+        } catch {}
+      });
     },
   };
 }
@@ -1390,7 +1415,6 @@ export function installGiftBridge(
   let lastPullAt = 0;
   let panelDismissed = false;
   let lastPresentableGifts: GiftLink[] = [];
-  let skipNextClaimChangeRefresh = false;
   let timer: ReturnType<typeof setInterval> | null = null;
   let claimTimer: ReturnType<typeof setTimeout> | null = null;
   let flushPromise: Promise<void> | null = null;
@@ -1669,17 +1693,12 @@ export function installGiftBridge(
     log: logFn,
     observe: (payload) => observeGiftOnce(payload),
     onActiveClaimChange: () => {
-      const skipRefresh = skipNextClaimChangeRefresh;
-      skipNextClaimChangeRefresh = false;
-      if (stopped || skipRefresh) return;
-      refreshPanel();
+      if (!stopped) refreshPanel();
     },
     report: (payload) => {
       if (stopped) return;
       const platform = normalizeGiftPlatform(payload.platform);
-      let removed = false;
       if (payload.status === "claimed" || payload.status === "already") {
-        const before = lastPresentableGifts.length;
         lastPresentableGifts = lastPresentableGifts.filter(
           (gift) =>
             !(
@@ -1687,11 +1706,6 @@ export function installGiftBridge(
               normalizeGiftPlatform(gift.platform) === platform
             ),
         );
-        removed = lastPresentableGifts.length !== before;
-      }
-      if (removed) {
-        skipNextClaimChangeRefresh = true;
-        refreshPanel();
       }
       const account = payload.account || resolveGiftAccount(local);
       if (!account) return;

@@ -594,7 +594,7 @@ test("installGiftBridge removes claimed gift from panel after mail observation r
       body: requestBody,
     });
     assert.strictEqual(readActiveClaim(session), null);
-    assert.deepStrictEqual(rendered, [["G1", "G2"], ["G2"], ["G2"]]);
+    assert.deepStrictEqual(rendered, [["G1", "G2"], ["G2"]]);
   } finally {
     controller.stop();
   }
@@ -664,7 +664,7 @@ test("installGiftBridge claimed resolution never redisplays the claimed gift", a
       body: requestBody,
     });
     assert.strictEqual(readActiveClaim(session), null);
-    assert.deepStrictEqual(rendered, [["G1"], [], []]);
+    assert.deepStrictEqual(rendered, [["G1"], []]);
   } finally {
     controller.stop();
   }

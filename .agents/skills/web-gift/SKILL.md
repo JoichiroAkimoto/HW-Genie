@@ -13,7 +13,7 @@ description: HW-Genie を使用して Web Gift リンクを公式コミュニテ
    ```
    - ソース別件数と警告（1 ソース失敗しても他ソースで継続）を表示します。全ソース失敗時は exit 1 です。
    - 期限切れ候補・アフィリエイト行（`status != normal`）は除外されます。
-   - 公式コミュニティ API の投稿は URL に `nx_source` マーカーがある gift のみ候補にし、bare な `?gift_id=...` はスキップします。補助ソース（levvvel / hw-simulator）の bare URL は `nx_source` 付きの公式 URL へ正規化します（既存クエリパラメータは保持します。空または空白のみの `nx_source` は既定値に置き換えて重複させず、既に非空の `nx_source` がある URL は変更しません。Facebook URL も同様です。正規化後に URL 長上限（1024 文字）を超える場合は追加クエリを省略した最短の正規 URL にフォールバックします）。
+   - 公式コミュニティ API の投稿は URL に `nx_source` マーカーがある gift のみ候補にし、bare な `?gift_id=...` はスキップします。補助ソース（levvvel / hw-simulator）の bare URL は `nx_source` 付きの公式 URL へ正規化します（既存クエリパラメータは保持します。単一の非空 `nx_source` のみを持つ URL は変更しません。空・空白のみの `nx_source` や重複マーカーは既定値または既存の非空マーカーに整理し、Facebook URL では `payload` 内の空・空白 `nx_source` を既定値へ置換し、`payload` に非空マーカーがあればトップレベルの重複マーカーを除去します。正規化後に URL 長上限（1024 文字）を超える場合は追加クエリを省略した最短の正規 URL にフォールバックします）。
 2. **カタログ同期**:
    ```bash
    uv run hw-genie web-gift sync
@@ -28,7 +28,7 @@ description: HW-Genie を使用して Web Gift リンクを公式コミュニテ
    uv run hw-genie multi web-gift
    ```
    - 有効期限・残り時間・報酬内容を表示します。`--raw` は JSON です。
-   - `web-gift status` / `multi web-gift` はソース失敗（全ソース失敗を含む）を警告のみとして保存済みカタログを表示し exit 0 です。ただしアカウント解決失敗・同期時の DB 書き込み失敗・カタログ読み出し失敗などその他のエラーは exit 1 です（`web-gift sync` は全ソース失敗時に exit 1）。
+   - `web-gift status` / `multi web-gift` はソース失敗（全ソース失敗を含む）を警告のみとして保存済みカタログを表示し exit 0 です。同期時の期限切れ削除・保護対象 gift の更新・retention prune などの補助的な DB 操作は best-effort で、失敗しても警告のみで継続し exit 0 です。一方、カタログの upsert 失敗・同期全体が例外終了する場合・アカウント解決失敗・カタログ読み出し失敗などその他のエラーは exit 1 です。
    - 期限切れ・`claimed` / `already` / `expired`・`error` 3 回到達済みのリンクは表示しません。
    - `--dry-run` は同期せず保存済みカタログを読みます（multi も同様）。
 4. **受取結果の確認**:

@@ -182,32 +182,109 @@ def _has_official_source_marker(url: str, platform: str) -> bool:
 
 
 def _with_nx_source(url: str, platform: str, *, default_nx_source: str) -> str:
-    """Return ``url`` with a single ``nx_source`` marker when it lacks one.
+    """Return ``url`` with exactly one non-empty ``nx_source`` marker.
 
-    Already-marked URLs (including Facebook ``payload`` URLs) are returned
-    unchanged. Otherwise blank or whitespace-only ``nx_source`` parameters are
-    removed and ``default_nx_source`` is added once, preserving the order of
-    the other query parameters.
+    A URL whose only marker is a single non-empty ``nx_source`` is returned
+    unchanged. Blank or duplicate top-level ``nx_source`` parameters are
+    normalized, and for Facebook URLs an empty/whitespace ``payload``
+    ``nx_source`` is replaced with the chosen marker. A non-empty ``payload``
+    marker takes precedence so top-level duplicates are removed while the
+    order of the other query parameters is preserved.
     """
-    if _has_official_source_marker(url, platform):
-        return url
+    platform_key = str(platform).strip().lower()
     parsed = urllib.parse.urlparse(url)
-    marker = urllib.parse.urlencode({"nx_source": default_nx_source})
-    if not parsed.query:
-        return urllib.parse.urlunparse(parsed._replace(query=marker))
-    segments: list[str] = []
-    had_nx_source = False
-    for segment in parsed.query.split("&"):
-        key = urllib.parse.unquote_plus(segment.split("=", 1)[0])
+    raw_segments = parsed.query.split("&") if parsed.query else []
+
+    top_values: list[str] = []
+    has_top_nx = False
+    payload_entries: list[tuple[int, str, dict[str, Any]]] = []
+    payload_nx_values: list[Any] = []
+
+    for idx, segment in enumerate(raw_segments):
+        key_raw, sep, raw_value = segment.partition("=")
+        key = urllib.parse.unquote_plus(key_raw)
         if key == "nx_source":
-            had_nx_source = True
+            has_top_nx = True
+            top_values.append(
+                urllib.parse.unquote_plus(raw_value) if sep else ""
+            )
             continue
-        segments.append(segment)
-    if had_nx_source:
-        segments.append(marker)
-        query = "&".join(segments)
+        if platform_key == "facebook" and key == "payload":
+            try:
+                decoded = urllib.parse.unquote_plus(raw_value) if sep else ""
+                payload_obj = json.loads(decoded)
+            except (TypeError, ValueError):
+                payload_obj = None
+            if isinstance(payload_obj, dict) and "nx_source" in payload_obj:
+                payload_nx_values.append(payload_obj.get("nx_source"))
+                payload_entries.append((idx, key_raw, payload_obj))
+
+    if len(top_values) + len(payload_nx_values) == 1:
+        if top_values:
+            if top_values[0].strip():
+                return url
+        else:
+            value = payload_nx_values[0]
+            if isinstance(value, str) and value.strip():
+                return url
+
+    top_marker = next(
+        (value for value in top_values if value.strip()),
+        None,
+    )
+    payload_marker = next(
+        (
+            value
+            for value in payload_nx_values
+            if isinstance(value, str) and value.strip()
+        ),
+        None,
+    )
+
+    modified_payloads: dict[int, dict[str, Any]] = {}
+    add_top_marker: str | None = None
+    if platform_key == "facebook" and payload_entries:
+        chosen = payload_marker or top_marker or default_nx_source
+        for position, (idx, _key_raw, payload_obj) in enumerate(payload_entries):
+            current = payload_obj.get("nx_source")
+            if position == 0:
+                if not (
+                    isinstance(current, str)
+                    and current.strip()
+                    and current == chosen
+                ):
+                    updated = dict(payload_obj)
+                    updated["nx_source"] = chosen
+                    modified_payloads[idx] = updated
+            else:
+                updated = dict(payload_obj)
+                updated.pop("nx_source", None)
+                modified_payloads[idx] = updated
     else:
-        query = f"{marker}&{parsed.query}"
+        add_top_marker = top_marker or default_nx_source
+
+    rebuilt: list[str] = []
+    for idx, segment in enumerate(raw_segments):
+        key_raw, _sep, _raw_value = segment.partition("=")
+        key = urllib.parse.unquote_plus(key_raw)
+        if key == "nx_source":
+            continue
+        if idx in modified_payloads:
+            encoded_payload = urllib.parse.quote(
+                json.dumps(modified_payloads[idx], separators=(",", ":")),
+                safe="",
+            )
+            rebuilt.append(f"{key_raw}={encoded_payload}")
+        else:
+            rebuilt.append(segment)
+
+    if add_top_marker is not None:
+        marker = urllib.parse.urlencode({"nx_source": add_top_marker})
+        if has_top_nx:
+            rebuilt.append(marker)
+        else:
+            rebuilt.insert(0, marker)
+    query = "&".join(rebuilt)
     return urllib.parse.urlunparse(parsed._replace(query=query))
 
 
