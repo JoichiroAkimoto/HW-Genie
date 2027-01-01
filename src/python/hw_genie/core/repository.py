@@ -120,9 +120,10 @@ class SessionRepository:
 
         Transient errors are WAL contention, sync transport failures, and DNS
         failures; validation and other non-transient errors propagate
-        immediately.
+        immediately. Read-only operations retry transport failures even in
+        remote-only mode.
         """
-        return retry_on_transient_db_error(fn, logger=logger)
+        return retry_on_transient_db_error(fn, logger=logger, read_only=True)
 
     def get_data(self, account: str) -> AccountData:
         """
@@ -330,10 +331,12 @@ class SessionRepository:
         # The local replica's SQLite WAL only allows a single writer, and OTHER
         # processes sharing the same replica file (auth-server, a concurrently
         # launched CLI, ...) can transiently hold it. Sync pulls/pushes can
-        # also fail transiently on network errors. Retry such errors with
-        # exponential backoff instead of aborting the run. The lock is taken
-        # per attempt (NOT around the whole retry loop) so that backoff sleeps
-        # between attempts do not block other threads in this process.
+        # also fail transiently on network errors. Retry transient errors
+        # according to ``retry_on_wal_contention``'s safety rules (remote-only
+        # writes do not retry ambiguous transport failures) with exponential
+        # backoff instead of aborting the run. The lock is taken per attempt
+        # (NOT around the whole retry loop) so that backoff sleeps between
+        # attempts do not block other threads in this process.
         retry_on_wal_contention(
             lambda: self._update_config_locked(account, data), logger=logger
         )

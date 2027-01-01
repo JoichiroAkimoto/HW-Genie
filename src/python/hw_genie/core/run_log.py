@@ -234,9 +234,10 @@ def _read_with_retry(fn: Callable[[], T]) -> T:
     """Run a read ``fn``, retrying transient DB errors with backoff.
 
     Mirrors ``SessionRepository._read_with_retry`` (WAL contention, sync
-    transport failures, and DNS failures are retried).
+    transport failures, and DNS failures are retried; read-only operations
+    retry transport failures even in remote-only mode).
     """
-    return retry_on_transient_db_error(fn, logger=logger)
+    return retry_on_transient_db_error(fn, logger=logger, read_only=True)
 
 
 def list_run_logs(limit: int = 10) -> list[RunLog]:

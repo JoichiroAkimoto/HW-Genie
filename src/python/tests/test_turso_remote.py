@@ -2,6 +2,7 @@ import logging
 import sqlite3
 import types
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +15,7 @@ from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import IntegrityError as SAIntegrityError
 from sqlalchemy.exc import OperationalError as SAOperationalError
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import QueuePool
+from sqlalchemy.pool import NullPool
 from turso_serverless.protocol import ProtocolError, ServerError  # type: ignore[import-untyped]
 from turso_serverless.session import StmtResult  # type: ignore[import-untyped]
 
@@ -265,6 +266,39 @@ def test_remote_only_trims_token_and_omits_whitespace_only():
     }
 
 
+def test_remote_only_whitespace_url_token_falls_back_to_env_token():
+    env = {
+        "DATABASE_URL": "libsql://used.turso.io/db?auth_token=%20",
+        "TURSO_AUTH_TOKEN": "ENVTOKEN",
+        "TURSO_REMOTE_ONLY": "true",
+    }
+    db_url, connect_args = build_database_config(env)
+    assert db_url == "sqlite+turso_remote://used.turso.io/db"
+    assert connect_args == {
+        "remote_url": "https://used.turso.io/db",
+        "auth_token": "ENVTOKEN",
+    }
+
+
+def test_remote_only_whitespace_sync_url_is_treated_as_unset():
+    env = {
+        "DATABASE_URL": "sqlite:///./data/hw_genie.db",
+        "TURSO_SYNC_URL": "   ",
+        "TURSO_AUTH_TOKEN": "TOKEN",
+        "TURSO_REMOTE_ONLY": "true",
+    }
+    with pytest.raises(
+        ValueError,
+        match="TURSO_REMOTE_ONLY=true requires a remote Turso URL",
+    ):
+        build_database_config(env)
+
+    env.pop("TURSO_REMOTE_ONLY")
+    db_url, connect_args = build_database_config(env)
+    assert db_url.startswith("sqlite:///")
+    assert "remote_url" not in connect_args
+
+
 def test_remote_dialect_on_connect_is_noop():
     dialect = TursoRemoteDialect()
     callback = dialect.on_connect()
@@ -286,8 +320,8 @@ def test_remote_dialect_create_connect_args_is_empty():
         "sqlite+turso_remote://used.turso.io/db",
     ],
 )
-def test_remote_dialect_pool_class_is_queue_pool(url):
-    assert TursoRemoteDialect.get_pool_class(make_url(url)) is QueuePool
+def test_remote_dialect_pool_class_is_null_pool(url):
+    assert TursoRemoteDialect.get_pool_class(make_url(url)) is NullPool
 
 
 def test_remote_dialect_import_dbapi_exposes_sqlite_metadata():
@@ -297,6 +331,18 @@ def test_remote_dialect_import_dbapi_exposes_sqlite_metadata():
     assert dbapi.Error is turso_serverless.Error
     assert dbapi.OperationalError is turso_serverless.OperationalError
     assert dbapi.ProgrammingError is turso_serverless.ProgrammingError
+
+
+def test_turso_remote_dbapi_shim_is_cached_across_threads(monkeypatch):
+    monkeypatch.setattr(database, "_remote_dbapi_cache", None)
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        shims = list(
+            executor.map(
+                lambda _index: database._turso_remote_dbapi_shim(),
+                range(32),
+            )
+        )
+    assert len({id(shim) for shim in shims}) == 1
 
 
 def test_remote_dbapi_shim_uses_module_exception_classes_when_present():
@@ -366,6 +412,19 @@ def test_remote_dialect_connect_maps_args_without_retrying(monkeypatch):
         is sentinel
     )
     assert calls == [("https://used.turso.io/db", None, None)]
+
+
+def test_remote_dialect_connect_rejects_unknown_params(monkeypatch):
+    def fail_connect(*args, **kwargs):
+        pytest.fail("turso_serverless.connect must not be called")
+
+    monkeypatch.setattr(turso_serverless, "connect", fail_connect)
+    dialect = TursoRemoteDialect()
+    with pytest.raises(TypeError, match="bogus"):
+        dialect.connect(
+            remote_url="https://used.turso.io/db",
+            bogus="value",
+        )
 
 
 def test_remote_dialect_connect_requires_remote_url():
@@ -511,20 +570,128 @@ def test_unrelated_errors_are_not_transient(message):
         assert database.is_transient_db_error(exc) is False
 
 
-def test_schema_meta_shape_error_hint_remote_only_vs_replica(monkeypatch):
+@pytest.mark.parametrize(
+    "error",
+    [
+        turso_serverless.OperationalError(
+            "HTTP status 503: Service Unavailable"
+        ),
+        ProtocolError(
+            "request to https://used.turso.io/v3/cursor failed: "
+            "RemoteDisconnected('Remote end closed connection without response')"
+        ),
+        ProtocolError(
+            "request to https://used.turso.io/v3/cursor failed: "
+            "ConnectionAbortedError(103, 'Software caused connection abort')"
+        ),
+    ],
+)
+def test_remote_only_write_does_not_retry_ambiguous_transport_error(
+    monkeypatch, mock_sleep, error
+):
     monkeypatch.setattr(database, "_env_loaded", True)
     monkeypatch.setenv("TURSO_REMOTE_ONLY", "true")
-    remote = database._schema_meta_shape_error("db", "is broken", shared=True)
+    calls = []
+
+    def fn():
+        calls.append(1)
+        raise error
+
+    with pytest.raises(type(error)):
+        database.retry_on_wal_contention(
+            fn, attempts=3, base_delay=0.01
+        )
+    assert calls == [1]
+    assert mock_sleep.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        turso_serverless.OperationalError(
+            "HTTP status 503: Service Unavailable"
+        ),
+        ProtocolError(
+            "request to https://used.turso.io/v3/cursor failed: "
+            "RemoteDisconnected('Remote end closed connection without response')"
+        ),
+        ProtocolError(
+            "request to https://used.turso.io/v3/cursor failed: "
+            "ConnectionAbortedError(103, 'Software caused connection abort')"
+        ),
+    ],
+)
+def test_remote_only_read_retries_transport_error(
+    monkeypatch, mock_sleep, error
+):
+    monkeypatch.setattr(database, "_env_loaded", True)
+    monkeypatch.setenv("TURSO_REMOTE_ONLY", "true")
+    attempts = {"n": 0}
+
+    def fn():
+        if attempts["n"] == 0:
+            attempts["n"] += 1
+            raise error
+        return "ok"
+
+    assert (
+        database.retry_on_transient_db_error(
+            fn, attempts=2, base_delay=0.0, read_only=True
+        )
+        == "ok"
+    )
+    assert attempts["n"] == 1
+    assert mock_sleep.called
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "database is locked",
+        "temporary failure in name resolution",
+    ],
+)
+def test_remote_only_write_still_retries_wal_and_dns(
+    monkeypatch, mock_sleep, message
+):
+    monkeypatch.setattr(database, "_env_loaded", True)
+    monkeypatch.setenv("TURSO_REMOTE_ONLY", "true")
+    attempts = {"n": 0}
+
+    def fn():
+        if attempts["n"] == 0:
+            attempts["n"] += 1
+            raise turso_serverless.OperationalError(message)
+        return "ok"
+
+    assert (
+        database.retry_on_wal_contention(
+            fn, attempts=2, base_delay=0.0
+        )
+        == "ok"
+    )
+    assert attempts["n"] == 1
+    assert mock_sleep.called
+
+
+def test_schema_meta_shape_error_hint_remote_only_vs_replica():
+    remote = database._schema_meta_shape_error(
+        "db",
+        "is broken",
+        shared=True,
+        env={"TURSO_REMOTE_ONLY": "true"},
+    )
     assert "turso db shell" in remote.hint
     assert "hw-genie sync" not in remote.hint
     assert "restart" in remote.hint
 
-    monkeypatch.delenv("TURSO_REMOTE_ONLY", raising=False)
-    replica = database._schema_meta_shape_error("db", "is broken", shared=True)
+    replica = database._schema_meta_shape_error(
+        "db", "is broken", shared=True, env={}
+    )
     assert "turso db shell" in replica.hint
     assert "hw-genie sync" in replica.hint
 
-    local = database._schema_meta_shape_error("db", "is broken")
+    local = database._schema_meta_shape_error("db", "is broken", env={})
     assert "local database" in local.hint
     assert "turso db shell" not in local.hint
 
@@ -693,6 +860,7 @@ def test_create_runtime_engine_disables_pool_pre_ping_for_remote_only(
         f"sqlite:///{tmp_path / 'local.db'}", {}
     )
     try:
+        assert isinstance(remote.pool, NullPool)
         assert remote.pool._pre_ping is False
         assert local.pool._pre_ping is True
     finally:
@@ -843,7 +1011,7 @@ def test_remote_query_retries_transient_http_status_503(
             ProtocolError("HTTP status 503: Service Unavailable")
         )
         assert database.retry_on_wal_contention(
-            _query, attempts=2, base_delay=0.0
+            _query, attempts=2, base_delay=0.0, read_only=True
         ) == 0
         assert state.failures == []
         assert mock_sleep.called
