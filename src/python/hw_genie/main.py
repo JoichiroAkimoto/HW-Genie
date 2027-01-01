@@ -6349,7 +6349,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "web-gift",
         help="Manage Web Gift links and claim results",
         usage='hw-genie web-gift [-h] <subcommand>',
-        description='Sync the Web Gift link catalog from public sources and show pending links for an account.',
+        description='Sync the Web Gift link catalog from public sources, show pending links for an account, and show recorded claim results.',
     )
     _add_common_options(p_web_gift)
     web_gift_sub = p_web_gift.add_subparsers(

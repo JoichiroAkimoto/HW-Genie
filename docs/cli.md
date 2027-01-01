@@ -2429,7 +2429,8 @@ examples:
 ```text
 usage: hw-genie web-gift [-h] <subcommand>
 
-Sync the Web Gift link catalog from public sources and show pending links for an account.
+Sync the Web Gift link catalog from public sources, show pending links for an account, and show
+recorded claim results.
 
 positional arguments:
   <subcommand>
