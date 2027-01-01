@@ -246,6 +246,25 @@ def test_remote_only_rejects_non_loopback_http():
         build_database_config(env)
 
 
+def test_remote_only_trims_token_and_omits_whitespace_only():
+    env = {
+        "DATABASE_URL": "https://used.turso.io/db",
+        "TURSO_AUTH_TOKEN": "   ",
+        "TURSO_REMOTE_ONLY": "true",
+    }
+    db_url, connect_args = build_database_config(env)
+    assert db_url == "sqlite+turso_remote://used.turso.io/db"
+    assert connect_args == {"remote_url": "https://used.turso.io/db"}
+
+    env["TURSO_AUTH_TOKEN"] = "  SECRET  "
+    db_url, connect_args = build_database_config(env)
+    assert db_url == "sqlite+turso_remote://used.turso.io/db"
+    assert connect_args == {
+        "remote_url": "https://used.turso.io/db",
+        "auth_token": "SECRET",
+    }
+
+
 def test_remote_dialect_on_connect_is_noop():
     dialect = TursoRemoteDialect()
     callback = dialect.on_connect()
@@ -338,6 +357,16 @@ def test_remote_dialect_connect_maps_args_without_retrying(monkeypatch):
     )
     assert calls == [("https://used.turso.io/db", None, "IMMEDIATE")]
 
+    calls.clear()
+    assert (
+        dialect.connect(
+            remote_url="https://used.turso.io/db",
+            isolation_level=None,
+        )
+        is sentinel
+    )
+    assert calls == [("https://used.turso.io/db", None, None)]
+
 
 def test_remote_dialect_connect_requires_remote_url():
     dialect = TursoRemoteDialect()
@@ -354,12 +383,35 @@ def test_remote_dialect_connect_requires_remote_url():
 )
 def test_remote_dialect_is_disconnect_true_for_closed_messages(message):
     dialect = TursoRemoteDialect()
-    assert dialect.is_disconnect(message, None, None) is True
+    dbapi = dialect.import_dbapi()
+    assert (
+        dialect.is_disconnect(dbapi.ProgrammingError(message), None, None)
+        is True
+    )
     assert (
         dialect.is_disconnect(
             turso_serverless.ProgrammingError(message), None, None
         )
         is True
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Cannot operate on a closed connection",
+        "Cannot operate on a closed database.",
+    ],
+)
+def test_remote_dialect_is_disconnect_false_for_non_programming_error(message):
+    dialect = TursoRemoteDialect()
+    assert dialect.is_disconnect(Exception(message), None, None) is False
+    assert dialect.is_disconnect(RuntimeError(message), None, None) is False
+    assert (
+        dialect.is_disconnect(
+            turso_serverless.OperationalError(message), None, None
+        )
+        is False
     )
 
 
@@ -374,6 +426,12 @@ def test_remote_dialect_is_disconnect_true_for_closed_messages(message):
 )
 def test_remote_dialect_is_disconnect_false_for_other_errors(message):
     dialect = TursoRemoteDialect()
+    assert (
+        dialect.is_disconnect(
+            turso_serverless.ProgrammingError(message), None, None
+        )
+        is False
+    )
     assert (
         dialect.is_disconnect(
             turso_serverless.OperationalError(message), None, None
@@ -492,6 +550,30 @@ def test_remote_only_corrupt_guidance_repairs_shared_db(message):
     assert "shared Turso database" in guidance
     assert "plain local SQLite" not in guidance
     assert "hw-genie sync --rebuild" not in guidance
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "database disk image is malformed",
+        "unable to checkpoint synced portion of WAL",
+    ],
+)
+def test_assume_replica_overrides_remote_only_guidance(message):
+    env = {
+        "DATABASE_URL": "libsql://used.turso.io",
+        "TURSO_REMOTE_ONLY": "true",
+    }
+    exc = database.TursoError(message)
+    assert (
+        database.replica_recovery_guidance(
+            exc, env=env, assume_replica=True
+        )
+        == "Rebuild it with `hw-genie sync --rebuild`."
+    )
+    remote_only = database.replica_recovery_guidance(exc, env=env)
+    assert remote_only is not None
+    assert "turso db shell" in remote_only
 
 
 def test_plain_local_corrupt_guidance_unchanged():
