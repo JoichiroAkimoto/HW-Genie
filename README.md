@@ -414,14 +414,14 @@ uv run hw-genie multi full
 
 通常運用では次の構成を推奨します:
 
-- **単一マシン / 開発**: plain local SQLite（既定。`DATABASE_URL=sqlite:///./data/hw_genie.db`、`TURSO_SYNC_URL` なし）。ローカルレプリカや syncs 消費の心配がなく、DB ファイルを直接バックアップ・分析できます。
-- **複数端末で共有**: Turso を使う場合はリモート URL 形式の `DATABASE_URL` または `TURSO_SYNC_URL` を設定します。ただし現状の Turso 構成はどちらもローカル Turso Sync レプリカ（`data/hw_genie.db` または `data/hw_genie.remote.db`）を作って pull/push する **opt-in 構成** です。真のリモート専用接続（ローカルレプリカなし）は未提供です（[#326](https://github.com/JoichiroAkimoto/HW-Genie/issues/326)）。
+- **単一マシン / 開発**: plain local SQLite（既定。`DATABASE_URL=sqlite:///./data/hw_genie.db`、`TURSO_SYNC_URL` なし）。ローカルレプリカや sync(s) 消費の心配がなく、DB ファイルを直接バックアップ・分析できます。
+- **複数端末で共有**: Turso を使う場合はリモート URL 形式の `DATABASE_URL`、または `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`（必要に応じて `TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE`）を設定します。ただし現状の Turso 構成（`TURSO_SYNC_URL`、リモート URL 形式の `DATABASE_URL`、`TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE`）は、どれもローカル Turso Sync レプリカを作って pull/push する **opt-in 構成** です。レプリカのパスは設定で異なります: `TURSO_READ_REMOTE=true` は `TURSO_SYNC_URL` 設定時に `<stem>.remote.db` を使います（`TURSO_SYNC_URL` 未設定時は警告を出してローカルファイルにフォールバックします）、リモート URL 形式の `DATABASE_URL` は常に `data/hw_genie.remote.db` を使います、ローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成（`TURSO_READ_REMOTE` 無効）はそのローカルファイル自体（既定 `data/hw_genie.db`、カスタム `DATABASE_URL` ではそのパス）を使います、`TURSO_WRITE_REMOTE=true` はローカル `DATABASE_URL` + `TURSO_SYNC_URL` かつ `TURSO_READ_REMOTE` 無効のときのみ書き込み用に `<stem>.write.db` を使います。真のリモート専用接続（ローカルレプリカなし）は未提供です（[#326](https://github.com/JoichiroAkimoto/HW-Genie/issues/326)）。
 
-Turso Sync レプリカは分析スキャンやオフライン閲覧には向きますが、通常の r/w 運用では次に注意してください:
+Turso Sync レプリカは分析スキャンやオフライン閲覧には向きますが、通常の読み書き運用では次に注意してください:
 
-- 接続時 pull・commit 時 push・明示 `sync` などで sync(s) の枠を消費します。`sync --rebuild` は全量再取得のため特に sync(s) と転送量を消費します。
-- ローカルレプリカ由来の WAL 競合・stale/corrupt 破損・バックアップ管理が発生し得ます。
-- 書き込み中心の用途ではクラウドを唯一のソースにする方が安全で、ローカルファーストの恩恵は限定的です。
+- 接続時 pull・commit 時 push・明示 `sync`・`TURSO_SYNC_INTERVAL` による周期同期などで sync(s) の枠を消費します。`sync --rebuild` は全量再取得のため特に sync(s) と転送量を消費します。
+- ローカルレプリカ由来の WAL 競合・stale/corrupt 破損・バックアップ管理の負担が生じ得ます。
+- 書き込み中心の用途では、ローカルレプリカを持たずクラウドを唯一のソースにする構成が理想ですが、それは現時点では未提供です（[#326](https://github.com/JoichiroAkimoto/HW-Genie/issues/326)）。現状の構成ではローカルファーストの恩恵は限定的です。
 
 Turso を使用する場合は、[.env.example](.env.example) をコピーして `.env` を作成し、`TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`（ローカルレプリカ同期）またはリモート URL 形式の `DATABASE_URL` を設定します（pyturso ドライバの Turso Sync を使用します）。pyturso は `>=0.9.0rc13,<0.10.0` を要求します（`core/database.py` の Turso Sync 実装が 0.9.0rc13 以降の同期プロトコルに依存）。0.9 系の安定版・修正版は同じ範囲で自動採用し、0.10 系へ上げる際は別途互換性を確認します（ローカルレプリカ破損の追跡は [#320](https://github.com/JoichiroAkimoto/HW-Genie/issues/320)）。`.env` が存在する場合、ホスト実行時は同じキーのシェル環境変数より `.env` の値が優先されるため、設定は `.env` を編集してください（Docker Compose の補間はシェル優先なので、同じキーをシェルに残さないでください）。下の設定例で、ローカル SQLite の `DATABASE_URL` とリモート URL の `DATABASE_URL` は同時に有効にせず、どちらか一方だけを有効にします。
 
@@ -471,10 +471,10 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 
 `TURSO_SYNC_URL` を設定すると、ローカルの SQLite ファイルをリモート DB の **Turso Sync レプリカ**として動作させられます。前述のとおり、Turso Sync レプリカは opt-in 構成であり通常運用のデフォルト推奨ではありません。接続時にリモートの変更を pull し、commit 時にローカルの変更を push します（自動 pull/push と明示 `sync` は sync(s) の枠を消費します）。設定例（`DATABASE_URL` / `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` / `TURSO_SYNC_ON_CONNECT` / `TURSO_WRITE_REMOTE` 等と各項目の説明）は [.env.example](.env.example) を参照してください。設定例の補足として、運用上の注意点は次のとおりです:
 
-- `TURSO_SYNC_INTERVAL` は長時間稼働のプロセス用です: 設定するとバックグラウンドスレッドが一定間隔で push/pull します。短命な CLI コマンドでは不要です（新鮮さは接続時 pull と commit 時 push が担保します）。`docker-compose.yml` の `cli` サービスでは無効化しています。
+- `TURSO_SYNC_INTERVAL` は長時間稼働のプロセス用です: 設定するとバックグラウンドスレッドが一定間隔で push/pull します（周期実行は sync(s) 枠を継続的に消費します）。短命な CLI コマンドでは不要です（新鮮さは接続時 pull と commit 時 push が担保します）。`docker-compose.yml` の `cli` サービスでは無効化しています。
 - 自動同期 (`TURSO_SYNC_ON_CONNECT=true`、既定) では、レプリカ接続のたびに `pull()` をブロック実行し、commit のたびに `push()` を実行します。`false` にすると自動の pull/push を止めますが、明示 `hw-genie sync` は実行できます。
-- 書き込みの隔離 (`TURSO_WRITE_REMOTE=true`): ローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成で `TURSO_READ_REMOTE` が無効な場合のみ、`SessionRepository` の書き込み系メソッド（`update_config` 等）は読み取り用レプリカとは別の隔離ライターレプリカ（`<stem>.write.db`、例: `data/hw_genie.write.db`）を使い、commit のたびに push します。読み取りは引き続きローカルレプリカ（`TURSO_SYNC_ON_CONNECT` で最新化）を使用します。`TURSO_READ_REMOTE=true` 併用時およびリモート URL 形式の `DATABASE_URL` 構成では読み書きとも隔離レプリカ `<stem>.remote.db` を共有し、`TURSO_WRITE_REMOTE` は効果を持ちません（リモート URL では `TURSO_SYNC_URL` も無視されます）。`TURSO_WRITE_REMOTE` 未設定時は読み書きとも同じレプリカ経由で動作します。
-- WAL 競合の自動リトライ: 同一プロセス内では接続時 pull / commit 時 push と書き込みトランザクションが共有ロック（RLock）で直列化され、プロセス間の競合のみ指数バックオフ付きで自動リトライされます（非競合エラーは即時失敗）。頻発する場合は `TURSO_READ_REMOTE=true` の隔離レプリカ構成（`<stem>.remote.db` を使い、チェックアウトごとに pull、ホスト CLI のレプリカとは別ファイル）に切り替えることで構造的に回避できます。
+- 書き込みの隔離 (`TURSO_WRITE_REMOTE=true`): ローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成で `TURSO_READ_REMOTE` が無効な場合のみ、`SessionRepository` の書き込み系メソッド（`update_config` 等）は読み取り用レプリカとは別の隔離ライターレプリカ（`<stem>.write.db`、例: `data/hw_genie.write.db`）を使い、commit のたびに push します。読み取りは引き続きローカルレプリカ（`TURSO_SYNC_ON_CONNECT` で最新化）を使用します。`TURSO_READ_REMOTE=true`（`TURSO_SYNC_URL` 設定時）併用時は読み書きとも隔離レプリカ `<stem>.remote.db` を共有し、リモート URL 形式の `DATABASE_URL` 構成は常に `data/hw_genie.remote.db` を読み書きとも共有するため、どちらも `TURSO_WRITE_REMOTE` は効果を持ちません（リモート URL では `TURSO_SYNC_URL` も無視されます）。`TURSO_WRITE_REMOTE` 未設定時は読み書きとも同じレプリカ経由で動作します。
+- WAL 競合の自動リトライ: 同一プロセス内では接続時 pull / commit 時 push と書き込みトランザクションが共有ロック（RLock）で直列化され、プロセス間の競合のみ指数バックオフ付きで自動リトライされます（非競合エラーは即時失敗）。頻発する場合は `TURSO_READ_REMOTE=true` の隔離レプリカ構成（`TURSO_SYNC_URL` 設定時に `<stem>.remote.db` を使い、チェックアウトごとに pull、ホスト CLI のレプリカとは別ファイル。`TURSO_SYNC_URL` 未設定では警告してローカルファイルにフォールバックするため効果なし）に切り替えることで構造的に回避できます。
 - ローカルレプリカを直接変更しない: ローカル Turso Sync レプリカを stdlib `sqlite3` で操作・変更（スキーマ修復やダウングレードを含む）しないでください。スキーマ修復やダウングレードは共有 Turso DB を `turso db shell hw-genie-db` で修正し、各端末で `hw-genie sync` を実行します。plain local SQLite は共有 Turso DB と別のローカル専用構成で、直接編集の対象は plain local SQLite のみです。ローカルレプリカの破損・stale からの復旧は `hw-genie sync --rebuild` を使います。参照時も書き込み・スキーマ変更は禁止で、他プロセスを停止してから行ってください。
 - 破損検知と `PRAGMA quick_check`: 起動ごとの `PRAGMA quick_check` は実行しません（全ページ走査のコストと、破損 b-tree に対するネイティブ側パニックのリスクを避けるため）。破損検知はエラー駆動です。設定済みの Turso Sync レプリカで stale/corrupt エラーを検知したら `hw-genie sync --rebuild` を案内し、plain local SQLite の破損ではバックアップから復元するか DB ファイルを作り直すよう案内します。
 - pyturso のバージョン方針: 依存制約は `>=0.9.0rc13,<0.10.0` です。現時点では `0.9.0rc13` を継続使用し、上流の 0.9.x 修正リリースと freelist / b-tree 破損の追跡（`tursodatabase/turso`）を確認して、整合性・回帰テストを検証したうえでアップグレードします。
@@ -583,7 +583,7 @@ HW-Genie の開発を継続・改善するために、[GitHub Sponsors](https://
 <details>
 <summary><strong>Q. 複数端末から同じ DB を使いたい</strong></summary>
 
-各端末で同じ Turso リモート URL を `.env` の `DATABASE_URL`（例: `libsql://[your-db].turso.io?auth_token=...`。`.env` がある場合はシェル環境変数より優先されるため `.env` を編集）に指定すれば、そのまま共有できます（各端末で隔離レプリカ `data/hw_genie.remote.db` を checkout ごとに pull して使います）。ローカルファイルをキャッシュとして高速化したい場合は `TURSO_SYNC_URL`（Turso Sync レプリカ）を設定してください。詳細は「Turso の利用」を参照してください。
+各端末で同じ Turso リモート URL を `.env` の `DATABASE_URL`（例: `libsql://[your-db].turso.io?auth_token=...`。`.env` がある場合はシェル環境変数より優先されるため `.env` を編集）に指定するか、`TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` を設定します（トークンは URL の `auth_token` クエリでも指定できます）。現状の Turso 構成はどちらも Turso Sync レプリカを作って pull/push する **opt-in 構成** で、レプリカのパスは設定により異なります: リモート URL 形式の `DATABASE_URL` は常に `data/hw_genie.remote.db`、`TURSO_READ_REMOTE=true` は `TURSO_SYNC_URL` 設定時に `<stem>.remote.db`（未設定時は警告してローカルファイルにフォールバック）、ローカル `DATABASE_URL` + `TURSO_SYNC_URL`（`TURSO_READ_REMOTE` 無効）はそのローカルファイル自体（既定 `data/hw_genie.db`）、`TURSO_WRITE_REMOTE=true` はローカル `DATABASE_URL` + `TURSO_SYNC_URL` かつ `TURSO_READ_REMOTE` 無効のときのみ書き込み用に `<stem>.write.db` です。接続時 pull・commit 時 push・明示 `sync` などで sync(s) 枠を消費します。真のリモート専用接続（ローカルレプリカなし）は未提供です（[#326](https://github.com/JoichiroAkimoto/HW-Genie/issues/326)）。詳細は「Turso の利用」の「運用構成の選び方」を参照してください。
 </details>
 
 ## 免責事項
