@@ -588,13 +588,146 @@ test("installGiftBridge removes claimed gift from panel after mail observation r
   });
   try {
     await new Promise((r) => setTimeout(r, 0));
-    assert.deepStrictEqual(rendered[rendered.length - 1], ["G1", "G2"]);
+    assert.deepStrictEqual(rendered, [["G1", "G2"]]);
     controller.handleApiResponse(200, responseText, {
       method: "POST",
       body: requestBody,
     });
     assert.strictEqual(readActiveClaim(session), null);
-    assert.deepStrictEqual(rendered[rendered.length - 1], ["G2"]);
+    assert.deepStrictEqual(rendered, [["G1", "G2"], ["G2"], ["G2"]]);
+  } finally {
+    controller.stop();
+  }
+});
+
+test("installGiftBridge claimed resolution never redisplays the claimed gift", async () => {
+  const local = memoryStorage({
+    ...boundPlayer("Alice"),
+    [GIFT_PULL_MINUTES_KEY]: "60",
+  });
+  const session = memoryStorage();
+  const rendered = [];
+  const controller = installGiftBridge({
+    authServerUrl: "http://127.0.0.1:8765",
+    now: () => NOW_MS,
+    fetchImpl: async (url) => {
+      if (url.includes("/gifts/latest")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ gifts: [validGift()] }),
+        };
+      }
+      return { ok: true, status: 200 };
+    },
+    local,
+    session,
+    document: { visibilityState: "visible" },
+    location: null,
+    navigate: () => {},
+    renderPanel: (gifts) => rendered.push(gifts.map((g) => g.gift_id)),
+    log: () => {},
+  });
+  const requestBody = JSON.stringify({
+    calls: [
+      { name: "registration", args: { giftId: "G1" }, ident: "reg" },
+      { name: "mailGetAll", args: {}, ident: "mail" },
+    ],
+  });
+  const responseText = JSON.stringify({
+    results: [
+      { ident: "reg", result: { response: { isNewUser: false } } },
+      {
+        ident: "mail",
+        result: {
+          response: {
+            mail: [
+              { id: "old", type: "freebie", senderId: -306, ctime: 1, reward: {} },
+              {
+                id: "new",
+                type: "freebie",
+                senderId: -306,
+                ctime: NOW_MS / 1000,
+                reward: {},
+              },
+            ],
+          },
+        },
+      },
+    ],
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepStrictEqual(rendered, [["G1"]]);
+    controller.handleApiResponse(200, responseText, {
+      method: "POST",
+      body: requestBody,
+    });
+    assert.strictEqual(readActiveClaim(session), null);
+    assert.deepStrictEqual(rendered, [["G1"], [], []]);
+  } finally {
+    controller.stop();
+  }
+});
+
+test("installGiftBridge removes resolved gifts even when the account is unavailable", async () => {
+  const local = memoryStorage({
+    ...boundPlayer("Alice"),
+    [GIFT_PULL_MINUTES_KEY]: "60",
+  });
+  const session = memoryStorage();
+  const rendered = [];
+  const fetchCalls = [];
+  const controller = installGiftBridge({
+    authServerUrl: "http://127.0.0.1:8765",
+    now: () => NOW_MS,
+    fetchImpl: async (url) => {
+      fetchCalls.push(url);
+      if (url.includes("/gifts/latest")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ gifts: [validGift()] }),
+        };
+      }
+      return { ok: true, status: 200 };
+    },
+    local,
+    session,
+    document: { visibilityState: "visible" },
+    location: null,
+    navigate: () => {},
+    renderPanel: (gifts) => rendered.push(gifts.map((g) => g.gift_id)),
+    log: () => {},
+  });
+  const requestBody = JSON.stringify({
+    calls: [{ name: "mailGetAll", args: {}, ident: "mail" }],
+  });
+  const responseText = JSON.stringify({
+    results: [
+      { ident: "mail", result: { response: { mail: [] } } },
+    ],
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepStrictEqual(rendered, [["G1"]]);
+    delete local.data[AUTH_USER_ID_STORAGE_KEY];
+    delete local.data[PLAYER_NAME_STORAGE_KEY];
+    writeActiveClaim(session, {
+      account: "",
+      platform: "web",
+      gift_id: "G1",
+      url: validGift().url,
+      started_at: NOW_MS - 5000,
+      baseline: [],
+    });
+    controller.handleApiResponse(200, responseText, {
+      method: "POST",
+      body: requestBody,
+    });
+    assert.strictEqual(readActiveClaim(session), null);
+    assert.deepStrictEqual(rendered, [["G1"], []]);
+    assert.ok(!fetchCalls.some((url) => url.endsWith("/gifts/result")));
   } finally {
     controller.stop();
   }
@@ -647,7 +780,64 @@ test("installGiftBridge redraws panel when active claim times out", async () => 
     now += 31_000;
     controller.checkTimeout();
     assert.strictEqual(readActiveClaim(session), null);
-    assert.deepStrictEqual(rendered[rendered.length - 1], ["G1"]);
+    assert.deepStrictEqual(rendered, [["G1"], [], ["G1"]]);
+  } finally {
+    controller.stop();
+  }
+});
+
+test("installGiftBridge redraws panel once when registration error clears active claim", async () => {
+  const local = memoryStorage({
+    ...boundPlayer("Alice"),
+    [GIFT_PULL_MINUTES_KEY]: "60",
+  });
+  const session = memoryStorage();
+  const rendered = [];
+  writeActiveClaim(session, {
+    account: "Alice",
+    userId: "12345",
+    platform: "web",
+    gift_id: "G1",
+    url: validGift().url,
+    started_at: NOW_MS - 5000,
+    baseline: [],
+  });
+  const controller = installGiftBridge({
+    authServerUrl: "http://127.0.0.1:8765",
+    now: () => NOW_MS,
+    fetchImpl: async (url) => {
+      if (url.includes("/gifts/latest")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ gifts: [validGift()] }),
+        };
+      }
+      return { ok: true, status: 200 };
+    },
+    local,
+    session,
+    document: { visibilityState: "visible" },
+    location: null,
+    navigate: () => {},
+    renderPanel: (gifts) => rendered.push(gifts.map((g) => g.gift_id)),
+    log: () => {},
+  });
+  const requestBody = JSON.stringify({
+    calls: [{ name: "registration", args: { giftId: "G1" }, ident: "reg" }],
+  });
+  const responseText = JSON.stringify({
+    results: [{ ident: "reg", error: { name: "GiftNotFound" } }],
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepStrictEqual(rendered, [[]]);
+    controller.handleApiResponse(200, responseText, {
+      method: "POST",
+      body: requestBody,
+    });
+    assert.strictEqual(readActiveClaim(session), null);
+    assert.deepStrictEqual(rendered, [[], ["G1"]]);
   } finally {
     controller.stop();
   }
@@ -1757,6 +1947,95 @@ test("filterPanelGifts excludes the current URL gift and active claim gift", () 
     "G1",
     "G2",
   ]);
+});
+
+test("filterPanelGifts matches platform and gift_id together", () => {
+  const webGift = validGift();
+  const fbGift = validGift({
+    platform: "facebook",
+    url: "https://www.facebook.com/?nx_source=group_posting&gift_id=G1",
+  });
+  const noPlatformGift = { ...validGift(), platform: undefined };
+
+  const excludedByUrl = filterPanelGifts([webGift, fbGift], {
+    urlGiftId: "G1",
+    urlPlatform: "facebook",
+  });
+  assert.deepStrictEqual(excludedByUrl, [webGift]);
+
+  const excludedByActive = filterPanelGifts([webGift, fbGift], {
+    activeGiftId: "G1",
+    activePlatform: "facebook",
+  });
+  assert.deepStrictEqual(excludedByActive, [webGift]);
+
+  assert.deepStrictEqual(
+    filterPanelGifts([webGift, fbGift], { urlGiftId: "G1" }).map(
+      (g) => g.platform,
+    ),
+    ["facebook"],
+  );
+  assert.deepStrictEqual(
+    filterPanelGifts([noPlatformGift, fbGift], {
+      urlGiftId: "G1",
+      urlPlatform: "WEB",
+    }).map((g) => g.platform),
+    ["facebook"],
+  );
+});
+
+test("installGiftBridge panel exclusion compares platform and gift_id", async () => {
+  const local = memoryStorage({
+    ...boundPlayer("Alice"),
+    [GIFT_PULL_MINUTES_KEY]: "60",
+  });
+  const session = memoryStorage();
+  writeActiveClaim(session, {
+    account: "Alice",
+    userId: "12345",
+    platform: "facebook",
+    gift_id: "G1",
+    url: "https://www.facebook.com/?nx_source=group_posting&gift_id=G1",
+    started_at: NOW_MS - 5000,
+    baseline: [],
+  });
+  const rendered = [];
+  const controller = installGiftBridge({
+    authServerUrl: "http://127.0.0.1:8765",
+    now: () => NOW_MS,
+    fetchImpl: async (url) => {
+      if (url.includes("/gifts/latest")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            gifts: [
+              validGift(),
+              validGift({
+                platform: "facebook",
+                url: "https://www.facebook.com/?nx_source=group_posting&gift_id=G1",
+              }),
+            ],
+          }),
+        };
+      }
+      return { ok: true, status: 200 };
+    },
+    local,
+    session,
+    document: { visibilityState: "visible" },
+    location: null,
+    navigate: () => {},
+    renderPanel: (gifts) =>
+      rendered.push(gifts.map((g) => `${g.platform}:${g.gift_id}`)),
+    log: () => {},
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepStrictEqual(rendered[rendered.length - 1], ["web:G1"]);
+  } finally {
+    controller.stop();
+  }
 });
 
 test("default panel is hidden when the current URL gift is already open in this tab", async () => {

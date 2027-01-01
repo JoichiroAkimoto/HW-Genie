@@ -71,11 +71,32 @@ function utf8ByteLengthExceeds(text: string, limit: number): boolean {
   return false;
 }
 
+function urlSearchParamsLowerBoundExceeds(
+  params: URLSearchParams,
+  limit: number,
+): boolean {
+  // Serialized URLSearchParams is ASCII (percent-encoded), and each encoded
+  // name/value is at least as long as its decoded string plus "=" and "&".
+  let lowerBound = 0;
+  let entries = 0;
+  for (const [name, value] of params) {
+    lowerBound += (entries === 0 ? 0 : 1) + name.length + value.length + 1;
+    if (lowerBound > limit) return true;
+    entries += 1;
+  }
+  return false;
+}
+
 function captureRequestBody(body: unknown): string | null {
   let text: string | null = null;
   if (typeof body === "string") {
     text = body;
   } else if (body instanceof URLSearchParams) {
+    if (
+      urlSearchParamsLowerBoundExceeds(body, MAX_CAPTURED_REQUEST_BODY_BYTES)
+    ) {
+      return null;
+    }
     text = body.toString();
   }
   if (text === null) return null;

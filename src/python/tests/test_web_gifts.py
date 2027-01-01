@@ -1409,6 +1409,53 @@ def test_auxiliary_long_bare_url_falls_back_to_canonical_url():
     )
 
 
+def test_auxiliary_replaces_blank_nx_source_without_duplicating():
+    html = (
+        '<li class="gift-item">'
+        '<a href="https://www.hero-wars.com/?nx_source=&gift_id=AUX_EMPTY">'
+        "empty</a></li>"
+        '<li class="gift-item">'
+        '<a href="https://www.hero-wars.com/?nx_source=%20&gift_id=AUX_SPACE&extra=1">'
+        "space</a></li>"
+        '<li class="gift-item">'
+        '<a href="https://www.hero-wars.com/?nx_source=group_posting_boxweb&gift_id=AUX_KEEP&extra=2">'
+        "keep</a></li>"
+    )
+    parsed = {g.gift_id: g for g in parse_levvvel_html(html, now=NOW)}
+    assert parsed["AUX_EMPTY"].url == (
+        "https://www.hero-wars.com/?gift_id=AUX_EMPTY&nx_source=group_posting"
+    )
+    assert parsed["AUX_SPACE"].url == (
+        "https://www.hero-wars.com/?gift_id=AUX_SPACE&extra=1&nx_source=group_posting"
+    )
+    assert parsed["AUX_KEEP"].url == (
+        "https://www.hero-wars.com/?nx_source=group_posting_boxweb&gift_id=AUX_KEEP&extra=2"
+    )
+
+
+def test_auxiliary_does_not_fallback_to_canonical_on_non_length_validation_error(
+    monkeypatch,
+):
+    from hw_genie.core import web_gifts
+
+    html = (
+        '<li class="gift-item">'
+        '<a href="https://www.hero-wars.com/?nx_source=group_posting&gift_id=AUX_BAD">'
+        "bad</a></li>"
+    )
+    bad_urls = [
+        "https://www.facebook.com/?nx_source=group_posting&gift_id=AUX_BAD",
+        "https://www.hero-wars.com/?nx_source=group_posting&gift_id=OTHER",
+    ]
+    for bad_url in bad_urls:
+        monkeypatch.setattr(
+            web_gifts,
+            "_with_nx_source",
+            lambda url, platform, *, default_nx_source, bad=bad_url: bad,
+        )
+        assert parse_levvvel_html(html, now=NOW) == []
+
+
 def test_auxiliary_facebook_payload_without_nx_source_is_normalized():
     import urllib.parse
 

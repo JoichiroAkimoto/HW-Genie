@@ -182,16 +182,32 @@ def _has_official_source_marker(url: str, platform: str) -> bool:
 
 
 def _with_nx_source(url: str, platform: str, *, default_nx_source: str) -> str:
-    """Return ``url`` with an ``nx_source`` marker when it lacks one.
+    """Return ``url`` with a single ``nx_source`` marker when it lacks one.
 
-    Existing query parameters and already-marked URLs (including Facebook
-    ``payload`` URLs) are left untouched.
+    Already-marked URLs (including Facebook ``payload`` URLs) are returned
+    unchanged. Otherwise blank or whitespace-only ``nx_source`` parameters are
+    removed and ``default_nx_source`` is added once, preserving the order of
+    the other query parameters.
     """
     if _has_official_source_marker(url, platform):
         return url
     parsed = urllib.parse.urlparse(url)
     marker = urllib.parse.urlencode({"nx_source": default_nx_source})
-    query = f"{marker}&{parsed.query}" if parsed.query else marker
+    if not parsed.query:
+        return urllib.parse.urlunparse(parsed._replace(query=marker))
+    segments: list[str] = []
+    had_nx_source = False
+    for segment in parsed.query.split("&"):
+        key = urllib.parse.unquote_plus(segment.split("=", 1)[0])
+        if key == "nx_source":
+            had_nx_source = True
+            continue
+        segments.append(segment)
+    if had_nx_source:
+        segments.append(marker)
+        query = "&".join(segments)
+    else:
+        query = f"{marker}&{parsed.query}"
     return urllib.parse.urlunparse(parsed._replace(query=query))
 
 
@@ -1015,21 +1031,18 @@ def _parse_auxiliary_html(
         url = _with_nx_source(
             raw_url, platform, default_nx_source=default_nx_source
         )
-        try:
-            url = validate_gift_url(url, platform, gift_id=gift_id)
-        except ValueError:
+        if len(url) > GIFT_URL_MAX_LENGTH:
             host = PLATFORM_GIFT_HOSTS[platform]
             canonical_url = (
                 f"https://{host}/"
                 f"?nx_source={urllib.parse.quote(default_nx_source, safe='')}"
                 f"&gift_id={urllib.parse.quote(gift_id, safe='')}"
             )
-            try:
-                url = validate_gift_url(
-                    canonical_url, platform, gift_id=gift_id
-                )
-            except ValueError:
-                continue
+            url = canonical_url
+        try:
+            url = validate_gift_url(url, platform, gift_id=gift_id)
+        except ValueError:
+            continue
         if (platform, gift_id) in seen:
             continue
         seen.add((platform, gift_id))

@@ -371,15 +371,36 @@ export function isAllowedGiftUrl(url: unknown, platform?: unknown): boolean {
   return true;
 }
 
+export function normalizeGiftPlatform(platform?: unknown): string {
+  return typeof platform === "string" && platform.trim()
+    ? platform.trim().toLowerCase()
+    : "web";
+}
+
+function giftPanelKey(platform: unknown, giftId: string): string {
+  return `${normalizeGiftPlatform(platform)}:${giftId}`;
+}
+
 export function filterPanelGifts(
   gifts: GiftLink[],
-  opts: { urlGiftId?: string | null; activeGiftId?: string | null },
+  opts: {
+    urlGiftId?: string | null;
+    urlPlatform?: string | null;
+    activeGiftId?: string | null;
+    activePlatform?: string | null;
+  },
 ): GiftLink[] {
   const excluded = new Set<string>();
-  if (opts.urlGiftId) excluded.add(opts.urlGiftId);
-  if (opts.activeGiftId) excluded.add(opts.activeGiftId);
+  if (opts.urlGiftId) {
+    excluded.add(giftPanelKey(opts.urlPlatform, opts.urlGiftId));
+  }
+  if (opts.activeGiftId) {
+    excluded.add(giftPanelKey(opts.activePlatform, opts.activeGiftId));
+  }
   if (excluded.size === 0) return gifts;
-  return gifts.filter((gift) => !excluded.has(gift.gift_id));
+  return gifts.filter(
+    (gift) => !excluded.has(giftPanelKey(gift.platform, gift.gift_id)),
+  );
 }
 
 export function isGiftPresentable(gift: unknown, nowMs: number): gift is GiftLink {
@@ -1164,7 +1185,7 @@ export function createGiftObserver(deps: {
     }
     const status = claimed ? "claimed" : "already";
     const platform = claim.platform || "web";
-    clearActiveClaimAndNotify();
+    clearActiveClaim(deps.session);
     writeMailBaseline(deps.local, account, keys);
     sawActiveRegistration = false;
     logFn(`Gift ${claim.gift_id}: ${status}`);
@@ -1179,6 +1200,7 @@ export function createGiftObserver(deps: {
         source,
       });
     } catch {}
+    notifyActiveClaimChange();
   }
 
   return {
@@ -1368,6 +1390,7 @@ export function installGiftBridge(
   let lastPullAt = 0;
   let panelDismissed = false;
   let lastPresentableGifts: GiftLink[] = [];
+  let skipNextClaimChangeRefresh = false;
   let timer: ReturnType<typeof setInterval> | null = null;
   let claimTimer: ReturnType<typeof setTimeout> | null = null;
   let flushPromise: Promise<void> | null = null;
@@ -1646,19 +1669,32 @@ export function installGiftBridge(
     log: logFn,
     observe: (payload) => observeGiftOnce(payload),
     onActiveClaimChange: () => {
-      if (!stopped) refreshPanel();
+      const skipRefresh = skipNextClaimChangeRefresh;
+      skipNextClaimChangeRefresh = false;
+      if (stopped || skipRefresh) return;
+      refreshPanel();
     },
     report: (payload) => {
       if (stopped) return;
+      const platform = normalizeGiftPlatform(payload.platform);
+      let removed = false;
+      if (payload.status === "claimed" || payload.status === "already") {
+        const before = lastPresentableGifts.length;
+        lastPresentableGifts = lastPresentableGifts.filter(
+          (gift) =>
+            !(
+              gift.gift_id === payload.giftId &&
+              normalizeGiftPlatform(gift.platform) === platform
+            ),
+        );
+        removed = lastPresentableGifts.length !== before;
+      }
+      if (removed) {
+        skipNextClaimChangeRefresh = true;
+        refreshPanel();
+      }
       const account = payload.account || resolveGiftAccount(local);
       if (!account) return;
-      const platform = payload.platform || "web";
-      if (payload.status === "claimed" || payload.status === "already") {
-        lastPresentableGifts = lastPresentableGifts.filter(
-          (gift) => gift.gift_id !== payload.giftId,
-        );
-      }
-      refreshPanel();
       const key = observeKey(account, platform, payload.giftId);
       const observeRequest = observePayloads.get(key);
       const entry: PendingGiftResult = {
@@ -1748,13 +1784,14 @@ export function installGiftBridge(
 
   function panelGifts(gifts: GiftLink[]): GiftLink[] {
     const active = readActiveClaim(session);
-    const activeGiftId =
-      active && activeClaimMatchesCurrentUser(active, local)
-        ? active.gift_id
-        : null;
+    const activeClaim =
+      active && activeClaimMatchesCurrentUser(active, local) ? active : null;
+    const locHref = typeof loc?.href === "string" ? loc.href : "";
     return filterPanelGifts(gifts, {
       urlGiftId: giftIdFromLocation(loc),
-      activeGiftId,
+      urlPlatform: locHref ? platformForObserveUrl(locHref) : "web",
+      activeGiftId: activeClaim ? activeClaim.gift_id : null,
+      activePlatform: activeClaim ? activeClaim.platform : null,
     });
   }
 
