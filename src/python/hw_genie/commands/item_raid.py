@@ -120,8 +120,11 @@ def run_item_raid(
         print(f"\n{Emojis.FINISH}Item Raid Completed. {success_count} successful raids.", flush=True)
     else:
         summary = f"{Emojis.ITEM_RAID}Item Raid: {success_count} successful raid(s)"
-        if stop_reason:
-            summary += f" (stopped: {stop_reason})"
+        stopped = stop_reason
+        if stopped is None and failure is not None and failure[0] == ErrorName.NOT_ENOUGH:
+            stopped = failure[0]
+        if stopped:
+            summary += f" (stopped: {stopped})"
         print(summary, flush=True)
         if failure is not None and failure[0] != ErrorName.NOT_ENOUGH:
             print(f"{Emojis.ERROR}Item Raid failed ({failure[0]}){failure[1]}", flush=True)

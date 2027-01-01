@@ -303,10 +303,37 @@ def test_multi_mode_minimal_parse(parser, mode):
     assert args.func is cmd_multi
 
 
+def test_fats_wish_alias_only_rewrites_command_and_multi_mode_positions(parser):
+    args = _parse(parser, ["-a", "fats-wish", "daily"])
+    assert args.command == "daily"
+    assert args.account == "fats-wish"
+
+    args = _parse(parser, ["--account=fats-wish", "daily"])
+    assert args.command == "daily"
+    assert args.account == "fats-wish"
+
+    args = _parse(parser, ["auth", "--memo", "fats-wish", "-a", "Alice"])
+    assert args.command == "auth"
+    assert args.memo == "fats-wish"
+
+    args = _parse(parser, ["-a", "Alice", "auth", "--memo", "fats-wish"])
+    assert args.memo == "fats-wish"
+
+    args = _parse(parser, ["multi", "daily", "fats-wish"])
+    assert args.mode == "daily"
+    assert args.accounts == ["fats-wish"]
+
+    args = _parse(parser, ["multi", "fats-wish", "fats-wish"])
+    assert args.mode == "fates-wish"
+    assert args.accounts == ["fats-wish"]
+
+
 def test_multi_mode_defaults(parser):
     assert _parse(parser, ["multi", "daily"]).iterations == 9999
     assert _parse(parser, ["multi", "fats-wish", "Alice", "--dry-run"]).mode == "fates-wish"
     assert _parse(parser, ["fats-wish", "-a", "Alice", "--dry-run"]).command == "fates-wish"
+    assert _parse(parser, ["multi", "--parallel", "2", "fats-wish", "Alice"]).mode == "fates-wish"
+    assert _parse(parser, ["multi", "-p", "2", "fats-wish", "Alice"]).mode == "fates-wish"
     assert _parse(parser, ["multi", "full"]).iterations == 9999
     toe = _parse(parser, ["multi", "toe"])
     assert toe.engine == "hybrid"

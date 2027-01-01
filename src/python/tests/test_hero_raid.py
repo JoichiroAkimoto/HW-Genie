@@ -405,7 +405,7 @@ def test_hero_raid_resolves_mission_names(mock_client, mock_sleep, capsys):
     assert "Executing Raid for Mission ID: 5..." in out
 
 
-def test_hero_raid_compact_suppresses_not_enough_failure_details(
+def test_hero_raid_compact_counts_not_enough_separately_from_failed(
     mock_client, mock_sleep, capsys
 ):
     client, mock_call = mock_client
@@ -428,9 +428,9 @@ def test_hero_raid_compact_suppresses_not_enough_failure_details(
     )
 
     out = capsys.readouterr().out
-    assert "⚔️ Hero Raid: 0 success, 0 limit, 0 skipped, 1 failed" in out
+    assert "⚔️ Hero Raid: 0 success, 0 limit, 0 skipped, 0 failed (NotEnough: 1)" in out
     assert "Hero Raid failures" not in out
-    assert "NotEnough" not in out
+    assert "unexpected resource shortage" not in out
 
 
 def test_hero_raid_failure_details_resolve_mission_names(mock_client, mock_sleep, capsys):
@@ -453,4 +453,5 @@ def test_hero_raid_failure_details_resolve_mission_names(mock_client, mock_sleep
     run_hero_raid(client, [999], times=3, status_check=False, exchange=False, verbose=False)
 
     out = capsys.readouterr().out
+    assert "⚔️ Hero Raid: 0 success, 0 limit, 0 skipped, 1 failed" in out
     assert "Hero Raid failures: 999 (Ghost Road) (invalidMissionId)" in out

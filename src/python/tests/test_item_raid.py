@@ -128,9 +128,8 @@ def test_item_raid_compact_suppresses_not_enough_failure_line(
         )
 
     out = capsys.readouterr().out
-    assert "📦 Item Raid: 1 successful raid(s)" in out
+    assert "📦 Item Raid: 1 successful raid(s) (stopped: NotEnough)" in out
     assert "Item Raid failed" not in out
-    assert "NotEnough" not in out
 
 
 def test_item_raid_compact_prints_non_not_enough_failure_line(

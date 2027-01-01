@@ -334,7 +334,7 @@ def _http_get(url: str) -> bytes:
         status = getattr(exc.response, "status_code", None)
         if status == 403:
             raise LibraryError(
-                f"failed to fetch {url}: {exc}. The saved index URL may be outdated; "
+                f"failed to fetch {url}: {exc}. The index URL may be outdated; "
                 "check window.NXFlashVars.index_url on the game page and pass "
                 "--lib-index-url/--locales-index-url"
             ) from exc

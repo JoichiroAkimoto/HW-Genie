@@ -4251,6 +4251,54 @@ def _did_you_mean(message: str, parser: argparse.ArgumentParser) -> str | None:
     return None
 
 
+def _normalize_fates_wish_alias(argv: list[str]) -> list[str]:
+    """Normalize the legacy ``fats-wish`` spelling at command/multi-mode positions.
+
+    Only the top-level command token (after leading global options) and the
+    mode token after ``multi`` (after multi options) are rewritten. Account
+    names, option values and positional arguments are left untouched.
+    """
+    result = list(argv)
+    i = 0
+    while i < len(result):
+        tok = result[i]
+        if tok in ("-a", "--account"):
+            i += 2
+            continue
+        if (
+            tok in ("--debug", "--quiet", "-h", "--help", "--version")
+            or tok.startswith("--account=")
+            or (tok.startswith("-a") and len(tok) > 2)
+        ):
+            i += 1
+            continue
+        break
+    if i >= len(result):
+        return result
+    if result[i] == "fats-wish":
+        result[i] = "fates-wish"
+        return result
+    if result[i] != "multi":
+        return result
+    j = i + 1
+    while j < len(result):
+        tok = result[j]
+        if tok in ("--parallel", "-p"):
+            j += 2
+            continue
+        if (
+            tok in ("--debug", "--quiet", "-h", "--help", "--")
+            or tok.startswith("--parallel=")
+            or (tok.startswith("-p") and len(tok) > 2)
+        ):
+            j += 1
+            continue
+        break
+    if j < len(result) and result[j] == "fats-wish":
+        result[j] = "fates-wish"
+    return result
+
+
 def _set_argv_tree(parser: argparse.ArgumentParser, argv: list[str], root: argparse.ArgumentParser) -> None:
     setattr(parser, "_hwgenie_argv", argv)
     setattr(parser, "_hwgenie_root", root)
@@ -4274,7 +4322,7 @@ class _ArgumentParser(argparse.ArgumentParser):
         argv = list(sys.argv[1:]) if args is None else list(args)
         if argv and argv[0] == "help":
             argv = [*argv[1:], "--help"]
-        argv = ["fates-wish" if tok == "fats-wish" else tok for tok in argv]
+        argv = _normalize_fates_wish_alias(argv)
         argv = _reorder_multi_accounts(argv, self)
         _set_argv_tree(self, argv, self)
         parsed = super().parse_args(argv, namespace)

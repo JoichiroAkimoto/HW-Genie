@@ -515,7 +515,42 @@ def test_hero_shopping_compact_suppresses_not_enough_failure_line(
     out = capsys.readouterr().out
     assert results[-1].error == "NotEnough"
     assert "Shopping failed" not in out
-    assert "🛍️ Shopping: 1 bought, 1 failed" in out
+    assert "🛍️ Shopping: 1 bought, 0 failed, 1 NotEnough" in out
+
+
+def test_hero_shopping_compact_prints_non_not_enough_failure_line(
+    mock_client, mock_sleep, capsys
+):
+    client, mock_call = mock_client
+    res_all = MagicMock()
+    res_all.is_success = True
+    res_all.detail = {
+        "response": {
+            "4": {
+                "slots": {
+                    "1": {
+                        "bought": False,
+                        "reward": {"fragmentHero": {"18": 5}},
+                        "cost": {},
+                    }
+                }
+            }
+        }
+    }
+    res_error = MagicMock()
+    res_error.is_success = False
+    res_error.error_name = "ServerError"
+    mock_call.side_effect = [res_all, res_error]
+
+    results, _ = run_hero_shopping(
+        client, hero_shop_ids=[ShopId.ARENA], verbose=False
+    )
+
+    out = capsys.readouterr().out
+    assert results[-1].error == "ServerError"
+    assert "🛍️ Shopping: 0 bought, 1 failed (0 hero soul(s))" in out
+    assert "Shopping failed: [Arena]" in out
+    assert "(ServerError)" in out
 
 
 def test_hero_shopping_stops_on_cooperative_cancel(mock_client, mock_sleep, capsys):

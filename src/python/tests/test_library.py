@@ -762,8 +762,10 @@ def test_http_get_hints_outdated_url_on_403(monkeypatch):
             raise library.requests.HTTPError("403 Client Error", response=response)
 
     monkeypatch.setattr(library.requests, "get", lambda *args, **kwargs: ForbiddenResponse(b""))
-    with pytest.raises(LibraryError, match="NXFlashVars.index_url"):
+    with pytest.raises(LibraryError, match="The index URL may be outdated") as exc_info:
         library._http_get("https://cdn.example.test/lib/index.json.gz")
+    assert "NXFlashVars.index_url" in str(exc_info.value)
+    assert "saved index URL" not in str(exc_info.value)
 
 
 def test_http_get_wraps_request_exception(monkeypatch):

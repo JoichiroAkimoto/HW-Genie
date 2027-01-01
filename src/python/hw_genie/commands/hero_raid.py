@@ -284,19 +284,28 @@ def run_hero_raid(
             print(f"  {Emojis.ERROR}Failed/Stopped: {len(error_ids)} missions", flush=True)
         print(f"  {Emojis.RECOVERY}Total Stamina Recoveries: {total_recovery_count} times", flush=True)
     else:
-        recovery_note = f" (recoveries: {total_recovery_count})" if total_recovery_count else ""
-        print(
-            f"{Emojis.HERO_RAID}Hero Raid: {len(success_ids)} success, "
-            f"{len(limit_ids)} limit, {len(skipped_ids)} skipped, "
-            f"{len(failed_results)} failed{recovery_note}",
-            flush=True,
-        )
+        not_enough_results = [
+            r
+            for r in failed_results
+            if (r.name or getattr(r.status, "value", r.status))
+            == ErrorName.NOT_ENOUGH
+        ]
         detail_results = [
             r
             for r in failed_results
             if (r.name or getattr(r.status, "value", r.status))
             != ErrorName.NOT_ENOUGH
         ]
+        not_enough_note = (
+            f" (NotEnough: {len(not_enough_results)})" if not_enough_results else ""
+        )
+        recovery_note = f" (recoveries: {total_recovery_count})" if total_recovery_count else ""
+        print(
+            f"{Emojis.HERO_RAID}Hero Raid: {len(success_ids)} success, "
+            f"{len(limit_ids)} limit, {len(skipped_ids)} skipped, "
+            f"{len(detail_results)} failed{recovery_note}{not_enough_note}",
+            flush=True,
+        )
         if detail_results:
             details = ", ".join(
                 f"{id_label('mission', r.id)} ({r.name or getattr(r.status, 'value', r.status)})"
