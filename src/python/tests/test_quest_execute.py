@@ -2503,7 +2503,7 @@ def test_quest_execute_compact_verbose_false_prints_summary_and_failures_only(ca
 
     assert len(succeeded) == 1
     assert len(failed) == 1
-    assert "Quests: 1 succeeded, 1 failed, 0 skipped" in out
+    assert "📜 Quests: 1 succeeded, 1 failed, 0 skipped" in out
     assert "already claimable" not in out
     assert "Reward claimed" not in out
     assert "reward claim failed" in out

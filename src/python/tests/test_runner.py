@@ -1793,6 +1793,50 @@ def test_cmd_multi_rerun_line_for_failed_account(monkeypatch, capsys):
     assert "Alice" not in rerun
 
 
+def test_main_old_fats_wish_alias_rerun_line_uses_normalized_argv(
+    monkeypatch, capsys
+):
+    """旧 fats-wish エイリアス実行でも再実行コマンドは正式名で表示される。"""
+    from hw_genie import main as main_mod
+    from hw_genie.core import database as db_mod
+
+    captured = {}
+
+    def fake_cmd_multi(args):
+        captured["argv"] = list(args._cli_argv)
+        captured["mode"] = args.mode
+        main_mod._print_failed_accounts(
+            args,
+            [{"account": "Alice", "ok": True}, {"account": "Bob", "ok": False}],
+        )
+
+    orig_build = main_mod._build_parser
+
+    def build_with_fake_multi():
+        parser = orig_build()
+        multi_parser = main_mod._subparser_choices(parser)["multi"]
+        multi_parser.set_defaults(func=fake_cmd_multi)
+        for leaf in main_mod._subparser_choices(multi_parser).values():
+            leaf.set_defaults(func=fake_cmd_multi)
+        return parser
+
+    monkeypatch.setattr(main_mod, "_build_parser", build_with_fake_multi)
+    monkeypatch.setattr(main_mod, "setup_logging", lambda *a, **k: None)
+    monkeypatch.setattr(main_mod, "set_quiet", lambda *a, **k: None)
+    monkeypatch.setattr(db_mod, "ensure_env_loaded", lambda: None)
+    monkeypatch.setattr(db_mod, "init_db", lambda *a, **k: None)
+    monkeypatch.setattr(db_mod, "install_token_masking_filter", lambda: None)
+
+    main_mod.main(["multi", "fats-wish", "Alice", "Bob"])
+
+    assert captured == {
+        "argv": ["multi", "fates-wish", "Alice", "Bob"],
+        "mode": "fates-wish",
+    }
+    out = capsys.readouterr().out
+    assert "Rerun failed account(s): hw-genie multi fates-wish Bob" in out
+
+
 @pytest.mark.usefixtures("bypass_multi_preflight")
 def test_cmd_multi_rerun_line_keeps_option_value_named_like_account(monkeypatch, capsys):
     """--team の値と同名アカウントがあっても値だけが残りアカウントは除去される。"""
@@ -2014,8 +2058,8 @@ def test_cmd_multi_quests_dry_run_runs_sequentially(monkeypatch):
         ("consumable", False, 4, 4),
         ("seers-game", True, 4, 1),
         ("seers-game", False, 4, 4),
-        ("fats-wish", True, 4, 1),
-        ("fats-wish", False, 4, 4),
+        ("fates-wish", True, 4, 1),
+        ("fates-wish", False, 4, 4),
         ("invasion", True, 4, 1),
         ("invasion", False, 4, 4),
         ("power-tournament", True, 4, 1),
@@ -2059,7 +2103,7 @@ def test_cmd_multi_mode_parallel_policy_for_dry_run_and_real(
         builder_by_mode = {
             "consumable": "consumable_routine",
             "seers-game": "seers_game_routine",
-            "fats-wish": "fats_wish_routine",
+            "fates-wish": "fates_wish_routine",
             "invasion": "invasion_routine",
             "power-tournament": "power_tournament_routine",
             "gift-up": "gift_up_routine",
@@ -2071,7 +2115,7 @@ def test_cmd_multi_mode_parallel_policy_for_dry_run_and_real(
         summarizer_by_mode = {
             "consumable": "summarize_consumable",
             "seers-game": "summarize_seers_game",
-            "fats-wish": "summarize_fats_wish",
+            "fates-wish": "summarize_fates_wish",
             "invasion": "summarize_invasion",
             "power-tournament": "summarize_power_tournament",
             "gift-up": "summarize_gift",
@@ -5050,7 +5094,7 @@ def test_cmd_multi_pending_marker_exits_zero(monkeypatch, capsys, mode):
         "arena-watch",
         "consumable",
         "seers-game",
-        "fats-wish",
+        "fates-wish",
         "power-tournament",
         "web-gift",
         "gift-up",
@@ -5081,7 +5125,7 @@ def test_pending_interrupt_marker_fails_other_modes(mode, capsys):
         "arena-watch": lambda items: runner.summarize_arena_watch(items),
         "consumable": lambda items: runner.summarize_consumable(items),
         "seers-game": lambda items: runner.summarize_seers_game(items),
-        "fats-wish": lambda items: runner.summarize_fats_wish(items),
+        "fates-wish": lambda items: runner.summarize_fates_wish(items),
         "power-tournament": lambda items: runner.summarize_power_tournament(items),
         "web-gift": lambda items: runner.summarize_web_gifts(items),
         "gift-up": lambda items: runner.summarize_gift(items, mode="up"),

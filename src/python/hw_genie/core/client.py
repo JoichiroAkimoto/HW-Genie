@@ -429,6 +429,10 @@ class Emojis:
     STEP = "🔹 "
     RECOVERY = "⚡️ "
     SOUL_STONE = "💎 "
+    HERO_RAID = "⚔️ "
+    ITEM_RAID = "📦 "
+    SHOPPING = "🛍️ "
+    QUEST = "📜 "
 
 
 class Messages:

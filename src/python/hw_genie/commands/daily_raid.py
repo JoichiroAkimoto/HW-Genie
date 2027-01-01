@@ -105,7 +105,7 @@ def run_daily_raid(
             if verbose:
                 print(f"\n{Emojis.INFO}No item raid mission ID configured. Skipping Item Raid.", flush=True)
             else:
-                print(f"{Emojis.INFO}Item Raid: skipped (no mission ID)", flush=True)
+                print(f"{Emojis.ITEM_RAID}Item Raid: skipped (no mission ID)", flush=True)
         else:
             assert item_payload is not None
             # 明示的に mission_id をセット

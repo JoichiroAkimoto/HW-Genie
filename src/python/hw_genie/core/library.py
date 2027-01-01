@@ -330,6 +330,15 @@ def _http_get(url: str) -> bytes:
             return b"".join(chunks)
     except LibraryError:
         raise
+    except requests.HTTPError as exc:
+        status = getattr(exc.response, "status_code", None)
+        if status == 403:
+            raise LibraryError(
+                f"failed to fetch {url}: {exc}. The index URL may be outdated; "
+                "check window.NXFlashVars.index_url on the game page and pass "
+                "--lib-index-url/--locales-index-url"
+            ) from exc
+        raise LibraryError(f"failed to fetch {url}: {exc}") from exc
     except requests.RequestException as exc:
         raise LibraryError(f"failed to fetch {url}: {exc}") from exc
 

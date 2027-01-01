@@ -1,3 +1,4 @@
 # Ignore runtime databases, replicas, logs and other data.
 *
 !.gitignore
+!library.json

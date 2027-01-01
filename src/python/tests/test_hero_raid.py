@@ -340,7 +340,7 @@ def test_hero_raid_compact_skips_status_exchange_and_progress(mock_client, mock_
     assert mock_call.call_count == 2
     client.fetch_player_status.assert_not_called()
     out = capsys.readouterr().out
-    assert "Hero Raid: 1 success, 0 limit, 1 skipped, 0 failed" in out
+    assert "⚔️ Hero Raid: 1 success, 0 limit, 1 skipped, 0 failed" in out
     assert "Skipping Mission ID" not in out
     assert "Executing Raid" not in out
 
@@ -405,6 +405,34 @@ def test_hero_raid_resolves_mission_names(mock_client, mock_sleep, capsys):
     assert "Executing Raid for Mission ID: 5..." in out
 
 
+def test_hero_raid_compact_counts_not_enough_separately_from_failed(
+    mock_client, mock_sleep, capsys
+):
+    client, mock_call = mock_client
+    res_all = MagicMock()
+    res_all.is_success = True
+    res_all.detail = {"response": []}
+    res_not_enough = MagicMock()
+    res_not_enough.is_success = False
+    res_not_enough.error_name = "NotEnough"
+    res_not_enough.detail = {"description": "unexpected resource shortage"}
+    mock_call.side_effect = [res_all, res_not_enough]
+
+    run_hero_raid(
+        client,
+        [999],
+        times=3,
+        status_check=False,
+        exchange=False,
+        verbose=False,
+    )
+
+    out = capsys.readouterr().out
+    assert "⚔️ Hero Raid: 0 success, 0 limit, 0 skipped, 0 failed (NotEnough: 1)" in out
+    assert "Hero Raid failures" not in out
+    assert "unexpected resource shortage" not in out
+
+
 def test_hero_raid_failure_details_resolve_mission_names(mock_client, mock_sleep, capsys):
     from hw_genie.core.library import save_library
 
@@ -425,4 +453,5 @@ def test_hero_raid_failure_details_resolve_mission_names(mock_client, mock_sleep
     run_hero_raid(client, [999], times=3, status_check=False, exchange=False, verbose=False)
 
     out = capsys.readouterr().out
+    assert "⚔️ Hero Raid: 0 success, 0 limit, 0 skipped, 1 failed" in out
     assert "Hero Raid failures: 999 (Ghost Road) (invalidMissionId)" in out

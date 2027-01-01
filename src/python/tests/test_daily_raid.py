@@ -140,6 +140,7 @@ def test_daily_raid_compact_prints_item_raid_skip_without_mission_id(
         )
         out = capsys.readouterr().out
         assert "Item Raid: skipped (no mission ID)" in out
+        assert "📦 Item Raid: skipped (no mission ID)" in out
 
 
 def test_daily_raid_single_status_fetch_exchange_last(monkeypatch, mock_client, mock_sleep):

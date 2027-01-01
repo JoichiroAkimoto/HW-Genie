@@ -40,14 +40,14 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 - **Hero Shopping**: ターゲットショップのヒーローソウル購入と、ソウルショップ全アイテム・タウンショップ固定スロット（2,4,5,6）の一括購入。ペットポーションは `shop` では買わず daily / full でのみ購入します。タウン購入はゴールドを消費するため残高に注意してください。[hero-shopping](.agents/skills/hero-shopping/SKILL.md)
 - **Asgard Shop / Raid**: Realm Traveler ショップのバフ＋ゴールドバフ自動購入（Osh / Maestro 週を自動判定）と、ボス戦の登録最大 5 チーム自動実行＋週次・撃破・ダメージ報酬の自動受取。攻撃系は `--dry-run` / `--yes` の規約に注意してください。`team import-log` は `--boss` 省略時に現在の週を自動判定し、`team set` は Library キャッシュで ID を検証します。[asgard-shop](.agents/skills/asgard-shop/SKILL.md) / [asgard-raid](.agents/skills/asgard-raid/SKILL.md)
 - **Seer's Game**: 開始→カード4択×4→終了を Seer's Coin 枯渇まで自動周回（1ゲーム 25 コイン、毎日1回無料 JST 11:00 リセット。`--dry-run` / `--pick` / `--max-games` 対応）。[seers-game](.agents/skills/seers-game/SKILL.md)
-- **Fats' Wish**: Wish Coin をすべて spin（10 個ずつ、残りは 1 個ずつ）し、Vault of Fate をすべて Treasure of Fate（Amira's game）で消費。進行中の選択があれば再開し、`continued` が続く限り `blackBox` を選びます（`--dry-run` 対応）。[fats-wish](.agents/skills/fats-wish/SKILL.md)
+- **Fate's Wish**: Wish Coin をすべて spin（10 個ずつ、残りは 1 個ずつ）し、Vault of Fate をすべて Treasure of Fate（Amira's game）で消費。進行中の選択があれば再開し、`continued` が続く限り `blackBox` を選びます（`--dry-run` 対応）。[fates-wish](.agents/skills/fates-wish/SKILL.md)
 - **Invasion**（開発中・実験的）: チャプター1 を Titan / Hero イベント自動判定でエンブレム選択・動的検出したストールショップでのフラグメント購入・ボス戦まで自動で1セット実行。Hero は高 power 英雄を優先編成し、ボス戦はゲームエンジン（Dev userscript ブリッジ）で server-valid な `progress` を計算。`--farm` で章完了・ライフ切れ・同じボスへの3連敗・編成不能・最終ボス手前停止/サレンダー後に章を再エントリーして、イベント勝利数クエストの残り勝利数まで周回可能（`--max-wins N` は `--farm` 必須でクエスト進捗を読まずに N 勝追加、省略時はクエスト完了なら残り0で即終了、quest progress を判定できない場合のみ59勝）。`--battle-delay`（既定30秒）でサーバーの速度検知を回避し、`multi invasion` と最終ボス手前の停止/サレンダーにも対応（`--dry-run` / `--chapter-id` / `--stop-before-last` / `--surrender-before-last` / `--max-wins` / `--engine`）。**ボス戦の `--engine hybrid` は通常版 userscript では動作せず、Dev userscript（auth-server + 1.0.40 以降）が必要**です。Dev 版の干渉リスクは [Dev userscript（ToE / Invasion 自動化・Web Gift 自動受取用・開発中）](#dev-userscript) を参照してください。[invasion](.agents/skills/invasion/SKILL.md)
 - **Power Tournament**: Hero / Titan を自動判定し、グループ上位 N 名（既定3）と受取可能な報酬を表示・受取（`--dry-run` / `--top N`）。[power-tournament](.agents/skills/power-tournament/SKILL.md)
 - **Element Gift**: 未 MAX を power 降順に 1 体ずつ MAX（レベル 30 = 65,150 コイン）まで上げ続ける `gift up` と、低 power ヒーローのギフトを drop してコインを全額回収する `gift reset`。[element-gift](.agents/skills/element-gift/SKILL.md)
 - **Web Gift**: 公式コミュニティ API・Solfors・補助アグリゲーターから Web Gift リンクを収集・正規化し、アカウント別の未取得リンク（有効期限・残り時間・報酬内容）を表示する `web-gift sync` / `status` / `result` と `multi web-gift`。userscript は両版で registration/mailGetAll の観測・`/gifts/observe`・結果報告を行い、通常版は pull と提示のみ（自動遷移なし）、DEV 版はオプトインで経路 A の自動受取を行います。auth-server の `/gifts/*` を介して受取結果を記録します。[web-gift](.agents/skills/web-gift/SKILL.md)
 - **Hero Skill Up**: 残りのスキルポイント（`userGetInfo` の `refillable` id=2、自然回復上限 20。20 超の報告値もそのまま消費）を未 MAX スキルへ自動配分する `skill status` / `skill up`（ポイント購入は行わず、`heroUpgradeSkill` のみ送信）。実行後は状態を再読し、実測のスキル変化を RPC 成功回数と照合して報告する。`multi skill-up` は全アカウント一括（書き込みは **`--yes` 必須**）で、`--watch` を付けると既定 10 分間隔（`--interval` 分）で継続実行し、解放済みの未 MAX スキルがなくなった時点・`--max-runs` 到達・セッション切れ・キャンセルで終了します。[hero-skill](.agents/skills/hero-skill/SKILL.md)
 - **Consumable**: 所持 consumable の在庫確認（`hw-genie inventory`）と、登録済みアイテムの一括全消費（`consumable run`。1000 上限は分割、マトリョーシカ系は残りが無くなるまで自動反復、`--dry-run` 可）。[consumable](.agents/skills/consumable/SKILL.md)
-- **Library**: ゲームマスタ（Library ID 名称）を CDN の index URL またはローカル JSON から `data/library.json` へキャッシュし、クエスト報酬・ショップ・インベントリ・スキルアップ等の ID 表示をアイテム名・ヒーロー名・スキル名に解決します（`hw-genie library sync` / `library status`。未取得 ID は ID 表示へフォールバック）。[library](.agents/skills/library/SKILL.md)
+- **Library**: ゲームマスタ（Library ID 名称）を CDN の index URL またはローカル JSON から `data/library.json` へキャッシュし、クエスト報酬・ショップ・インベントリ・スキルアップ等の ID 表示をアイテム名・ヒーロー名・スキル名に解決します（`hw-genie library sync` / `library status`。未取得 ID は ID 表示へフォールバック）。`data/library.json` は git 管理し、必要時に手動同期して差分をコミットします。[library](.agents/skills/library/SKILL.md)
 - **Guild Chat**: ギルドチャット、Area of Conquest（AoC）、個人チャット（PM）の履歴を表形式と要約で表示（`--type` / `--count` / `--raw` / `--json`）。[guild-chat](.agents/skills/guild-chat/SKILL.md) / [docs/api/CHAT_API.md](docs/api/CHAT_API.md)
 - **Challenge**: 個人チャットのフレンドリーチャレンジ送信・承諾・バトル（送信側・受信側のどちらでも可、`messageId` 自動特定、`multi challenge` 一括実行）。[challenge](.agents/skills/challenge/SKILL.md) / [docs/api/CHAT_API.md](docs/api/CHAT_API.md)
 - **Titan Arena (ToE)**（開発中・実験的）: 状態確認は API のみ。Raid 攻略（`--engine hybrid`）・個別戦（`--engine live`）は Dev userscript（auth-server + ToE ブリッジ）が必要で、**通常版 userscript では動作しません**。v302 以降の個別戦/壁はゲームクライアントでの実戦が必要で、API 単独では攻略できません。Dev 版の干渉リスクは [Dev userscript（ToE / Invasion 自動化・Web Gift 自動受取用・開発中）](#dev-userscript) を参照してください。[titan-arena](.agents/skills/titan-arena/SKILL.md) / [docs/api/GUILD_API.md#titan-arena-toe](docs/api/GUILD_API.md#titan-arena-toe)
@@ -78,7 +78,7 @@ uv sync --locked
 ```
 
 - Turso を使う場合（リモート URL 形式の `DATABASE_URL` + `TURSO_REMOTE_ONLY=true`、ローカル `DATABASE_URL` + `TURSO_SYNC_URL` + `TURSO_REMOTE_ONLY=true`、またはローカル `DATABASE_URL` + `TURSO_SYNC_URL` の opt-in レプリカ構成）や、環境変数を `.env` で設定したい場合は `cp .env.example .env` で作成します（`.env` は git 管理外）。plain local SQLite だけなら `.env` なしでも動きます。ホスト実行時は `.env` がシェル環境変数より優先されますが、Docker Compose の `${VAR}` 補間では逆にシェル環境変数が `.env` より優先されるため、Compose 利用時は同じキーをシェルに残さないでください（または `.env` と一致させてください）。Docker Compose で `.env` の値がコンテナへ渡るのは、`docker-compose.yml` の `environment` で `${VAR}` 補間している変数のみです（`HW_GENIE_AUTH_PORT: 8765` のような固定値は `docker-compose.yml` の編集が必要）。`HWGENIE_TZ` 等を追加する場合は `HWGENIE_TZ: ${HWGENIE_TZ:-}` のように補間で追加するか、ホスト直接実行時に `.env` を使ってください。
-- `data/` はリポジトリに含まれるので事前作成は不要です（DB・ログ・セッション等の中身は git 管理外）。
+- `data/` はリポジトリに含まれるので事前作成は不要です。DB・ログ・セッション等のランタイムデータは未追跡（git 管理外）ですが、Library キャッシュの `data/library.json` は git 追跡され checkout に含まれます（更新は手動同期＋差分コミット運用。[Library マスタを同期](#4-library-マスタを同期推奨)）。
 - 既存の `.venv` が古い Python のままの場合は、一度 `.venv` を削除してから `uv sync --locked` を実行してください（`.github/scripts` のテストも含めた同期は[検証](#検証)を参照）。`.python-version`（3.15）は Nix の `python315` と揃えるため minor 固定です。CLI リファレンスの生成・検証は CI と同じ Python 3.15.3 で行います。ローカルで再生成する場合は `uv run --isolated --python 3.15.3 --locked python .github/scripts/generate_cli_reference.py` を実行してください（メインの `.venv` は置き換えません）。生成・検証には Python 3.15.3 が必須で、3.15.3 以外の Python で実行すると exit 2 で失敗します。
 - 手動の curl 認証だけを使う場合は、手順2・3（認証サーバーと Userscript）をスキップし、必要なら手順4の Library 同期を行ってから[認証方法](#認証方法)へ進んでください。
 
@@ -137,7 +137,7 @@ ToE の実戦（`--engine hybrid` / `--engine live`）と Invasion のボス戦�
 
 ### 4. Library マスタを同期（推奨）
 
-アイテム名・ヒーロー名・スキル名を CLI 表示に出すため、ゲームマスタの名称キャッシュを作成します。ゲームページのブラウザ DevTools で `window.NXFlashVars.index_url` を確認し、`lib_index` と `locales_index` の URL を指定して同期します（キャッシュは `data/library.json`、Turso には同期しません）。
+アイテム名・ヒーロー名・スキル名を CLI 表示に出すため、ゲームマスタの名称キャッシュを作成します。ゲームページのブラウザ DevTools で `window.NXFlashVars.index_url` を確認し、`lib_index` と `locales_index` の URL を指定して同期します（キャッシュは `data/library.json` として git 管理し、Turso には同期しません。定期自動更新は行わず、必要時に手動で同期して差分をコミットしてください）。
 
 ```bash
 uv run hw-genie library sync \
@@ -149,7 +149,7 @@ uv run hw-genie library status
 
 - Docker Compose の場合は `docker compose run --rm cli hw-genie library sync ...` で同じ操作ができ、`./data` にキャッシュが保存されます。
 - ゲーム更新で index hash が変わった場合は新しい URL で再実行してください。未同期でも ID 表示で動作します。
-- 取得元は `data/library.json` に保存されるため、URL が有効な間は `uv run hw-genie library sync` だけで再同期できます。
+- 取得元は `data/library.json` に保存されるため、URL が有効な間は `uv run hw-genie library sync` だけで再同期できます。`data/library.json` は 1 行の minified JSON なので、整形して差分を確認してからコミットしてください（例: `diff -u <(git show HEAD:data/library.json | python3 -m json.tool) <(python3 -m json.tool data/library.json)`）。
 
 ### 5. 動作確認と最初の実行
 
@@ -180,7 +180,7 @@ uv run hw-genie multi seers-game --dry-run
 uv run hw-genie multi invasion --dry-run
 uv run hw-genie multi power-tournament --dry-run
 uv run hw-genie multi consumable --dry-run
-uv run hw-genie multi fats-wish --dry-run
+uv run hw-genie multi fates-wish --dry-run
 uv run hw-genie multi skill-up --dry-run
 uv run hw-genie multi challenge --dry-run
 uv run hw-genie multi gift-up --dry-run
@@ -325,7 +325,7 @@ uv sync --locked
 
 ### worktree での開発
 
-`git worktree` の作業ツリーには `.env` / `.envrc` / `.venv` / `data/` の中身など未追跡・gitignore 対象がありません。そのため Nix / direnv 環境の `uv` や `hw-genie` はそのままでは使えません。worktree のルートで次を実行すると、main worktree の設定を引き継ぎつつ worktree 専用の `.venv` を準備します。
+`git worktree` の作業ツリーには `.env` / `.envrc` / `.venv` / `data/` 内の未追跡・gitignore 対象（DB・ログ・セッション等のランタイムデータ）がありません。一方で `data/library.json` は git 追跡されているため、worktree の checkout にも含まれます（更新は手動同期＋差分コミット運用）。そのため Nix / direnv 環境の `uv` や `hw-genie` はそのままでは使えません。worktree のルートで次を実行すると、main worktree の設定を引き継ぎつつ worktree 専用の `.venv` を準備します。
 
 ```bash
 ./scripts/setup_worktree.sh
@@ -400,8 +400,8 @@ uv run hw-genie multi full
   別ディレクトリから呼ぶ場合は `-f <repo>/docker-compose.yml` を指定します（例: `hwgenie() { docker compose -f /path/to/HW-Genie/docker-compose.yml run --rm cli hw-genie "$@"; }`）。
 - Compose の環境変数は、`.env` の値をコンテナへ渡すには `docker-compose.yml` 側で `${VAR}` 補間が必要です。DB 接続系の共通環境変数（`auth-server` も使用）は `x-db-env`、`cli` 固有の環境変数（`HW_MAX_PARALLEL` / `HWGENIE_*` 等）は `cli.environment` に追加してください。`${VAR}` 補間しない固定値はそのままコンテナへ渡ります。`cli` は `TURSO_SYNC_INTERVAL` を無効化しています。コンテナ内から認証サーバーへ接続するコマンド（`multi toe` の `--engine hybrid` / `--engine live` や `multi invasion` の `--engine hybrid` 等）は `--auth-server-url http://auth-server:8765` を指定します。
 - `multi daily` / `multi full` はステータス取得を1回に集約し（クエストのギルド日付境界判定にも再利用）、ソウルストーン換金もクエスト後に1回だけ実行します。クエスト・換金前に取得した有効なステータスは終了時に全アカウント分をまとめて DB へ保存し、`auth --list` の表示にも反映されます（ステータス取得に失敗したアカウント、無効なステータスのアカウント、またはルーチンが失敗・中断したアカウント（途中キャンセルを含む）は旧値のままで、`Last update` は保存時刻。保存に失敗してもルーチン自体は成功扱い）。`full` は `DEFAULT_HERO_MISSION_IDS`（54件）のヒーローレイドを1回実行し、ヒーローソウル・ソウルショップ非ヒーロー・ペットポーション・タウン固定枠を1回のショップでまとめて購入します。
-- その他の単機能モード: `multi quests`（デイリークエスト自動完了のみ。daily / full は実行後に各アカウントの `quest_defaults.enabled` クエストと `guild_glyph_defaults.enabled` のグリフ強化を自動実行します）、`multi asgard-shop`（Osh / Maestro 週を自動判定）、`multi asgard-raid`（登録済みチームを slot 順に実行し週次ランキング報酬を受取。攻撃回数を消費するため **`--yes` 必須**。`--dry-run`・キャンセル時の報酬取扱い等の詳細は [asgard-raid](.agents/skills/asgard-raid/SKILL.md) を参照）、`multi arena-watch`（保存済み候補を監視し out-of-band のときだけ攻撃。既定 dry-run、`--execute` 時は **`--yes` 必須**）、`multi seers-game`、`multi fats-wish`、`multi invasion`、`multi power-tournament`、`multi consumable`、`multi battle`、`multi toe`、`multi web-gift`、`multi challenge`（各アカウントから実メッセージを送るため **`--yes` 必須**）、`multi gift-up` / `multi gift-reset` / `multi skill-up`（書き込みは **`--yes` 必須**）。各モードのオプション・exit 条件は該当スキル（[quest-status](.agents/skills/quest-status/SKILL.md)、[asgard-shop](.agents/skills/asgard-shop/SKILL.md)、[asgard-raid](.agents/skills/asgard-raid/SKILL.md)、[arena](.agents/skills/arena/SKILL.md)、[seers-game](.agents/skills/seers-game/SKILL.md)、[fats-wish](.agents/skills/fats-wish/SKILL.md)、[invasion](.agents/skills/invasion/SKILL.md)、[power-tournament](.agents/skills/power-tournament/SKILL.md)、[web-gift](.agents/skills/web-gift/SKILL.md)、[consumable](.agents/skills/consumable/SKILL.md)、[titan-arena](.agents/skills/titan-arena/SKILL.md)、[challenge](.agents/skills/challenge/SKILL.md)、[element-gift](.agents/skills/element-gift/SKILL.md)、[hero-skill](.agents/skills/hero-skill/SKILL.md)）を参照してください。
-- `multi <mode> --dry-run`: 対応は `quests` / `consumable` / `seers-game` / `fats-wish` / `invasion` / `power-tournament` / `web-gift` / `gift-up` / `gift-reset` / `skill-up` / `challenge` / `asgard-raid` / `arena-watch` のみ。`daily` / `full` / `asgard-shop` / `toe` / `battle` では exit 2。
+- その他の単機能モード: `multi quests`（デイリークエスト自動完了のみ。daily / full は実行後に各アカウントの `quest_defaults.enabled` クエストと `guild_glyph_defaults.enabled` のグリフ強化を自動実行します）、`multi asgard-shop`（Osh / Maestro 週を自動判定）、`multi asgard-raid`（登録済みチームを slot 順に実行し週次ランキング報酬を受取。攻撃回数を消費するため **`--yes` 必須**。`--dry-run`・キャンセル時の報酬取扱い等の詳細は [asgard-raid](.agents/skills/asgard-raid/SKILL.md) を参照）、`multi arena-watch`（保存済み候補を監視し out-of-band のときだけ攻撃。既定 dry-run、`--execute` 時は **`--yes` 必須**）、`multi seers-game`、`multi fates-wish`、`multi invasion`、`multi power-tournament`、`multi consumable`、`multi battle`、`multi toe`、`multi web-gift`、`multi challenge`（各アカウントから実メッセージを送るため **`--yes` 必須**）、`multi gift-up` / `multi gift-reset` / `multi skill-up`（書き込みは **`--yes` 必須**）。各モードのオプション・exit 条件は該当スキル（[quest-status](.agents/skills/quest-status/SKILL.md)、[asgard-shop](.agents/skills/asgard-shop/SKILL.md)、[asgard-raid](.agents/skills/asgard-raid/SKILL.md)、[arena](.agents/skills/arena/SKILL.md)、[seers-game](.agents/skills/seers-game/SKILL.md)、[fates-wish](.agents/skills/fates-wish/SKILL.md)、[invasion](.agents/skills/invasion/SKILL.md)、[power-tournament](.agents/skills/power-tournament/SKILL.md)、[web-gift](.agents/skills/web-gift/SKILL.md)、[consumable](.agents/skills/consumable/SKILL.md)、[titan-arena](.agents/skills/titan-arena/SKILL.md)、[challenge](.agents/skills/challenge/SKILL.md)、[element-gift](.agents/skills/element-gift/SKILL.md)、[hero-skill](.agents/skills/hero-skill/SKILL.md)）を参照してください。
+- `multi <mode> --dry-run`: 対応は `quests` / `consumable` / `seers-game` / `fates-wish` / `invasion` / `power-tournament` / `web-gift` / `gift-up` / `gift-reset` / `skill-up` / `challenge` / `asgard-raid` / `arena-watch` のみ。`daily` / `full` / `asgard-shop` / `toe` / `battle` では exit 2。
 - 呼び出し形式: `hw-genie multi <mode> [accounts...] [mode-options] [--parallel N] [--debug] [--quiet]`（例: `hw-genie multi toe --engine live --parallel 1 Alice`、`hw-genie multi daily Alice --iterations 5`）。`<mode>` は必須で18モードのいずれか、モード固有オプションはモードより後ろに置きます。`--parallel` / `--debug` / `--quiet` はモードの前後どちらに置いても構いません（正規形はモード後）。ロングオプションは完全な綴りで記述します（省略形は受け付けません）。モード省略（裸の `multi`）、モード固有オプションの前置、および他のモードのオプションは起動前にエラー（exit 2）になります。
 - 並列度（`--parallel` / `HW_MAX_PARALLEL`）: `--parallel` 明示時はそちらが優先され、`HW_MAX_PARALLEL` は `--parallel` 未指定時のみ使われます。`multi asgard-raid` は常に `HW_MAX_PARALLEL` を参照せず、`--parallel` 未指定時は常に逐次（1）です。`multi asgard-raid` の実実行では `--parallel N`（2以上）明示時のみ並列（1は逐次）、`multi asgard-raid` の `--dry-run` では1以上の指定値を無視して常に逐次、`multi asgard-raid` は実実行・`--dry-run` を問わず `--parallel` 1未満を exit 2 とします。`multi asgard-raid` 以外の実実行では、`--parallel` 未指定時は `HW_MAX_PARALLEL`（0 以下 / 未設定 = アカウント数 = 事実上無制限）、`--parallel` 指定時はその値（0 以下は unbounded）を同時実行数として使います。`multi arena-watch --dry-run` は `--parallel`（未指定なら `HW_MAX_PARALLEL`）を尊重し、dry-run 対応モードのうち `arena-watch` 以外はすべて逐次です（`asgard-raid` は `--parallel` 1未満を exit 2 とし、その他は指定値を無視して常に1。詳細は各スキル、`asgard-raid` は [asgard-raid](.agents/skills/asgard-raid/SKILL.md) を参照）。
 - 週次自動化（cron / systemd timer など）の実行手順・終了コード・ログ確認は [asgard-raid スキルの週次自動化レシピ](.agents/skills/asgard-raid/SKILL.md#週次自動化レシピ) を参照してください（`multi asgard-raid --dry-run` → `multi asgard-raid --yes`、逐次実行を維持）。

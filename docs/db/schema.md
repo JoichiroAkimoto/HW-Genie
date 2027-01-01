@@ -188,7 +188,7 @@ Unique constraint: `(account_id, boss, slot)`
 | `id` | INTEGER | PK, AUTOINCREMENT | 内部ID |
 | `started_at` | DATETIME | NOT NULL | 実行開始時刻（UTC） |
 | `finished_at` | DATETIME | NOT NULL | 実行終了時刻（UTC） |
-| `mode` | VARCHAR | NOT NULL | ルーチン種別（`daily` / `full` / `quests` / `asgard-shop` / `asgard-raid` / `consumable` / `toe` / `seers-game` / `fats-wish` / `invasion` / `power-tournament` / `gift-up` / `gift-reset` / `skill-up` / `challenge` / `battle` / `arena-watch` / `web-gift`） |
+| `mode` | VARCHAR | NOT NULL | ルーチン種別（`daily` / `full` / `quests` / `asgard-shop` / `asgard-raid` / `consumable` / `toe` / `seers-game` / `fates-wish` / `invasion` / `power-tournament` / `gift-up` / `gift-reset` / `skill-up` / `challenge` / `battle` / `arena-watch` / `web-gift`） |
 | `status` | VARCHAR | NOT NULL | `ok` / `failed`（通常完了経路では `summarize` の失敗件数が 0 なら `ok`、1 以上なら `failed`。協調キャンセル経路は `accounts[].ok` の集計、キャプチャ内・サマリー構築中の例外はアカウント結果に関わらず `failed`。`accounts[].interrupted` は協調キャンセル影響の有無で `ok` とは独立に決まる。モード別の詳細は [architecture.md](../architecture.md) と [asgard-raid SKILL](../../.agents/skills/asgard-raid/SKILL.md) を参照） |
 | `exit_code` | INTEGER | | `run_logs` に記録する終了コード（通常完了経路・協調キャンセル経路では失敗なし 0 / 失敗あり 1、例外経路では `SystemExit` の整数コード / 非整数の `SystemExit` は 1 に正規化 / `KeyboardInterrupt` は 130 / その他の例外は 1） |
 | `accounts` | JSON | NOT NULL | アカウント別結果 `[{account, ok, error, interrupted, warnings?}]`（`error` は失敗理由、`interrupted` は協調キャンセルの影響を受けたか、`warnings` は非致命警告の件数。`warnings` は現在 `battle` モードの部分失敗・パース不能/取り込みスキップ時のみ付き、`ok` は true のまま）。通常完了・協調キャンセル経路でサマリー構築に失敗した場合は全アカウントを `ok: false` として `error` に失敗理由を記録する。外側例外処理中はサマリー構築成功なら通常の `_build_run_log_summary` 結果、失敗なら全アカウントを `ok: false` として `error` に元例外の要約を記録する |

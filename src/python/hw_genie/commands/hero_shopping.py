@@ -226,7 +226,7 @@ def run_hero_shopping(
         if verbose:
             print(f"{Emojis.INFO}No items to purchase at this time.", flush=True)
         else:
-            print(f"{Emojis.INFO}Shopping: nothing to buy", flush=True)
+            print(f"{Emojis.SHOPPING}Shopping: nothing to buy", flush=True)
     else:
         total_souls_bought = 0
         skipped_shops_due_to_funds = set()
@@ -284,7 +284,7 @@ def run_hero_shopping(
                 error_name = res.error_name or "unknown"
                 if verbose:
                     print(f"  Result: {Emojis.ERROR}Failed ({error_name})", flush=True)
-                else:
+                elif error_name != ErrorName.NOT_ENOUGH:
                     print(f"{Emojis.ERROR}Shopping failed: {item.label} ({error_name})", flush=True)
                 results.append(ShopResult(action=item.label, status=ResponseStatus.ERROR, error=error_name))
                 if error_name == ErrorName.NOT_ENOUGH:
@@ -301,7 +301,17 @@ def run_hero_shopping(
                 print(f"  {Emojis.WARNING}Shopping stopped early (cancelled).", flush=True)
         else:
             bought = sum(1 for r in results if r.status == ResponseStatus.SUCCESS)
-            failed = sum(1 for r in results if r.status != ResponseStatus.SUCCESS)
+            not_enough = sum(
+                1
+                for r in results
+                if r.status != ResponseStatus.SUCCESS and r.error == ErrorName.NOT_ENOUGH
+            )
+            failed = sum(
+                1
+                for r in results
+                if r.status != ResponseStatus.SUCCESS and r.error != ErrorName.NOT_ENOUGH
+            )
+            not_enough_note = f", {not_enough} NotEnough" if not_enough else ""
             cancelled_note = " (cancelled)" if cancelled else ""
             names_note = ""
             if has_resolved_names and bought_breakdown:
@@ -309,7 +319,7 @@ def run_hero_shopping(
                     f"{name} x{qty}" for name, qty in sorted(bought_breakdown.items())
                 )
             print(
-                f"{Emojis.FINISH}Shopping: {bought} bought, {failed} failed "
+                f"{Emojis.SHOPPING}Shopping: {bought} bought, {failed} failed{not_enough_note} "
                 f"({total_souls_bought} hero soul(s)){cancelled_note}{names_note}",
                 flush=True,
             )

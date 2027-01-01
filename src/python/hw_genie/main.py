@@ -954,14 +954,14 @@ def cmd_seers_game(args: argparse.Namespace) -> None:
         )
 
 
-def cmd_fats_wish(args: argparse.Namespace) -> None:
-    """Fats' Wish の Wish Coin spin と Treasure of Fate をすべて実行する"""
-    from hw_genie.commands.fats_wish import run_fats_wish
+def cmd_fates_wish(args: argparse.Namespace) -> None:
+    """Fate's Wish の Wish Coin spin と Treasure of Fate をすべて実行する"""
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     account = resolve_account(args.account)
     headers = _ensure_session(args, account)
     client = HWClient(headers)
-    result = run_fats_wish(
+    result = run_fates_wish(
         client,
         dry_run=bool(args.dry_run),
         account_alias=account,
@@ -969,8 +969,8 @@ def cmd_fats_wish(args: argparse.Namespace) -> None:
     if result.is_failure:
         reason = result.error or result.last_error
         if reason:
-            raise HWCliError(f"Fats' Wish failed: {reason}")
-        raise HWCliError(f"Fats' Wish failed: {result.failed} operation(s) failed")
+            raise HWCliError(f"Fate's Wish failed: {reason}")
+        raise HWCliError(f"Fate's Wish failed: {result.failed} operation(s) failed")
 
 
 def cmd_invasion(args: argparse.Namespace) -> None:
@@ -2595,7 +2595,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         challenge_routine,
         consumable_routine,
         daily_routine,
-        fats_wish_routine,
+        fates_wish_routine,
         full_routine,
         gift_reset_routine,
         gift_up_routine,
@@ -2615,7 +2615,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         summarize_battle,
         summarize_challenge,
         summarize_consumable,
-        summarize_fats_wish,
+        summarize_fates_wish,
         summarize_gift,
         summarize_invasion,
         summarize_power_tournament,
@@ -2654,7 +2654,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         "quests",
         "consumable",
         "seers-game",
-        "fats-wish",
+        "fates-wish",
         "invasion",
         "gift-up",
         "gift-reset",
@@ -2667,7 +2667,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
     ) and dry_run:
         print(
             "Error: --dry-run is only supported with the 'quests', 'consumable', 'seers-game', "
-            "'fats-wish', 'invasion', 'gift-up', 'gift-reset', 'skill-up', 'challenge', 'asgard-raid', "
+            "'fates-wish', 'invasion', 'gift-up', 'gift-reset', 'skill-up', 'challenge', 'asgard-raid', "
             "'power-tournament', 'arena-watch' and 'web-gift' modes "
             "(daily/full/asgard-shop/toe/battle routines always execute their operations).",
             file=sys.stderr,
@@ -2816,8 +2816,8 @@ def cmd_multi(args: argparse.Namespace) -> None:
         )
         # dry-run は read-only の計画表示のため逐次実行
         max_parallel = 1 if dry_run else args.parallel
-    elif mode == "fats-wish":
-        routine = partial(fats_wish_routine, dry_run=dry_run)
+    elif mode == "fates-wish":
+        routine = partial(fates_wish_routine, dry_run=dry_run)
         # dry-run は read-only の計画表示のため逐次実行
         max_parallel = 1 if dry_run else args.parallel
     elif mode == "invasion":
@@ -3175,8 +3175,8 @@ def cmd_multi(args: argparse.Namespace) -> None:
                     failed = summarize_asgard_raid(results.items(), dry_run=dry_run)
                 elif mode == "seers-game":
                     failed = summarize_seers_game(results.items(), dry_run=dry_run)
-                elif mode == "fats-wish":
-                    failed = summarize_fats_wish(results.items(), dry_run=dry_run)
+                elif mode == "fates-wish":
+                    failed = summarize_fates_wish(results.items(), dry_run=dry_run)
                 elif mode == "invasion":
                     failed = summarize_invasion(results.items(), dry_run=dry_run)
                 elif mode == "power-tournament":
@@ -3465,18 +3465,18 @@ def _run_log_account_failure(
                 return f"seers-game failed: {result.last_error}"
             return None
         return "seers-game result unavailable"
-    if mode == "fats-wish":
-        from hw_genie.commands.fats_wish import FatsWishResult
+    if mode == "fates-wish":
+        from hw_genie.commands.fates_wish import FatesWishResult
 
-        if isinstance(result, FatsWishResult):
+        if isinstance(result, FatesWishResult):
             if result.error:
                 return result.error
             if result.failed:
                 if result.last_error:
-                    return f"fats-wish failed: {result.last_error}"
+                    return f"fates-wish failed: {result.last_error}"
                 return f"{result.failed} operation(s) failed"
             return None
-        return "fats-wish result unavailable"
+        return "fates-wish result unavailable"
     if mode == "invasion":
         from hw_genie.commands.invasion import InvasionResult
 
@@ -3924,7 +3924,7 @@ _MULTI_MODES = (
     "consumable",
     "toe",
     "seers-game",
-    "fats-wish",
+    "fates-wish",
     "invasion",
     "power-tournament",
     "web-gift",
@@ -4251,6 +4251,62 @@ def _did_you_mean(message: str, parser: argparse.ArgumentParser) -> str | None:
     return None
 
 
+def _normalize_fates_wish_alias(argv: list[str]) -> list[str]:
+    """Normalize the legacy ``fats-wish`` spelling at command/multi-mode positions.
+
+    Only the top-level command token (after leading global options) and the
+    mode token after ``multi`` (after multi options) are rewritten. Account
+    names, option values and positional arguments are left untouched.
+    """
+    result = list(argv)
+    i = 0
+    while i < len(result):
+        tok = result[i]
+        if tok == "--":
+            # After ``--`` the next token is the command positional even if it
+            # starts with ``-``; stop skipping leading options.
+            i += 1
+            break
+        if tok in ("-a", "--account"):
+            i += 2
+            continue
+        if (
+            tok in ("--debug", "--quiet", "-h", "--help", "--version")
+            or tok.startswith("--account=")
+            or (tok.startswith("-a") and len(tok) > 2)
+        ):
+            i += 1
+            continue
+        break
+    if i >= len(result):
+        return result
+    if result[i] == "fats-wish":
+        result[i] = "fates-wish"
+        return result
+    if result[i] != "multi":
+        return result
+    j = i + 1
+    while j < len(result):
+        tok = result[j]
+        if tok == "--":
+            j += 1
+            break
+        if tok in ("--parallel", "-p"):
+            j += 2
+            continue
+        if (
+            tok in ("--debug", "--quiet", "-h", "--help")
+            or tok.startswith("--parallel=")
+            or (tok.startswith("-p") and len(tok) > 2)
+        ):
+            j += 1
+            continue
+        break
+    if j < len(result) and result[j] == "fats-wish":
+        result[j] = "fates-wish"
+    return result
+
+
 def _set_argv_tree(parser: argparse.ArgumentParser, argv: list[str], root: argparse.ArgumentParser) -> None:
     setattr(parser, "_hwgenie_argv", argv)
     setattr(parser, "_hwgenie_root", root)
@@ -4274,6 +4330,7 @@ class _ArgumentParser(argparse.ArgumentParser):
         argv = list(sys.argv[1:]) if args is None else list(args)
         if argv and argv[0] == "help":
             argv = [*argv[1:], "--help"]
+        argv = _normalize_fates_wish_alias(argv)
         argv = _reorder_multi_accounts(argv, self)
         _set_argv_tree(self, argv, self)
         parsed = super().parse_args(argv, namespace)
@@ -4923,21 +4980,21 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_common_options(p_seers)
     p_seers.set_defaults(func=cmd_seers_game)
 
-    # Fats' Wish (Wheel of Fortune): spin Wish Coins + Treasure of Fate
-    p_fats = _subparser(
+    # Fate's Wish (Wheel of Fortune): spin Wish Coins + Treasure of Fate
+    p_fates = _subparser(
         subparsers,
-        "fats-wish",
+        "fates-wish",
         help="Spin all Wish Coins and play all Treasure of Fate games",
         description="Spin all Wish Coins (up to 10 per request) and complete all Treasure of Fate games.\n--dry-run only shows state and balances.",
-        epilog='examples:\n  hw-genie fats-wish -a Alice --dry-run\n  hw-genie fats-wish -a Alice',
+        epilog='examples:\n  hw-genie fates-wish -a Alice --dry-run\n  hw-genie fates-wish -a Alice',
     )
-    _execution_group(p_fats).add_argument(
+    _execution_group(p_fates).add_argument(
         "--dry-run",
         action="store_true",
         help="Show state/balances and the plan without spinning or playing",
     )
-    _add_common_options(p_fats)
-    p_fats.set_defaults(func=cmd_fats_wish)
+    _add_common_options(p_fates)
+    p_fates.set_defaults(func=cmd_fates_wish)
 
     # Invasion: clear chapter 1 via emblems, stall shop and battles
     p_inv = _subparser(
@@ -6504,22 +6561,22 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_multi_seers_game.set_defaults(func=cmd_multi)
 
-    p_multi_fats_wish = _subparser(
+    p_multi_fates_wish = _subparser(
         multi_sub,
-        "fats-wish",
+        "fates-wish",
         help="Spin all Wish Coins and play all Treasure of Fate games for each account",
         description="Spin all Wish Coins (up to 10 per request) and complete all Treasure of Fate games for each selected account.\n--dry-run only shows state and balances.",
-        epilog="examples:\n  hw-genie multi fats-wish --dry-run\n  hw-genie multi fats-wish Alice",
+        epilog="examples:\n  hw-genie multi fates-wish --dry-run\n  hw-genie multi fates-wish Alice",
     )
-    _execution_group(p_multi_fats_wish).add_argument(
+    _execution_group(p_multi_fates_wish).add_argument(
         "--dry-run",
         action="store_true",
         help="Show state/balances and the plan without spinning or playing",
     )
     _add_multi_common(
-        p_multi_fats_wish, parallel_help=_PARALLEL_HELP_DRY_RUN_SEQUENTIAL
+        p_multi_fates_wish, parallel_help=_PARALLEL_HELP_DRY_RUN_SEQUENTIAL
     )
-    p_multi_fats_wish.set_defaults(func=cmd_multi)
+    p_multi_fates_wish.set_defaults(func=cmd_multi)
 
     p_multi_invasion = _subparser(
         multi_sub,
@@ -6937,7 +6994,7 @@ def main(argv: Iterable[str] | None = None) -> None:
     effective_argv = list(sys.argv[1:]) if argv is None else list(argv)
     args = parser.parse_args(effective_argv)
     _normalize_parsed_args(args)
-    args._cli_argv = effective_argv
+    args._cli_argv = _normalize_fates_wish_alias(effective_argv)
     if not getattr(args, "command", None):
         parser.print_help()
         sys.exit(0)
@@ -6977,7 +7034,7 @@ def main(argv: Iterable[str] | None = None) -> None:
     from hw_genie.commands.arena import ArenaError
     from hw_genie.commands.asgard_raid import AsgardRaidError
     from hw_genie.commands.element_gift import GiftReadError
-    from hw_genie.commands.fats_wish import FatsWishReadError
+    from hw_genie.commands.fates_wish import FatesWishReadError
     from hw_genie.commands.hero_skill import SkillReadError
     from hw_genie.commands.seers_game import SeersGameReadError
     from hw_genie.core.battle_log import BattleLogError
@@ -7032,7 +7089,7 @@ def main(argv: Iterable[str] | None = None) -> None:
         GiftReadError,
         SkillReadError,
         SeersGameReadError,
-        FatsWishReadError,
+        FatesWishReadError,
         LibraryError,
     ) as e:
         print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
