@@ -54,12 +54,14 @@ RUNTIME_MODULES = (
     ("rich", "rich"),
     ("ijson", "ijson"),
     ("turso", "pyturso"),
+    ("turso_serverless", "turso-serverless"),
 )
 # .env.example の DB / Turso 関連キー。キー一覧はテストで .env.example と集合一致することを検証する。
 DEPENDENCY_ENV_KEYS = (
     "DATABASE_URL",
     "TURSO_SYNC_URL",
     "TURSO_AUTH_TOKEN",
+    "TURSO_REMOTE_ONLY",
     "TURSO_WRITE_REMOTE",
     "TURSO_READ_REMOTE",
     "TURSO_SYNC_INTERVAL",
@@ -313,14 +315,25 @@ def _capture_database_warnings() -> Iterator[list[str]]:
         logger.propagate = previous_propagate
 
 
+def _is_remote_only_db_url(db_url: str) -> bool:
+    scheme = db_url.split(":", 1)[0].strip().lower()
+    return scheme == "sqlite+turso_remote"
+
+
 def _resolve_local_db_path(db_url: str) -> Path | None:
-    """database と同じ規則でローカル DB ファイルパスを解決する。"""
+    """database と同じ規則でローカル DB ファイルパスを解決する。
+
+    リモート専用接続（``sqlite+turso_remote``）はローカル DB ファイルを
+    持たないため ``None`` を返す。
+    """
     from hw_genie.core.database import (
         _LOCAL_SQLITE_SCHEMES,
         _is_memory_database_url,
         _resolve_local_db_path as database_resolve,
     )
 
+    if _is_remote_only_db_url(db_url):
+        return None
     try:
         resolved = database_resolve(db_url)
     except ValueError:
@@ -824,11 +837,12 @@ def collect_checks(
                             except Exception as exc:
                                 config_checks.append(_db_config_error_check(exc, effective, stage="resolve"))
                 try:
-                    from hw_genie.core.database import _parse_sync_interval
+                    from hw_genie.core.database import _env_true, _parse_sync_interval
                 except Exception:
                     pass
                 else:
-                    _parse_sync_interval(effective.get("TURSO_SYNC_INTERVAL"))
+                    if not _env_true(effective, "TURSO_REMOTE_ONLY"):
+                        _parse_sync_interval(effective.get("TURSO_SYNC_INTERVAL"))
         except Exception as exc:
             if not config_checks:
                 config_checks.append(_db_config_error_check(exc, effective, stage="build"))
@@ -885,7 +899,16 @@ def collect_checks(
             )
         )
     elif read_path is None:
-        checks.append(Check("data/", "info", "インメモリ DB のためローカルファイルなし"))
+        if read_url is not None and _is_remote_only_db_url(read_url):
+            checks.append(
+                Check(
+                    "data/",
+                    "info",
+                    "リモート専用接続（TURSO_REMOTE_ONLY=true）のためローカルファイルなし（Turso へ直接 HTTP 接続）",
+                )
+            )
+        else:
+            checks.append(Check("data/", "info", "インメモリ DB のためローカルファイルなし"))
     else:
         checks.append(_check_data_path(read_path, writable))
 
@@ -899,13 +922,22 @@ def collect_checks(
                 )
             )
         elif write_path is None:
-            checks.append(
-                Check(
-                    "data/ (write)",
-                    "info",
-                    "インメモリ DB のためローカルファイルなし",
+            if _is_remote_only_db_url(write_url):
+                checks.append(
+                    Check(
+                        "data/ (write)",
+                        "info",
+                        "リモート専用接続（TURSO_REMOTE_ONLY=true）のためローカルファイルなし（Turso へ直接 HTTP 接続）",
+                    )
                 )
-            )
+            else:
+                checks.append(
+                    Check(
+                        "data/ (write)",
+                        "info",
+                        "インメモリ DB のためローカルファイルなし",
+                    )
+                )
         else:
             checks.append(_check_data_path(write_path, writable, name="data/ (write)"))
     elif read_url is not None and write_url is None:

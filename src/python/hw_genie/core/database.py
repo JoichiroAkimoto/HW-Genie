@@ -42,6 +42,8 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.schema import CreateIndex
 from sqlalchemy.sql import func
 from sqlalchemy.dialects import registry
+from sqlalchemy.dialects.sqlite.pysqlite import SQLiteDialect_pysqlite
+from sqlalchemy.pool import NullPool
 from turso import Error as TursoError
 from turso.sqlalchemy import TursoSyncDialect
 
@@ -68,11 +70,15 @@ _WAL_CONTENTION_MARKERS = (
     "database is busy",
 )
 
-# Substrings that identify a transient Turso Sync transport failure. The
-# sync engine reports HTTP/network errors (connection refused/reset, timeouts,
-# gateway failures) through its DatabaseError message. These are retried with
-# backoff like WAL contention. Keep markers lowercase; matching is
-# case-insensitive on the lowercased message.
+# Substrings that identify a transient Turso transport failure. Turso Sync
+# engines report HTTP/network errors (connection refused/reset, timeouts,
+# gateway failures) through an exception message, and turso_serverless
+# reports HTTP failures as ``HTTP status 503`` or Python HTTP client errors
+# such as ``Remote end closed connection without response`` /
+# ``Connection aborted.`` or ``ConnectionAbortedError(103, 'Software caused
+# connection abort')``. These are retried with backoff like WAL contention.
+# Keep markers lowercase; matching is case-insensitive on the lowercased
+# message.
 _SYNC_TRANSPORT_MARKERS = (
     "network error",
     "connection refused",
@@ -82,19 +88,32 @@ _SYNC_TRANSPORT_MARKERS = (
     "timed out",
     "timeout",
     "broken pipe",
+    "remote end closed connection",
+    "closed connection without response",
+    "incompleteread",
+    "connection abort",
+    "connectionabortederror",
+    "status=408",
     "status=429",
     "status=500",
     "status=502",
     "status=503",
     "status=504",
+    "http status 408",
+    "http status 429",
+    "http status 500",
+    "http status 502",
+    "http status 503",
+    "http status 504",
 )
 
 
 def is_sync_transport_error(exc: BaseException) -> bool:
-    """True when ``exc`` indicates a transient Turso Sync transport failure.
+    """True when ``exc`` indicates a transient Turso transport failure.
 
-    Remote sync requests (pull/push) fail with these errors when the network
-    is temporarily unavailable or the server returns a retryable status.
+    Covers both Turso Sync ``pull()``/``push()`` failures and remote-only
+    HTTP query failures when the network is temporarily unavailable or the
+    server returns a retryable status.
     """
     msg = str(exc).lower()
     return any(marker in msg for marker in _SYNC_TRANSPORT_MARKERS)
@@ -125,9 +144,12 @@ def is_transient_db_error(exc: BaseException) -> bool:
     """True when ``exc`` is a transient DB error worth retrying.
 
     Covers SQLite WAL single-writer contention (``wal_insert_begin failed`` /
-    ``database is locked``), transient Turso Sync transport failures
-    (network errors / retryable HTTP statuses), and transient DNS resolution
-    failures. All are resolved by retrying the operation.
+    ``database is locked``), transient Turso transport failures for both
+    Turso Sync ``pull()``/``push()`` and remote-only HTTP queries (network
+    errors / retryable HTTP statuses / dropped HTTP connections), and
+    transient DNS resolution failures. Retrying resolves these failures;
+    write operations in remote-only mode skip ambiguous transport retries
+    (see :func:`retry_on_wal_contention`).
     """
     return (
         is_wal_contention(exc)
@@ -208,9 +230,24 @@ def _has_configured_sync_replica(
         return False
 
 
+def _is_remote_only_configured(
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """True when ``TURSO_REMOTE_ONLY=true`` is configured."""
+    if env is None:
+        ensure_env_loaded()
+        env = os.environ
+    return _env_true(env, "TURSO_REMOTE_ONLY")
+
+
 _REPLICA_REBUILD_COMMAND = "hw-genie sync --rebuild"
 _REPLICA_REBUILD_GUIDANCE = (
     f"Rebuild it with `{_REPLICA_REBUILD_COMMAND}`."
+)
+_REMOTE_ONLY_SHARED_DB_GUIDANCE = (
+    "Repair the shared Turso database with `turso db shell <database>` "
+    "(or restore it from a backup) and restart HW-Genie; remote-only mode "
+    "has no local database file to restore or rebuild."
 )
 
 
@@ -222,11 +259,13 @@ def replica_recovery_guidance(
 ) -> str | None:
     """Return recovery guidance for stale/corrupt replica errors.
 
-    ``ReplicaRecoveryError`` always returns rebuild guidance. Marker-based
-    errors (raw driver/SQLAlchemy messages) also return rebuild guidance when
-    ``assume_replica`` is true or a Turso Sync replica is configured; corrupt
-    plain local SQLite gets restore-from-backup/recreate guidance without that
-    command. Returns ``None`` for unrelated errors.
+    ``ReplicaRecoveryError`` always returns rebuild guidance.
+    ``assume_replica=True`` forces rebuild guidance for marker-based errors
+    (raw driver/SQLAlchemy messages) before any environment check. Otherwise
+    marker-based errors return shared Turso DB repair guidance in remote-only
+    mode, rebuild guidance when a Turso Sync replica is configured, and
+    restore-from-backup/recreate guidance for corrupt plain local SQLite.
+    Returns ``None`` for unrelated errors.
     """
     if isinstance(exc, ReplicaRecoveryError):
         return _REPLICA_REBUILD_GUIDANCE
@@ -234,7 +273,14 @@ def replica_recovery_guidance(
     stale = is_stale_replica_error(exc)
     if not corrupt and not stale:
         return None
-    if assume_replica or _has_configured_sync_replica(env):
+    if assume_replica:
+        return _REPLICA_REBUILD_GUIDANCE
+    if env is None:
+        ensure_env_loaded()
+        env = os.environ
+    if _is_remote_only_configured(env):
+        return _REMOTE_ONLY_SHARED_DB_GUIDANCE
+    if _has_configured_sync_replica(env):
         return _REPLICA_REBUILD_GUIDANCE
     if corrupt:
         return (
@@ -319,26 +365,54 @@ def defer_sigint() -> Iterator[None]:
 T = TypeVar("T")
 
 
+def _should_retry_db_error(exc: BaseException, *, read_only: bool) -> bool:
+    """Decide whether ``exc`` should be retried for this operation type.
+
+    In remote-only mode, ambiguous transport failures (HTTP statuses, dropped
+    connections) are not retried for write/commit/migration operations because
+    the server may already have committed the statement; replaying it could
+    duplicate or conflict with the write. WAL contention and DNS resolution
+    failures happen before a request can reach the server and remain safe to
+    retry. Read-only operations retry transport failures as usual.
+    """
+    if not is_transient_db_error(exc):
+        return False
+    if read_only or not _is_remote_only_configured():
+        return True
+    return is_wal_contention(exc) or is_dns_error(exc)
+
+
 def retry_on_wal_contention(
     fn: Callable[[], T],
     *,
     attempts: int = 5,
     base_delay: float = 0.2,
     logger: logging.Logger | None = None,
+    read_only: bool = False,
 ) -> T:
     """Call ``fn`` (no args), retrying transient DB errors with backoff.
 
     NOTE: the name is historical — this helper no longer retries only WAL
-    contention. It retries any transient DB error: WAL single-writer
-    contention (``wal_insert_begin failed`` / ``database is locked``),
-    transient Turso Sync transport failures (network errors / retryable HTTP
-    statuses), and transient DNS resolution failures (``temporary failure in
-    name resolution`` / ``name or service not known`` / ...). Backoff is
-    ``base_delay * 2 ** (attempt - 1)`` with random jitter (0.5x-1.5x) so
-    multiple processes sharing the replica do not retry in lockstep and
-    re-collide. Non-transient exceptions propagate immediately; the last
-    exception is re-raised when all attempts are exhausted. Returns ``fn()``'s
-    value on success.
+    contention. It retries transient DB errors (see
+    :func:`is_transient_db_error`): WAL single-writer contention
+    (``wal_insert_begin failed`` / ``database is locked``), transient Turso
+    transport failures for both Turso Sync ``pull()``/``push()`` and
+    remote-only HTTP queries (network errors / retryable HTTP statuses /
+    dropped HTTP connections), and transient DNS resolution failures
+    (``temporary failure in name resolution`` / ``name or service not known``
+    / ...).
+
+    ``read_only=True`` marks a read operation. In remote-only mode,
+    write/commit/migration operations (the default ``read_only=False``) do not
+    retry ambiguous transport failures because the server may already have
+    committed the statement; WAL contention and DNS failures are still
+    retried, and read-only operations retry transport failures too.
+
+    Backoff is ``base_delay * 2 ** (attempt - 1)`` with random jitter
+    (0.5x-1.5x) so multiple processes sharing the replica do not retry in
+    lockstep and re-collide. Non-transient exceptions propagate immediately;
+    the last exception is re-raised when all attempts are exhausted. Returns
+    ``fn()``'s value on success.
 
     Each attempt runs under :func:`defer_sigint` so a Ctrl+C landing inside
     the native driver is delivered as a clean ``KeyboardInterrupt`` after
@@ -352,7 +426,10 @@ def retry_on_wal_contention(
             with defer_sigint():
                 return fn()
         except Exception as exc:
-            if not is_transient_db_error(exc) or attempt == attempts:
+            if (
+                not _should_retry_db_error(exc, read_only=read_only)
+                or attempt == attempts
+            ):
                 raise
             if logger is not None:
                 logger.warning(
@@ -367,7 +444,8 @@ def retry_on_wal_contention(
 
 
 # Backwards-compatible alias for the historical name (the helper now retries
-# any transient DB error, not just WAL contention).
+# any transient DB error, not just WAL contention). ``read_only`` and other
+# keyword arguments are forwarded unchanged.
 retry_on_transient_db_error = retry_on_wal_contention
 
 # Reentrant lock serialising every operation that WRITES into the shared local
@@ -730,6 +808,162 @@ class TursoReplicaDialect(TursoSyncDialect):
 # Register our lifecycle-aware dialect for the Turso Sync scheme. Programmatic
 # registration takes precedence over the stock pyturso entry point.
 registry.register("sqlite.turso_sync", __name__, "TursoReplicaDialect")
+
+
+# SQLAlchemy's pysqlite dialect uses ``sqlite_version_info`` for feature
+# gates; report the SQLite compatibility level provided by Turso
+# (>=3.47.0). Update both constants when Turso's SQLite compatibility changes.
+_TURSO_REMOTE_SQLITE_VERSION_INFO = (3, 47, 0)
+_TURSO_REMOTE_SQLITE_VERSION = "3.47.0"
+_DBAPI_EXCEPTION_NAMES = (
+    "Warning",
+    "Error",
+    "InterfaceError",
+    "DatabaseError",
+    "DataError",
+    "OperationalError",
+    "IntegrityError",
+    "InternalError",
+    "ProgrammingError",
+    "NotSupportedError",
+)
+
+
+class _TursoRemoteDBAPIShim:
+    """Minimal DBAPI module adapter for SQLAlchemy's pysqlite dialect.
+
+    ``turso_serverless`` exposes the DB-API exception hierarchy but lacks the
+    ``sqlite3`` module metadata (``sqlite_version_info`` and
+    ``sqlite_version``) SQLAlchemy reads during dialect init. The shim
+    supplies that metadata and uses the driver's exception classes when
+    present, falling back to ``sqlite3`` exceptions only when the driver lacks
+    them. Other attributes are delegated to the remote driver module.
+    """
+
+    sqlite_version_info = _TURSO_REMOTE_SQLITE_VERSION_INFO
+    sqlite_version = _TURSO_REMOTE_SQLITE_VERSION
+    apilevel = "2.0"
+    threadsafety = 1
+    paramstyle = "qmark"
+
+    def __init__(self, module: Any) -> None:
+        self._module = module
+        for name in _DBAPI_EXCEPTION_NAMES:
+            setattr(
+                self,
+                name,
+                getattr(module, name, getattr(sqlite3, name)),
+            )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._module, name)
+
+
+_remote_dbapi_cache: tuple[Any, _TursoRemoteDBAPIShim] | None = None
+_remote_dbapi_lock = threading.Lock()
+
+
+def _turso_remote_dbapi_shim() -> _TursoRemoteDBAPIShim:
+    """Return a cached DBAPI shim for the loaded ``turso_serverless`` module."""
+    global _remote_dbapi_cache
+    import turso_serverless  # type: ignore[import-untyped]
+
+    with _remote_dbapi_lock:
+        cached = _remote_dbapi_cache
+        if cached is None or cached[0] is not turso_serverless:
+            cached = (turso_serverless, _TursoRemoteDBAPIShim(turso_serverless))
+            _remote_dbapi_cache = cached
+        return cached[1]
+
+
+class TursoRemoteDialect(SQLiteDialect_pysqlite):
+    """Dialect for direct HTTP queries to a Turso database via turso-serverless.
+
+    Connections are stateless HTTP requests against ``remote_url`` and carry
+    their transaction state on the server, so there is no local file, replica
+    sync, or connection-level SQLite UDF setup.
+    """
+
+    supports_statement_cache = True
+
+    @classmethod
+    def import_dbapi(cls) -> Any:
+        return _turso_remote_dbapi_shim()
+
+    @classmethod
+    def get_pool_class(cls, url: URL) -> type[NullPool]:
+        # threadsafety=1 means the DBAPI module may be shared across threads
+        # but individual connections must not be reused across threads. Use
+        # NullPool so each checkout creates a fresh stateless HTTP session
+        # (and transactions reuse that connection only for their duration).
+        # This also avoids SingletonThreadPool for host-only URLs.
+        return NullPool
+
+    def on_connect(self) -> Callable[[Any], None]:
+        # The remote driver has no create_function(); HW-Genie does not use the
+        # regexp/floor UDFs that the stock pysqlite dialect installs.
+        return lambda conn: None
+
+    def create_connect_args(
+        self, url: URL
+    ) -> tuple[list[Any], dict[str, Any]]:
+        return [], {}
+
+    def connect(self, *cargs: Any, **cparams: Any) -> Any:
+        """Construct a remote DBAPI connection from connect arguments.
+
+        ``turso_serverless.connect`` only creates the HTTP session object; no
+        network I/O happens until a statement executes. Query-level retries
+        (``retry_on_wal_contention`` around DB operations) retry transient HTTP
+        failures such as ``HTTP status 503``.
+        """
+        params = dict(cparams)
+        remote_url = params.pop("remote_url", None)
+        if not remote_url:
+            raise ValueError(
+                "sqlite+turso_remote requires a remote_url connect argument"
+            )
+        token = params.pop("auth_token", None)
+        _unset = object()
+        isolation_level = params.pop("isolation_level", _unset)
+        if isolation_level is _unset:
+            isolation_level = "DEFERRED"
+        if params:
+            unexpected = ", ".join(sorted(params))
+            raise TypeError(
+                "Unexpected connect arguments for sqlite+turso_remote: "
+                f"{unexpected}"
+            )
+        dbapi = getattr(self, "dbapi", None) or self.import_dbapi()
+
+        return dbapi.connect(
+            remote_url,
+            auth_token=token,
+            isolation_level=isolation_level,
+        )
+
+    def is_disconnect(
+        self, e: Any, connection: Any, cursor: Any
+    ) -> bool:
+        """Treat driver closed-connection errors as pool disconnects.
+
+        ``turso_serverless`` raises
+        ``ProgrammingError("Cannot operate on a closed connection")`` while the
+        inherited pysqlite dialect checks sqlite3's closed-database message.
+        Only the DBAPI ``ProgrammingError`` class with those closed messages is
+        treated as a disconnect; other exception classes are not.
+        """
+        dbapi = getattr(self, "dbapi", None) or self.import_dbapi()
+        if not isinstance(e, dbapi.ProgrammingError):
+            return False
+        message = str(e).lower()
+        return (
+            "cannot operate on a closed connection" in message
+            or "cannot operate on a closed database" in message
+        )
+
+
+registry.register("sqlite.turso_remote", __name__, "TursoRemoteDialect")
 
 
 # Matches an auth_token (or authToken) query parameter anywhere in a logged
@@ -1135,9 +1369,9 @@ logger = logging.getLogger(__name__)
 class DatabaseConfig(TypedDict):
     """SQLAlchemy connect_args produced by ``build_database_config``.
 
-    Turso Sync replica engines carry ``remote_url`` and optionally
-    ``auth_token``; plain local SQLite engines carry ``check_same_thread`` and
-    ``timeout``.
+    Turso Sync replica and remote-only engines carry ``remote_url`` and
+    optionally ``auth_token``; plain local SQLite engines carry
+    ``check_same_thread`` and ``timeout``.
     """
 
     remote_url: NotRequired[str]
@@ -1148,6 +1382,14 @@ class DatabaseConfig(TypedDict):
 
 def _env_true(env: Mapping[str, str], key: str) -> bool:
     return env.get(key, "false").strip().lower() == "true"
+
+
+def _strip_or_none(value: str | None) -> str | None:
+    """Return ``value`` stripped, or ``None`` when unset/blank."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
 
 
 _URL_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+._-]*):(.*)$", re.DOTALL)
@@ -1299,7 +1541,7 @@ def _parse_remote_target(raw_url: str) -> tuple[str, str | None]:
     127.0.0.1 / ::1); non-loopback http is rejected. Query parameters
     ``auth_token`` / ``authToken`` and URL userinfo
     (``libsql://<token>@host``) are extracted as the token; ``secure=true`` and
-    other URL query parameters are dropped because Turso Sync takes the remote
+    other URL query parameters are dropped because the remote driver takes the
     endpoint and token separately.
     """
     # Remote URLs follow normal URL semantics where ``#`` begins a fragment.
@@ -1308,7 +1550,7 @@ def _parse_remote_target(raw_url: str) -> tuple[str, str | None]:
     scheme = parsed.scheme.lower()
     query = urllib.parse.parse_qs(parsed.query)
     token_values = query.get("auth_token") or query.get("authToken")
-    token = token_values[0] if token_values else None
+    token = _strip_or_none(token_values[0] if token_values else None)
 
     if scheme == "https":
         remote_scheme = "https"
@@ -1341,7 +1583,9 @@ def _parse_remote_target(raw_url: str) -> tuple[str, str | None]:
     if "@" in netloc:
         userinfo, netloc = netloc.rsplit("@", 1)
         if not token:
-            token = urllib.parse.unquote(userinfo.split(":", 1)[0])
+            token = _strip_or_none(
+                urllib.parse.unquote(userinfo.split(":", 1)[0])
+            )
     try:
         authority = urllib.parse.urlsplit(f"{remote_scheme}://{netloc}")
         hostname = authority.hostname
@@ -1633,6 +1877,28 @@ def _isolated_replica_path(base: Path, tag: str) -> Path:
     return base.with_name(f"{base.stem}.{tag}.db")
 
 
+def _is_turso_remote_url(db_url: str) -> bool:
+    return _parse_url_parts(db_url).scheme.lower() == "sqlite+turso_remote"
+
+
+def _build_remote_only_config(
+    remote_url: str, auth_token: str | None
+) -> tuple[str, DatabaseConfig]:
+    """Build the ``sqlite+turso_remote`` URL and connect args for HTTP mode.
+
+    The engine URL carries only the remote host/port/path so logs and error
+    messages never include the token; the endpoint and token are passed
+    separately as connect args.
+    """
+    parsed = _parse_url_parts(remote_url)
+    db_url = f"sqlite+turso_remote://{parsed.netloc}{parsed.path}"
+    connect_args: dict[str, Any] = {"remote_url": remote_url}
+    token = _strip_or_none(auth_token)
+    if token:
+        connect_args["auth_token"] = token
+    return db_url, cast(DatabaseConfig, connect_args)
+
+
 def _build_sync_replica_config(
     local_path: Path,
     remote_url: str,
@@ -1650,8 +1916,9 @@ def _build_sync_replica_config(
     if query:
         db_url += f"?{urllib.parse.urlencode(query)}"
     connect_args: dict[str, Any] = {"remote_url": remote_url}
-    if auth_token:
-        connect_args["auth_token"] = auth_token
+    token = _strip_or_none(auth_token)
+    if token:
+        connect_args["auth_token"] = token
     return db_url, cast(DatabaseConfig, connect_args)
 
 
@@ -1695,9 +1962,15 @@ def build_database_config(env: Mapping[str, str] | None = None) -> tuple[str, Da
     - Turso Sync replica: set ``TURSO_SYNC_URL`` (with ``TURSO_AUTH_TOKEN``)
       and a local ``DATABASE_URL`` path. The local file is a replica that pulls
       on connect and pushes after commit.
-    - Remote-only config: a remote ``DATABASE_URL`` (``sqlite+libsql://host``
-      or ``libsql://host``) also runs as a sync replica using an isolated local
-      cache file (``data/hw_genie.remote.db``) that pulls on every checkout.
+    - Remote ``DATABASE_URL`` (replica): a remote ``DATABASE_URL``
+      (``sqlite+libsql://host`` or ``libsql://host``) runs as a sync replica
+      using an isolated local cache file (``data/hw_genie.remote.db``) that
+      pulls on every checkout.
+    - True remote-only: ``TURSO_REMOTE_ONLY=true`` uses a direct HTTP
+      connection (``sqlite+turso_remote``) to the remote database with no local
+      file or sync replica. The remote target comes from a remote-URL
+      ``DATABASE_URL`` or else ``TURSO_SYNC_URL``; sync/read/write modifiers are
+      ignored.
     - ``TURSO_READ_REMOTE=true``: reads use an isolated replica file
       (``<stem>.remote.db``) with pull-on-checkout and no sharing with the main
       local replica file, avoiding cross-process WAL contention while keeping
@@ -1708,8 +1981,23 @@ def build_database_config(env: Mapping[str, str] | None = None) -> tuple[str, Da
         env = os.environ
 
     db_url = _normalize_url_scheme(env.get("DATABASE_URL", DEFAULT_DB_URL))
-    sync_url = env.get("TURSO_SYNC_URL")
-    auth_token = env.get("TURSO_AUTH_TOKEN")
+    sync_url = _strip_or_none(env.get("TURSO_SYNC_URL"))
+    auth_token = _strip_or_none(env.get("TURSO_AUTH_TOKEN"))
+
+    if _env_true(env, "TURSO_REMOTE_ONLY"):
+        remote_from_db_url = _remote_url_from_database_url(db_url)
+        if remote_from_db_url is not None:
+            remote_url, url_token = remote_from_db_url
+        elif sync_url:
+            remote_url, url_token = _parse_remote_target(sync_url)
+        else:
+            raise ValueError(
+                "TURSO_REMOTE_ONLY=true requires a remote Turso URL in "
+                "DATABASE_URL (libsql://..., https://..., or "
+                "sqlite+libsql://...) or TURSO_SYNC_URL."
+            )
+        token = url_token or auth_token
+        return _build_remote_only_config(remote_url, token)
 
     remote_from_db_url = _remote_url_from_database_url(db_url)
     if remote_from_db_url is not None:
@@ -1830,7 +2118,9 @@ def _build_write_config(
     read_config: tuple[str, DatabaseConfig],
 ) -> tuple[str, DatabaseConfig]:
     """Build the write config, reusing an already-built read config."""
-    sync_url = env.get("TURSO_SYNC_URL")
+    if _env_true(env, "TURSO_REMOTE_ONLY"):
+        return read_config
+    sync_url = _strip_or_none(env.get("TURSO_SYNC_URL"))
     if not sync_url or not _env_true(env, "TURSO_WRITE_REMOTE"):
         return read_config
     db_url = _normalize_url_scheme(env.get("DATABASE_URL", DEFAULT_DB_URL))
@@ -1840,7 +2130,7 @@ def _build_write_config(
         return read_config
 
     remote_url, url_token = _parse_remote_target(sync_url)
-    token = url_token or env.get("TURSO_AUTH_TOKEN")
+    token = url_token or _strip_or_none(env.get("TURSO_AUTH_TOKEN"))
     writer_path = _isolated_replica_path(
         _resolve_local_db_path(db_url), "write"
     )
@@ -1860,11 +2150,13 @@ def build_write_database_config(env: Mapping[str, str] | None = None) -> tuple[s
     (and without ``TURSO_READ_REMOTE=true``), writes go through an isolated
     writer replica file (``<stem>.write.db``, e.g.
     ``data/hw_genie.write.db``) that pushes every commit to the remote.
-    ``TURSO_READ_REMOTE=true`` or a remote ``DATABASE_URL`` already gives the
-    read engine an isolated replica file, so writes share that engine instead
-    (``TURSO_WRITE_REMOTE`` has no effect in those modes, and for a remote
-    ``DATABASE_URL`` ``TURSO_SYNC_URL`` is ignored too). Other cases reuse the
-    standard read config.
+    ``TURSO_READ_REMOTE=true``, a remote ``DATABASE_URL``, or
+    ``TURSO_REMOTE_ONLY=true`` already gives the read engine remote or
+    isolated behavior, so writes share that engine instead
+    (``TURSO_WRITE_REMOTE`` has no effect in those modes). For a remote
+    ``DATABASE_URL``, ``TURSO_SYNC_URL`` is ignored; in remote-only mode it is
+    used only as the target fallback when ``DATABASE_URL`` is not a remote
+    URL. Other cases reuse the standard read config.
     """
     if env is None:
         ensure_env_loaded()
@@ -2002,9 +2294,14 @@ def _create_runtime_engine(
     sync_interval: float | None = None,
 ) -> Engine:
     # pool_pre_ping: チェックアウト前に疎通確認し、死んだコネクションを自動破棄して
-    # 新規接続に切り替える。
+    # 新規接続に切り替える。リモート専用 HTTP 接続はコネクションを張り続けず、
+    # チェックアウトごとの SELECT 1 が余分な HTTP 往復になるうえ、ドライバが
+    # 失敗時にストリームをリセットするため無効にする。
+    is_remote_only = _is_turso_remote_url(db_url)
     engine = create_engine(
-        db_url, connect_args=connect_args, pool_pre_ping=True
+        db_url,
+        connect_args=connect_args,
+        pool_pre_ping=not is_remote_only,
     )
     dialect = getattr(engine, "dialect", None)
     if getattr(dialect, "_checkout_pull", False):
@@ -2020,8 +2317,12 @@ def get_engine() -> Engine:
         with _init_lock:
             if _engine is None:
                 db_url, connect_args = build_database_config()
-                sync_interval = _parse_sync_interval(
-                    os.environ.get("TURSO_SYNC_INTERVAL")
+                sync_interval = (
+                    None
+                    if _is_turso_remote_url(db_url)
+                    else _parse_sync_interval(
+                        os.environ.get("TURSO_SYNC_INTERVAL")
+                    )
                 )
                 _engine = _create_runtime_engine(
                     db_url, connect_args, sync_interval
@@ -2065,8 +2366,12 @@ def get_write_engine() -> Engine:
                         # isolated replica; share the read engine for writes too.
                         _write_engine = get_engine()
                     else:
-                        sync_interval = _parse_sync_interval(
-                            os.environ.get("TURSO_SYNC_INTERVAL")
+                        sync_interval = (
+                            None
+                            if _is_turso_remote_url(db_url)
+                            else _parse_sync_interval(
+                                os.environ.get("TURSO_SYNC_INTERVAL")
+                            )
                         )
                         _write_engine = _create_runtime_engine(
                             db_url, connect_args, sync_interval
@@ -2934,21 +3239,36 @@ def _column_is_numeric_readable(declared: str) -> bool:
 
 
 def _schema_meta_shape_error(
-    source: str, reason: str, *, shared: bool = False
+    source: str,
+    reason: str,
+    *,
+    shared: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> SchemaVersionError:
     """Build the error for a ``schema_meta`` table with an unusable shape.
 
-    ``shared`` selects the recovery hint: a replica/remote database is fixed on
-    the shared Turso primary and then pulled with ``hw-genie sync``, whereas a
-    plain local database must be restored or recreated.
+    ``shared`` selects the recovery hint: in remote-only mode
+    (``TURSO_REMOTE_ONLY=true``) the shared Turso database is repaired with
+    ``turso db shell`` and HW-Genie restarts (there is no local replica to
+    sync), a Turso Sync replica pulls the repaired shared database with
+    ``hw-genie sync``, and a plain local database must be restored or
+    recreated. ``env`` overrides ``os.environ`` for remote-only detection.
     """
     if shared:
-        hint = (
-            "Fix schema_meta on the shared database with `turso db shell "
-            "<database>` (recreate it as key VARCHAR PRIMARY KEY, value "
-            "VARCHAR), run `hw-genie sync`, then restart (see "
-            "docs/db/schema.md#スキーマバージョン)."
-        )
+        if _is_remote_only_configured(env):
+            hint = (
+                "Fix schema_meta on the shared Turso database with `turso db "
+                "shell <database>` (recreate it as key VARCHAR PRIMARY KEY, "
+                "value VARCHAR), then restart HW-Genie (see "
+                "docs/db/schema.md#スキーマバージョン)."
+            )
+        else:
+            hint = (
+                "Fix schema_meta on the shared database with `turso db shell "
+                "<database>` (recreate it as key VARCHAR PRIMARY KEY, value "
+                "VARCHAR), run `hw-genie sync`, then restart (see "
+                "docs/db/schema.md#スキーマバージョン)."
+            )
     else:
         hint = (
             "Restore this local database from a backup, or recreate it (see "
@@ -2963,7 +3283,13 @@ def _schema_meta_shape_error(
     )
 
 
-def _validate_schema_meta_rows(rows: Iterable[Sequence[Any]], source: str, *, shared: bool = False) -> None:
+def _validate_schema_meta_rows(
+    rows: Iterable[Sequence[Any]],
+    source: str,
+    *,
+    shared: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> None:
     """Reject a ``schema_meta`` shape that cannot store or read a version.
 
     ``rows`` are ``PRAGMA table_info(schema_meta)`` rows from the same
@@ -2976,8 +3302,10 @@ def _validate_schema_meta_rows(rows: Iterable[Sequence[Any]], source: str, *, sh
     version INSERT fails with ``datatype mismatch``), with a
     non-numeric-readable ``value``, or with another ``NOT NULL`` column that
     has no default (the version INSERT would fail). ``shared`` selects the
-    recovery hint. A table that does not exist yet (empty ``rows``) is the
-    normal "not initialised" case and is left to the version query.
+    recovery hint (Turso Sync replica sync vs remote-only shared DB repair vs
+    plain local restore/recreate). ``env`` overrides ``os.environ`` for
+    remote-only detection. A table that does not exist yet (empty ``rows``)
+    is the normal "not initialised" case and is left to the version query.
     """
     if not rows:
         return
@@ -2993,7 +3321,9 @@ def _validate_schema_meta_rows(rows: Iterable[Sequence[Any]], source: str, *, sh
         )
     key = columns.get("key")
     if key is None:
-        raise _schema_meta_shape_error(source, "has no 'key' column", shared=shared)
+        raise _schema_meta_shape_error(
+            source, "has no 'key' column", shared=shared, env=env
+        )
     key_type = key[1]
     if not _column_accepts_text_key(key_type):
         raise _schema_meta_shape_error(
@@ -3001,6 +3331,7 @@ def _validate_schema_meta_rows(rows: Iterable[Sequence[Any]], source: str, *, sh
             f"declares 'key' as {key_type!r}, which cannot hold the "
             "'version' text (use TEXT affinity or leave it untyped)",
             shared=shared,
+            env=env,
         )
     pk_columns = sorted(
         (entry[4], entry[0].lower())
@@ -3013,17 +3344,19 @@ def _validate_schema_meta_rows(rows: Iterable[Sequence[Any]], source: str, *, sh
                 source,
                 "does not declare 'key' as the PRIMARY KEY",
                 shared=shared,
+                env=env,
             )
         names = ", ".join(name for _position, name in pk_columns)
         raise _schema_meta_shape_error(
             source,
             f"declares a PRIMARY KEY over ({names}); only (key) is supported",
             shared=shared,
+            env=env,
         )
     value = columns.get("value")
     if value is None:
         raise _schema_meta_shape_error(
-            source, "has no 'value' column", shared=shared
+            source, "has no 'value' column", shared=shared, env=env
         )
     value_type = value[1]
     if not _column_is_numeric_readable(value_type):
@@ -3031,6 +3364,7 @@ def _validate_schema_meta_rows(rows: Iterable[Sequence[Any]], source: str, *, sh
             source,
             f"declares 'value' as a non-numeric type {value_type!r}",
             shared=shared,
+            env=env,
         )
     for name, _type, notnull, default, _pk in columns.values():
         if name.lower() in ("key", "value"):
@@ -3041,6 +3375,7 @@ def _validate_schema_meta_rows(rows: Iterable[Sequence[Any]], source: str, *, sh
                 f"has NOT NULL column {name!r} without a default; the "
                 "version INSERT would fail",
                 shared=shared,
+                env=env,
             )
 
 
@@ -3078,7 +3413,13 @@ def _is_schema_meta_missing_value_column(exc: BaseException) -> bool:
     )
 
 
-def _read_version_via(read: Callable[[], Any], *, source: str, shared: bool = False) -> int | None:
+def _read_version_via(
+    read: Callable[[], Any],
+    *,
+    source: str,
+    shared: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> int | None:
     """Run a version read with transient retries and missing-table handling.
 
     ``read`` is a zero-arg callable that acquires its own connection and
@@ -3087,7 +3428,8 @@ def _read_version_via(read: Callable[[], Any], *, source: str, shared: bool = Fa
     ``None`` (unknown), which the caller resolves per configuration (migrate a
     local file or fail closed for a remote primary). A ``schema_meta`` table
     without the ``value`` column is an unrecoverable shape and raises
-    ``SchemaVersionError`` naming ``source``; ``shared`` selects its hint.
+    ``SchemaVersionError`` naming ``source``; ``shared`` selects its hint and
+    ``env`` overrides ``os.environ`` for remote-only detection.
     """
 
     def _read() -> int:
@@ -3095,7 +3437,7 @@ def _read_version_via(read: Callable[[], Any], *, source: str, shared: bool = Fa
         return 0 if raw is None else int(raw)
 
     try:
-        return retry_on_wal_contention(_read, logger=logger)
+        return retry_on_wal_contention(_read, logger=logger, read_only=True)
     except SchemaVersionError:
         # A shape error cannot be fixed by retrying and must not be downgraded
         # to "unknown" (that would run migrations on every start).
@@ -3106,7 +3448,7 @@ def _read_version_via(read: Callable[[], Any], *, source: str, shared: bool = Fa
             return 0
         if _is_schema_meta_missing_value_column(exc):
             raise _schema_meta_shape_error(
-                source, "has no 'value' column", shared=shared
+                source, "has no 'value' column", shared=shared, env=env
             ) from exc
         logger.warning(
             "Failed to read the schema version from %s; the value is unknown, "
@@ -3330,10 +3672,10 @@ def _is_embedded_replica(engine: Engine) -> bool:
 def _engine_uses_shared_database(engine: Engine) -> bool:
     """True when ``engine``'s schema is owned by a shared/replica database.
 
-    A non-local engine and a Turso Sync replica both mirror a shared Turso
-    database, so a broken ``schema_meta`` must be repaired there and pulled
-    with ``hw-genie sync``. A plain local file has no shared owner and is
-    restored or recreated instead.
+    A non-local engine and a Turso Sync replica both mirror or directly use a
+    shared Turso database, so a broken ``schema_meta`` must be repaired there
+    (and pulled with ``hw-genie sync`` for a sync replica). A plain local file
+    has no shared owner and is restored or recreated instead.
     """
     if getattr(engine, "url", None) is None:
         return False
@@ -3575,7 +3917,7 @@ def _write_schema_version(engine: Engine, version: int) -> bool:
 
     The row is written with a plain DML upsert; a Turso Sync replica pushes it
     to the Turso primary on commit and other machines pick it up on their next
-    pull.
+    pull, while a remote-only engine writes directly to Turso.
     The upsert only raises the stored value (a NULL value counts as ``0``), so
     an older client cannot roll a newer schema version back. Returns ``True``
     when the value was stored and ``False`` on failure. The next start must
@@ -3600,8 +3942,8 @@ def _write_schema_version(engine: Engine, version: int) -> bool:
         retry_on_wal_contention(_write_maybe_locked, logger=logger)
     except Exception:
         logger.warning(
-            "Failed to persist schema version %d; the local snapshot is not "
-            "updated, so the migrations run again on the next start.",
+            "Failed to persist schema version %d; the stored schema version is "
+            "not updated, so the migrations run again on the next start.",
             version,
             exc_info=True,
         )

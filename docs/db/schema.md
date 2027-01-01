@@ -12,16 +12,20 @@ HW-Genie のデータベース構成と各テーブルの説明です。
 
 | 項目 | 値 |
 |------|-----|
-| DB エンジン | SQLite (Turso Sync レプリカ同期対応) |
-| ファイル | `data/hw_genie.db`（既定。パスは構成により異なる: ローカル `DATABASE_URL` はそのパス、リモート URL 形式は常に `data/hw_genie.remote.db`、`TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` は `<stem>.remote.db` / `<stem>.write.db`。詳細は本文参照） |
+| DB エンジン | SQLite (Turso Sync レプリカ同期 / turso-serverless 直接リモート接続対応) |
+| ファイル | `data/hw_genie.db`（既定。パスは構成により異なる: ローカル `DATABASE_URL` はそのパス、リモート URL 形式は常に `data/hw_genie.remote.db`、`TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` は `<stem>.remote.db` / `<stem>.write.db`。真のリモート専用接続 `TURSO_REMOTE_ONLY=true` はローカル DB ファイルを持たない。詳細は本文参照） |
 | クラウド | Turso `hw-genie-db`（opt-in） |
 | ORM | SQLAlchemy 2.x |
 
-Turso Sync レプリカ構成（ベース構成: ローカル `DATABASE_URL` + `TURSO_SYNC_URL`、またはリモート URL 形式の `DATABASE_URL`）は opt-in であり、通常運用のデフォルト推奨ではありません。`TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` はローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成に付ける修飾設定で、リモート URL 形式の `DATABASE_URL` では無視されます。接続時 pull・commit 時 push・明示 `sync`・`TURSO_SYNC_INTERVAL` による周期同期は Turso の sync(s) の枠と転送量を消費します。特に全量再取得を行う `sync --rebuild` は Turso の sync(s) の枠と転送量を大きく消費します。単一マシンでは plain local SQLite、複数端末共有では用途を踏まえて採用を判断してください（真のリモート専用接続は未提供: [#326](https://github.com/JoichiroAkimoto/HW-Genie/issues/326)）。
+真のリモート専用接続（`TURSO_REMOTE_ONLY=true`）は、ローカル DB ファイルやレプリカを持たずに Turso へ直接 HTTP 接続（`sqlite+turso_remote`）する opt-in 構成です。リモート URL 形式の `DATABASE_URL`、またはローカル `DATABASE_URL` + `TURSO_SYNC_URL` を接続先として指定します。`TURSO_SYNC_INTERVAL` / `TURSO_SYNC_ON_CONNECT` / `TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` は無視されます。`hw-genie sync` は何もせず終了（exit 0）し、`hw-genie sync --rebuild` はローカル Turso Sync レプリカがないためエラー終了（exit 1）します。スキーマはリモート HTTP 接続で読み取り・migration・`schema_meta` 更新が直接行われます。
+
+Turso Sync レプリカ構成（ベース構成: ローカル `DATABASE_URL` + `TURSO_SYNC_URL`、またはリモート URL 形式の `DATABASE_URL` で `TURSO_REMOTE_ONLY` 未設定）は opt-in であり、通常運用のデフォルト推奨ではありません。`TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` はローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成に付ける修飾設定で、リモート URL 形式の `DATABASE_URL` では無視されます。接続時 pull・commit 時 push・明示 `sync`・`TURSO_SYNC_INTERVAL` による周期同期は Turso の sync(s) の枠と転送量を消費します。特に全量再取得を行う `sync --rebuild` は Turso の sync(s) の枠と転送量を大きく消費します。単一マシンでは plain local SQLite、複数端末共有では真のリモート専用接続または用途を踏まえた opt-in レプリカ構成を選んでください。
 
 ## スキーマバージョン
 
-`src/python/hw_genie/core/database.py` の `SCHEMA_VERSION` が現在のスキーマ版です。`schema_meta` テーブルの `key='version'` 行に保存され、`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL` が設定されている場合は通常の DML として Turso（クラウド側）と同期されるため、同期した端末間で共有されます（plain local SQLite のみの場合はローカル DB のみ）。`TURSO_WRITE_REMOTE=true` のように書き込み engine が隔離ライターレプリカ（`<stem>.write.db`）を使う構成では、版はそのレプリカから commit 時に primary へ push され、読み取りレプリカは post-sync の pull で受け取ります。
+`src/python/hw_genie/core/database.py` の `SCHEMA_VERSION` が現在のスキーマ版です。`schema_meta` テーブルの `key='version'` 行に保存され、`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL` が設定されている場合は通常の DML として Turso（クラウド側）と同期されるため、同期した端末間で共有されます（plain local SQLite のみの場合はローカル DB のみ）。`TURSO_REMOTE_ONLY=true` の場合はローカル DB ファイルを持たず、`sqlite+turso_remote` の HTTP 接続でクラウドの `schema_meta` を直接読み書きします。`TURSO_WRITE_REMOTE=true` のように書き込み engine が隔離ライターレプリカ（`<stem>.write.db`）を使う構成では、版はそのレプリカから commit 時に primary へ push され、読み取りレプリカは post-sync の pull で受け取ります。
+
+真のリモート専用接続（`TURSO_REMOTE_ONLY=true`）ではローカル DB ファイルを作らず、`init_db` はリモート HTTP 接続で `schema_meta` の版を読み取り、必要ならクラウドへ migration DDL と版の更新を直接実行します。`hw-genie sync` は何もせず終了（exit 0）し、`hw-genie sync --rebuild` はローカル Turso Sync レプリカがないためエラー終了（exit 1）します。以下のローカルファイル・レプリカ同期・`--rebuild`・ダウングレード復旧の説明は plain local SQLite および opt-in の Turso Sync レプリカ構成に適用されます。
 
 ```sql
 select CAST(value AS INTEGER) from schema_meta where key='version';
@@ -49,7 +53,7 @@ select CAST(value AS INTEGER) from schema_meta where key='version';
 
 sync に失敗した場合、権威値が実際より古い可能性があります。レプリカ構成で同期が成立せずローカル値が現在の版と異なる場合、`init_db` は migration を実行せず `SchemaVersionError` で停止します（fail closed）。plain local SQLite ではローカル migration を実行し、DDL は `IF NOT EXISTS` / 重複許容です。
 
-ローカル Turso Sync レプリカの WAL が `unable to checkpoint synced portion of WAL` や `frame_watermark ... is smaller than WAL backfill amount ...` で固まり pull が恒久失敗する（stale replica）場合、`hw-genie sync` では復旧できません。また pyturso がローカルレプリカの b-tree / freelist 破損を検知すると、`freelist leaf page 13406 is in use by a b-tree`、`database disk image is malformed`、`2nd reference to page 13406`（例: `Tree 8 page 8 cell 0: 2nd reference to page 14096`）、`parent should have a rightmost pointer` などのエラー（corrupt replica）が発生します。どちらも `hw-genie sync --rebuild` で embedded replica とサイドカーを `*.stale-replica.bak` へ退避し、空レプリカから再 bootstrap します（plain local SQLite は対象外）。明示 `sync` では stale/corrupt のエラーメッセージと `hw-genie sync --rebuild` の案内を表示して exit code 1 になり、接続時 pull や commit 時 push など best-effort 同期では警告を出してローカルキャッシュで継続します。plain local SQLite の破損は `hw-genie sync --rebuild` の対象ではなく、バックアップから復元するか DB ファイルを作り直します。`<path>-info.lock` はロック保持用で退避せず、実行前に他プロセスを停止してください。
+ローカル Turso Sync レプリカの WAL が `unable to checkpoint synced portion of WAL` や `frame_watermark ... is smaller than WAL backfill amount ...` で固まり pull が恒久失敗する（stale replica）場合、`hw-genie sync` では復旧できません（真のリモート専用接続 `TURSO_REMOTE_ONLY=true` はローカルレプリカを持たないため対象外）。また pyturso がローカルレプリカの b-tree / freelist 破損を検知すると、`freelist leaf page 13406 is in use by a b-tree`、`database disk image is malformed`、`2nd reference to page 13406`（例: `Tree 8 page 8 cell 0: 2nd reference to page 14096`）、`parent should have a rightmost pointer` などのエラー（corrupt replica）が発生します。どちらも `hw-genie sync --rebuild` で embedded replica とサイドカーを `*.stale-replica.bak` へ退避し、空レプリカから再 bootstrap します（plain local SQLite は対象外）。明示 `sync` では stale/corrupt のエラーメッセージと `hw-genie sync --rebuild` の案内を表示して exit code 1 になり、接続時 pull や commit 時 push など best-effort 同期では警告を出してローカルキャッシュで継続します。plain local SQLite の破損は `hw-genie sync --rebuild` の対象ではなく、バックアップから復元するか DB ファイルを作り直します。`<path>-info.lock` はロック保持用で退避せず、実行前に他プロセスを停止してください。
 
 `--rebuild` のバックアップは `<source.name>.stale-replica.bak` を世代 0、`.1`, `.2` … を以降の世代として数え、設定済みの各レプリカファイルごとに `mtime` が新しい順（同一 `mtime` は世代番号が大きい方、`stat` 失敗時は世代番号の降順にフォールバック）で `HW_SYNC_BACKUP_KEEP`（既定 3、0 以下で削除無効、不正値は 3）件だけを残して古いものを自動削除します。削除は best-effort（`OSError` 時は警告して rebuild 継続）で、対象は設定済みレプリカの正確なファイル名と世代パターンに一致するファイルのみです。無関係なファイルや `<path>-info.lock` は削除しません。手動整理は他プロセスを停止してから `rm data/*.stale-replica.bak*` のように行います。
 
@@ -61,7 +65,7 @@ sync に失敗した場合、権威値が実際より古い可能性がありま
 
 保証範囲は構成で異なります。読み書きが同一のローカルレプリカなら「バージョン書き込み→同一ファイルへの反映と commit 時 push」まで、`TURSO_WRITE_REMOTE=true` の隔離ライターレプリカ構成なら「ライターへの書き込みと commit 時 push→読み取りレプリカの post-sync pull」までを `init_db` が行い、post-sync の失敗は `SchemaVersionError` にします。`--no-sync` または同期失敗時にレプリカが現在の版でなければ migration を実行せず fail closed です（次回 `hw-genie sync` 後に再起動してください）。plain local SQLite のみの構成ではローカル migration がそのまま適用されます。
 
-ダウングレードは非対応です。`SCHEMA_VERSION` を下げると、保存値の方が新しいため通常の起動は `SchemaVersionError` で止まります。`hw-genie sync` は**バージョン判定をスキップして実行できる**ため、復旧手順はこれを前提にします。共有 DB は `turso db shell hw-genie-db`、plain local SQLite のみローカル DB ファイル（既定 `data/hw_genie.db`、カスタム `DATABASE_URL` ではそのパス）を `sqlite3` で `schema_meta` の `version` を下げ、その後 `hw-genie sync` を実行してから起動し直してください（Turso Sync レプリカは stdlib `sqlite3` で直接編集せず、共有 DB を修正します。共有 DB を直さずローカルレプリカだけを下げると、sync で新しい値に戻ります）。sync は「確認不能／古いローカル」の復旧手段であり、保存値が新しすぎる場合はクライアント更新が必要です。
+ダウングレードは非対応です。`SCHEMA_VERSION` を下げると、保存値の方が新しいため通常の起動は `SchemaVersionError` で止まります。`hw-genie sync` は**バージョン判定をスキップして実行できる**ため、復旧手順はこれを前提にします。共有 DB は `turso db shell hw-genie-db`、plain local SQLite のみローカル DB ファイル（既定 `data/hw_genie.db`、カスタム `DATABASE_URL` ではそのパス）を `sqlite3` で `schema_meta` の `version` を下げ、Turso Sync レプリカ構成では各端末で `hw-genie sync` を実行してから起動し直してください（真のリモート専用接続 `TURSO_REMOTE_ONLY=true` では sync 不要で、共有 DB を修正して再起動します。Turso Sync レプリカは stdlib `sqlite3` で直接編集せず、共有 DB を修正します。共有 DB を直さずローカルレプリカだけを下げると、sync で新しい値に戻ります）。sync は「確認不能／古いローカル」の復旧手段であり、保存値が新しすぎる場合はクライアント更新が必要です。
 
 `schema_meta` が存在するのに `key` / `value` 列が無い、PRIMARY KEY が `key` 1列だけでない（複合 PK を含む）、`key` がテキスト系でも無型でもない（`INTEGER PRIMARY KEY` は rowid 別名で `datatype mismatch`、BLOB 等も不可）、`value` が数値として読めない型（BLOB）、または `key` / `value` 以外に `NOT NULL` かつデフォルト無しの列がある異常形は、毎起動 migration を繰り返す恒久ループや INSERT 失敗を避けるため、**`SchemaVersionError` で起動を止めます**（`value` は `CAST` で読むため INTEGER 等も有効です）。復旧手順:
 
@@ -75,11 +79,11 @@ CREATE TABLE schema_meta (key VARCHAR PRIMARY KEY NOT NULL, value VARCHAR NOT NU
 -- INSERT INTO schema_meta(key, value) VALUES('version', '3');
 ```
 
-共有 DB を直した場合は、各端末で `hw-genie sync` を実行してから起動し直してください。plain local SQLite は作り直してから起動すれば、`init_db` が `schema_meta` と各テーブルを作成します（バックアップからリストアできる場合はそちらを優先してください）。Turso Sync レプリカは `sqlite3` で修復・編集せず、共有 DB の修正と `hw-genie sync`、または破損・stale 時は `hw-genie sync --rebuild` で復旧してください。
+共有 DB を直した場合は、Turso Sync レプリカ構成では各端末で `hw-genie sync` を実行してから起動し直してください（真のリモート専用接続 `TURSO_REMOTE_ONLY=true` では sync 不要で、そのまま起動し直します）。plain local SQLite は作り直してから起動すれば、`init_db` が `schema_meta` と各テーブルを作成します（バックアップからリストアできる場合はそちらを優先してください）。Turso Sync レプリカは `sqlite3` で修復・編集せず、共有 DB の修正と `hw-genie sync`、または破損・stale 時は `hw-genie sync --rebuild` で復旧してください。
 
 `key='version'` 行が無ければ、次回起動時の `init_db` が現在の `SCHEMA_VERSION` で作成します。
 
-`SchemaVersionError` の CLI ヒントは原因別です。保存値が新しすぎる場合は HW-Genie の更新、共有スキーマを確認できない（fail closed）場合はネットワーク確認と `hw-genie sync`、共有 DB の権威値を読めない場合は接続確認と `schema_meta` の修復、`schema_meta` の形が不正な場合は構成に応じて「共有 DB を `turso db shell` で直して `hw-genie sync`」または「ローカル DB をリストア／再作成」を案内します。
+`SchemaVersionError` の CLI ヒントは原因別です。保存値が新しすぎる場合は HW-Genie の更新、共有スキーマを確認できない（fail closed）場合はネットワーク確認と `hw-genie sync`、共有 DB の権威値を読めない場合は接続確認と `schema_meta` の修復、`schema_meta` の形が不正な場合は構成に応じて「共有 DB を `turso db shell` で直す（Turso Sync レプリカ構成では各端末で `hw-genie sync`、真のリモート専用接続では sync 不要で再起動）」または「ローカル DB をリストア／再作成」を案内します。
 
 `PRAGMA user_version` は未使用です（値は古いまま残っている場合があります）。バージョンの正は `schema_meta` です。
 
@@ -91,7 +95,7 @@ CREATE TABLE schema_meta (key VARCHAR PRIMARY KEY NOT NULL, value VARCHAR NOT NU
 
 ### `schema_meta`
 
-スキーマのメタデータを保持する Key-Value テーブル。`init_db` の `create_all` で作成され、`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL` 設定時は Turso と同期されます。`TURSO_WRITE_REMOTE=true` のように書き込み engine が隔離ライターレプリカを使う構成では、このテーブルはライターで作成・更新して commit 時に push され、読み取りレプリカは post-sync の pull で受け取ります。
+スキーマのメタデータを保持する Key-Value テーブル。`init_db` の `create_all` で作成され、`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL` 設定時は Turso と同期されます（`TURSO_REMOTE_ONLY=true` ではリモート HTTP 接続でクラウドのテーブルを直接読み書きします）。`TURSO_WRITE_REMOTE=true` のように書き込み engine が隔離ライターレプリカを使う構成では、このテーブルはライターで作成・更新して commit 時に push され、読み取りレプリカは post-sync の pull で受け取ります。
 
 | カラム | 型 | 制約 | 説明 |
 |--------|----|------|------|

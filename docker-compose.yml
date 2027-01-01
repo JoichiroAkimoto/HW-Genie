@@ -1,19 +1,24 @@
 x-db-env: &db-env
   # SQLite (default): sqlite:////app/data/hw_genie.db
   # Turso remote URL: libsql://[your-db].turso.io/?auth_token=[your-token]
-  # (uses data/hw_genie.remote.db as an isolated cache with checkout-time pull;
-  #  TURSO_SYNC_URL is ignored for a remote DATABASE_URL. For a local replica
-  #  file, set a local DATABASE_URL path plus TURSO_SYNC_URL.)
+  # - with TURSO_REMOTE_ONLY=true: direct HTTP connection to Turso with no
+  #   local DB file (TURSO_SYNC_URL and TURSO_READ_REMOTE are ignored).
+  # - without TURSO_REMOTE_ONLY: uses data/hw_genie.remote.db as an isolated
+  #   cache with checkout-time pull; TURSO_SYNC_URL is ignored for a remote
+  #   DATABASE_URL. For a local replica file, set a local DATABASE_URL path
+  #   plus TURSO_SYNC_URL.
   DATABASE_URL: ${DATABASE_URL:-sqlite:////app/data/hw_genie.db}
   # Turso Sync replica: set DATABASE_URL to a local file
   # (e.g. sqlite:////app/data/hw_genie.db) and provide the values below to
-  # enable local-replica sync. When unset, sync is disabled.
+  # enable local-replica sync. When TURSO_SYNC_URL is unset, sync is disabled.
+  # TURSO_REMOTE_ONLY=true switches to a direct remote HTTP connection.
   TURSO_SYNC_URL: ${TURSO_SYNC_URL:-}
   TURSO_AUTH_TOKEN: ${TURSO_AUTH_TOKEN:-}
   TURSO_SYNC_INTERVAL: ${TURSO_SYNC_INTERVAL:-}
   TURSO_SYNC_ON_CONNECT: ${TURSO_SYNC_ON_CONNECT:-}
   TURSO_READ_REMOTE: ${TURSO_READ_REMOTE:-}
   TURSO_WRITE_REMOTE: ${TURSO_WRITE_REMOTE:-}
+  TURSO_REMOTE_ONLY: ${TURSO_REMOTE_ONLY:-}
 
 services:
   auth-server:
@@ -33,6 +38,8 @@ services:
       # （data/hw_genie.remote.db）を使い、ホスト CLI のレプリカと分離しつつ
       # チェックアウトごとに pull して最新状態を読む（TURSO_SYNC_URL 未設定時は
       # 警告してローカルファイルモードへフォールバックする）。
+      # TURSO_REMOTE_ONLY=true の真のリモート専用接続ではローカルレプリカを
+      # 持たないため、この TURSO_READ_REMOTE は無視される。
       TURSO_READ_REMOTE: "true"
       HW_GENIE_AUTH_PORT: 8765
       HW_GENIE_AUTH_HOST: 0.0.0.0

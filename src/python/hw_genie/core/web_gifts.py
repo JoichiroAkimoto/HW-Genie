@@ -1614,7 +1614,7 @@ def load_catalog(*, now: datetime | None = None) -> list[GiftRecord]:
             rows = db.query(WebGift).order_by(WebGift.expires_at, WebGift.platform, WebGift.gift_id).all()
             return [_gift_from_row(row, now=now) for row in rows]
 
-    return retry_on_transient_db_error(_read, logger=logger)
+    return retry_on_transient_db_error(_read, logger=logger, read_only=True)
 
 
 def upsert_catalog(
@@ -1938,7 +1938,7 @@ def get_pending_gifts(
                 if (row.platform, row.gift_id) not in terminal
             ]
 
-    return retry_on_transient_db_error(_read, logger=logger)
+    return retry_on_transient_db_error(_read, logger=logger, read_only=True)
 
 
 def list_claims(account: str | None = None, *, limit: int = 100) -> list[dict[str, Any]]:
@@ -1970,7 +1970,7 @@ def list_claims(account: str | None = None, *, limit: int = 100) -> list[dict[st
                 for row in rows
             ]
 
-    return retry_on_transient_db_error(_read, logger=logger)
+    return retry_on_transient_db_error(_read, logger=logger, read_only=True)
 
 
 def register_observed_gift(

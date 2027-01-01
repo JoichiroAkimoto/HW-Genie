@@ -20,6 +20,7 @@ dependencies = [
     # Turso Sync replica support in core/database.py requires 0.9.0rc13+;
     # future 0.9.x releases (including 0.9.0 stable) are adopted within <0.10.0.
     "pyturso[sqlalchemy]>=0.9.0rc13,<0.10.0",
+    "turso-serverless>=0.1.0,<0.2.0",
 ]
 
 [project.optional-dependencies]

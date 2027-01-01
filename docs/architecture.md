@@ -36,7 +36,8 @@ flowchart LR
     RLOG --> DB
     CLIENT -->|"署名付き POST"| API[("Hero Wars API")]
     DB -->|"DATABASE_URL=sqlite:///…（既定・plain）"| LOCAL[("ローカル SQLite<br/>data/hw_genie.db")]
-    DB <-->|"TURSO_SYNC_URL（Turso Sync レプリカ）<br/>リモートURL: 隔離レプリカ"| TURSO[("Turso")]
+    DB <-->|"TURSO_SYNC_URL / リモートURL DATABASE_URL + TURSO_REMOTE_ONLY 未設定<br/>（Turso Sync レプリカ。リモートURLは隔離レプリカ）"| TURSO[("Turso")]
+    DB <-->|"TURSO_REMOTE_ONLY=true（直接 HTTP、ローカルファイルなし）<br/>リモートURL DATABASE_URL または TURSO_SYNC_URL"| TURSO
     DB -.->|"隔離レプリカ: TURSO_WRITE_REMOTE=true（書き用 <stem>.write.db）<br/>TURSO_READ_REMOTE=true（read/write 用 <stem>.remote.db）"| TURSO
     BROWSER["ブラウザ（Userscript）"] -->|"捕捉したヘッダー"| AUTHSRV["commands/auth_server.py"]
     AUTHSRV --> AUTH["core/auth.py"]
@@ -54,7 +55,7 @@ flowchart LR
 | [core/signing.py][signing] | 送信するバイト列に対するリクエスト署名の計算 | なし |
 | [core/session_manager.py][session_manager] | アカウント単位のヘッダー・設定の保存と読み出し。署名ヘッダーの除去など境界の正規化 | `core/repository.py`, `core/signing.py` |
 | [core/repository.py][repository] | DB アクセス（アカウント設定・Asgard チーム）と一時エラーの再試行 | `core/database.py` |
-| [core/database.py][database] | ORM モデル、engine / session factory の遅延初期化、スキーマ版と migration、Turso との同期 | `core/utils.py`（`PKG_ROOT`）, SQLAlchemy, pyturso |
+| [core/database.py][database] | ORM モデル、engine / session factory の遅延初期化、スキーマ版と migration、Turso との同期（Turso Sync レプリカ / `TURSO_REMOTE_ONLY=true` の直接 HTTP 接続） | `core/utils.py`（`PKG_ROOT`）, SQLAlchemy, pyturso, turso-serverless |
 | [core/auth.py][auth] | `curl` からのヘッダー抽出、セッション情報の更新、プレイヤー情報の取得 | `core/client.py`, `core/session_manager.py` |
 | [core/battle_log.py][battle_log] | 戦闘ログ・チーム構成の取り込み、正規化、照合統計 | `core/database.py` |
 | [core/hwa_log.py][hwa_log] | HWAssistant スナップショットの取り込み | `core/battle_log.py`, `core/database.py` |
@@ -109,7 +110,7 @@ flowchart LR
 | スキーマ版 | `schema_meta` | `core/database.py` |
 | Library ID 名称マスタ | `data/library.json`（Turso 同期対象外のローカルキャッシュ） | `core/library.py`（`hw-genie library sync`） |
 
-DB の構成、正とレプリカの関係、同期と migration は [DB スキーマ](./db/schema.html) を参照してください。`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL` による Turso Sync レプリカ構成では、`TURSO_WRITE_REMOTE=true` で書きを隔離ライターレプリカ（`<stem>.write.db`、例: `data/hw_genie.write.db`）へ分離できます（ローカル `DATABASE_URL` + `TURSO_SYNC_URL` かつ `TURSO_READ_REMOTE` 無効時のみ）。`TURSO_READ_REMOTE=true` では読み書きとも隔離レプリカ（`<stem>.remote.db`、checkout ごとに pull）を使い、リモート URL 形式の `DATABASE_URL` でも読み書きとも同じ隔離レプリカ `<stem>.remote.db` を共有します（これらの構成では `TURSO_WRITE_REMOTE` は効果を持たず、リモート URL では `TURSO_SYNC_URL` も無視されます。README「Turso Sync レプリカの利用」を参照）。
+DB の構成、正とレプリカの関係、同期と migration は [DB スキーマ](./db/schema.html) を参照してください。`TURSO_REMOTE_ONLY=true` の真のリモート専用接続では、ローカル DB ファイルやレプリカを持たず、リモート URL 形式の `DATABASE_URL` または `TURSO_SYNC_URL` へ `sqlite+turso_remote` で直接 HTTP 接続します（`TURSO_SYNC_INTERVAL` / `TURSO_SYNC_ON_CONNECT` / `TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` は無視され、`hw-genie sync` は何もせず exit 0、`sync --rebuild` はエラー終了 exit 1）。`TURSO_REMOTE_ONLY` を付けない場合、`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL` による Turso Sync レプリカ構成になり（リモート URL 形式の `DATABASE_URL` は `data/hw_genie.remote.db` の隔離レプリカを checkout ごとに pull）、`TURSO_WRITE_REMOTE=true` で書きを隔離ライターレプリカ（`<stem>.write.db`、例: `data/hw_genie.write.db`）へ分離できます（ローカル `DATABASE_URL` + `TURSO_SYNC_URL` かつ `TURSO_READ_REMOTE` 無効時のみ）。`TURSO_READ_REMOTE=true` では読み書きとも隔離レプリカ（`<stem>.remote.db`、checkout ごとに pull）を使い、リモート URL 形式の `DATABASE_URL` でも読み書きとも同じ隔離レプリカ `<stem>.remote.db` を共有します（これらの構成では `TURSO_WRITE_REMOTE` は効果を持たず、リモート URL では `TURSO_SYNC_URL` も無視されます。README「Turso Sync レプリカの利用」を参照）。
 
 ## ゲーム API とプロダクト仕様の境界
 
