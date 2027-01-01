@@ -13,13 +13,15 @@ HW-Genie のデータベース構成と各テーブルの説明です。
 | 項目 | 値 |
 |------|-----|
 | DB エンジン | SQLite (Turso Sync レプリカ同期対応) |
-| ファイル | `data/hw_genie.db` |
-| クラウド | Turso `hw-genie-db` |
+| ファイル | `data/hw_genie.db`（既定。パスは構成により異なる: ローカル `DATABASE_URL` はそのパス、リモート URL 形式は常に `data/hw_genie.remote.db`、`TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` は `<stem>.remote.db` / `<stem>.write.db`。詳細は本文参照） |
+| クラウド | Turso `hw-genie-db`（opt-in） |
 | ORM | SQLAlchemy 2.x |
+
+Turso Sync レプリカ構成（ベース構成: ローカル `DATABASE_URL` + `TURSO_SYNC_URL`、またはリモート URL 形式の `DATABASE_URL`）は opt-in であり、通常運用のデフォルト推奨ではありません。`TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` はローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成に付ける修飾設定で、リモート URL 形式の `DATABASE_URL` では無視されます。接続時 pull・commit 時 push・明示 `sync`・`TURSO_SYNC_INTERVAL` による周期同期は Turso の sync(s) の枠と転送量を消費します。特に全量再取得を行う `sync --rebuild` は Turso の sync(s) の枠と転送量を大きく消費します。単一マシンでは plain local SQLite、複数端末共有では用途を踏まえて採用を判断してください（真のリモート専用接続は未提供: [#326](https://github.com/JoichiroAkimoto/HW-Genie/issues/326)）。
 
 ## スキーマバージョン
 
-`src/python/hw_genie/core/database.py` の `SCHEMA_VERSION` が現在のスキーマ版です。`schema_meta` テーブルの `key='version'` 行に保存され、`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL` が設定されている場合は通常の DML として Turso（クラウド側）と同期されるため、同期した端末間で共有されます（plain ローカル SQLite のみの場合はローカル DB のみ）。`TURSO_WRITE_REMOTE=true` のように write engine が隔離ライターレプリカ（`<stem>.write.db`）を使う構成では、版はそのレプリカから commit 時に primary へ push され、読み取りレプリカは post-sync の pull で受け取ります。
+`src/python/hw_genie/core/database.py` の `SCHEMA_VERSION` が現在のスキーマ版です。`schema_meta` テーブルの `key='version'` 行に保存され、`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL` が設定されている場合は通常の DML として Turso（クラウド側）と同期されるため、同期した端末間で共有されます（plain local SQLite のみの場合はローカル DB のみ）。`TURSO_WRITE_REMOTE=true` のように書き込み engine が隔離ライターレプリカ（`<stem>.write.db`）を使う構成では、版はそのレプリカから commit 時に primary へ push され、読み取りレプリカは post-sync の pull で受け取ります。
 
 ```sql
 select CAST(value AS INTEGER) from schema_meta where key='version';
@@ -27,25 +29,25 @@ select CAST(value AS INTEGER) from schema_meta where key='version';
 
 `init_db` は最初の読み取りより前に、ローカル DB の親ディレクトリ（`data/` 等）を作成します（新規 clone でも `unable to open database file` にならないため）。そのうえで起動時に次の判定を一度だけ行います。
 
-1. 対象 engine のローカル値で判定します。plain SQLite / Turso Sync レプリカはその**ファイル**から読みます。**レプリカのファイルが未作成の場合は version 0 ではなく「不明」として扱い**、同期を要求します（plain SQLite は新規作成して migration します）。`schema_meta` の形は、版を読むのと同じ接続で `PRAGMA table_info` を実行して検証します。往復を減らすため正常時は版の SELECT 1回だけですが、**migration に進む値（不明・0・`SCHEMA_VERSION` 未満）のときは必ず検証**し、成功した結果は engine ごとにキャッシュします。stale な非ゼロ版でも形状が不正なら migration を実行せず停止します（不正なまま migration → UPSERT 失敗 → 毎起動 migration のループを防ぐため）。`key` / `value` があり、**PRIMARY KEY が `key` 1列だけ**（`PRIMARY KEY (key, value)` のような複合 PK は `ON CONFLICT(key)` が失敗するため不可）、`key` が**テキスト系（TEXT / CLOB / CHAR / VARCHAR）または無型**（`INTEGER PRIMARY KEY` は rowid 別名になり `'version'` の INSERT が `datatype mismatch` で失敗するため不可。`INT` / `REAL` / `BLOB` なども不可）、`value` が `CAST` で数値として読める型（TEXT / INTEGER / REAL など。無型も可。BLOB は不可）であれば有効です。`key` / `value` 以外に **`NOT NULL` かつデフォルト無しの列**があると版の INSERT が失敗するため、これも形状エラーです。列名は大文字小文字を区別しません。欠落・PK 不一致・型異常・追加 `NOT NULL` 列は `SchemaVersionError` にします。
+1. 対象 engine のローカル値で判定します。plain local SQLite / Turso Sync レプリカはその**ファイル**から読みます。**レプリカのファイルが未作成の場合は version 0 ではなく「不明」として扱い**、同期を要求します（plain local SQLite は新規作成して migration します）。`schema_meta` の形は、版を読むのと同じ接続で `PRAGMA table_info` を実行して検証します。往復を減らすため正常時は版の SELECT 1回だけですが、**migration に進む値（不明・0・`SCHEMA_VERSION` 未満）のときは必ず検証**し、成功した結果は engine ごとにキャッシュします。stale な非ゼロ版でも形状が不正なら migration を実行せず停止します（不正なまま migration → UPSERT 失敗 → 毎起動 migration のループを防ぐため）。`key` / `value` があり、**PRIMARY KEY が `key` 1列だけ**（`PRIMARY KEY (key, value)` のような複合 PK は `ON CONFLICT(key)` が失敗するため不可）、`key` が**テキスト系（TEXT / CLOB / CHAR / VARCHAR）または無型**（`INTEGER PRIMARY KEY` は rowid 別名になり `'version'` の INSERT が `datatype mismatch` で失敗するため不可。`INT` / `REAL` / `BLOB` なども不可）、`value` が `CAST` で数値として読める型（TEXT / INTEGER / REAL など。無型も可。BLOB は不可）であれば有効です。`key` / `value` 以外に **`NOT NULL` かつデフォルト無しの列**があると版の INSERT が失敗するため、これも形状エラーです。列名は大文字小文字を区別しません。欠落・PK 不一致・型異常・追加 `NOT NULL` 列は `SchemaVersionError` にします。
 2. **レプリカ／ローカルファイルの全 engine が `SCHEMA_VERSION` と一致**: 高速パス。`create_all` と `_apply_light_migrations` をスキップし、権威値の読み取りもレプリカの同期も行いません。**この判定はローカル値だけを見るため、レプリカのローカル値が一致していれば primary が新しい版に上がっていても検出されません**（接続時 pull で新しいスキーマを引き込むと、旧コードが動く窓があり、**その1コマンドでは読み書きが失敗し得ます**）。**ローカルファイルを持つ engine が 1 つ以上ある構成**では、ローカルファイルを持たない engine の読み取り値が `None` の場合に「版を確認できない。ローカルスナップショットを信頼する」旨を warning に出します。**ローカルファイルを持たない構成**では全 engine が一致する場合だけ高速パスで、`None` はここを通らず手順 4 の fail closed になります。
 3. **既知の値に `SCHEMA_VERSION` より新しいものがある**（全 engine とも）: このクライアントが古いため、migration の前に **`SchemaVersionError`（`RuntimeError` の派生）で起動を止めます**。メッセージには該当 engine の DB パスまたは接続先が入り、ヒントには「HW-Genie を更新する（または一致する DB を復元する）」と表示されます。
-4. **1つでも一致しない**: 手順1で読んだ値をそのまま権威値として使います（別 write engine があればその engine、同一なら read engine の値。通常経路では各 engine を1回だけ読み、pre-sync 後の再読と不明時の再読を除きます）。ローカルファイルを持たない engine も同じく手順1の読み取り値を使います。
-   - 権威値を読む前に、**version_engine が Turso Sync レプリカの場合だけ**明示同期（非空レプリカは `push()`→`pull()`、空/未作成レプリカは bootstrap の `pull()`→`push()`）を実行してローカルスナップショットを最新化します。新規接続時の自動 pull には依存せず、プールが空でも必ず明示同期します（明示同期の間は自動 pull/push を止めるため、1回の呼び出しで二重に同期しません）。plain SQLite は同期しません。他のレプリカは書き込み後の同期に任せ、二重同期しません。
+4. **1つでも一致しない**: 手順1で読んだ値をそのまま権威値として使います（別の書き込み engine があればその engine、同一なら読み取り engine の値。通常経路では各 engine を1回だけ読み、pre-sync 後の再読と不明時の再読を除きます）。ローカルファイルを持たない engine も同じく手順1の読み取り値を使います。
+   - 権威値を読む前に、**version_engine が Turso Sync レプリカの場合だけ**明示同期（非空レプリカは `push()`→`pull()`、空/未作成レプリカは bootstrap の `pull()`→`push()`）を実行してローカルスナップショットを最新化します。新規接続時の自動 pull には依存せず、プールが空でも必ず明示同期します（明示同期の間は自動 pull/push を止めるため、1回の呼び出しで二重に同期しません）。plain local SQLite は同期しません。他のレプリカは書き込み後の同期に任せ、二重同期しません。
    - sync 後はローカル値を読み直し、`SCHEMA_VERSION` に一致した engine は migration をスキップします。
    - **pre-read sync が失敗し、ローカル値が `SCHEMA_VERSION` と異なる場合**は、stale なローカルへ migration を実行せず **`SchemaVersionError`（fail closed）で起動を止めます**。sync 失敗はネットワーク確認と `hw-genie sync` 後の再起動を促し、`--no-sync` の場合は「sync が無効（--no-sync）でローカルが古い」と区別したメッセージにします。
-   - 権威値が読めない（`None`）ときは、ローカル値と権威値を1回ずつ再読して同じ判定をやり直します。それでも不明で、**version engine がローカルファイルを持たない場合は、レプリカの有無に関係なく `SchemaVersionError`** にします（版を知らずに共有 DB へ DDL を適用しないため）。このときのヒントは `hw-genie sync` ではなく**接続の確認**を促します。ローカルファイルを持つ **plain SQLite engine** なら、ローカルスナップショットを根拠に migration を続けます。**Turso Sync レプリカはローカルファイルがあっても版が `None` なら live connection で再読し、それでも `None` なら `SchemaVersionError`（fail closed）**にします。
+   - 権威値が読めない（`None`）ときは、ローカル値と権威値を1回ずつ再読して同じ判定をやり直します。それでも不明で、**version engine がローカルファイルを持たない場合は、レプリカの有無に関係なく `SchemaVersionError`** にします（版を知らずに共有 DB へ DDL を適用しないため）。このときのヒントは `hw-genie sync` ではなく**接続の確認**を促します。ローカルファイルを持つ **plain local SQLite engine** なら、ローカルスナップショットを根拠に migration を続けます。**Turso Sync レプリカはローカルファイルがあっても版が `None` なら live connection で再読し、それでも `None` なら `SchemaVersionError`（fail closed）**にします。
    - 権威値 **> `SCHEMA_VERSION`**: このクライアントが古いため、**`SchemaVersionError` で起動を止めます**（HW-Genie のアップグレードが必要）。
-   - 権威値 == `SCHEMA_VERSION`: **別 write engine が隔離ライターレプリカの場合**は migration も版の書き込みもしません（stale な読み取りレプリカだけを書き込み後の同期で追随させます）。write engine が読み取りと同じレプリカの場合は、ローカル値が古い engine だけを migration します（権威値が一致しているため版は書きません）。
+   - 権威値 == `SCHEMA_VERSION`: **別の書き込み engine が隔離ライターレプリカの場合**は migration も版の書き込みもしません（stale な読み取りレプリカだけを書き込み後の同期で追随させます）。書き込み engine が読み取りと同じレプリカの場合は、ローカル値が古い engine だけを migration します（権威値が一致しているため版は書きません）。
    - 権威値 < `SCHEMA_VERSION` または不明（ローカルファイル engine）: ローカル値が `SCHEMA_VERSION` と異なる engine だけ migration を実行し、成功後に新しい版を書き込みます。
 
-バージョンは権威側（別 write engine があればそちら、なければ read engine）へ、**権威値が `<` または不明のときだけ**書き込みます（既に一致していれば書きません）。UPSERT は保存値を引き上げる方向にのみ更新し（NULL は 0 扱い）、古いクライアントが新しい版を巻き戻すことはありません。最新値のときは no-op です。権威側への書き込みが失敗した場合は warning を出し、次回起動で権威値が古い/不明のままなら migration が再実行されます。書き込み後、**ローカルファイルを持つ他のレプリカ engine をそれぞれ1回明示同期**して新しい行を取り込みます。`TURSO_WRITE_REMOTE=true` の構成で post-sync が失敗した場合、または同期後もレプリカが `SCHEMA_VERSION` でない場合は、**warning ではなく `SchemaVersionError` で起動を止めます**（`hw-genie sync` を促します）。単一レプリカ構成など post-sync が書き込み後の追随だけの場合は、失敗してもデータは失われず次回起動まで遅延する旨を warning で出します。
+バージョンは権威側（別の書き込み engine があればそちら、なければ読み取り engine）へ、**権威値が `<` または不明のときだけ**書き込みます（既に一致していれば書きません）。UPSERT は保存値を引き上げる方向にのみ更新し（NULL は 0 扱い）、古いクライアントが新しい版を巻き戻すことはありません。最新値のときは no-op です。権威側への書き込みが失敗した場合は warning を出し、次回起動で権威値が古い/不明のままなら migration が再実行されます。書き込み後、**ローカルファイルを持つ他のレプリカ engine をそれぞれ1回明示同期**して新しい行を取り込みます。`TURSO_WRITE_REMOTE=true` の構成で post-sync が失敗した場合、または同期後もレプリカが `SCHEMA_VERSION` でない場合は、**warning ではなく `SchemaVersionError` で起動を止めます**（`hw-genie sync` を促します）。単一レプリカ構成など post-sync が書き込み後の追随だけの場合は、失敗してもデータは失われず次回起動まで遅延する旨を warning で出します。
 
 `TURSO_WRITE_REMOTE=true` で version_engine が隔離ライターレプリカのときは、migration は version_engine だけで行い、読み取りレプリカは post-sync に任せます。**レプリカをローカルで migration するフォールバックは行いません**。`--no-sync` で stale なレプリカがある場合は migration せず `SchemaVersionError`（`hw-genie sync` を要求）にします。未作成のレプリカも同様です。
 
 `TURSO_SYNC_ON_CONNECT=false`（`--no-sync`）はローカル優先の明示モードです。このときはレプリカの明示同期（起動前・バージョン書き込み後とも）を行わず、**そのレプリカについては権威値の検証も行われません**（ローカル値だけで migration を判定します）。隔離ライターレプリカ構成では、その engine 経由の権威読みは行われます。ただし**レプリカ構成で同期が成立せず、ローカル値が `SCHEMA_VERSION` と異なる場合は fail closed**（migration を実行せず `SchemaVersionError`）になります。事前に `hw-genie sync` で最新化してから使ってください。なお `--no-sync` は dry-run には適用されません（dry-run は書き込みが無いため、接続時 pull で最新のレプリカを読みます）。
 
-sync に失敗した場合、権威値が実際より古い可能性があります。レプリカ構成で同期が成立せずローカル値が現在の版と異なる場合、`init_db` は migration を実行せず `SchemaVersionError` で停止します（fail closed）。plain SQLite では従来どおりローカル migration を実行し、DDL は `IF NOT EXISTS` / 重複許容です。
+sync に失敗した場合、権威値が実際より古い可能性があります。レプリカ構成で同期が成立せずローカル値が現在の版と異なる場合、`init_db` は migration を実行せず `SchemaVersionError` で停止します（fail closed）。plain local SQLite ではローカル migration を実行し、DDL は `IF NOT EXISTS` / 重複許容です。
 
 ローカル Turso Sync レプリカの WAL が `unable to checkpoint synced portion of WAL` や `frame_watermark ... is smaller than WAL backfill amount ...` で固まり pull が恒久失敗する（stale replica）場合、`hw-genie sync` では復旧できません。また pyturso がローカルレプリカの b-tree / freelist 破損を検知すると、`freelist leaf page 13406 is in use by a b-tree`、`database disk image is malformed`、`2nd reference to page 13406`（例: `Tree 8 page 8 cell 0: 2nd reference to page 14096`）、`parent should have a rightmost pointer` などのエラー（corrupt replica）が発生します。どちらも `hw-genie sync --rebuild` で embedded replica とサイドカーを `*.stale-replica.bak` へ退避し、空レプリカから再 bootstrap します（plain local SQLite は対象外）。明示 `sync` では stale/corrupt のエラーメッセージと `hw-genie sync --rebuild` の案内を表示して exit code 1 になり、接続時 pull や commit 時 push など best-effort 同期では警告を出してローカルキャッシュで継続します。plain local SQLite の破損は `hw-genie sync --rebuild` の対象ではなく、バックアップから復元するか DB ファイルを作り直します。`<path>-info.lock` はロック保持用で退避せず、実行前に他プロセスを停止してください。
 
@@ -57,14 +59,14 @@ sync に失敗した場合、権威値が実際より古い可能性がありま
 
 判定は起動時のみです。sync 直後や同一プロセス内で再判定はされないため、長命プロセス（auth-server 等）はスキーマ変更後に再起動が必要です。
 
-保証範囲は構成で異なります。read/write が同一のローカルレプリカなら「バージョン書き込み→同一ファイルへの反映と commit 時 push」まで、`TURSO_WRITE_REMOTE=true` の隔離ライターレプリカ構成なら「ライターへの書き込みと commit 時 push→読み取りレプリカの post-sync pull」までを `init_db` が行い、post-sync の失敗は `SchemaVersionError` にします。`--no-sync` または同期失敗時にレプリカが現在の版でなければ migration を実行せず fail closed です（次回 `hw-genie sync` 後に再起動してください）。plain SQLite のみの構成ではローカル migration がそのまま適用されます。
+保証範囲は構成で異なります。読み書きが同一のローカルレプリカなら「バージョン書き込み→同一ファイルへの反映と commit 時 push」まで、`TURSO_WRITE_REMOTE=true` の隔離ライターレプリカ構成なら「ライターへの書き込みと commit 時 push→読み取りレプリカの post-sync pull」までを `init_db` が行い、post-sync の失敗は `SchemaVersionError` にします。`--no-sync` または同期失敗時にレプリカが現在の版でなければ migration を実行せず fail closed です（次回 `hw-genie sync` 後に再起動してください）。plain local SQLite のみの構成ではローカル migration がそのまま適用されます。
 
-ダウングレードは非対応です。`SCHEMA_VERSION` を下げると、保存値の方が新しいため通常の起動は `SchemaVersionError` で止まります。`hw-genie sync` は**バージョン判定をスキップして実行できる**ため、復旧手順はこれを前提にします。共有 DB は `turso db shell hw-genie-db`、plain local SQLite のみ `sqlite3 data/hw_genie.db` で `schema_meta` の `version` を下げ、その後 `hw-genie sync` を実行してから起動し直してください（Turso Sync レプリカは stdlib `sqlite3` で直接編集せず、共有 DB を修正します。共有 DB を直さずローカルレプリカだけを下げると、sync で新しい値に戻ります）。sync は「確認不能／古いローカル」の復旧手段であり、保存値が新しすぎる場合はクライアント更新が必要です。
+ダウングレードは非対応です。`SCHEMA_VERSION` を下げると、保存値の方が新しいため通常の起動は `SchemaVersionError` で止まります。`hw-genie sync` は**バージョン判定をスキップして実行できる**ため、復旧手順はこれを前提にします。共有 DB は `turso db shell hw-genie-db`、plain local SQLite のみローカル DB ファイル（既定 `data/hw_genie.db`、カスタム `DATABASE_URL` ではそのパス）を `sqlite3` で `schema_meta` の `version` を下げ、その後 `hw-genie sync` を実行してから起動し直してください（Turso Sync レプリカは stdlib `sqlite3` で直接編集せず、共有 DB を修正します。共有 DB を直さずローカルレプリカだけを下げると、sync で新しい値に戻ります）。sync は「確認不能／古いローカル」の復旧手段であり、保存値が新しすぎる場合はクライアント更新が必要です。
 
 `schema_meta` が存在するのに `key` / `value` 列が無い、PRIMARY KEY が `key` 1列だけでない（複合 PK を含む）、`key` がテキスト系でも無型でもない（`INTEGER PRIMARY KEY` は rowid 別名で `datatype mismatch`、BLOB 等も不可）、`value` が数値として読めない型（BLOB）、または `key` / `value` 以外に `NOT NULL` かつデフォルト無しの列がある異常形は、毎起動 migration を繰り返す恒久ループや INSERT 失敗を避けるため、**`SchemaVersionError` で起動を止めます**（`value` は `CAST` で読むため INTEGER 等も有効です）。復旧手順:
 
 1. 該当 DB をリストアする。
-2. リストアできない場合は、異常な `schema_meta` を持つ DB で作り直す。共有 DB（レプリカ構成の Turso）は `turso db shell hw-genie-db`、plain local SQLite のみ `sqlite3 data/hw_genie.db` で実行する（Turso Sync レプリカは stdlib `sqlite3` で編集せず共有 DB を直す。既存の版情報は失われるため、必要なら手動で `version` 行を再作成する）。
+2. リストアできない場合は、異常な `schema_meta` を持つ DB で作り直す。共有 DB（レプリカ構成の Turso）は `turso db shell hw-genie-db`、plain local SQLite のみローカル DB ファイル（既定 `data/hw_genie.db`、カスタム `DATABASE_URL` ではそのパス）を `sqlite3` で実行する（Turso Sync レプリカは stdlib `sqlite3` で編集せず共有 DB を直す。既存の版情報は失われるため、必要なら手動で `version` 行を再作成する）。
 
 ```sql
 DROP TABLE schema_meta;
@@ -89,7 +91,7 @@ CREATE TABLE schema_meta (key VARCHAR PRIMARY KEY NOT NULL, value VARCHAR NOT NU
 
 ### `schema_meta`
 
-スキーマのメタデータを保持する Key-Value テーブル。`init_db` の `create_all` で作成され、`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL` 設定時は Turso と同期されます。`TURSO_WRITE_REMOTE=true` のように write engine が隔離ライターレプリカを使う構成では、このテーブルはライターで作成・更新して commit 時に push され、読み取りレプリカは post-sync の pull で受け取ります。
+スキーマのメタデータを保持する Key-Value テーブル。`init_db` の `create_all` で作成され、`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL` 設定時は Turso と同期されます。`TURSO_WRITE_REMOTE=true` のように書き込み engine が隔離ライターレプリカを使う構成では、このテーブルはライターで作成・更新して commit 時に push され、読み取りレプリカは post-sync の pull で受け取ります。
 
 | カラム | 型 | 制約 | 説明 |
 |--------|----|------|------|
