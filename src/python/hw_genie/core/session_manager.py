@@ -41,6 +41,11 @@ class SessionManager:
         return cls.repo.list_accounts()
 
     @classmethod
+    def resolve_alias_by_player_ref(cls, ref: str) -> str | None:
+        """Resolve an alias from ``player_id`` or a unique player name."""
+        return cls.repo.resolve_alias_by_player_ref(ref)
+
+    @classmethod
     def load(cls, account: str = "default") -> AccountData:
         account = account.strip()
         data = cls.repo.get_data(account)

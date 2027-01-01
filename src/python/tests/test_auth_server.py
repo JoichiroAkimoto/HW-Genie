@@ -711,3 +711,652 @@ class TestAutoBuyTargets:
         assert put.status_code == 200
         got = client.get("/auto-buy/targets", params={"account": "Alice"})
         assert got.json()["targets"] == [{"shop_id": "soul", "item_id": "100"}]
+
+
+class TestWebGifts:
+    """Web Gift link API (/gifts/latest, /gifts/result, /gifts/observe)."""
+
+    @pytest.fixture
+    def client(self):
+        return TestClient(
+            create_app(),
+            base_url="http://127.0.0.1:8765",
+            client=("127.0.0.1", 50000),
+        )
+
+    def _register(self, alias="Alice", player_id="a1"):
+        from hw_genie.core.session_manager import SessionManager
+
+        SessionManager.save(
+            alias,
+            {
+                "headers": {"x-auth-token": "t"},
+                "player": {"id": player_id, "name": alias},
+            },
+        )
+
+    def _add_gift(self, gift_id="G1", platform="web", hours=24, reward=None):
+        from datetime import datetime, timedelta, timezone
+
+        from hw_genie.core.web_gifts import GiftRecord, upsert_catalog
+
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        upsert_catalog(
+            [
+                GiftRecord(
+                    platform=platform,
+                    gift_id=gift_id,
+                    url=f"https://www.hero-wars.com/?nx_source=group_posting&gift_id={gift_id}",
+                    source="community",
+                    primary_source="community",
+                    created_at=now,
+                    expires_at=now + timedelta(hours=hours),
+                    reward=reward or [{"code": "starmoney", "name": "Emeralds", "amount": 100}],
+                    seen_at=now,
+                )
+            ],
+            now=now,
+        )
+
+    def test_latest_returns_only_valid_web_gifts_with_display_fields(self, client):
+        self._register()
+        self._add_gift("G1")
+        self._add_gift("FB1", platform="facebook")
+        self._add_gift("OLD", hours=-1)
+        response = client.get("/gifts/latest", params={"account": "alice"})
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["account"] == "Alice"
+        ids = [g["gift_id"] for g in data["gifts"]]
+        assert ids == ["G1"]
+        gift = data["gifts"][0]
+        assert gift["is_valid"] is True
+        assert gift["remaining_seconds"] > 0
+        assert gift["expires_at"].endswith("Z")
+        assert gift["reward"] == [{"code": "starmoney", "name": "Emeralds", "amount": 100}]
+
+    def test_latest_unknown_or_missing_account(self, client):
+        self._register()
+        assert client.get("/gifts/latest", params={"account": "Ghost"}).status_code == 404
+
+    def test_latest_ambiguous_player_name_returns_409(self, client):
+        from hw_genie.core.session_manager import SessionManager
+
+        SessionManager.save(
+            "Alice",
+            {"headers": {"x-auth-token": "t"}, "player": {"id": "a1", "name": "Shared"}},
+        )
+        SessionManager.save(
+            "Bob",
+            {"headers": {"x-auth-token": "t"}, "player": {"id": "b2", "name": "Shared"}},
+        )
+        response = client.get("/gifts/latest", params={"account": "Shared"})
+        assert response.status_code == 409
+        assert client.get("/gifts/latest").status_code == 422
+
+    def test_result_records_claim_and_excludes_from_latest(self, client):
+        self._register()
+        self._add_gift("G1")
+        response = client.post(
+            "/gifts/result",
+            json={"account": "Alice", "gift_id": "G1", "status": "claimed"},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["claim"]["status"] == "claimed"
+        latest = client.get("/gifts/latest", params={"account": "Alice"}).json()
+        assert latest["gifts"] == []
+
+    def test_result_validates_status_and_unknown_gift(self, client):
+        self._register()
+        self._add_gift("G1")
+        bad = client.post(
+            "/gifts/result",
+            json={"account": "Alice", "gift_id": "G1", "status": "bogus"},
+        )
+        assert bad.status_code == 400
+        unknown = client.post(
+            "/gifts/result",
+            json={"account": "Alice", "gift_id": "NOPE", "status": "claimed"},
+        )
+        assert unknown.status_code == 200
+        assert unknown.json()["claim"]["status"] == "claimed"
+        ghost = client.post(
+            "/gifts/result",
+            json={"account": "Ghost", "gift_id": "G1", "status": "claimed"},
+        )
+        assert ghost.status_code == 404
+
+    def test_result_accepts_unknown_gift_id_and_keeps_claim_history(self, client):
+        self._register()
+        for status in ("claimed", "expired"):
+            response = client.post(
+                "/gifts/result",
+                json={"account": "Alice", "gift_id": "GONE1", "status": status},
+            )
+            assert response.status_code == 200
+            assert response.json()["claim"]["status"] == "claimed"
+        from hw_genie.core.database import WebGiftClaim, get_session_local
+
+        with get_session_local()() as db:
+            claims = db.query(WebGiftClaim).all()
+            assert [(c.gift_id, c.status) for c in claims] == [("GONE1", "claimed")]
+
+    def test_result_lookup_race_returns_404(self, client, monkeypatch):
+        import hw_genie.commands.auth_server as auth_server
+
+        self._register()
+
+        def boom(**kwargs):
+            raise LookupError("gone")
+
+        monkeypatch.setattr(auth_server, "record_claim", boom)
+        response = client.post(
+            "/gifts/result",
+            json={"account": "Alice", "gift_id": "G1", "status": "claimed"},
+        )
+        assert response.status_code == 404
+
+    def test_result_truncates_long_error_to_500_chars(self, client):
+        self._register()
+        response = client.post(
+            "/gifts/result",
+            json={
+                "account": "Alice",
+                "gift_id": "G1",
+                "status": "error",
+                "error": "x" * 600,
+            },
+        )
+        assert response.status_code == 200
+        assert len(response.json()["claim"]["error"]) == 500
+
+    def test_result_error_retries_up_to_three_then_hides(self, client):
+        self._register()
+        self._add_gift("G1")
+        for _ in range(3):
+            response = client.post(
+                "/gifts/result",
+                json={
+                    "account": "Alice",
+                    "gift_id": "G1",
+                    "status": "error",
+                    "error": "timeout",
+                },
+            )
+            assert response.status_code == 200
+        latest = client.get("/gifts/latest", params={"account": "Alice"}).json()
+        assert latest["gifts"] == []
+
+    def test_result_expired_triggers_prune(self, client):
+        self._register()
+        self._add_gift("G1")
+        response = client.post(
+            "/gifts/result",
+            json={"account": "Alice", "gift_id": "G1", "status": "expired"},
+        )
+        assert response.status_code == 200
+        from hw_genie.core.database import WebGift, get_session_local
+
+        with get_session_local()() as db:
+            assert db.query(WebGift).count() == 0
+
+    def test_observe_registers_only_allowed_hosts_and_validates_account(self, client):
+        self._register()
+        ok = client.post(
+            "/gifts/observe",
+            json={
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "https://www.hero-wars.com/?nx_source=group_posting&gift_id=OBS1",
+                "source": "userscript",
+            },
+        )
+        assert ok.status_code == 200, ok.text
+        assert ok.json()["gift"]["gift_id"] == "OBS1"
+        latest = client.get("/gifts/latest", params={"account": "Alice"}).json()
+        assert [g["gift_id"] for g in latest["gifts"]] == ["OBS1"]
+
+        bad_host = client.post(
+            "/gifts/observe",
+            json={
+                "account": "Alice",
+                "gift_id": "OBS2",
+                "url": "https://evil.example.com/?gift_id=OBS2",
+            },
+        )
+        assert bad_host.status_code == 400
+        ghost = client.post(
+            "/gifts/observe",
+            json={
+                "account": "Ghost",
+                "gift_id": "OBS3",
+                "url": "https://www.facebook.com/?gift_id=OBS3",
+                "platform": "facebook",
+            },
+        )
+        assert ghost.status_code == 404
+
+    @pytest.mark.parametrize(
+        "method,path,payload",
+        [
+            ("get", "/gifts/latest?account=Alice", None),
+            (
+                "post",
+                "/gifts/result",
+                {"account": "Alice", "gift_id": "G1", "status": "claimed"},
+            ),
+            (
+                "post",
+                "/gifts/observe",
+                {
+                    "account": "Alice",
+                    "gift_id": "G1",
+                    "url": "https://www.hero-wars.com/?gift_id=G1",
+                },
+            ),
+        ],
+    )
+    def test_gifts_reject_non_local_host_header(self, client, method, path, payload):
+        self._register()
+        kwargs = {"headers": {"Host": "evil.example.com"}}
+        if payload is not None:
+            kwargs["json"] = payload
+        response = getattr(client, method)(path, **kwargs)
+        assert response.status_code == 403
+
+    def test_gifts_cors_restricted_to_allowed_origins(self, client):
+        self._register()
+        allowed = client.get(
+            "/gifts/latest",
+            params={"account": "Alice"},
+            headers={"Origin": "https://www.hero-wars.com"},
+        )
+        assert allowed.status_code == 200
+        assert allowed.headers.get("access-control-allow-origin") == "https://www.hero-wars.com"
+        denied = client.get(
+            "/gifts/latest",
+            params={"account": "Alice"},
+            headers={"Origin": "https://evil.example.com"},
+        )
+        assert denied.status_code == 200
+        assert "access-control-allow-origin" not in denied.headers
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"account": "Alice", "gift_id": "G1", "status": "claimed", "platform": "switch"},
+            {"account": "Alice", "status": "claimed"},
+            {"account": "Alice", "gift_id": "x" * 129, "status": "claimed"},
+            {"account": "Alice", "gift_id": "G1", "status": "claimed", "error": 123},
+        ],
+    )
+    def test_result_validates_platform_gift_id_and_error_types(self, client, payload):
+        self._register()
+        self._add_gift("G1")
+        response = client.post("/gifts/result", json=payload)
+        assert response.status_code == 400
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "https://www.hero-wars.com/?gift_id=OBS1",
+                "platform": "switch",
+            },
+            {
+                "account": "Alice",
+                "gift_id": "OBS1",
+            },
+            {
+                "account": "Alice",
+                "gift_id": "x" * 129,
+                "url": "https://www.hero-wars.com/?gift_id=OBS1",
+            },
+            {
+                "account": "Alice",
+                "url": "https://www.hero-wars.com/?gift_id=OBS1",
+            },
+        ],
+    )
+    def test_observe_validates_platform_url_and_gift_id(self, client, payload):
+        self._register()
+        response = client.post("/gifts/observe", json=payload)
+        assert response.status_code == 400
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "javascript:alert(1)?gift_id=OBS1",
+                "platform": "web",
+            },
+            {
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "http://www.hero-wars.com/?gift_id=OBS1",
+                "platform": "web",
+            },
+            {
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "https://www.facebook.com/?gift_id=OBS1",
+                "platform": "web",
+            },
+            {
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "https://www.hero-wars.com/?gift_id=OBS1",
+                "platform": "facebook",
+            },
+            {
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "https://www.hero-wars.com/?gift_id=OBS1&pad=" + "a" * 1100,
+                "platform": "web",
+            },
+            {
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "https://www.hero-wars.com/?gift_id=OTHER",
+                "platform": "web",
+            },
+            {
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "https://www.hero-wars.com/?nx_source=group_posting",
+                "platform": "web",
+            },
+            {
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "https://user:pass@www.hero-wars.com/?gift_id=OBS1",
+                "platform": "web",
+            },
+            {
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "https://www.hero-wars.com:8443/?gift_id=OBS1",
+                "platform": "web",
+            },
+        ],
+    )
+    def test_observe_rejects_bad_scheme_host_platform_and_long_url(self, client, payload):
+        self._register()
+        response = client.post("/gifts/observe", json=payload)
+        assert response.status_code == 400
+
+    def test_observe_accepts_matching_facebook_url(self, client):
+        self._register()
+        response = client.post(
+            "/gifts/observe",
+            json={
+                "account": "Alice",
+                "gift_id": "FB1",
+                "url": "https://www.facebook.com/?gift_id=FB1",
+                "platform": "facebook",
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["gift"]["platform"] == "facebook"
+        from hw_genie.core.database import WebGift, get_session_local
+
+        with get_session_local()() as db:
+            row = db.get(WebGift, ("facebook", "FB1"))
+            assert row is not None
+            assert row.url == "https://www.facebook.com/?gift_id=FB1"
+
+    def test_gifts_ambiguous_case_alias_is_409(self, client):
+        self._register("Carol", "c1")
+        self._register("carol", "c2")
+        response = client.get("/gifts/latest", params={"account": "CAROL"})
+        assert response.status_code == 409
+        exact = client.get("/gifts/latest", params={"account": "Carol"})
+        assert exact.status_code == 200
+
+    def test_observe_accepts_generated_facebook_payload_url(self, client):
+        import json as _json
+        from datetime import datetime
+
+        from hw_genie.core.web_gifts import parse_solfors_html
+
+        self._register()
+        payload = _json.dumps(
+            {
+                "gifts": [
+                    {
+                        "id": "1",
+                        "created": "2026-12-31T08:00:00Z",
+                        "text": "fb",
+                        "code": "FB1",
+                        "type": "facebook",
+                        "status": "normal",
+                        "reward": [],
+                    }
+                ]
+            },
+            separators=(",", ":"),
+        )
+        escaped = payload.replace("\\", "\\\\").replace('"', '\\"')
+        html = f'<script>self.__next_f.push([1,"{escaped}"])</script>'
+        fb_url = parse_solfors_html(
+            html, now=datetime(2026, 12, 31, 8, 0)
+        )[0].url
+        response = client.post(
+            "/gifts/observe",
+            json={
+                "account": "Alice",
+                "gift_id": "FB1",
+                "platform": "facebook",
+                "url": fb_url,
+                "source": "userscript",
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["gift"]["platform"] == "facebook"
+        assert response.json()["gift"]["url"] == fb_url
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {
+                "account": "Alice",
+                "gift_id": "bad|id",
+                "url": "https://www.hero-wars.com/?gift_id=bad%7Cid",
+            },
+            {
+                "account": "Alice",
+                "gift_id": "bad\nid",
+                "url": "https://www.hero-wars.com/?gift_id=bad%0Aid",
+            },
+            {
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "https://www.hero-wars.com/?gift_id=OBS1",
+                "source": 123,
+            },
+            {
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "https://www.hero-wars.com/?gift_id=OBS1",
+                "source": "bad|src",
+            },
+            {
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "https://www.hero-wars.com/?gift_id=OBS1",
+                "source": "a" * 65,
+            },
+            {
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "https://www.hero-wars.com/?gift_id=OBS1",
+                "source": "bad\nsrc",
+            },
+            {
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "https://www.hero-wars.com/?gift_id=OBS1",
+                "source": "community",
+            },
+        ],
+    )
+    def test_observe_rejects_invalid_gift_id_and_source(self, client, payload):
+        self._register()
+        response = client.post("/gifts/observe", json=payload)
+        assert response.status_code == 400
+
+    def test_result_checks_gift_on_read_replica_after_observe(
+        self, client, isolated_web_gift_replica
+    ):
+        replica = isolated_web_gift_replica
+        self._register()
+        # Seed the read replica with the registered account only; gifts remain
+        # absent until the observe write refreshes the read side.
+        replica.sync_read_from_write()
+        replica.events.clear()
+
+        observe = client.post(
+            "/gifts/observe",
+            json={
+                "account": "Alice",
+                "gift_id": "OBS_RYW",
+                "url": "https://www.hero-wars.com/?gift_id=OBS_RYW",
+                "source": "userscript",
+            },
+        )
+        assert observe.status_code == 200, observe.text
+        latest = client.get("/gifts/latest", params={"account": "Alice"})
+        assert latest.status_code == 200, latest.text
+        assert [g["gift_id"] for g in latest.json()["gifts"]] == ["OBS_RYW"]
+        result = client.post(
+            "/gifts/result",
+            json={
+                "account": "Alice",
+                "gift_id": "OBS_RYW",
+                "status": "claimed",
+            },
+        )
+        assert result.status_code == 200, result.text
+        assert replica.read_pull_count() >= 1
+        replica.assert_write_engine_never_pulled()
+
+    @pytest.mark.parametrize("platform", [0, False, [], {}])
+    def test_observe_and_result_reject_non_string_falsey_platform(self, client, platform):
+        self._register()
+        observe = client.post(
+            "/gifts/observe",
+            json={
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "https://www.hero-wars.com/?gift_id=OBS1",
+                "platform": platform,
+            },
+        )
+        assert observe.status_code == 400
+        result = client.post(
+            "/gifts/result",
+            json={
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "platform": platform,
+                "status": "claimed",
+            },
+        )
+        assert result.status_code == 400
+
+    def test_duplicate_claimed_result_is_idempotent_and_keeps_zero_attempts(self, client):
+        self._register()
+        self._add_gift("G1")
+        for _ in range(2):
+            response = client.post(
+                "/gifts/result",
+                json={
+                    "account": "Alice",
+                    "gift_id": "G1",
+                    "status": "claimed",
+                },
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["claim"]["attempts"] == 0
+        from hw_genie.core.database import WebGiftClaim, get_session_local
+
+        with get_session_local()() as db:
+            claims = db.query(WebGiftClaim).all()
+            assert len(claims) == 1
+            assert claims[0].status == "claimed"
+            assert claims[0].attempts == 0
+
+    @pytest.mark.parametrize("platform", ["", "   "])
+    def test_observe_and_result_reject_blank_platform(self, client, platform):
+        self._register()
+        observe = client.post(
+            "/gifts/observe",
+            json={
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "url": "https://www.hero-wars.com/?gift_id=OBS1",
+                "platform": platform,
+            },
+        )
+        assert observe.status_code == 400
+        result = client.post(
+            "/gifts/result",
+            json={
+                "account": "Alice",
+                "gift_id": "OBS1",
+                "platform": platform,
+                "status": "claimed",
+            },
+        )
+        assert result.status_code == 400
+
+    def test_observe_accepts_explicit_none_platform(self, client):
+        self._register()
+        response = client.post(
+            "/gifts/observe",
+            json={
+                "account": "Alice",
+                "gift_id": "OBS_NONE",
+                "url": "https://www.hero-wars.com/?gift_id=OBS_NONE",
+                "platform": None,
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["gift"]["platform"] == "web"
+
+    def test_resolve_registered_account_falls_back_to_player_id_and_name(self, client):
+        from hw_genie.core.session_manager import SessionManager
+
+        self._register("Alice", "12345")
+        SessionManager.save(
+            "Bob",
+            {
+                "headers": {"x-auth-token": "t"},
+                "player": {"id": "b1", "name": "BobPlayer"},
+            },
+        )
+        by_id = client.get("/gifts/latest", params={"account": "12345"})
+        assert by_id.status_code == 200, by_id.text
+        assert by_id.json()["account"] == "Alice"
+        by_name = client.get("/gifts/latest", params={"account": "BobPlayer"})
+        assert by_name.status_code == 200, by_name.text
+        assert by_name.json()["account"] == "Bob"
+
+    def test_auto_buy_targets_resolve_alias_only_not_player_ref(self, client):
+        self._register("Alice", "12345")
+        get_missing = client.get("/auto-buy/targets", params={"account": "12345"})
+        assert get_missing.status_code == 404
+        put_missing = client.put(
+            "/auto-buy/targets",
+            json={
+                "account": "12345",
+                "targets": [{"shop_id": "soul", "item_id": "100"}],
+            },
+        )
+        assert put_missing.status_code == 404
+        ok = client.get("/auto-buy/targets", params={"account": "Alice"})
+        assert ok.status_code == 200

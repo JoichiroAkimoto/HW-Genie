@@ -31,7 +31,7 @@ select CAST(value AS INTEGER) from schema_meta where key='version';
 2. **レプリカ／ローカルファイルの全 engine が `SCHEMA_VERSION` と一致**: 高速パス。`create_all` と `_apply_light_migrations` をスキップし、権威値の読み取りもレプリカの同期も行いません。**この判定はローカル値だけを見るため、レプリカのローカル値が一致していれば primary が新しい版に上がっていても検出されません**（接続時 pull で新しいスキーマを引き込むと、旧コードが動く窓があり、**その1コマンドでは読み書きが失敗し得ます**）。**ローカルファイルを持つ engine が 1 つ以上ある構成**では、ローカルファイルを持たない engine の読み取り値が `None` の場合に「版を確認できない。ローカルスナップショットを信頼する」旨を warning に出します。**ローカルファイルを持たない構成**では全 engine が一致する場合だけ高速パスで、`None` はここを通らず手順 4 の fail closed になります。
 3. **既知の値に `SCHEMA_VERSION` より新しいものがある**（全 engine とも）: このクライアントが古いため、migration の前に **`SchemaVersionError`（`RuntimeError` の派生）で起動を止めます**。メッセージには該当 engine の DB パスまたは接続先が入り、ヒントには「HW-Genie を更新する（または一致する DB を復元する）」と表示されます。
 4. **1つでも一致しない**: 手順1で読んだ値をそのまま権威値として使います（別 write engine があればその engine、同一なら read engine の値。通常経路では各 engine を1回だけ読み、pre-sync 後の再読と不明時の再読を除きます）。ローカルファイルを持たない engine も同じく手順1の読み取り値を使います。
-   - 権威値を読む前に、**version_engine が Turso Sync レプリカの場合だけ**明示同期（`push()`→`pull()`）を実行してローカルスナップショットを最新化します。新規接続時の自動 pull には依存せず、プールが空でも必ず明示同期します（明示同期の間は自動 pull/push を止めるため、1回の呼び出しで二重に同期しません）。plain SQLite は同期しません。他のレプリカは書き込み後の同期に任せ、二重同期しません。
+   - 権威値を読む前に、**version_engine が Turso Sync レプリカの場合だけ**明示同期（非空レプリカは `push()`→`pull()`、空/未作成レプリカは bootstrap の `pull()`→`push()`）を実行してローカルスナップショットを最新化します。新規接続時の自動 pull には依存せず、プールが空でも必ず明示同期します（明示同期の間は自動 pull/push を止めるため、1回の呼び出しで二重に同期しません）。plain SQLite は同期しません。他のレプリカは書き込み後の同期に任せ、二重同期しません。
    - sync 後はローカル値を読み直し、`SCHEMA_VERSION` に一致した engine は migration をスキップします。
    - **pre-read sync が失敗し、ローカル値が `SCHEMA_VERSION` と異なる場合**は、stale なローカルへ migration を実行せず **`SchemaVersionError`（fail closed）で起動を止めます**。sync 失敗はネットワーク確認と `hw-genie sync` 後の再起動を促し、`--no-sync` の場合は「sync が無効（--no-sync）でローカルが古い」と区別したメッセージにします。
    - 権威値が読めない（`None`）ときは、ローカル値と権威値を1回ずつ再読して同じ判定をやり直します。それでも不明で、**version engine がローカルファイルを持たない場合は、レプリカの有無に関係なく `SchemaVersionError`** にします（版を知らずに共有 DB へ DDL を適用しないため）。このときのヒントは `hw-genie sync` ではなく**接続の確認**を促します。ローカルファイルを持つ **plain SQLite engine** なら、ローカルスナップショットを根拠に migration を続けます。**Turso Sync レプリカはローカルファイルがあっても版が `None` なら live connection で再読し、それでも `None` なら `SchemaVersionError`（fail closed）**にします。
@@ -46,6 +46,8 @@ select CAST(value AS INTEGER) from schema_meta where key='version';
 `TURSO_SYNC_ON_CONNECT=false`（`--no-sync`）はローカル優先の明示モードです。このときはレプリカの明示同期（起動前・バージョン書き込み後とも）を行わず、**そのレプリカについては権威値の検証も行われません**（ローカル値だけで migration を判定します）。隔離ライターレプリカ構成では、その engine 経由の権威読みは行われます。ただし**レプリカ構成で同期が成立せず、ローカル値が `SCHEMA_VERSION` と異なる場合は fail closed**（migration を実行せず `SchemaVersionError`）になります。事前に `hw-genie sync` で最新化してから使ってください。なお `--no-sync` は dry-run には適用されません（dry-run は書き込みが無いため、接続時 pull で最新のレプリカを読みます）。
 
 sync に失敗した場合、権威値が実際より古い可能性があります。レプリカ構成で同期が成立せずローカル値が現在の版と異なる場合、`init_db` は migration を実行せず `SchemaVersionError` で停止します（fail closed）。plain SQLite では従来どおりローカル migration を実行し、DDL は `IF NOT EXISTS` / 重複許容です。
+
+ローカル Turso Sync レプリカの WAL が `unable to checkpoint synced portion of WAL` や `frame_watermark ... is smaller than WAL backfill amount ...` で固まり pull が恒久失敗する（stale replica）場合、`hw-genie sync` では復旧できません。その場合は `hw-genie sync --rebuild` で embedded replica とサイドカーを `*.stale-replica.bak`（衝突時は `.bak.1`, `.bak.2` … の連番）へ退避し、空レプリカから再 bootstrap します（plain local SQLite は対象外）。`<path>-info.lock` はロック保持用で退避せず、実行前に他プロセスを停止してください。
 
 `hw-genie sync` で復旧できるのは、**権威値を確認できない／ローカルが古い**場合です（ネットワーク回復後に再起動）。保存値が `SCHEMA_VERSION` より**新しすぎる**場合はクライアント側が古いので、sync では直らず **HW-Genie の更新が必要**です。
 
@@ -63,8 +65,8 @@ sync に失敗した場合、権威値が実際より古い可能性がありま
 ```sql
 DROP TABLE schema_meta;
 CREATE TABLE schema_meta (key VARCHAR PRIMARY KEY NOT NULL, value VARCHAR NOT NULL);
--- 必要なら（'2' は現在の `SCHEMA_VERSION`。コードの値を確認すること）:
--- INSERT INTO schema_meta(key, value) VALUES('version', '2');
+-- 必要なら（'3' は現在の `SCHEMA_VERSION`。コードの値を確認すること）:
+-- INSERT INTO schema_meta(key, value) VALUES('version', '3');
 ```
 
 共有 DB を直した場合は、各端末で `hw-genie sync` を実行してから起動し直してください。プレーンなローカル DB は作り直してから起動すれば、`init_db` が `schema_meta` と各テーブルを作成します（バックアップからリストアできる場合はそちらを優先してください）。
@@ -176,7 +178,7 @@ Unique constraint: `(account_id, boss, slot)`
 | `id` | INTEGER | PK, AUTOINCREMENT | 内部ID |
 | `started_at` | DATETIME | NOT NULL | 実行開始時刻（UTC） |
 | `finished_at` | DATETIME | NOT NULL | 実行終了時刻（UTC） |
-| `mode` | VARCHAR | NOT NULL | ルーチン種別（`daily` / `full` / `quests` / `asgard-shop` / `asgard-raid` / `consumable` / `toe` / `seers-game` / `fats-wish` / `invasion` / `power-tournament` / `gift-up` / `gift-reset` / `skill-up` / `challenge` / `battle` / `arena-watch`） |
+| `mode` | VARCHAR | NOT NULL | ルーチン種別（`daily` / `full` / `quests` / `asgard-shop` / `asgard-raid` / `consumable` / `toe` / `seers-game` / `fats-wish` / `invasion` / `power-tournament` / `gift-up` / `gift-reset` / `skill-up` / `challenge` / `battle` / `arena-watch` / `web-gift`） |
 | `status` | VARCHAR | NOT NULL | `ok` / `failed`（通常完了経路では `summarize` の失敗件数が 0 なら `ok`、1 以上なら `failed`。協調キャンセル経路は `accounts[].ok` の集計、キャプチャ内・サマリー構築中の例外はアカウント結果に関わらず `failed`。`accounts[].interrupted` は協調キャンセル影響の有無で `ok` とは独立に決まる。モード別の詳細は [architecture.md](../architecture.md) と [asgard-raid SKILL](../../.agents/skills/asgard-raid/SKILL.md) を参照） |
 | `exit_code` | INTEGER | | `run_logs` に記録する終了コード（通常完了経路・協調キャンセル経路では失敗なし 0 / 失敗あり 1、例外経路では `SystemExit` の整数コード / 非整数の `SystemExit` は 1 に正規化 / `KeyboardInterrupt` は 130 / その他の例外は 1） |
 | `accounts` | JSON | NOT NULL | アカウント別結果 `[{account, ok, error, interrupted, warnings?}]`（`error` は失敗理由、`interrupted` は協調キャンセルの影響を受けたか、`warnings` は非致命警告の件数。`warnings` は現在 `battle` モードの部分失敗・パース不能/取り込みスキップ時のみ付き、`ok` は true のまま）。通常完了・協調キャンセル経路でサマリー構築に失敗した場合は全アカウントを `ok: false` として `error` に失敗理由を記録する。外側例外処理中はサマリー構築成功なら通常の `_build_run_log_summary` 結果、失敗なら全アカウントを `ok: false` として `error` に元例外の要約を記録する |
@@ -188,6 +190,48 @@ Unique constraint: `(account_id, boss, slot)`
 古い行は `record_run_log`（`core/run_log.py`）が記録のたびに
 `HW_LOG_KEEP_DAYS`（デフォルト 7 日、`0` で無効化）より古いものを削除します。
 閲覧は `hw-genie log ls` / `log show <id>`。
+
+---
+
+### `web_gift`
+
+Web Gift リンクのカタログ。外部ソース（公式コミュニティ API / Solfors / levvvel / hw-simulator）または userscript の `/gifts/observe` から登録されます。主キーは `(platform, gift_id)`、`platform` は `web` / `facebook`（facebook は記録・識別のみで Web タブには配布しません）。
+
+| カラム | 型 | 制約 | 説明 |
+|--------|----|------|------|
+| `platform` | VARCHAR(16) | PK, NOT NULL | `web` / `facebook` |
+| `gift_id` | VARCHAR(128) | PK, NOT NULL | ギフト ID（URL の `gift_id`） |
+| `url` | VARCHAR(1024) | NOT NULL | 適用 URL（公式 API の `nx_source` を保持） |
+| `source` | VARCHAR(128) | NOT NULL | 寄与したソース名（カンマ区切り） |
+| `primary_source` | VARCHAR(64) | NOT NULL | 優先ソース（`community` / `solfors` / `levvvel` / `hw_simulator` / `observe`） |
+| `created_at` | DATETIME | | ソースの作成日時（UTC） |
+| `expires_at` | DATETIME | NOT NULL, INDEX | 有効期限（UTC）。期限切れは同期時・expired 結果受信時に物理削除（claim は保持） |
+| `reward_json` | JSON | NOT NULL | 報酬 `[{code, name, amount}]`。構造化報酬が無い場合は公式投稿タイトルのフォールバック `[{code: null, name: <title>, amount: null}]` を保存し、タイトルも無い真に不明な場合は空配列（表示時に「内容未確認」） |
+| `reward_is_title_fallback` | BOOLEAN | NOT NULL, DEFAULT 0 | `reward_json` が公式投稿タイトルのフォールバックかどうか（`1` のときは後続同期で公式タイトル変更を反映し、Solfors 等の構造化/name-only 報酬が一時的に取得できない間は既存報酬を保持する） |
+| `expires_explicit` | BOOLEAN | NOT NULL, DEFAULT 0 | `expires_at` が明示期限（投稿本文/補助ソース属性など）かどうか。明示期限は派生期限より優先し、両方明示なら明示期限ソースの優先順、両方派生なら原則として既存と fresh の早い方を採用する（既存が期限切れ `<= now` の場合は fresh の派生期限を採用して復活させる） |
+| `explicit_source` | VARCHAR(64) | | 明示期限の由来ソース（`community` / `solfors` / `levvvel` / `hw_simulator` など）。未設定時は `primary_source` を優先度比較に使う |
+| `seen_at` | DATETIME | NOT NULL, INDEX | 最後にソースで確認した時刻（UTC）。retention の基準 |
+| `updated_at` | DATETIME | NOT NULL | 更新日時（UTC） |
+
+`HW_GIFT_KEEP_DAYS`（既定 7、0 で経過日数による削除を無効化）より古い `seen_at` の行は `core/web_gifts.py::prune_web_gifts` が別トランザクション・best-effort で物理削除します。期限切れ行は `HW_GIFT_KEEP_DAYS` に関わらず即時削除されます。`web_gift` 行を削除しても `web_gift_claim` は削除しません。
+
+---
+
+### `web_gift_claim`
+
+アカウント×ギフトの受取結果。主キーは `(account_id, platform, gift_id)`。
+
+| カラム | 型 | 制約 | 説明 |
+|--------|----|------|------|
+| `account_id` | INTEGER | PK, FK -> accounts.id (CASCADE), NOT NULL | アカウント参照 |
+| `platform` | VARCHAR(16) | PK, NOT NULL | `web` / `facebook` |
+| `gift_id` | VARCHAR(128) | PK, NOT NULL | ギフト ID |
+| `status` | VARCHAR(16) | NOT NULL | `claimed` / `already` / `expired` / `error` |
+| `claimed_at` | DATETIME | NOT NULL, INDEX | 記録時刻（UTC） |
+| `error` | VARCHAR | | `error` 時の理由 |
+| `attempts` | INTEGER | NOT NULL | `error` の連続試行回数（3 回で `/gifts/latest` から除外） |
+
+`claimed` / `already` / `expired` は再試行しません。`error` は `attempts < 3` の間は再配布対象です。`web_gift_claim` は受取履歴として保持され、対応する `web_gift` 行が削除されても（`delete_gifts` / `prune_web_gifts` / `expired` 受信時を含む）自動削除されません。`record_claim(status="expired")` は gift 行のみ期限切れにして削除し、expired claim と他アカウントの claim 履歴は保持します。userscript は `expired` を送信せず、`claimed` / `already` / `error` のみ報告します。
 
 ---
 

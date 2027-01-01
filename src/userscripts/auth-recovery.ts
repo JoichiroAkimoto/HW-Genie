@@ -280,79 +280,99 @@ export interface ApiResponseHandlerDeps {
  * - クールダウン内・上限超過時 → suppress（書き込みなし）。
  * - 例外を投げない。
  */
+export interface ConsumeReloadBudgetDeps {
+  readDisabledValue: () => string | null;
+  readStorage: () => string | null;
+  writeStorage: (raw: string) => void;
+  now?: () => number;
+  log?: (message: string) => void;
+  messagePrefix?: string;
+}
+
+/**
+ * Consume one reload budget slot (cooldown/limit shared with auth-recovery).
+ * Returns true when the caller may reload/navigate; false suppresses without
+ * writing when the kill-switch, storage, cooldown, or limit blocks it.
+ */
+export function consumeReloadBudget(
+  deps: ConsumeReloadBudgetDeps,
+): boolean {
+  const nowFn = deps.now ?? Date.now;
+  const logFn = deps.log ?? (() => {});
+  const prefix = deps.messagePrefix ?? "Session expired detected but auto-";
+  let disabledValue: string | null;
+  try {
+    disabledValue = deps.readDisabledValue();
+  } catch {
+    disabledValue = "1";
+  }
+  if (isAutoReloadDisabled(disabledValue)) {
+    logFn(`${prefix}reload disabled by kill-switch.`);
+    return false;
+  }
+  const now = nowFn();
+  let raw: string | null;
+  try {
+    raw = deps.readStorage();
+  } catch {
+    logFn(`${prefix}reload suppressed (sessionStorage unavailable).`);
+    return false;
+  }
+  let current: ReloadState;
+  if (raw === null) {
+    current = defaultReloadState();
+  } else {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = undefined;
+    }
+    const sane = sanitizeReloadState(parsed, now);
+    if (sane !== null) {
+      current = sane;
+    } else {
+      current = defaultReloadState();
+      try {
+        deps.writeStorage(JSON.stringify(current));
+      } catch {
+        logFn(`${prefix}reload suppressed (sessionStorage unavailable).`);
+        return false;
+      }
+    }
+  }
+  const decision = evaluateReload(current, now);
+  if (decision.action !== "reload") {
+    logFn(`${prefix}reload suppressed (cooldown/limit).`);
+    return false;
+  }
+  try {
+    deps.writeStorage(JSON.stringify(decision.state));
+  } catch {
+    logFn(`${prefix}reload suppressed (sessionStorage unavailable).`);
+    return false;
+  }
+  return true;
+}
+
 export function createApiResponseHandler(
   deps: ApiResponseHandlerDeps,
 ): (status: number, bodyText: string) => void {
-  const nowFn = deps.now ?? Date.now;
   const logFn = deps.log ?? (() => {});
   return (status: number, bodyText: string): void => {
     try {
       if (!isSessionExpired(status, bodyText)) {
         return;
       }
-      let disabledValue: string | null;
-      try {
-        disabledValue = deps.readDisabledValue();
-      } catch {
-        // 読めない＝止める（fail-closed）。
-        disabledValue = "1";
-      }
-      if (isAutoReloadDisabled(disabledValue)) {
-        logFn(
-          "Session expired detected but auto-reload disabled by kill-switch.",
-        );
-        return;
-      }
-      const now = nowFn();
-      let raw: string | null;
-      try {
-        raw = deps.readStorage();
-      } catch {
-        logFn(
-          "Session expired detected but auto-reload suppressed (sessionStorage unavailable).",
-        );
-        return;
-      }
-      let current: ReloadState;
-      if (raw === null) {
-        current = defaultReloadState();
-      } else {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(raw);
-        } catch {
-          parsed = undefined;
-        }
-        const sane = sanitizeReloadState(parsed, now);
-        if (sane !== null) {
-          current = sane;
-        } else {
-          // 破損値はデフォルトに修復＋書き戻し（自己回復）。
-          current = defaultReloadState();
-          try {
-            deps.writeStorage(JSON.stringify(current));
-          } catch {
-            logFn(
-              "Session expired detected but auto-reload suppressed (sessionStorage unavailable).",
-            );
-            return;
-          }
-        }
-      }
-      const decision = evaluateReload(current, now);
-      if (decision.action !== "reload") {
-        logFn(
-          "Session expired detected but auto-reload suppressed (cooldown/limit).",
-        );
-        return;
-      }
-      try {
-        deps.writeStorage(JSON.stringify(decision.state));
-      } catch {
-        // カウンタを永続化できないならリロードしない。
-        logFn(
-          "Session expired detected but auto-reload suppressed (sessionStorage unavailable).",
-        );
+      if (
+        !consumeReloadBudget({
+          readDisabledValue: deps.readDisabledValue,
+          readStorage: deps.readStorage,
+          writeStorage: deps.writeStorage,
+          now: deps.now,
+          log: deps.log,
+        })
+      ) {
         return;
       }
       logFn("Session expired detected. Reloading page to recover session...");

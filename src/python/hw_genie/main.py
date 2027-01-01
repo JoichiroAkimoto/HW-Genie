@@ -40,6 +40,11 @@ from hw_genie.commands.item_raid import run_item_raid
 from hw_genie.commands.hero_shopping import run_hero_shopping
 from hw_genie.commands.daily_raid import run_daily_raid
 from hw_genie.commands.auth_server import run_server
+from hw_genie.commands.web_gifts import (
+    cmd_web_gift_result,
+    cmd_web_gift_status,
+    cmd_web_gift_sync,
+)
 from hw_genie.commands.titan_arena import AUTO_RIVAL_SCORE_THRESHOLD
 from hw_genie.commands.hero_skill import SKILL_WATCH_DEFAULT_INTERVAL_MINUTES
 from hw_genie.commands.power_tournament import (
@@ -2201,6 +2206,24 @@ def _sync_replica(quiet: bool = False) -> bool:
 
 def cmd_sync(args: argparse.Namespace) -> None:
     """Sync the local Turso replica with the remote cloud database."""
+    if getattr(args, "rebuild", False):
+        from hw_genie.core.database import mask_sensitive, rebuild_local_replica
+
+        try:
+            moved = rebuild_local_replica()
+        except Exception as e:
+            raise HWCliError(
+                f"replica rebuild failed: {mask_sensitive(str(e))}"
+            ) from e
+        if moved:
+            print(f"✓ Moved {len(moved)} stale replica file(s) to backup:")
+            for source, backup in moved:
+                print(f"  {source} -> {backup}")
+        else:
+            print(
+                "No local replica files found to back up; "
+                "the next sync will bootstrap a fresh replica."
+            )
     if not _sync_replica(quiet=False):
         raise HWCliError("replica sync failed")
 
@@ -2263,6 +2286,48 @@ def _preflight_multi_accounts(
     :class:`HWAuthError`.
     """
     return _runner_preflight(accounts)
+
+
+def _preflight_web_gift_accounts(
+    accounts: list[str],
+) -> tuple[
+    list[str],
+    dict[str, tuple[object | None, BaseException | None]],
+    dict[str, str],
+]:
+    """Preflight for ``web-gift``: resolve registered aliases without sessions.
+
+    ``web-gift`` only reads the local catalog and needs no game session headers,
+    so it validates that each alias is registered instead of requiring stored
+    session headers. Unregistered aliases become per-account failures. Returns
+    ``(ready_canonical_aliases, prefailed_by_trimmed_input,
+    canonical_by_trimmed_input)`` so the caller preserves input order without
+    re-resolving ambiguous case variants.
+    """
+    from hw_genie.core.client import resolve_registered_account
+
+    ready: list[str] = []
+    seen_canonical: set[str] = set()
+    seen_prefailed: set[str] = set()
+    prefailed: dict[str, tuple[object | None, BaseException | None]] = {}
+    canonical_by_input: dict[str, str] = {}
+    for raw in accounts or []:
+        acc = str(raw).strip()
+        normalized = acc.lower()
+        if normalized in seen_prefailed:
+            continue
+        try:
+            canonical = resolve_registered_account(acc)
+        except Exception as exc:  # noqa: BLE001 - per-account failure
+            seen_prefailed.add(normalized)
+            prefailed[acc] = (None, exc)
+            continue
+        canonical_by_input[acc] = canonical
+        if canonical in seen_canonical:
+            continue
+        seen_canonical.add(canonical)
+        ready.append(canonical)
+    return ready, prefailed, canonical_by_input
 
 
 def _is_interrupted_account(mode: str, result: object | None, err: BaseException | None) -> bool:
@@ -2538,7 +2603,9 @@ def cmd_multi(args: argparse.Namespace) -> None:
         summarize_seers_game,
         summarize_skill,
         summarize_toe,
+        summarize_web_gifts,
         toe_routine,
+        web_gift_status_routine,
     )
 
     mode = args.mode
@@ -2576,11 +2643,12 @@ def cmd_multi(args: argparse.Namespace) -> None:
         "asgard-raid",
         "power-tournament",
         "arena-watch",
+        "web-gift",
     ) and dry_run:
         print(
             "Error: --dry-run is only supported with the 'quests', 'consumable', 'seers-game', "
             "'fats-wish', 'invasion', 'gift-up', 'gift-reset', 'skill-up', 'challenge', 'asgard-raid', "
-            "'power-tournament' and 'arena-watch' modes "
+            "'power-tournament', 'arena-watch' and 'web-gift' modes "
             "(daily/full/asgard-shop/toe/battle routines always execute their operations).",
             file=sys.stderr,
         )
@@ -2768,6 +2836,9 @@ def cmd_multi(args: argparse.Namespace) -> None:
             dry_run=dry_run,
         )
         max_parallel = 1 if dry_run else args.parallel
+    elif mode == "web-gift":
+        routine = web_gift_status_routine
+        max_parallel = 1 if dry_run else args.parallel
     elif mode == "asgard-shop":
         routine = asgard_shop_routine(gold_buffs=args.gold_buffs)
         max_parallel = args.parallel
@@ -2880,7 +2951,29 @@ def cmd_multi(args: argparse.Namespace) -> None:
     # account is missing, no worker is spawned and the run records a failed
     # run-log via the normal path (exit 1). Empty input skips everything and
     # records ok with zero entries (explicit guard below).
-    ready_accounts, prefailed_results = _preflight_multi_accounts(accounts or [])
+    if mode == "web-gift":
+        (
+            ready_accounts,
+            prefailed_results,
+            canonical_by_input,
+        ) = _preflight_web_gift_accounts(accounts or [])
+        # Use canonical aliases for result keys and order (deduped).
+        ordered_accounts: list[str] = []
+        for acc in accounts:
+            trimmed = str(acc).strip()
+            if trimmed in prefailed_results:
+                if trimmed not in ordered_accounts:
+                    ordered_accounts.append(trimmed)
+                continue
+            canonical = canonical_by_input.get(trimmed)
+            if canonical and canonical not in ordered_accounts:
+                ordered_accounts.append(canonical)
+        for canonical in ready_accounts:
+            if canonical not in ordered_accounts:
+                ordered_accounts.append(canonical)
+        accounts = ordered_accounts
+    else:
+        ready_accounts, prefailed_results = _preflight_multi_accounts(accounts or [])
 
     if mode == "toe":
         # Post-preflight bridge probe (exactly once, warning-only, never
@@ -2952,11 +3045,33 @@ def cmd_multi(args: argparse.Namespace) -> None:
             with capture:
                 results = dict(prefailed_results)
                 for acc, (_res, _err) in prefailed_results.items():
-                    print(
-                        f"⚠️  Session not found for account '{acc}'. "
-                        "Skipping (re-sync via auth-server/curl, then retry).",
-                        flush=True,
-                    )
+                    if mode == "web-gift":
+                        from hw_genie.commands.web_gifts import sanitize_table_cell
+
+                        lines = str(_err).strip().splitlines() if _err else []
+                        detail = lines[0] if lines else type(_err).__name__
+                        print(
+                            f"{Emojis.WARNING}{sanitize_table_cell(acc)}: "
+                            f"{sanitize_table_cell(detail)}",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"⚠️  Session not found for account '{acc}'. "
+                            "Skipping (re-sync via auth-server/curl, then retry).",
+                            flush=True,
+                        )
+                if mode == "web-gift" and not dry_run and ready_accounts:
+                    from hw_genie.commands.web_gifts import sanitize_table_cell
+                    from hw_genie.core.web_gifts import sync_catalog
+
+                    _sync = sync_catalog()
+                    for _warning in _sync.warnings:
+                        print(
+                            f"{Emojis.WARNING}Warning: "
+                            f"{sanitize_table_cell(_warning)}",
+                            flush=True,
+                        )
                 if not accounts and not prefailed_results:
                     # Explicit empty-accounts guard (message only): the
                     # worker call below still runs with [] and returns {}
@@ -3048,6 +3163,8 @@ def cmd_multi(args: argparse.Namespace) -> None:
                     failed = summarize_power_tournament(
                         results.items(), dry_run=dry_run
                     )
+                elif mode == "web-gift":
+                    failed = summarize_web_gifts(results.items())
                 elif mode == "consumable":
                     failed = summarize_consumable(results.items(), dry_run=dry_run)
                 elif mode == "battle":
@@ -3088,6 +3205,12 @@ def cmd_multi(args: argparse.Namespace) -> None:
             else:
                 exit_code = 1
             outer_error_summary = str(exc) or type(exc).__name__
+            if mode == "web-gift" and accounts:
+                sync_error = RuntimeError(outer_error_summary)
+                results = {
+                    acc: results.get(acc, (None, sync_error))
+                    for acc in accounts
+                }
             try:
                 account_entries = _build_run_log_summary(mode, results)[0]
             except Exception:
@@ -3348,6 +3471,12 @@ def _run_log_account_failure(
                 return f"{result.failed} operation(s) failed"
             return None
         return "invasion result unavailable"
+    if mode == "web-gift":
+        from hw_genie.commands.web_gifts import WebGiftStatusResult
+
+        if isinstance(result, WebGiftStatusResult):
+            return result.error
+        return "web-gift result unavailable"
     if mode == "power-tournament":
         from hw_genie.commands.power_tournament import PowerTournamentResult
 
@@ -3778,6 +3907,7 @@ _MULTI_MODES = (
     "fats-wish",
     "invasion",
     "power-tournament",
+    "web-gift",
     "gift-up",
     "gift-reset",
     "skill-up",
@@ -6032,6 +6162,80 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_common_options(p_gift_reset)
     p_gift_reset.set_defaults(func=cmd_gift)
 
+    # Web Gift links (catalog sync / status / claim results)
+    p_web_gift = _subparser(
+        subparsers,
+        "web-gift",
+        help="Web Gift link catalog (sync / status / result)",
+        usage='hw-genie web-gift [-h] <subcommand>',
+        description='Sync the Web Gift link catalog from public sources and show pending links for an account.',
+    )
+    _add_common_options(p_web_gift)
+    web_gift_sub = p_web_gift.add_subparsers(
+        prog="hw-genie web-gift",
+        metavar="<subcommand>",
+        dest="web_gift_action",
+        required=True,
+    )
+    p_web_gift_sync = _subparser(
+        web_gift_sub,
+        "sync",
+        help="Sync the Web Gift catalog from all sources",
+        description='Fetch the official community API, Solfors, and auxiliary sources, merge them, and update the catalog.\n--dry-run fetches and merges without writing to the database or pruning.',
+        epilog="examples:\n  hw-genie web-gift sync --dry-run\n  hw-genie web-gift sync",
+    )
+    _execution_group(p_web_gift_sync).add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Fetch and merge without database writes or pruning",
+    )
+    _add_common_options(p_web_gift_sync, account=False)
+    p_web_gift_sync.set_defaults(func=cmd_web_gift_sync)
+
+    p_web_gift_status = _subparser(
+        web_gift_sub,
+        "status",
+        help="Show pending Web Gift links for an account",
+        description='Sync the catalog (unless --dry-run) and show valid, unclaimed Web Gift links for the account.\n--raw prints the result as JSON.',
+        epilog="examples:\n  hw-genie web-gift status -a Alice\n  hw-genie web-gift status -a Alice --raw",
+    )
+    _execution_group(p_web_gift_status).add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Use the stored catalog without syncing or writing",
+    )
+    _output_group(p_web_gift_status).add_argument(
+        "--raw",
+        "--json",
+        action="store_true",
+        help="Print the pending links as JSON",
+    )
+    _add_common_options(p_web_gift_status)
+    p_web_gift_status.set_defaults(func=cmd_web_gift_status)
+
+    p_web_gift_result = _subparser(
+        web_gift_sub,
+        "result",
+        help="Show recorded Web Gift claim results",
+        description='Show Web Gift claim results recorded by the userscript via the auth server.',
+        epilog="examples:\n  hw-genie web-gift result\n  hw-genie web-gift result -a Alice --raw",
+    )
+    p_web_gift_result.add_argument(
+        "--limit",
+        "-n",
+        type=_positive_int,
+        default=50,
+        help="Max claim rows to show (default: 50)",
+    )
+    _output_group(p_web_gift_result).add_argument(
+        "--raw",
+        "--json",
+        action="store_true",
+        help="Print claim results as JSON",
+    )
+    _add_common_options(p_web_gift_result)
+    p_web_gift_result.set_defaults(func=cmd_web_gift_result)
+
     # Hero skill upgrades (heroUpgradeSkill; spend leftover skill points only)
     p_skill = _subparser(
         subparsers,
@@ -6070,7 +6274,12 @@ def _build_parser() -> argparse.ArgumentParser:
         subparsers,
         "sync",
         help="Sync local Turso replica with cloud",
-        description='Sync the local Turso replica with the cloud database.\nRun this when the replica is behind the client SCHEMA_VERSION.',
+        description='Sync the local Turso replica with the cloud database.\nRun this when the replica is behind the client SCHEMA_VERSION.\n--rebuild backs up and resets a stale embedded replica before syncing.',
+    )
+    p_sync.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Back up the local Turso Sync replica and sidecars, reset caches, and bootstrap a fresh replica before syncing (plain SQLite is never touched)",
     )
     _add_common_options(p_sync, account=False)
     p_sync.set_defaults(func=cmd_sync)
@@ -6375,6 +6584,23 @@ def _build_parser() -> argparse.ArgumentParser:
         p_multi_power_tournament, parallel_help=_PARALLEL_HELP_DRY_RUN_SEQUENTIAL
     )
     p_multi_power_tournament.set_defaults(func=cmd_multi)
+
+    p_multi_web_gift = _subparser(
+        multi_sub,
+        "web-gift",
+        help="Show pending Web Gift links for each account",
+        description="Sync the Web Gift catalog once and show valid, unclaimed links for each selected account.\n--dry-run reads the stored catalog without syncing or writing.",
+        epilog="examples:\n  hw-genie multi web-gift --dry-run\n  hw-genie multi web-gift Alice",
+    )
+    _execution_group(p_multi_web_gift).add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Read the stored catalog without syncing or writing",
+    )
+    _add_multi_common(
+        p_multi_web_gift, parallel_help=_PARALLEL_HELP_DRY_RUN_SEQUENTIAL
+    )
+    p_multi_web_gift.set_defaults(func=cmd_multi)
 
     p_multi_gift_up = _subparser(
         multi_sub,
@@ -6699,6 +6925,16 @@ def main(argv: Iterable[str] | None = None) -> None:
     if getattr(args, "account", None) is not None and args.command in _ACCOUNT_LESS_COMMANDS:
         print(
             f"Error: --account is not supported for '{args.command}'.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if (
+        args.command == "web-gift"
+        and getattr(args, "web_gift_action", None) == "sync"
+        and getattr(args, "account", None) is not None
+    ):
+        print(
+            "Error: --account is not supported for 'web-gift sync'.",
             file=sys.stderr,
         )
         sys.exit(2)

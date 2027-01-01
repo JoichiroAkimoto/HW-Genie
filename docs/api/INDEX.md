@@ -115,3 +115,23 @@ Hero WarsのAPIは、**「機能ごとに独立したメソッド (`xxxGetAll` �
 *   **`newYear_getInfo`**: （季節イベント）新年イベント等の特定イベント情報。
 *   **`gacha_getInfo`**: 英雄の宝箱（ガチャ）の状態。
 *   **`rewardedVideo_boxyGetInfo`**: 広告視聴ボーナス（Boxy）の状態。
+
+
+## Web Gift userscript が観測するレスポンス形状
+
+`src/userscripts/gift-bridge.ts` は捕捉した XHR の `registration` / `mailGetAll` 呼び出しから Web Gift の観測と受取結果を判定します。
+
+### 共通エンベロープ
+- リクエスト: `{"calls": [{"name": "registration", "args": {...}, "ident": "reg"}, ...]}`。
+- レスポンス: `{"results": [{"ident": "reg", "result": {"response": ...}}, ...]}`。`ident` はリクエストの `ident` と対応付け、無い場合は配列位置、単一コール時は `{"result": ...}` の単一ラッパーも受け付けます。
+- エラーは `results[].error`（`{"name": "..."}` または文字列）と、単一 `result` ラッパー内の `result.error` を認識します（トップレベル `error` にもフォールバックします）。
+
+### `registration`
+- リクエスト `args.giftId`（または `args.gift_id`）: ギフト ID。`args.user.referrer.type` は現状使用しません。
+- レスポンス成功形状: `results[].result.response`（例: `{"isNewUser": false, "userId": "..."}`）。`error` が無い場合は成功として扱います。
+- `error` がある場合は失敗として扱い、`errorName` に `error.name`（オブジェクト形式）または文字列を保持します。active claim があれば `error` として結果報告します。
+
+### `mailGetAll`
+- レスポンス形状: `results[].ident` で対応する `result.response.mail[]`（要素は `id` / `type` / `senderId` / `ctime` / `reward` などを持つメールオブジェクト）。`mail` / `mails` / `messages` / `list` 配列も探索します。
+- freebie 判定: `type` が大文字小文字を無視して `"freebie"`、または `senderId` が `-306`（文字列 `"-306"` も可）のメールを freebie とみなします。
+- `ctime`（秒）は baseline が無い場合の新着判定に使い、`id`（無ければ `ctime` と `reward`）をメールキーとして baseline と比較します。

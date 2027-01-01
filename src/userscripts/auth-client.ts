@@ -5,6 +5,7 @@ import { parseReloadSchedule } from "./reload-schedule";
 import type { ReloadSchedule } from "./reload-schedule";
 
 const DEFAULT_TIMEOUT_MS = 5000;
+export const DEFAULT_AUTH_SERVER_URL = "http://localhost:8765";
 
 /** AbortController ベースのタイムアウト付き fetch（AbortSignal.timeout 非依存）。 */
 export function fetchWithTimeout(
@@ -27,7 +28,7 @@ export function fetchWithTimeout(
  * ボディを返さない（stall する）サーバーでは res.text() / res.json() が
  * 永久に pending になり、呼び出し側の sending フラグが固まり得る。これを防ぐ。
  */
-async function readBodyWithTimeout(
+export async function readBodyWithTimeout(
   res: Response,
   timeoutMs: number,
 ): Promise<string> {
@@ -38,8 +39,18 @@ async function readBodyWithTimeout(
       timeoutMs,
     );
   });
+  const readable = res as unknown as {
+    text?: () => Promise<string>;
+    json?: () => Promise<unknown>;
+  };
   try {
-    return await Promise.race([res.text(), timeout]);
+    const readText =
+      typeof readable.text === "function"
+        ? readable.text()
+        : typeof readable.json === "function"
+          ? readable.json().then((data) => JSON.stringify(data))
+          : Promise.reject(new Error("response body is not readable"));
+    return await Promise.race([readText, timeout]);
   } finally {
     clearTimeout(timer);
   }
@@ -107,7 +118,7 @@ function truncateDetail(text: string): string {
  * 非 JSON 本文・JSON の detail / message はいずれも長すぎる場合は
  * 300 文字 + ``…`` に切り詰める。
  */
-function extractErrorDetail(body: string): string | undefined {
+export function extractErrorDetail(body: string): string | undefined {
   const text = body.trim();
   if (!text) {
     return undefined;

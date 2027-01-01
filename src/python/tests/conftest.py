@@ -1,4 +1,5 @@
 import os
+import sqlite3
 
 import pytest
 from unittest.mock import MagicMock, patch
@@ -34,8 +35,19 @@ def setup_db(tmp_path_factory):
     saved = {k: os.environ.pop(k) for k in TURSO_KEYS_TO_SKIP if k in os.environ}
     db_file = tmp_path_factory.mktemp("testdb") / "test.db"
     try:
+        import hw_genie.core.database as _db
+
+        for _attr in ("_engine", "_SessionLocal", "_write_engine", "_WriteSessionLocal"):
+            setattr(_db, _attr, None)
+        _db._warned_unsupported_query_params.clear()
+        _db._warned_read_remote_fallback = False
+        _db._invalid_sync_interval_warned.clear()
         test_engine = create_engine(f"sqlite:///{db_file}")
         test_SessionLocal = sessionmaker(bind=test_engine, expire_on_commit=False)
+        # Direct-imported helpers in core/web_gifts.py and repository.py call
+        # database.get_write_engine() internally. Point the cached write engine
+        # at the test DB so no test ever builds an engine from .env/production.
+        _db._write_engine = test_engine
 
         def _get_test_engine():
             return test_engine
@@ -54,8 +66,6 @@ def setup_db(tmp_path_factory):
                 Base.metadata.drop_all(test_engine)
                 # モジュールレベルのエンジンキャッシュをクリアし、本番DBや
                 # 前のテストのエンジンが残らないようにする。
-                import hw_genie.core.database as _db
-
                 for _attr in ("_engine", "_SessionLocal", "_write_engine", "_WriteSessionLocal"):
                     setattr(_db, _attr, None)
                 _db._warned_unsupported_query_params.clear()
@@ -64,6 +74,117 @@ def setup_db(tmp_path_factory):
     finally:
         # 除去した TURSO_* 環境変数を元に戻す
         os.environ.update(saved)
+
+
+class _SyncableSqliteConnection(sqlite3.Connection):
+    """SQLite connection with Turso-replica-like push()/pull() for tests."""
+
+    def __init__(self, database, *, role, source_path, events, **kwargs):
+        super().__init__(database, **kwargs)
+        self._sync_role = role
+        self._sync_source_path = str(source_path)
+        self._sync_events = events
+
+    def push(self):
+        self._sync_events.append(f"{self._sync_role}_push")
+
+    def pull(self):
+        self._sync_events.append(f"{self._sync_role}_pull")
+        if self._sync_role == "write":
+            raise AssertionError("write engine must not be asked to pull")
+        source = sqlite3.connect(self._sync_source_path)
+        try:
+            source.backup(self)
+        finally:
+            source.close()
+
+
+class IsolatedWebGiftReplica:
+    """Real isolated read/write SQLite files with observable sync events."""
+
+    def __init__(self, read_engine, write_engine, read_session, write_session, events):
+        self.read_engine = read_engine
+        self.write_engine = write_engine
+        self.read_session = read_session
+        self.write_session = write_session
+        self.events = events
+
+    def read_pull_count(self) -> int:
+        return self.events.count("read_pull")
+
+    def sync_read_from_write(self) -> None:
+        with self.read_engine.connect() as conn:
+            conn.connection.dbapi_connection.pull()
+
+    def assert_write_engine_never_pulled(self) -> None:
+        assert "write_pull" not in self.events
+
+
+@pytest.fixture
+def isolated_web_gift_replica(tmp_path, monkeypatch):
+    """Wire an isolated single-writer replica pair backed by real files.
+
+    The read replica only refreshes when something explicitly pulls it; the
+    write replica owns writes and must never be asked to pull. ``pull()`` copies
+    the write file into the read connection so read-your-writes behaviour can be
+    verified through ``get_session_local``.
+    """
+    import hw_genie.core.database as db
+
+    read_path = tmp_path / "isolated.read.db"
+    write_path = tmp_path / "isolated.write.db"
+    events: list[str] = []
+
+    def _connect(path, *, role, source_path):
+        return _SyncableSqliteConnection(
+            str(path),
+            role=role,
+            source_path=source_path,
+            events=events,
+            check_same_thread=False,
+        )
+
+    read_engine = create_engine(
+        f"sqlite:///{read_path}",
+        creator=lambda: _connect(read_path, role="read", source_path=write_path),
+    )
+    write_engine = create_engine(
+        f"sqlite:///{write_path}",
+        creator=lambda: _connect(write_path, role="write", source_path=write_path),
+    )
+    Base.metadata.create_all(read_engine)
+    Base.metadata.create_all(write_engine)
+    read_session = sessionmaker(bind=read_engine, expire_on_commit=False)
+    write_session = sessionmaker(bind=write_engine, expire_on_commit=False)
+
+    monkeypatch.setattr(db, "get_engine", lambda: read_engine)
+    monkeypatch.setattr(db, "get_write_engine", lambda: write_engine)
+    monkeypatch.setattr(db, "get_session_local", lambda: read_session)
+    monkeypatch.setattr(db, "get_write_session_local", lambda: write_session)
+    monkeypatch.setattr(db, "_engine", read_engine)
+    monkeypatch.setattr(db, "_SessionLocal", read_session)
+    monkeypatch.setattr(db, "_write_engine", write_engine)
+    monkeypatch.setattr(db, "_WriteSessionLocal", write_session)
+    monkeypatch.setattr(
+        db,
+        "_is_embedded_replica",
+        lambda engine: engine is read_engine or engine is write_engine,
+    )
+    from hw_genie.core import repository
+
+    monkeypatch.setattr(repository, "get_session_local", lambda: read_session)
+    monkeypatch.setattr(
+        repository, "get_write_session_local", lambda: write_session
+    )
+    replica = IsolatedWebGiftReplica(
+        read_engine, write_engine, read_session, write_session, events
+    )
+    try:
+        yield replica
+    finally:
+        read_engine.dispose()
+        write_engine.dispose()
+
 
 @pytest.fixture
 def mock_client():

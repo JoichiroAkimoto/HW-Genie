@@ -10,7 +10,8 @@
 //      run a real battle (ToE / Invasion), producing a server-valid progress/result.
 //   3. Result is POSTed back to /toe/job/<id>/result and Python picks it up.
 
-const AUTH_SERVER_URL = "http://localhost:8765";
+import { DEFAULT_AUTH_SERVER_URL } from "./auth-client";
+
 // The poll request only hits the local auth server (no XHR proxying in this
 // path), so a 250ms cadence is cheap and removes most of the queue wait a
 // battle would otherwise see between POST /toe/job and this script noticing it.
@@ -1694,7 +1695,7 @@ export function installToeBridge(opts: { authServerUrl?: string; pollIntervalMs?
     return () => {};
   }
   exposeDebugHandle();
-  const baseUrl = (opts.authServerUrl ?? AUTH_SERVER_URL).replace(/\/+$/, "");
+  const baseUrl = (opts.authServerUrl ?? DEFAULT_AUTH_SERVER_URL).replace(/\/+$/, "");
   const interval = opts.pollIntervalMs ?? POLL_INTERVAL_MS;
   const jobsPerTick = opts.jobsPerTick ?? JOBS_PER_TICK;
   let stopped = false;

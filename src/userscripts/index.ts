@@ -53,7 +53,7 @@ import {
 } from "./session";
 
 // 認証サーバーへの送信クライアント（fetch 注入可能。テストから検証）。
-import { sendHeadersToServer } from "./auth-client";
+import { DEFAULT_AUTH_SERVER_URL, sendHeadersToServer } from "./auth-client";
 import type { SendResult } from "./auth-client";
 import type { SessionState } from "./session";
 // セッション失効時の自動リロード判定（純関数モジュール。詳細は auth-recovery.ts）。
@@ -71,11 +71,20 @@ import { createReloadController } from "./reload-controller";
 // document-start ですぐトラップだけ仕掛け、XHR フック等は従来通り idle 相当
 // まで遅延させる（HW Goodwin 共存のため）。
 import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "./toe-bridge";
+// Web Gift リンクの pull / 提示 /（DEV・オプトイン時のみ）経路 A の自動受取。
+import {
+  installGiftBridge,
+  invalidateGiftPlayerNameForUser,
+  safeLocalStorage,
+  storeGiftPlayerName,
+} from "./gift-bridge";
+import type { GiftBridgeController } from "./gift-bridge";
 
 (() => {
   "use strict";
 
-  const AUTH_SERVER_URL = "http://localhost:8765";
+  const AUTH_SERVER_URL = DEFAULT_AUTH_SERVER_URL;
+
   // The game attaches exactly these six x-auth-* headers to its API requests.
   // A session is only sent once all of them have been captured, so partial
   // sessions (e.g. during a re-login) are never pushed to the auth server.
@@ -136,6 +145,7 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
     lastAttemptAt: 0,
   };
   let sending = false;
+  let giftBridge: GiftBridgeController | null = null;
 
   function log(msg: string, ...args: unknown[]) {
     console.log(`[HW-Genie] ${msg}`, ...args);
@@ -182,6 +192,9 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
       try {
         // Shared with the ToE bridge's live own-tab guard (toe-bridge.ts).
         localStorage.setItem(AUTH_USER_ID_STORAGE_KEY, value);
+      } catch {}
+      try {
+        invalidateGiftPlayerNameForUser(safeLocalStorage(), value);
       } catch {}
       // A new tab has no active user key; restore this account's cached
       // schedule so the auth-server-down fallback still works.
@@ -239,12 +252,19 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
     sendHeaders(snapshot).then(
       (result) => {
         sending = false;
+        const userId = snapshot["x-auth-user-id"];
         if (result.ok) {
           // ローテーション時の連続送信を抑えるため、成功後のバックオフは
           // MIN_SEND_INTERVAL_MS にする（再ログイン検知は pendingIdentityJson
           // 確定パスで 500ms に戻るため、即送信は維持される）。
           markSendSuccess(state, serialized, MIN_SEND_INTERVAL_MS);
-          const userId = snapshot["x-auth-user-id"];
+          try {
+            storeGiftPlayerName(
+              safeLocalStorage(),
+              userId,
+              result.playerName,
+            );
+          } catch {}
           try {
             if (userId && result.reloadSchedule) {
               reloadController.applySchedule(
@@ -263,6 +283,9 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
           // The send failed (stale session, server down, ...). Keep the
           // backoff growing so we do not spam the server, but still retry; a
           // re-login will change the headers and reset the backoff above.
+          try {
+            invalidateGiftPlayerNameForUser(safeLocalStorage(), userId);
+          } catch {}
           markSendFailure(state, MAX_BACKOFF_MS);
         }
       },
@@ -303,6 +326,14 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
     installToeBridge({ authServerUrl: AUTH_SERVER_URL });
   }
 
+  function startGiftBridge() {
+    try {
+      giftBridge = installGiftBridge({ authServerUrl: AUTH_SERVER_URL });
+    } catch (err) {
+      log(`Web Gift bridge failed to start: ${String(err)}`);
+    }
+  }
+
   // Install the XHR interceptor on DOMContentLoaded (not at script
   // evaluation). Installing at document-start would replace
   // XMLHttpRequest.prototype.open before other userscripts (e.g. HW
@@ -317,8 +348,12 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
     installXhrInterceptor(
       (urlString: string) => isApiUrl(urlString, window.location.href),
       captureHeaders,
-      (status: number, responseText: string) =>
-        handleApiResponse(status, responseText),
+      (status: number, responseText: string, request) => {
+        handleApiResponse(status, responseText);
+        try {
+          giftBridge?.handleApiResponse(status, responseText, request);
+        } catch {}
+      },
     );
   }
 
@@ -336,11 +371,13 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
       // exception must not prevent the reload scheduler from starting.
       startScheduledReloads();
       startToeBridge();
+      startGiftBridge();
     });
   } else {
     installInterceptor();
     startPolling();
     startScheduledReloads();
     startToeBridge();
+    startGiftBridge();
   }
 })();

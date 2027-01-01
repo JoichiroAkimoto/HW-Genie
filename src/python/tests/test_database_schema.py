@@ -134,6 +134,102 @@ def test_light_migration_adds_viewer_role_and_index():
     assert "ix_battle_records_type_defender_lineup" in indexes
 
 
+def test_light_migration_adds_web_gift_reward_is_title_fallback(tmp_path):
+    """既存 web_gift（フラグ列なし）に reward_is_title_fallback が追加される。"""
+    from hw_genie.core.database import _apply_light_migrations
+
+    eng = _track(create_engine(f"sqlite:///{tmp_path / 'legacy_web_gift.db'}"))
+    db_module.schema_meta.create(eng)
+    _set_schema_meta_version(eng, 2)
+    with eng.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE web_gift ("
+            "platform VARCHAR(16) NOT NULL, "
+            "gift_id VARCHAR(128) NOT NULL, "
+            "url VARCHAR(1024) NOT NULL, "
+            "source VARCHAR(128) NOT NULL, "
+            "primary_source VARCHAR(64) NOT NULL, "
+            "created_at DATETIME, "
+            "expires_at DATETIME NOT NULL, "
+            "reward_json JSON NOT NULL, "
+            "seen_at DATETIME NOT NULL, "
+            "updated_at DATETIME NOT NULL, "
+            "PRIMARY KEY (platform, gift_id)"
+            ")"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO web_gift ("
+            "platform, gift_id, url, source, primary_source, created_at, "
+            "expires_at, reward_json, seen_at, updated_at"
+            ") VALUES ("
+            "'web', 'G1', 'https://www.hero-wars.com/?gift_id=G1', "
+            "'community', 'community', NULL, '2027-01-01 00:00:00', "
+            "'[]', '2026-12-31 00:00:00', '2026-12-31 00:00:00'"
+            ")"
+        )
+
+    _apply_light_migrations(eng)
+    _apply_light_migrations(eng)  # 冪等
+
+    with eng.connect() as conn:
+        columns = {
+            row[1]: row
+            for row in conn.exec_driver_sql("PRAGMA table_info(web_gift)")
+        }
+        for column_name in ("reward_is_title_fallback", "expires_explicit"):
+            assert column_name in columns
+            column = columns[column_name]
+            assert column[2].upper() == "BOOLEAN"
+            assert column[3] == 1
+            assert str(column[4]) == "0"
+        assert "explicit_source" in columns
+        explicit_source = columns["explicit_source"]
+        assert explicit_source[2].upper() == "VARCHAR(64)"
+        assert explicit_source[3] == 0
+        rows = conn.exec_driver_sql(
+            "SELECT reward_is_title_fallback, expires_explicit, explicit_source "
+            "FROM web_gift WHERE gift_id='G1'"
+        ).all()
+        index_names = {
+            row[1] for row in conn.exec_driver_sql("PRAGMA index_list(web_gift)")
+        }
+    assert rows == [(0, 0, None)]
+    assert {
+        "ix_web_gift_expires_at",
+        "ix_web_gift_seen_at",
+    } <= index_names
+
+
+def test_light_migration_adds_web_gift_claim_index():
+    """web_gift_claim の claimed_at 索引がモデルどおり後付けされる。"""
+    from sqlalchemy import text
+
+    from hw_genie.core.database import _apply_light_migrations, get_engine
+
+    eng = get_engine()
+    with eng.begin() as conn:
+        conn.execute(text("DROP INDEX IF EXISTS ix_web_gift_claim_claimed_at"))
+        conn.execute(text("DROP INDEX IF EXISTS ix_web_gift_expires_at"))
+        conn.execute(text("DROP INDEX IF EXISTS ix_web_gift_seen_at"))
+
+    _apply_light_migrations(eng)
+    _apply_light_migrations(eng)  # 冪等
+
+    with eng.connect() as conn:
+        web_gift_indexes = {
+            row[1] for row in conn.execute(text("PRAGMA index_list(web_gift)"))
+        }
+        claim_indexes = {
+            row[1]
+            for row in conn.execute(text("PRAGMA index_list(web_gift_claim)"))
+        }
+    assert {
+        "ix_web_gift_expires_at",
+        "ix_web_gift_seen_at",
+    } <= web_gift_indexes
+    assert "ix_web_gift_claim_claimed_at" in claim_indexes
+
+
 def test_light_migration_adds_battle_record_indexes():
     """索引対象列を持つ既存テーブルに、モデルどおりの索引が後付けされる。
 
@@ -983,8 +1079,9 @@ class _FakeEngine:
         return self.dbapi_connection
 
 
-def test_sync_engine_once_calls_sync_even_with_empty_pool():
-    """プールが空でも接続時 pull に委ねず明示 push→pull を1回実行する。"""
+def test_sync_engine_once_calls_sync_even_with_empty_pool(monkeypatch):
+    """非空レプリカでは接続時 pull に委ねず明示 push→pull を1回実行する。"""
+    monkeypatch.setattr(db_module, "_empty_local_db_file", lambda path: False)
     calls: list[str] = []
     eng = _FakeEngine(
         lambda: calls.append("push"), lambda: calls.append("pull")
@@ -993,6 +1090,18 @@ def test_sync_engine_once_calls_sync_even_with_empty_pool():
     assert db_module.sync_engine_once(eng) is True
     assert calls == ["push", "pull"]
     assert eng.connect_calls == 1
+
+
+def test_sync_engine_once_empty_replica_bootstraps_with_pull_before_push(monkeypatch):
+    """空/未作成のレプリカでは bootstrap pull を push より先に実行する。"""
+    monkeypatch.setattr(db_module, "_empty_local_db_file", lambda path: True)
+    calls: list[str] = []
+    eng = _FakeEngine(
+        lambda: calls.append("push"), lambda: calls.append("pull")
+    )
+
+    assert db_module.sync_engine_once(eng) is True
+    assert calls == ["pull", "push"]
 
 
 def test_sync_engine_once_returns_false_when_sync_fails(caplog):
@@ -1008,8 +1117,9 @@ def test_sync_engine_once_returns_false_when_sync_fails(caplog):
     assert "Failed to sync a local replica" in caplog.text
 
 
-def test_sync_engine_once_returns_false_without_sync_method(caplog):
+def test_sync_engine_once_returns_false_without_sync_method(monkeypatch, caplog):
     """``push``/``pull`` を持たない接続は同期不能として False を返す。"""
+    monkeypatch.setattr(db_module, "_empty_local_db_file", lambda path: False)
     eng = _FakeEngine(None)
 
     with caplog.at_level(logging.WARNING, logger=db_module.__name__):
@@ -1422,6 +1532,7 @@ def test_no_sync_stale_replica_fails_closed(monkeypatch, tmp_path):
     assert migrations == []
     assert writes == []
     assert "hw-genie sync" in excinfo.value.hint
+    assert "hw-genie sync --rebuild" in excinfo.value.hint
     assert "Check your network" not in excinfo.value.hint
 
 
@@ -1614,12 +1725,13 @@ def test_init_db_missing_replica_file_requires_sync(monkeypatch, tmp_path):
 
     with pytest.raises(
         SchemaVersionError, match="Cannot verify the shared schema"
-    ):
+    ) as excinfo:
         init_db()
 
     assert migrations == []
     # migration が空のレプリカ DB を作っていない。
     assert not db_path.exists()
+    assert "hw-genie sync --rebuild" in excinfo.value.hint
 
 
 def test_cmd_sync_raises_cli_error_when_real_replica_sync_fails(monkeypatch, tmp_path, capsys):
@@ -2079,3 +2191,50 @@ def test_normalize_sql_fragment_preserves_quoted_operators():
     assert _normalize_sql_fragment("(a) and (b)") == "(a)and(b)"
     assert _normalize_sql_fragment("((a) and (b))") == "(a)and(b)"
     assert _normalize_sql_fragment("(a)") == "a"
+
+
+def test_sync_engine_once_bootstrap_pull_decided_before_connect_creates_file(
+    tmp_path, monkeypatch
+):
+    """connect() がファイルを作成しても空レプリカ判定は事前評価の pull→push を維持する。"""
+    from types import SimpleNamespace
+
+    db_path = tmp_path / "replica.db"
+    calls: list[str] = []
+    empty_checks: list[str] = []
+    original_empty_check = db_module._empty_local_db_file
+
+    def tracking_empty_check(path):
+        empty_checks.append(path)
+        return original_empty_check(path)
+
+    class Raw:
+        def pull(self):
+            calls.append("pull")
+
+        def push(self):
+            calls.append("push")
+
+    class SAConn:
+        def __init__(self):
+            self.connection = SimpleNamespace(dbapi_connection=Raw())
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+    class Engine:
+        url = make_url(
+            f"sqlite+turso_sync:////{str(db_path).lstrip('/')}"
+        )
+
+        def connect(self):
+            db_path.write_text("created by connect")
+            return SAConn()
+
+    monkeypatch.setattr(db_module, "_empty_local_db_file", tracking_empty_check)
+    assert db_module.sync_engine_once(Engine()) is True
+    assert calls == ["pull", "push"]
+    assert empty_checks == [str(db_path)]

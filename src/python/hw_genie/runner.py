@@ -416,11 +416,14 @@ def run_for_account(
     other accounts running; ``KeyboardInterrupt`` / ``SystemExit`` propagate
     to the future handler.
     """
-    headers = load_session_headers(account)
-    if not multi_headers_ready(headers) or headers is None:
-        err = RuntimeError(f"Session not found for account '{account}'.")
-        logger.error("%s: %s", account, err)
-        return account, None, err
+    if getattr(routine, "requires_session", True):
+        headers = load_session_headers(account)
+        if not multi_headers_ready(headers) or headers is None:
+            err = RuntimeError(f"Session not found for account '{account}'.")
+            logger.error("%s: %s", account, err)
+            return account, None, err
+    else:
+        headers = {}
 
     # Long ToE sweeps can outlive a session token. The auth-capture userscript
     # re-syncs the stored session on its next API call, so routines that opt in
@@ -1139,6 +1142,17 @@ def arena_watch_routine(
             "message": text,
             "error": text,
         }
+
+
+def web_gift_status_routine(client: HWClient, account: str) -> object:
+    """Read pending Web Gift links for one account (no game API call)."""
+    from hw_genie.commands.web_gifts import build_status_result
+    from hw_genie.core.client import resolve_registered_account
+
+    return build_status_result(resolve_registered_account(account))
+
+
+setattr(web_gift_status_routine, "requires_session", False)
 
 
 def full_routine(
@@ -3193,6 +3207,70 @@ def summarize_arena_watch(
     print("=" * width)
     verb = "watched" if dry_run else "processed"
     print(f"✅ {ok} account(s) {verb}, ❌ {len(failed)} failed.\n")
+    return len(failed)
+
+
+_WEB_GIFT_HEADERS = ["Account", "Pending gifts", "Reward / note"]
+
+
+def summarize_web_gifts(
+    results: Iterable[tuple[str, tuple[object | None, BaseException | None]]],
+) -> int:
+    """Print a per-account Web Gift status summary and return the failed count."""
+    from hw_genie.commands.web_gifts import (
+        WebGiftStatusResult,
+        gift_row_cells,
+        sanitize_table_cell,
+    )
+    from hw_genie.core.web_gifts import format_reward, utcnow_naive
+
+    now = utcnow_naive()
+    ok = 0
+    failed: list[str] = []
+    rows: list[list[str]] = []
+    for account, (res, err) in results:
+        safe_account = sanitize_table_cell(account)
+        if err is not None:
+            message = str(err).strip().splitlines()
+            note = message[0] if message else type(err).__name__
+            rows.append([safe_account, "error", sanitize_table_cell(note)])
+            failed.append(safe_account)
+            continue
+        if not isinstance(res, WebGiftStatusResult):
+            rows.append([safe_account, "error", "result unavailable"])
+            failed.append(safe_account)
+            continue
+        if res.error:
+            rows.append(
+                [safe_account, "error", sanitize_table_cell(res.error)]
+            )
+            failed.append(safe_account)
+            continue
+        if not res.gifts:
+            rows.append([safe_account, "0", "-"])
+        else:
+            lines = []
+            for gift in res.gifts:
+                row = gift_row_cells(gift, now)
+                lines.append(
+                    sanitize_table_cell(f"{row['gift_id']} ({row['remaining']})")
+                )
+            rewards = sanitize_table_cell(
+                "; ".join(format_reward(g.reward) for g in res.gifts)
+            )
+            rows.append([safe_account, " ".join(lines), rewards])
+        ok += 1
+
+    width = _table_layout(_WEB_GIFT_HEADERS, rows)[1] if rows else 48
+    print("\n" + "=" * width)
+    print("📊 --- Multi web-gift status summary ---")
+    if rows:
+        print(_render_table(_WEB_GIFT_HEADERS, rows))
+    if failed:
+        print("-" * width)
+        print(f"❌ Failed ({len(failed)}): {', '.join(failed)}")
+    print("=" * width)
+    print(f"✅ {ok} account(s) checked, ❌ {len(failed)} failed.\n")
     return len(failed)
 
 

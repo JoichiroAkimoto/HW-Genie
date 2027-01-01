@@ -268,6 +268,47 @@ class SessionRepository:
 
         return self._read_with_retry(_read)
 
+    def resolve_alias_by_player_ref(self, ref: str) -> str | None:
+        """Resolve an account alias by ``Account.player_id`` or unique player name.
+
+        Raises ``AccountAmbiguityError`` when multiple accounts share the given
+        player name; returns ``None`` when no account matches.
+        """
+        if not isinstance(ref, str) or not ref.strip():
+            return None
+        target = ref.strip()
+
+        def _read() -> str | None:
+            with get_session_local()() as db:
+                rec = (
+                    db.query(Account)
+                    .filter(Account.player_id == target)
+                    .order_by(Account.id)
+                    .first()
+                )
+                if rec is not None and isinstance(rec.alias, str) and rec.alias:
+                    return rec.alias
+                rows = (
+                    db.query(Account.alias)
+                    .filter(Account.player_name == target)
+                    .order_by(Account.id)
+                    .all()
+                )
+                aliases = [
+                    row[0]
+                    for row in rows
+                    if isinstance(row[0], str) and row[0]
+                ]
+                if len(aliases) == 1:
+                    return aliases[0]
+                if len(aliases) > 1:
+                    from .client import AccountAmbiguityError
+
+                    raise AccountAmbiguityError(aliases)
+                return None
+
+        return self._read_with_retry(_read)
+
     def save_data(self, account: str, data: AccountData) -> None:
         """Backward compatibility wrapper for update_config."""
         self.update_config(account, data)

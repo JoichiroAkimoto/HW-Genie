@@ -69,7 +69,9 @@ turso db shell hw-genie-db "SELECT * FROM account_configs WHERE account_id = 1;"
 
 ### 3. スキーマバージョンの確認と復旧
 
-`schema_meta` の `version` は上記「1.」の `hw-genie sync` でローカルへ取り込みます。`hw-genie sync` は明示同期（`push()`→`pull()`）を実行し、失敗すると exit code 1 で終了します（接続時 pull の成否に依存しません）。またバージョン判定をスキップして実行されるため、他のコマンドが `SchemaVersionError` で fail closed している状態のうち、**権威値を確認できない／ローカルが古い**場合に限り復旧に使えます（保存値が新しすぎる場合はクライアント更新が必要です）。
+`schema_meta` の `version` は上記「1.」の `hw-genie sync` でローカルへ取り込みます。`hw-genie sync` は明示同期（非空レプリカは `push()`→`pull()`、空/未作成レプリカは bootstrap の `pull()`→`push()`）を実行し、失敗すると exit code 1 で終了します（接続時 pull の成否に依存しません）。またバージョン判定をスキップして実行されるため、他のコマンドが `SchemaVersionError` で fail closed している状態のうち、**権威値を確認できない／ローカルが古い**場合に限り復旧に使えます（保存値が新しすぎる場合はクライアント更新が必要です）。
+
+ローカル Turso Sync レプリカの pull が `unable to checkpoint synced portion of WAL` や `frame_watermark ... is smaller than WAL backfill amount ...` で恒久失敗する（stale replica）場合は、`hw-genie sync --rebuild` で embedded replica とサイドカーを `*.stale-replica.bak`（衝突時は `.bak.1`, `.bak.2` … の連番）へ退避し、空レプリカから再 bootstrap します（plain local SQLite は対象外。バックアップ先は出力に表示されます。`<path>-info.lock` は退避対象外なので、実行前に他プロセスを停止してください）。
 
 ```bash
 # ローカルスナップショットのバージョン（隔離レプリカ構成では DB=data/hw_genie.remote.db。
