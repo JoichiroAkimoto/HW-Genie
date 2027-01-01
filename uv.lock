@@ -405,6 +405,7 @@ dependencies = [
     { name = "requests" },
     { name = "rich" },
     { name = "sqlalchemy" },
+    { name = "turso-serverless" },
     { name = "uvicorn" },
 ]
 
@@ -422,6 +423,7 @@ requires-dist = [
     { name = "requests", specifier = ">=2.33,<2.35" },
     { name = "rich", specifier = "~=15.0" },
     { name = "sqlalchemy", specifier = "~=2.0.49" },
+    { name = "turso-serverless", specifier = ">=0.1.0,<0.2.0" },
     { name = "uvicorn", specifier = ">=0.44,<0.58" },
 ]
 provides-extras = ["playwright"]
@@ -980,6 +982,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/ee/9f/c5201d42a484c061e528825fc8e2d565f5abd50a4ced6fb7d29c4ec99b2b/truststore-0.10.5.tar.gz", hash = "sha256:30d36967ccaded5cbb38d602c433f53600036c79d502f4533a49b60a03bbefcd", size = 28091, upload-time = "2026-10-12T22:27:31.808Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/51/e9/3a7820be2bb0fe53b6bc9c3be26d3d1158004e4c3ab953aa6840b955b1e9/truststore-0.10.5-py3-none-any.whl", hash = "sha256:9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c", size = 19017, upload-time = "2026-10-12T22:27:30.377Z" },
+]
+
+[[package]]
+name = "turso-serverless"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/8b/d7/81399012ea295f21e9dd8e35b6de5630c4f98be9edaf222de754c5ee2581/turso_serverless-0.1.0.tar.gz", hash = "sha256:36fdcc55b7f88e270a014e418c6220bb9f48da5087469f3dfacc68e56be05509", size = 15547, upload-time = "2026-07-27T07:16:49.747Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3e/c4/f49cec34e7924cabae06da5548153aeb7278f2f73ad995d1435ec98e4b22/turso_serverless-0.1.0-py3-none-any.whl", hash = "sha256:6a45e7f7c66ed5831f940bf40c45c02f1a0021be102bd9abff8e5899fa79c107", size = 12433, upload-time = "2026-07-27T07:16:48.54Z" },
 ]
 
 [[package]]
