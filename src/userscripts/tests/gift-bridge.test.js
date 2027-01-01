@@ -481,6 +481,178 @@ test("observer times out with error after 30s and clears active claim", () => {
   assert.strictEqual(readActiveClaim(session), null);
 });
 
+test("installGiftBridge redraws panel when registration observation creates an active claim", async () => {
+  const local = memoryStorage({
+    ...boundPlayer("Alice"),
+    [GIFT_PULL_MINUTES_KEY]: "60",
+  });
+  const session = memoryStorage();
+  const rendered = [];
+  const g2 = validGift({
+    gift_id: "G2",
+    url: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G2",
+  });
+  const controller = installGiftBridge({
+    authServerUrl: "http://127.0.0.1:8765",
+    now: () => NOW_MS,
+    fetchImpl: async (url) => {
+      if (url.includes("/gifts/latest")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ gifts: [validGift(), g2] }),
+        };
+      }
+      return { ok: true, status: 200 };
+    },
+    local,
+    session,
+    document: { visibilityState: "visible" },
+    location: null,
+    navigate: () => {},
+    renderPanel: (gifts) => rendered.push(gifts.map((g) => g.gift_id)),
+    log: () => {},
+  });
+  const requestBody = JSON.stringify({
+    calls: [{ name: "registration", args: { giftId: "G1" }, ident: "reg" }],
+  });
+  const responseText = JSON.stringify({
+    results: [{ ident: "reg", result: { response: { isNewUser: false } } }],
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepStrictEqual(rendered[rendered.length - 1], ["G1", "G2"]);
+    controller.handleApiResponse(200, responseText, {
+      method: "POST",
+      body: requestBody,
+    });
+    assert.strictEqual(readActiveClaim(session).gift_id, "G1");
+    assert.deepStrictEqual(rendered[rendered.length - 1], ["G2"]);
+  } finally {
+    controller.stop();
+  }
+});
+
+test("installGiftBridge removes claimed gift from panel after mail observation resolves active claim", async () => {
+  const local = memoryStorage({
+    ...boundPlayer("Alice"),
+    [GIFT_PULL_MINUTES_KEY]: "60",
+  });
+  const session = memoryStorage();
+  const rendered = [];
+  const g2 = validGift({
+    gift_id: "G2",
+    url: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G2",
+  });
+  const controller = installGiftBridge({
+    authServerUrl: "http://127.0.0.1:8765",
+    now: () => NOW_MS,
+    fetchImpl: async (url) => {
+      if (url.includes("/gifts/latest")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ gifts: [validGift(), g2] }),
+        };
+      }
+      return { ok: true, status: 200 };
+    },
+    local,
+    session,
+    document: { visibilityState: "visible" },
+    location: null,
+    navigate: () => {},
+    renderPanel: (gifts) => rendered.push(gifts.map((g) => g.gift_id)),
+    log: () => {},
+  });
+  const requestBody = JSON.stringify({
+    calls: [
+      { name: "registration", args: { giftId: "G1" }, ident: "reg" },
+      { name: "mailGetAll", args: {}, ident: "mail" },
+    ],
+  });
+  const responseText = JSON.stringify({
+    results: [
+      { ident: "reg", result: { response: { isNewUser: false } } },
+      {
+        ident: "mail",
+        result: {
+          response: {
+            mail: [
+              { id: "old", type: "freebie", senderId: -306, ctime: 1, reward: {} },
+            ],
+          },
+        },
+      },
+    ],
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepStrictEqual(rendered[rendered.length - 1], ["G1", "G2"]);
+    controller.handleApiResponse(200, responseText, {
+      method: "POST",
+      body: requestBody,
+    });
+    assert.strictEqual(readActiveClaim(session), null);
+    assert.deepStrictEqual(rendered[rendered.length - 1], ["G2"]);
+  } finally {
+    controller.stop();
+  }
+});
+
+test("installGiftBridge redraws panel when active claim times out", async () => {
+  const local = memoryStorage({
+    ...boundPlayer("Alice"),
+    [GIFT_PULL_MINUTES_KEY]: "60",
+  });
+  const session = memoryStorage();
+  const rendered = [];
+  let now = NOW_MS;
+  const controller = installGiftBridge({
+    authServerUrl: "http://127.0.0.1:8765",
+    now: () => now,
+    fetchImpl: async (url) => {
+      if (url.includes("/gifts/latest")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ gifts: [validGift()] }),
+        };
+      }
+      return { ok: true, status: 200 };
+    },
+    local,
+    session,
+    document: { visibilityState: "visible" },
+    location: null,
+    navigate: () => {},
+    renderPanel: (gifts) => rendered.push(gifts.map((g) => g.gift_id)),
+    log: () => {},
+  });
+  const requestBody = JSON.stringify({
+    calls: [{ name: "registration", args: { giftId: "G1" }, ident: "reg" }],
+  });
+  const responseText = JSON.stringify({
+    results: [{ ident: "reg", result: { response: { isNewUser: false } } }],
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepStrictEqual(rendered[rendered.length - 1], ["G1"]);
+    controller.handleApiResponse(200, responseText, {
+      method: "POST",
+      body: requestBody,
+    });
+    assert.strictEqual(readActiveClaim(session).gift_id, "G1");
+    assert.deepStrictEqual(rendered[rendered.length - 1], []);
+    now += 31_000;
+    controller.checkTimeout();
+    assert.strictEqual(readActiveClaim(session), null);
+    assert.deepStrictEqual(rendered[rendered.length - 1], ["G1"]);
+  } finally {
+    controller.stop();
+  }
+});
+
 test("observer reports registration error with active claim platform and account", () => {
   const local = memoryStorage({ ...boundPlayer("Bob") });
   const session = memoryStorage();
@@ -631,6 +803,7 @@ test("installGiftBridge pulls, presents in normal build, and auto-claims only in
   const dev = await runMode(true);
   assert.deepStrictEqual(dev.navigated, [validGift().url]);
   assert.strictEqual(readActiveClaim(dev.session).gift_id, "G1");
+  assert.deepStrictEqual(dev.rendered[dev.rendered.length - 1], []);
 });
 
 test("installGiftBridge pause flag prevents auto-claim navigation", async () => {

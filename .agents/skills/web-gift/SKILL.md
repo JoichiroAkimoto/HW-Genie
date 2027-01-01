@@ -13,6 +13,7 @@ description: HW-Genie を使用して Web Gift リンクを公式コミュニテ
    ```
    - ソース別件数と警告（1 ソース失敗しても他ソースで継続）を表示します。全ソース失敗時は exit 1 です。
    - 期限切れ候補・アフィリエイト行（`status != normal`）は除外されます。
+   - 公式コミュニティ API の投稿は URL に `nx_source` マーカーがある gift のみ候補にし、bare な `?gift_id=...` はスキップします。補助ソース（levvvel / hw-simulator）の bare URL は `nx_source` 付きの公式 URL へ正規化します（既存クエリパラメータは保持し、既に `nx_source` がある URL は変更しません。Facebook URL も同様です）。
 2. **カタログ同期**:
    ```bash
    uv run hw-genie web-gift sync
@@ -27,7 +28,7 @@ description: HW-Genie を使用して Web Gift リンクを公式コミュニテ
    uv run hw-genie multi web-gift
    ```
    - 有効期限・残り時間・報酬内容を表示します。`--raw` は JSON です。
-   - `web-gift status` / `multi web-gift` は同期ソースが全滅しても警告のみで、保存済みカタログを表示します（カタログ読み出し失敗時のみ exit 1。`web-gift sync` は全ソース失敗で exit 1）。
+   - `web-gift status` / `multi web-gift` はソース失敗（全ソース失敗を含む）を警告のみとして保存済みカタログを表示し exit 0 です。ただしアカウント解決失敗・同期時の DB 書き込み失敗・カタログ読み出し失敗などその他のエラーは exit 1 です（`web-gift sync` は全ソース失敗時に exit 1）。
    - 期限切れ・`claimed` / `already` / `expired`・`error` 3 回到達済みのリンクは表示しません。
    - `--dry-run` は同期せず保存済みカタログを読みます（multi も同様）。
 4. **受取結果の確認**:
@@ -40,7 +41,7 @@ description: HW-Genie を使用して Web Gift リンクを公式コミュニテ
 - 通常版: auth-server の `GET /gifts/latest` を 60 分間隔（`localStorage["hw-genie-gift-pull-minutes"]` で 30/60 設定可、表示中タブのみ）で pull し、パネルにリンクを提示します。自動遷移・自動受取はしません（「このタブで開く」を手動クリックした場合のみ同一タブで遷移）。パネルには現在の URL の `gift_id` と active claim の gift は表示せず、表示対象が無ければパネルを消します。パネルの `×` でタブセッション中は非表示にできます（`sessionStorage["hw-genie-gift-panel-dismissed"]`。書き込み不可でも同一ページ内は非表示を維持）。
 - DEV 版: `localStorage.setItem("hw-genie-gift-auto-claim", "1")` でオプトインした場合のみ、経路 A（gift URL へ遷移）を 1 tick 1 件ずつ実行します。`hw-genie-gift-auto-claim-paused = "1"`・非表示タブ・リロードクールダウン中は実行しません。
 - `registration` / `mailGetAll` を XHR インターセプタで観測し、新規 freebie 報酬メールが出れば `claimed`、期限内で新規メールが無ければ `already`、30 秒以内に観測できなければ `error` を報告します（400/404 は再送しません。userscript は `expired` を送信しません）。
-- 現在のページ URL に `gift_id` が付いている場合や `registration` の `args.giftId` を観測した場合は、active claim を採用/更新してその gift を追跡対象にし、同じ観測で結果を報告します。採用時は `POST /gifts/observe` に URL（Web タブの現在の URL が `www.hero-wars.com` で、かつ URL の `gift_id` が対象 gift と一致する場合のみその href、それ以外は `https://www.hero-wars.com/?nx_source=group_posting&gift_id=<id>`）を通知します。`/gifts/observe` は既存カタログ行を更新し、カタログに無い gift は URL に `nx_source` マーカーがある場合のみ新規登録します（`?gift_id=...` だけの URL は 400）。userscript は `www.hero-wars.com` / `heroes-wb.nextersglobal.com` でのみ実行され、Facebook URL / `payload` はカタログ側の識別用です。同じページロード中は、成功または恒久 4xx は gift ごとに 1 回（恒久 4xx 後は同一ページで再観測しない）、一時的な失敗 408/429/5xx・ネットワークは再試行します。観測は best-effort で、恒久 4xx は無視して結果報告や pending キューをブロックしません。
+- 現在のページ URL に `gift_id` が付いている場合や `registration` の `args.giftId` を観測した場合は、active claim を採用/更新してその gift を追跡対象にし、同じ観測で結果を報告します。採用時は `POST /gifts/observe` に URL（Web タブの現在の URL が `www.hero-wars.com` で、かつ URL の `gift_id` が対象 gift と一致する場合のみその href、それ以外は `https://www.hero-wars.com/?nx_source=group_posting&gift_id=<id>`）を通知します。`/gifts/observe` は既存カタログ行を `nx_source` 無し URL でも更新し、カタログに無い gift は URL（Facebook は `payload` 内）に `nx_source` マーカーがある場合のみ新規登録します（無い場合は 400）。userscript は `www.hero-wars.com` / `heroes-wb.nextersglobal.com` でのみ実行され、Facebook URL / `payload` はカタログ側の識別用です。同じページロード中は、成功または恒久 4xx は gift ごとに 1 回（恒久 4xx 後は同一ページで再観測しない）、一時的な失敗 408/429/5xx・ネットワークは再試行します。観測は best-effort で、恒久 4xx は無視して結果報告や pending キューをブロックしません。
 - 期限は、まず各ソースの明示期限（公式本文の「until/till/... UTC」、`created_at` がある投稿/ソースの「works N hours」、Solfors の `expires_at`/`expires`、補助ソースの `data-gift-expires-at` や日時指定）をソース優先度順で採用します。`created_at` が無い投稿/ソースの「works N hours」は `now` 基準の派生期限（明示扱いにしない）で、補助ソース等の明示期限があればそちらを優先します。明示期限が無い場合は `created_at + 48h`、`created_at` も無ければ観測時刻 + 24h を派生期限とし、同期で既存の未来の派生期限は延長しません。Solfors RSC の `$D` 付き日時も ISO-8601 として解釈します。
 
 ## 定期実行（自動同期）

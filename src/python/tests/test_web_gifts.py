@@ -98,7 +98,10 @@ def _official_payload():
                     "body": [
                         {
                             "data": {
-                                "text": "https://www.hero-wars.com/?gift_id=GIFT_DEFAULT"
+                                "text": (
+                                    "https://www.hero-wars.com/?nx_source=group_posting&"
+                                    "gift_id=GIFT_DEFAULT"
+                                )
                             }
                         }
                     ],
@@ -282,6 +285,44 @@ def test_collect_candidates_survives_one_source_failure():
     assert failures == {"solfors": "solfors down"}
 
 
+def test_sync_catalog_skips_community_post_with_bare_gift_url():
+    def fake_fetch(url):
+        if url.startswith(COMMUNITY_API_URL.format(page=1)):
+            return json.dumps(
+                {
+                    "data": [
+                        {
+                            "attributes": {
+                                "title": "Bare URL",
+                                "publication_date": int(
+                                    datetime(
+                                        2026, 12, 31, 8, 0, tzinfo=timezone.utc
+                                    ).timestamp()
+                                ),
+                                "body": [
+                                    {
+                                        "data": {
+                                            "text": "https://www.hero-wars.com/?gift_id=G1"
+                                        }
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            )
+        if url in (SOLFORS_URL, LEVVVEL_URL, HW_SIMULATOR_URL):
+            return "<html></html>"
+        return json.dumps({"data": []})
+
+    result = sync_catalog(
+        fetch=fake_fetch, sleep=lambda _s: None, now=NOW, community_pages=1
+    )
+    assert result.gifts == []
+    with get_session_local()() as db:
+        assert db.get(WebGift, ("web", "G1")) is None
+
+
 def test_sync_catalog_dry_run_does_not_write():
     def fake_fetch(url):
         if url.startswith(COMMUNITY_API_URL.format(page=1)):
@@ -313,7 +354,7 @@ def test_sync_removes_stale_row_when_fresh_source_marks_gift_expired():
                                 {
                                     "data": {
                                         "text": (
-                                            "https://www.hero-wars.com/?gift_id=STALE "
+                                            "https://www.hero-wars.com/?nx_source=group_posting&gift_id=STALE "
                                             "works 24 hours"
                                         )
                                     }
@@ -557,7 +598,7 @@ def test_parse_community_posts_handles_till_end_of_event_and_html_tags():
                         {
                             "data": {
                                 "text": (
-                                    '⚡️ <a href="https://www.hero-wars.com/?gift_id=TILL1">link</a> '
+                                    '⚡️ <a href="https://www.hero-wars.com/?nx_source=group_posting&amp;gift_id=TILL1">link</a> '
                                     "The link works till the end of the event on<b> January 3, 2 AM UTC</b>, "
                                     "and the Shop stays till <b>January 4, 2 AM UTC.</b>"
                                 )
@@ -733,7 +774,7 @@ def test_sync_preserves_name_only_solfors_reward_when_solfors_fails_next_time():
                         {
                             "data": {
                                 "text": (
-                                    "https://www.hero-wars.com/?gift_id=GIFT_NAMEONLY"
+                                    "https://www.hero-wars.com/?nx_source=group_posting&gift_id=GIFT_NAMEONLY"
                                 )
                             }
                         }
@@ -820,7 +861,9 @@ def test_sync_updates_old_title_fallback_even_when_source_contains_solfors():
                         "body": [
                             {
                                 "data": {
-                                    "text": "https://www.hero-wars.com/?gift_id=GIFT_TITLE"
+                                    "text": (
+                                        "https://www.hero-wars.com/?nx_source=group_posting&gift_id=GIFT_TITLE"
+                                    )
                                 }
                             }
                         ],
@@ -1076,8 +1119,8 @@ def test_community_urls_only_accept_https_allowed_hosts():
                                     '<a href="https://www.facebook.com.evil.example/?gift_id=EVIL2">evil2</a> '
                                     '<a href="https://user:pass@www.hero-wars.com/?gift_id=USERINFO">u</a> '
                                     '<a href="https://www.hero-wars.com:8443/?gift_id=PORT">p</a> '
-                                    '<a href="https://www.facebook.com/?gift_id=FB1">fb</a> '
-                                    '<a href="https://www.hero-wars.com/?gift_id=OK1">ok</a>'
+                                    '<a href="https://www.facebook.com/?nx_source=group_posting&gift_id=FB1">fb</a> '
+                                    '<a href="https://www.hero-wars.com/?nx_source=group_posting&gift_id=OK1">ok</a>'
                                 )
                             }
                         }
@@ -1172,7 +1215,7 @@ def test_parse_community_posts_falls_back_when_publication_date_is_null():
                     "body": [
                         {
                             "data": {
-                                "text": "https://www.hero-wars.com/?gift_id=CREATED_FALLBACK"
+                                "text": "https://www.hero-wars.com/?nx_source=group_posting&gift_id=CREATED_FALLBACK"
                             }
                         }
                     ],
@@ -1235,7 +1278,7 @@ def test_sync_pruned_includes_deleted_expired_gifts():
                                 {
                                     "data": {
                                         "text": (
-                                            "https://www.hero-wars.com/?gift_id=STALE_COUNT "
+                                            "https://www.hero-wars.com/?nx_source=group_posting&gift_id=STALE_COUNT "
                                             "works 24 hours"
                                         )
                                     }
@@ -1280,8 +1323,8 @@ def test_community_url_extraction_strips_trailing_punctuation():
                         {
                             "data": {
                                 "text": (
-                                    "See (https://www.hero-wars.com/?gift_id=TRAIL1). "
-                                    "Also https://www.hero-wars.com/?gift_id=TRAIL2,"
+                                    "See (https://www.hero-wars.com/?nx_source=group_posting&gift_id=TRAIL1). "
+                                    "Also https://www.hero-wars.com/?nx_source=group_posting&gift_id=TRAIL2,"
                                 )
                             }
                         }
@@ -1293,8 +1336,14 @@ def test_community_url_extraction_strips_trailing_punctuation():
     gifts = parse_community_posts(payload, now=NOW)
     by_id = {g.gift_id: g for g in gifts}
     assert set(by_id) == {"TRAIL1", "TRAIL2"}
-    assert by_id["TRAIL1"].url == "https://www.hero-wars.com/?gift_id=TRAIL1"
-    assert by_id["TRAIL2"].url == "https://www.hero-wars.com/?gift_id=TRAIL2"
+    assert (
+        by_id["TRAIL1"].url
+        == "https://www.hero-wars.com/?nx_source=group_posting&gift_id=TRAIL1"
+    )
+    assert (
+        by_id["TRAIL2"].url
+        == "https://www.hero-wars.com/?nx_source=group_posting&gift_id=TRAIL2"
+    )
 
 
 def test_auxiliary_href_keeps_full_query_and_matches_gift_id():
@@ -1317,6 +1366,26 @@ def test_auxiliary_href_keeps_full_query_and_matches_gift_id():
     )
 
 
+def test_auxiliary_normalizes_bare_urls_with_nx_source_and_preserves_query():
+    html = (
+        '<li class="gift-item">'
+        '<a href="https://www.hero-wars.com/?gift_id=AUXN&extra=1">web</a>'
+        "</li>"
+        '<li class="gift-item">'
+        '<a href="https://www.facebook.com/?gift_id=AUX_FB2">fb</a>'
+        "</li>"
+    )
+    parsed = {g.gift_id: g for g in parse_levvvel_html(html, now=NOW)}
+    assert parsed["AUXN"].platform == "web"
+    assert parsed["AUXN"].url == (
+        "https://www.hero-wars.com/?nx_source=group_posting&gift_id=AUXN&extra=1"
+    )
+    assert parsed["AUX_FB2"].platform == "facebook"
+    assert parsed["AUX_FB2"].url == (
+        "https://www.facebook.com/?nx_source=group_posting&gift_id=AUX_FB2"
+    )
+
+
 def test_parse_community_posts_resolves_expiry_per_url():
     payload = {
         "data": [
@@ -1330,9 +1399,9 @@ def test_parse_community_posts_resolves_expiry_per_url():
                         {
                             "data": {
                                 "text": (
-                                    '<a href="https://www.hero-wars.com/?gift_id=MULTI_A">A</a> '
+                                    '<a href="https://www.hero-wars.com/?nx_source=group_posting&gift_id=MULTI_A">A</a> '
                                     "works until January 5, 2 AM UTC. "
-                                    '<a href="https://www.hero-wars.com/?gift_id=MULTI_B">B</a> '
+                                    '<a href="https://www.hero-wars.com/?nx_source=group_posting&gift_id=MULTI_B">B</a> '
                                     "works 36 hours."
                                 )
                             }
@@ -1455,7 +1524,7 @@ def test_sync_updates_legacy_title_fallback_row_with_false_flag():
                                 "body": [
                                     {
                                         "data": {
-                                            "text": "https://www.hero-wars.com/?gift_id=GIFT_LEGACY"
+                                            "text": "https://www.hero-wars.com/?nx_source=group_posting&gift_id=GIFT_LEGACY"
                                         }
                                     }
                                 ],
@@ -1589,7 +1658,7 @@ def test_repeated_sync_without_created_at_or_expiry_does_not_extend():
                                 "body": [
                                     {
                                         "data": {
-                                            "text": "https://www.hero-wars.com/?gift_id=NO_DATE"
+                                            "text": "https://www.hero-wars.com/?nx_source=group_posting&gift_id=NO_DATE"
                                         }
                                     }
                                 ],
@@ -1630,7 +1699,10 @@ def test_auxiliary_facebook_url_sets_facebook_platform():
     assert len(parsed) == 1
     assert parsed[0].platform == "facebook"
     assert parsed[0].gift_id == "AUX_FB"
-    assert parsed[0].url == "https://www.facebook.com/?gift_id=AUX_FB"
+    assert (
+        parsed[0].url
+        == "https://www.facebook.com/?nx_source=group_posting&gift_id=AUX_FB"
+    )
 
 
 def test_facebook_payload_url_registers_as_observed_gift():
@@ -1704,7 +1776,7 @@ def test_sync_continues_when_delete_gifts_fails(monkeypatch):
                                     {
                                         "data": {
                                             "text": (
-                                                "https://www.hero-wars.com/?gift_id=DEL_FAIL "
+                                                "https://www.hero-wars.com/?nx_source=group_posting&gift_id=DEL_FAIL "
                                                 "works 24 hours"
                                             )
                                         }
@@ -1722,7 +1794,7 @@ def test_sync_continues_when_delete_gifts_fails(monkeypatch):
                                     {
                                         "data": {
                                             "text": (
-                                                "https://www.hero-wars.com/?gift_id=KEEP_SYNC "
+                                                "https://www.hero-wars.com/?nx_source=group_posting&gift_id=KEEP_SYNC "
                                                 "works 24 hours"
                                             )
                                         }
@@ -1783,7 +1855,7 @@ def test_sync_preserves_future_explicit_expiry_against_derived_expired_candidate
                                     {
                                         "data": {
                                             "text": (
-                                                "https://www.hero-wars.com/?gift_id=EXPLICIT_KEEP"
+                                                "https://www.hero-wars.com/?nx_source=group_posting&gift_id=EXPLICIT_KEEP"
                                             )
                                         }
                                     }
@@ -1821,9 +1893,9 @@ def test_external_parsers_skip_invalid_gift_ids_and_duplicate_query_ids():
                         {
                             "data": {
                                 "text": (
-                                    "https://www.hero-wars.com/?gift_id=G1&gift_id=G2 "
-                                    "https://www.hero-wars.com/?gift_id=bad%7Cid "
-                                    "https://www.hero-wars.com/?gift_id=" + "x" * 129
+                                    "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G1&gift_id=G2 "
+                                    "https://www.hero-wars.com/?nx_source=group_posting&gift_id=bad%7Cid "
+                                    "https://www.hero-wars.com/?nx_source=group_posting&gift_id=" + "x" * 129
                                 )
                             }
                         }
@@ -1974,7 +2046,7 @@ def test_sync_explicit_expiry_priority_when_fresh_explicit_is_expired():
                                     {
                                         "data": {
                                             "text": (
-                                                "https://www.hero-wars.com/?gift_id=EXPLICIT_PRIORITY "
+                                                "https://www.hero-wars.com/?nx_source=group_posting&gift_id=EXPLICIT_PRIORITY "
                                                 "works 24 hours"
                                             )
                                         }
@@ -2285,7 +2357,7 @@ def test_sync_protected_explicit_row_updates_seen_at_and_survives_retention(monk
                                 "body": [
                                     {
                                         "data": {
-                                            "text": "https://www.hero-wars.com/?gift_id=EXPLICIT_TOUCH"
+                                            "text": "https://www.hero-wars.com/?nx_source=group_posting&gift_id=EXPLICIT_TOUCH"
                                         }
                                     }
                                 ],
@@ -2397,9 +2469,9 @@ def test_parse_community_posts_maps_prefixed_expiry_to_each_url_line():
                             "data": {
                                 "text": (
                                     "Gift A (until January 5, 2 AM UTC): "
-                                    "https://www.hero-wars.com/?gift_id=PRE_A\n"
+                                    "https://www.hero-wars.com/?nx_source=group_posting&gift_id=PRE_A\n"
                                     "Gift B (until January 6, 2 AM UTC): "
-                                    "https://www.hero-wars.com/?gift_id=PRE_B"
+                                    "https://www.hero-wars.com/?nx_source=group_posting&gift_id=PRE_B"
                                 )
                             }
                         }
@@ -2533,7 +2605,7 @@ def test_sync_updates_expired_derived_row_with_fresh_active_derived_row():
                                 "body": [
                                     {
                                         "data": {
-                                            "text": "https://www.hero-wars.com/?gift_id=REFRESH_DERIVED"
+                                            "text": "https://www.hero-wars.com/?nx_source=group_posting&gift_id=REFRESH_DERIVED"
                                         }
                                     }
                                 ],
@@ -2701,7 +2773,7 @@ def test_community_invalid_shape_and_partial_page_failure(monkeypatch):
                                     datetime(2026, 12, 31, 8, 0, tzinfo=timezone.utc).timestamp()
                                 ),
                                 "body": [
-                                    {"data": {"text": "https://www.hero-wars.com/?gift_id=P1"}}
+                                    {"data": {"text": "https://www.hero-wars.com/?nx_source=group_posting&gift_id=P1"}}
                                 ],
                             }
                         }
@@ -2831,7 +2903,7 @@ def test_sync_catalog_load_and_touch_failures_are_warnings(monkeypatch):
                                 "body": [
                                     {
                                         "data": {
-                                            "text": "https://www.hero-wars.com/?gift_id=TOUCH_FAIL"
+                                            "text": "https://www.hero-wars.com/?nx_source=group_posting&gift_id=TOUCH_FAIL"
                                         }
                                     }
                                 ],
@@ -3058,7 +3130,9 @@ def test_auxiliary_double_entity_url_is_unescaped_once():
     parsed = parse_hw_simulator_html(html, now=NOW)
     assert len(parsed) == 1
     assert parsed[0].gift_id == "DBL"
-    assert parsed[0].url == "https://www.hero-wars.com/?gift_id=DBL&amp;x=1"
+    assert parsed[0].url == (
+        "https://www.hero-wars.com/?nx_source=group_posting&gift_id=DBL&amp;x=1"
+    )
 
 
 def test_parse_expiry_does_not_match_still_or_nearby_substrings():
@@ -3244,7 +3318,7 @@ def test_external_boundary_edge_cases():
             {
                 "attributes": {
                     "created_at": int(NOW.replace(tzinfo=timezone.utc).timestamp()),
-                    "body": [{"data": {"text": "https://www.hero-wars.com/?gift_id=NT"}}],
+                    "body": [{"data": {"text": "https://www.hero-wars.com/?nx_source=group_posting&gift_id=NT"}}],
                 }
             }
         ]
@@ -3334,7 +3408,7 @@ def test_duration_without_created_at_is_derived_and_not_extended():
                         {
                             "data": {
                                 "text": (
-                                    "https://www.hero-wars.com/?gift_id=NO_CREATED_24H "
+                                    "https://www.hero-wars.com/?nx_source=group_posting&gift_id=NO_CREATED_24H "
                                     "works 24 hours"
                                 )
                             }
@@ -3497,7 +3571,7 @@ def test_legacy_official_title_fallback_with_solfors_source_updates_title():
                         {
                             "data": {
                                 "text": (
-                                    "https://www.hero-wars.com/?gift_id="
+                                    "https://www.hero-wars.com/?nx_source=group_posting&gift_id="
                                     "LEGACY_SOLFORS_TITLE"
                                 )
                             }
@@ -3588,7 +3662,7 @@ def test_protected_explicit_row_survives_touch_failure_and_prune(monkeypatch):
                                     {
                                         "data": {
                                             "text": (
-                                                "https://www.hero-wars.com/?gift_id="
+                                                "https://www.hero-wars.com/?nx_source=group_posting&gift_id="
                                                 "PROTECTED_TOUCH"
                                             )
                                         }
@@ -3633,7 +3707,7 @@ def test_explicit_duration_and_auxiliary_explicit_expiry_precedence():
                         {
                             "data": {
                                 "text": (
-                                    "https://www.hero-wars.com/?gift_id=DUR_CREATED "
+                                    "https://www.hero-wars.com/?nx_source=group_posting&gift_id=DUR_CREATED "
                                     "works 24 hours"
                                 )
                             }
@@ -3656,7 +3730,7 @@ def test_explicit_duration_and_auxiliary_explicit_expiry_precedence():
                         {
                             "data": {
                                 "text": (
-                                    "https://www.hero-wars.com/?gift_id=DUR_NO_CREATED "
+                                    "https://www.hero-wars.com/?nx_source=group_posting&gift_id=DUR_NO_CREATED "
                                     "works 24 hours"
                                 )
                             }

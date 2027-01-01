@@ -195,13 +195,13 @@ Unique constraint: `(account_id, boss, slot)`
 
 ### `web_gift`
 
-Web Gift リンクのカタログ。外部ソース（公式コミュニティ API / Solfors / levvvel / hw-simulator）または userscript の `/gifts/observe` から登録されます（`/gifts/observe` は既存行を更新し、未知の gift は URL に `nx_source` マーカーがある場合のみ新規登録します）。主キーは `(platform, gift_id)`、`platform` は `web` / `facebook`（facebook は記録・識別のみで Web タブには配布しません）。
+Web Gift リンクのカタログ。外部ソース（公式コミュニティ API / Solfors / levvvel / hw-simulator）または userscript の `/gifts/observe` から登録されます。同期ソースは公式コミュニティ API の投稿で URL に `nx_source` マーカーを必須とし、補助ソース（levvvel / hw-simulator）の bare URL は `nx_source` 付きの公式 URL へ正規化します（既存クエリは保持し、既に `nx_source` がある URL は変更しません。Facebook URL も同様）。`/gifts/observe` は既存行を `nx_source` 無し URL でも更新し、未知の gift は URL（Facebook は `payload` 内）に `nx_source` マーカーがある場合のみ新規登録します（無い場合は 400）。主キーは `(platform, gift_id)`、`platform` は `web` / `facebook`（facebook は記録・識別のみで Web タブには配布しません）。
 
 | カラム | 型 | 制約 | 説明 |
 |--------|----|------|------|
 | `platform` | VARCHAR(16) | PK, NOT NULL | `web` / `facebook` |
 | `gift_id` | VARCHAR(128) | PK, NOT NULL | ギフト ID（URL の `gift_id`） |
-| `url` | VARCHAR(1024) | NOT NULL | 適用 URL（公式 API の `nx_source` を保持） |
+| `url` | VARCHAR(1024) | NOT NULL | 適用 URL（公式 API の `nx_source` を保持し、補助ソースの bare URL は正規化して `nx_source` を補完） |
 | `source` | VARCHAR(128) | NOT NULL | 寄与したソース名（カンマ区切り） |
 | `primary_source` | VARCHAR(64) | NOT NULL | 優先ソース（`community` / `solfors` / `levvvel` / `hw_simulator` / `observe`） |
 | `created_at` | DATETIME | | ソースの作成日時（UTC） |

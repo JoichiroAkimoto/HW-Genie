@@ -2138,9 +2138,10 @@ examples:
 ```text
 usage: hw-genie web-gift status [-h] [--dry-run] [--raw] [--account ACCOUNT] [--debug] [--quiet]
 
-Sync the catalog (unless --dry-run) and show valid, unclaimed Web Gift links for the account. If
-every sync source fails, warnings are printed and the stored catalog is still shown (exit 0 unless
-reading the catalog fails). --raw prints the result as JSON.
+Sync the catalog (unless --dry-run) and show valid, unclaimed Web Gift links for the account. Source
+failures (including all sources failing) are warnings only: the stored catalog is still shown and
+the command exits 0. Other errors (account resolution, sync DB writes, catalog reads, etc.) exit 1.
+--raw prints the result as JSON.
 
 options:
   -h, --help            show this help message and exit
@@ -2797,8 +2798,9 @@ examples:
 usage: hw-genie multi web-gift [-h] [--dry-run] [--parallel PARALLEL] [--debug] [--quiet]
                                [accounts ...]
 
-Sync the Web Gift catalog once and show valid, unclaimed links for each selected account. Sync
-source failures (including all sources failing) are warnings; the stored catalog is still shown.
+Sync the Web Gift catalog once and show valid, unclaimed links for each selected account. Source
+failures (including all sources failing) are warnings only: the stored catalog is still shown and
+the command exits 0. Other errors (account resolution, sync DB writes, catalog reads, etc.) exit 1.
 --dry-run reads the stored catalog without syncing or writing.
 
 positional arguments:

@@ -804,6 +804,60 @@ test("request body capture rejects bodies larger than the byte limit but still s
   assert.strictEqual(xhr._sentBody, params);
 });
 
+test("request body byte limit counts UTF-8 bytes without TextEncoder", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "TextEncoder");
+  Object.defineProperty(globalThis, "TextEncoder", {
+    value: undefined,
+    configurable: true,
+    writable: true,
+  });
+  try {
+    class BodyXHR extends EventedXHR {
+      send(body) {
+        this._sentBody = body;
+      }
+    }
+    const XHRClass = class extends BodyXHR {};
+    const captured = [];
+    const infos = [];
+    installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+    const xhr = new XHRClass();
+
+    const multibyte = "あ".repeat(Math.ceil(MAX_CAPTURED_REQUEST_BODY_BYTES / 3));
+    xhr.open("POST", API_URL);
+    xhr.send(multibyte);
+    xhr.status = 200;
+    xhr.responseText = "{}";
+    xhr.fire("load");
+    assert.strictEqual(infos[0].body, null);
+    assert.strictEqual(xhr._sentBody, multibyte);
+
+    const surrogatePair = "😀".repeat(
+      Math.floor(MAX_CAPTURED_REQUEST_BODY_BYTES / 4) + 1,
+    );
+    xhr.open("POST", API_URL);
+    xhr.send(surrogatePair);
+    xhr.status = 200;
+    xhr.responseText = "{}";
+    xhr.fire("load");
+    assert.strictEqual(infos[1].body, null);
+
+    const small = "あ".repeat(10);
+    xhr.open("POST", API_URL);
+    xhr.send(small);
+    xhr.status = 200;
+    xhr.responseText = "{}";
+    xhr.fire("load");
+    assert.strictEqual(infos[2].body, small);
+  } finally {
+    if (original) {
+      Object.defineProperty(globalThis, "TextEncoder", original);
+    } else {
+      delete globalThis.TextEncoder;
+    }
+  }
+});
+
 test("send wrapper chains in both install orders", () => {
   for (const genieFirst of [true, false]) {
     class BodyXHR extends EventedXHR {

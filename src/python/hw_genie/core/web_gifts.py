@@ -181,6 +181,20 @@ def _has_official_source_marker(url: str, platform: str) -> bool:
     return False
 
 
+def _with_nx_source(url: str, platform: str, *, default_nx_source: str) -> str:
+    """Return ``url`` with an ``nx_source`` marker when it lacks one.
+
+    Existing query parameters and already-marked URLs (including Facebook
+    ``payload`` URLs) are left untouched.
+    """
+    if _has_official_source_marker(url, platform):
+        return url
+    parsed = urllib.parse.urlparse(url)
+    marker = urllib.parse.urlencode({"nx_source": default_nx_source})
+    query = f"{marker}&{parsed.query}" if parsed.query else marker
+    return urllib.parse.urlunparse(parsed._replace(query=query))
+
+
 def gift_id_from_url(url: str) -> str | None:
     """Return the gift id encoded in a gift URL query or Facebook payload."""
     try:
@@ -527,11 +541,17 @@ def _strip_url_trailing_punctuation(url: str) -> str:
 
 
 def _validated_url_gift_id(url: str) -> str | None:
-    """Return the single valid gift id in an allowed URL, else ``None``."""
+    """Return the single valid gift id in an official gift URL, else ``None``.
+
+    URLs without an official ``nx_source`` marker are ignored.
+    """
     try:
         validated = validate_gift_url(url)
         parsed = urllib.parse.urlparse(validated)
         host = (parsed.hostname or "").lower()
+        platform = PLATFORM_BY_HOST.get(host)
+        if platform is None or not _has_official_source_marker(validated, platform):
+            return None
         gift_ids = _gift_ids_from_url(parsed, host)
         if len(gift_ids) != 1:
             return None
@@ -981,11 +1001,14 @@ def _parse_auxiliary_html(
         prefix = unescaped[block_start : match.end()]
         suffix = unescaped[match.end() : block_end]
         block_url = _find_block_gift_url(block, gift_id, already_unescaped=True)
-        url = block_url if block_url is not None else (
+        raw_url = block_url if block_url is not None else (
             f"https://www.hero-wars.com/?nx_source={default_nx_source}&gift_id={gift_id}"
         )
-        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        host = (urllib.parse.urlparse(raw_url).hostname or "").lower()
         platform = PLATFORM_BY_HOST.get(host, "web")
+        url = _with_nx_source(
+            raw_url, platform, default_nx_source=default_nx_source
+        )
         url = validate_gift_url(url, platform, gift_id=gift_id)
         if (platform, gift_id) in seen:
             continue

@@ -46,6 +46,31 @@ const HW_GENIE_REQUEST_INFO = Symbol("hw-genie-request-info");
 /** Maximum captured request-body size in UTF-8 bytes; larger bodies become null. */
 export const MAX_CAPTURED_REQUEST_BODY_BYTES = 64 * 1024;
 
+function utf8ByteLengthExceeds(text: string, limit: number): boolean {
+  if (text.length > limit) return true;
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+    if (bytes > limit) return true;
+  }
+  return false;
+}
+
 function captureRequestBody(body: unknown): string | null {
   let text: string | null = null;
   if (typeof body === "string") {
@@ -54,12 +79,8 @@ function captureRequestBody(body: unknown): string | null {
     text = body.toString();
   }
   if (text === null) return null;
-  try {
-    if (new TextEncoder().encode(text).length > MAX_CAPTURED_REQUEST_BODY_BYTES) {
-      return null;
-    }
-  } catch {
-    if (text.length > MAX_CAPTURED_REQUEST_BODY_BYTES) return null;
+  if (utf8ByteLengthExceeds(text, MAX_CAPTURED_REQUEST_BODY_BYTES)) {
+    return null;
   }
   return text;
 }

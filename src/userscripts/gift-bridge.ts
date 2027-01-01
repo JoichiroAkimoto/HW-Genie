@@ -1123,11 +1123,26 @@ export function createGiftObserver(deps: {
   }) => void;
   log?: (message: string) => void;
   claimTimeoutMs?: number;
+  onActiveClaimChange?: () => void;
 }): GiftObserver {
   const nowFn = deps.now ?? Date.now;
   const logFn = deps.log ?? (() => {});
   const timeoutMs = deps.claimTimeoutMs ?? CLAIM_TIMEOUT_MS;
   let sawActiveRegistration = false;
+
+  const notifyActiveClaimChange = (): void => {
+    try {
+      deps.onActiveClaimChange?.();
+    } catch {}
+  };
+  const writeActiveClaimAndNotify = (claim: ActiveGiftClaim): void => {
+    writeActiveClaim(deps.session, claim);
+    notifyActiveClaimChange();
+  };
+  const clearActiveClaimAndNotify = (): void => {
+    clearActiveClaim(deps.session);
+    notifyActiveClaimChange();
+  };
 
   function resolveActiveClaim(
     claim: ActiveGiftClaim,
@@ -1149,7 +1164,7 @@ export function createGiftObserver(deps: {
     }
     const status = claimed ? "claimed" : "already";
     const platform = claim.platform || "web";
-    clearActiveClaim(deps.session);
+    clearActiveClaimAndNotify();
     writeMailBaseline(deps.local, account, keys);
     sawActiveRegistration = false;
     logFn(`Gift ${claim.gift_id}: ${status}`);
@@ -1174,7 +1189,7 @@ export function createGiftObserver(deps: {
         if (!observation) return;
         let active = readActiveClaim(deps.session);
         if (active && !activeClaimMatchesCurrentUser(active, deps.local)) {
-          clearActiveClaim(deps.session);
+          clearActiveClaimAndNotify();
           active = null;
         }
         if (observation.registration) {
@@ -1187,7 +1202,7 @@ export function createGiftObserver(deps: {
               const errorAccount = active.account || deps.getAccount();
               const errorPlatform = active.platform || "web";
               const errorSource = sourceForOrigin(active.origin);
-              clearActiveClaim(deps.session);
+              clearActiveClaimAndNotify();
               sawActiveRegistration = false;
               logFn(`Gift ${active.gift_id}: error (${err})`);
               try {
@@ -1223,7 +1238,7 @@ export function createGiftObserver(deps: {
                 baseline: readMailBaseline(deps.local, account),
                 origin: "registration",
               };
-              writeActiveClaim(deps.session, active);
+              writeActiveClaimAndNotify(active);
               try {
                 deps.observe?.({
                   giftId: regGiftId,
@@ -1266,7 +1281,7 @@ export function createGiftObserver(deps: {
       const active = readActiveClaim(deps.session);
       if (!active) return;
       if (!activeClaimMatchesCurrentUser(active, deps.local)) {
-        clearActiveClaim(deps.session);
+        clearActiveClaimAndNotify();
         sawActiveRegistration = false;
         return;
       }
@@ -1274,7 +1289,7 @@ export function createGiftObserver(deps: {
       if (now - active.started_at < timeoutMs) return;
       const account = active.account || deps.getAccount();
       const platform = active.platform || "web";
-      clearActiveClaim(deps.session);
+      clearActiveClaimAndNotify();
       sawActiveRegistration = false;
       logFn(`Gift ${active.gift_id}: observation timed out`);
       const source = sourceForOrigin(active.origin);
@@ -1630,11 +1645,20 @@ export function installGiftBridge(
     now: nowFn,
     log: logFn,
     observe: (payload) => observeGiftOnce(payload),
+    onActiveClaimChange: () => {
+      if (!stopped) refreshPanel();
+    },
     report: (payload) => {
       if (stopped) return;
       const account = payload.account || resolveGiftAccount(local);
       if (!account) return;
       const platform = payload.platform || "web";
+      if (payload.status === "claimed" || payload.status === "already") {
+        lastPresentableGifts = lastPresentableGifts.filter(
+          (gift) => gift.gift_id !== payload.giftId,
+        );
+      }
+      refreshPanel();
       const key = observeKey(account, platform, payload.giftId);
       const observeRequest = observePayloads.get(key);
       const entry: PendingGiftResult = {
@@ -1873,12 +1897,13 @@ export function installGiftBridge(
       });
       if (action.kind === "auto-claim") {
         if (stopped) return;
-        beginGiftClaim(
+        const started = beginGiftClaim(
           action.gift,
           { local, session, now: nowFn, navigate, log: logFn },
           account,
           "auto",
         );
+        if (started) refreshPanel();
       }
     } catch (e) {
       if (!stopped) logFn(`Gift pull failed: ${String(e)}`);
