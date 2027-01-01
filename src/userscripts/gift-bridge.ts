@@ -1841,13 +1841,20 @@ export function installGiftBridge(
   function openGift(gift: GiftLink): void {
     const account = resolveGiftAccount(local);
     if (!account) return;
+    const beforeClaim = readActiveClaim(session);
     const started = beginGiftClaim(
       gift,
       { local, session, now: nowFn, navigate, log: logFn },
       account,
       "manual",
     );
-    if (started) refreshPanel();
+    const afterClaim = readActiveClaim(session);
+    const claimChanged =
+      (beforeClaim?.account ?? null) !== (afterClaim?.account ?? null) ||
+      (beforeClaim?.userId ?? null) !== (afterClaim?.userId ?? null) ||
+      (beforeClaim?.platform ?? null) !== (afterClaim?.platform ?? null) ||
+      (beforeClaim?.gift_id ?? null) !== (afterClaim?.gift_id ?? null);
+    if (started || claimChanged) refreshPanel();
   }
 
   function adoptCurrentUrlGift(): void {

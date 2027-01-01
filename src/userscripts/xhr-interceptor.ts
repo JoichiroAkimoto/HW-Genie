@@ -96,6 +96,8 @@ function consumeUrlEncodedLength(text: string, remaining: number): number {
       encodedLength =
         code === 0x20 || isUrlEncodedSafeAsciiByte(code) ? 1 : 3;
     } else {
+      // URLSearchParams exposes USVString values (lone surrogates are already
+      // U+FFFD), but keep the defensive fallback for other iterables/callers.
       let codePoint = code;
       if (code >= 0xd800 && code <= 0xdbff) {
         const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;

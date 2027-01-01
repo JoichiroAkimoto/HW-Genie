@@ -1846,6 +1846,52 @@ test("openGift refreshes only when beginGiftClaim succeeds", async () => {
   }
 });
 
+test("openGift refreshes when a navigate failure clears a stale active claim", async () => {
+  const local = memoryStorage({ ...boundPlayer("Alice") });
+  const session = memoryStorage();
+  writeActiveClaim(session, {
+    account: "Bob",
+    userId: "111",
+    platform: "web",
+    gift_id: "OTHER",
+    url: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=OTHER",
+    started_at: NOW_MS - 1000,
+    baseline: [],
+  });
+  let openFn = null;
+  let renders = 0;
+  const controller = installGiftBridge({
+    authServerUrl: "http://127.0.0.1:8765",
+    now: () => NOW_MS,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ gifts: [validGift()] }),
+    }),
+    local,
+    session,
+    document: { visibilityState: "visible" },
+    location: null,
+    navigate: () => {
+      throw new Error("navigation blocked");
+    },
+    renderPanel: (_gifts, open) => {
+      renders += 1;
+      openFn = open;
+    },
+    log: () => {},
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    assert.strictEqual(renders, 1);
+    openFn(validGift());
+    assert.strictEqual(renders, 2);
+    assert.strictEqual(readActiveClaim(session), null);
+  } finally {
+    controller.stop();
+  }
+});
+
 test("periodic timer pulls when visible and clears on stop", async () => {
   const local = memoryStorage({ ...boundPlayer("Alice") });
   const session = memoryStorage();
