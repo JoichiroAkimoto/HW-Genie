@@ -48,7 +48,7 @@ positional arguments:
     fates-wish          Spin Wish Coins and play Treasure of Fate
     power-tournament    Show Power Tournament top and claim rewards
     challenge           Send, accept, and battle friendly challenges
-    web-gift            Sync Web Gift links and show claim results
+    web-gift            Manage Web Gift links and claim results
 
   Inspection:
     inventory           Show inventory

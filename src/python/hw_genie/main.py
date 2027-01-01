@@ -4543,7 +4543,7 @@ def _group_subcommands(subparsers: "argparse._SubParsersAction[Any]") -> None:
     choices.update(reordered)
     grouped_actions: list[argparse.Action] = []
     for title, names in _TOP_LEVEL_COMMAND_SECTIONS:
-        grouped_actions.append(_SubcommandSectionHeading(title))
+        grouped_actions.append(_SubcommandSectionHeading(title.strip()))
         grouped_actions.extend(actions[name] for name in names)
     subparsers._choices_actions[:] = grouped_actions  # noqa: SLF001 - argparse has no public API
 
@@ -6347,7 +6347,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_web_gift = _subparser(
         subparsers,
         "web-gift",
-        help="Sync Web Gift links and show claim results",
+        help="Manage Web Gift links and claim results",
         usage='hw-genie web-gift [-h] <subcommand>',
         description='Sync the Web Gift link catalog from public sources and show pending links for an account.',
     )

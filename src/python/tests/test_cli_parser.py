@@ -910,6 +910,17 @@ def test_group_subcommands_rejects_incomplete_sections(monkeypatch, sections, ex
         main_mod._group_subcommands(subparsers)
 
 
+def test_group_subcommands_strips_heading_titles(monkeypatch):
+    import hw_genie.main as main_mod
+
+    toy = argparse.ArgumentParser(formatter_class=main_mod._ClampedHelpFormatter)
+    subparsers = toy.add_subparsers()
+    subparsers.add_parser("a", help="A")
+    monkeypatch.setattr(main_mod, "_TOP_LEVEL_COMMAND_SECTIONS", ((" S ", ("a",)),))
+    main_mod._group_subcommands(subparsers)
+    assert "  S:" in toy.format_help().splitlines()
+
+
 @pytest.mark.parametrize("help_text", [None, "", "  ", argparse.SUPPRESS])
 def test_group_subcommands_rejects_missing_help(monkeypatch, help_text):
     import hw_genie.main as main_mod
