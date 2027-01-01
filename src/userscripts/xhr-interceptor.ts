@@ -43,6 +43,27 @@ const HW_GENIE_RESPONSE_LISTENER = Symbol("hw-genie-response-listener");
 const HW_GENIE_SEND_WRAPPED = Symbol("hw-genie-wrapped-send");
 const HW_GENIE_REQUEST_INFO = Symbol("hw-genie-request-info");
 
+/** Maximum captured request-body size in UTF-8 bytes; larger bodies become null. */
+export const MAX_CAPTURED_REQUEST_BODY_BYTES = 64 * 1024;
+
+function captureRequestBody(body: unknown): string | null {
+  let text: string | null = null;
+  if (typeof body === "string") {
+    text = body;
+  } else if (body instanceof URLSearchParams) {
+    text = body.toString();
+  }
+  if (text === null) return null;
+  try {
+    if (new TextEncoder().encode(text).length > MAX_CAPTURED_REQUEST_BODY_BYTES) {
+      return null;
+    }
+  } catch {
+    if (text.length > MAX_CAPTURED_REQUEST_BODY_BYTES) return null;
+  }
+  return text;
+}
+
 /** API リクエストの最小情報（gift-bridge の registration/mailGetAll 観測用）。 */
 export interface ApiRequestInfo {
   method: string;
@@ -166,12 +187,7 @@ export function installXhrInterceptor(
           if (selfForSend[HW_GENIE_ACTIVE]) {
             const info = selfForSend[HW_GENIE_REQUEST_INFO];
             if (info) {
-              info.body =
-                typeof body === "string"
-                  ? body
-                  : body instanceof URLSearchParams
-                    ? body.toString()
-                    : null;
+              info.body = captureRequestBody(body);
             }
           }
           return sendRef(body as XMLHttpRequestBodyInit | null | undefined);

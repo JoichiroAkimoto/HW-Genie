@@ -371,6 +371,17 @@ export function isAllowedGiftUrl(url: unknown, platform?: unknown): boolean {
   return true;
 }
 
+export function filterPanelGifts(
+  gifts: GiftLink[],
+  opts: { urlGiftId?: string | null; activeGiftId?: string | null },
+): GiftLink[] {
+  const excluded = new Set<string>();
+  if (opts.urlGiftId) excluded.add(opts.urlGiftId);
+  if (opts.activeGiftId) excluded.add(opts.activeGiftId);
+  if (excluded.size === 0) return gifts;
+  return gifts.filter((gift) => !excluded.has(gift.gift_id));
+}
+
 export function isGiftPresentable(gift: unknown, nowMs: number): gift is GiftLink {
   if (!gift || typeof gift !== "object") return false;
   const g = gift as GiftLink;
@@ -1340,6 +1351,8 @@ export function installGiftBridge(
   let stopped = false;
   let pulling = false;
   let lastPullAt = 0;
+  let panelDismissed = false;
+  let lastPresentableGifts: GiftLink[] = [];
   let timer: ReturnType<typeof setInterval> | null = null;
   let claimTimer: ReturnType<typeof setTimeout> | null = null;
   let flushPromise: Promise<void> | null = null;
@@ -1655,7 +1668,11 @@ export function installGiftBridge(
     if (typeof document === "undefined") return;
     const body = (doc as { body?: { appendChild?: (el: unknown) => void } } | null)?.body;
     if (!body || typeof body.appendChild !== "function" || typeof document.createElement !== "function") return;
-    if (safeGet(session, GIFT_PANEL_DISMISSED_KEY) === "1" || gifts.length === 0) {
+    if (
+      panelDismissed ||
+      safeGet(session, GIFT_PANEL_DISMISSED_KEY) === "1" ||
+      gifts.length === 0
+    ) {
       document.getElementById("hw-genie-gift-panel")?.remove();
       return;
     }
@@ -1679,7 +1696,10 @@ export function installGiftBridge(
     const close = document.createElement("button");
     close.textContent = "×";
     close.title = "Hide Web Gift panel for this tab session";
+    close.setAttribute?.("aria-label", "Hide Web Gift panel");
+    close.style.cursor = "pointer";
     close.addEventListener("click", () => {
+      panelDismissed = true;
       safeSet(session, GIFT_PANEL_DISMISSED_KEY, "1");
       panel?.remove();
     });
@@ -1702,6 +1722,23 @@ export function installGiftBridge(
 
   const renderPanel = opts.renderPanel ?? renderDefaultPanel;
 
+  function panelGifts(gifts: GiftLink[]): GiftLink[] {
+    const active = readActiveClaim(session);
+    const activeGiftId =
+      active && activeClaimMatchesCurrentUser(active, local)
+        ? active.gift_id
+        : null;
+    return filterPanelGifts(gifts, {
+      urlGiftId: giftIdFromLocation(loc),
+      activeGiftId,
+    });
+  }
+
+  function refreshPanel(gifts?: GiftLink[]): void {
+    if (gifts) lastPresentableGifts = gifts;
+    renderPanel(panelGifts(lastPresentableGifts), openGift);
+  }
+
   function openGift(gift: GiftLink): void {
     const account = resolveGiftAccount(local);
     if (!account) return;
@@ -1711,6 +1748,7 @@ export function installGiftBridge(
       account,
       "manual",
     );
+    refreshPanel();
   }
 
   function adoptCurrentUrlGift(): void {
@@ -1724,6 +1762,7 @@ export function installGiftBridge(
     const account = resolveGiftAccount(local);
     if (existing && existing.gift_id === giftId) {
       rememberBounded(adoptedUrlGiftIds, giftId);
+      refreshPanel();
       const observeAccount = existing.account || account;
       if (!observeAccount) return;
       const url = observeUrlForGift(loc, giftId);
@@ -1746,6 +1785,7 @@ export function installGiftBridge(
       baseline: readMailBaseline(local, account),
       origin: "url",
     });
+    refreshPanel();
     observeGiftOnce({ giftId, platform, url, source: "url", account });
     logFn(`Gift ${giftId}: detected in current URL`);
   }
@@ -1819,7 +1859,7 @@ export function installGiftBridge(
       lastPullAt = nowFn();
       const gifts = filterPresentableGifts(rawGifts, nowFn());
       if (stopped) return;
-      renderPanel(gifts, openGift);
+      refreshPanel(gifts);
       if (stopped) return;
       const active = readActiveClaim(session);
       const action = decideGiftAction({

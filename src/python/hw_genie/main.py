@@ -6180,7 +6180,7 @@ def _build_parser() -> argparse.ArgumentParser:
         web_gift_sub,
         "sync",
         help="Sync the Web Gift catalog from all sources",
-        description='Fetch the official community API, Solfors, and auxiliary sources, merge them, and update the catalog.\n--dry-run fetches and merges without writing to the database or pruning.',
+        description='Fetch the official community API, Solfors, and auxiliary sources, merge them, and update the catalog.\n--dry-run fetches and merges without writing to the database or pruning.\nExits 1 when every source fails.',
         epilog="examples:\n  hw-genie web-gift sync --dry-run\n  hw-genie web-gift sync",
     )
     _execution_group(p_web_gift_sync).add_argument(
@@ -6195,7 +6195,7 @@ def _build_parser() -> argparse.ArgumentParser:
         web_gift_sub,
         "status",
         help="Show pending Web Gift links for an account",
-        description='Sync the catalog (unless --dry-run) and show valid, unclaimed Web Gift links for the account.\n--raw prints the result as JSON.',
+        description='Sync the catalog (unless --dry-run) and show valid, unclaimed Web Gift links for the account.\nIf every sync source fails, warnings are printed and the stored catalog is still shown (exit 0 unless reading the catalog fails).\n--raw prints the result as JSON.',
         epilog="examples:\n  hw-genie web-gift status -a Alice\n  hw-genie web-gift status -a Alice --raw",
     )
     _execution_group(p_web_gift_status).add_argument(
@@ -6588,7 +6588,7 @@ def _build_parser() -> argparse.ArgumentParser:
         multi_sub,
         "web-gift",
         help="Show pending Web Gift links for each account",
-        description="Sync the Web Gift catalog once and show valid, unclaimed links for each selected account.\n--dry-run reads the stored catalog without syncing or writing.",
+        description="Sync the Web Gift catalog once and show valid, unclaimed links for each selected account.\nSync source failures (including all sources failing) are warnings; the stored catalog is still shown.\n--dry-run reads the stored catalog without syncing or writing.",
         epilog="examples:\n  hw-genie multi web-gift --dry-run\n  hw-genie multi web-gift Alice",
     )
     _execution_group(p_multi_web_gift).add_argument(

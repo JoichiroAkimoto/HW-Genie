@@ -302,9 +302,10 @@ uv run hw-genie multi web-gift
 ```
 
 - マージキーは `(platform, gift_id)`。公式 API の URL（`nx_source` 保持）・作成日時・期限を優先し、Solfors の報酬内容を補完します。`status != normal` のアフィリエイト行は除外し、Facebook 版はカタログに記録するだけで Web タブには配布しません。
+- `web-gift sync` は全ソース失敗時に exit 1、`web-gift status` / `multi web-gift` は全ソース失敗でも警告のみ（保存済みカタログを表示し、カタログ読み出し失敗時のみ exit 1）。
 - 期限は、まず各ソースの明示期限（公式本文の「until/till/... <date> <time> UTC」、`created_at` がある投稿/ソースの「works N hours」、Solfors の `expires_at`/`expires`、補助ソースの `data-gift-expires-at` や日時指定）をソース優先度順で採用します。`created_at` が無い投稿/ソースの「works N hours」は `now` 基準の派生期限（明示扱いにしない）で、補助ソース等の明示期限があればそちらを優先します。明示期限が無い場合は `created_at + 48h`、`created_at` も無ければ観測時刻 + 24h を派生期限とし、同期で既存の未来の派生期限は延長しません。期限切れリンクは提示せず、`web_gift` 行は同期時の期限切れ・retention で物理削除します（`web_gift_claim` は受取履歴として保持し、gift 行削除時に自動削除しません）。`/gifts/result` は `expired` を受け付けません。古い行は `HW_GIFT_KEEP_DAYS`（既定 7、0 で経過日数による削除を無効化）で削除します（期限切れ行は常に即時削除）。
 - auth-server の `GET /gifts/latest?account=<alias>` / `POST /gifts/result` / `POST /gifts/observe` を userscript が利用します。通常版・DEV 版のどちらも registration/mailGetAll の観測、`/gifts/observe`、受取結果の報告を行います。通常版は pull とパネル提示のみ（自動遷移なし、パネルは残り時間・期限・報酬を表示し `×` でタブセッション中非表示にできます）、DEV 版は `localStorage.setItem("hw-genie-gift-auto-claim", "1")` でオプトインした場合に限り、表示中タブで経路 A（gift URL への遷移）を 1 tick 1 件ずつ実行します。共有リロード制限・`hw-genie-gift-auto-claim-paused`・visibilityState で抑制されます。現在の Web タブ（`www.hero-wars.com`）の URL に `gift_id` が付いている場合や `registration` の `args.giftId` を観測した場合は、active claim を採用/更新して `/gifts/observe` に通知し（現在の URL が `www.hero-wars.com` かつ同じ `gift_id` のときのみその href、それ以外は公式 URL。Facebook URL / `payload` はカタログ側の識別用で userscript は facebook 上では実行されません。同じページロード中は、成功または恒久 4xx は gift ごとに 1 回（恒久 4xx 後は同一ページで再観測しない）、一時的な失敗（408/429/5xx・ネットワーク）は再試行します。観測は best-effort で、恒久 4xx は無視して結果報告や pending キューをブロックしません）、`registration` / `mailGetAll` の観測から受取結果（`claimed` / `already` / `error`）を報告します。userscript は `expired` を送信しません。
-- **定期実行**: `web-gift sync` は冪等なので 30〜60 分間隔での実行を推奨します（Solfors は20〜30分で反映）。スケジューラ（cron / systemd timer / CI scheduled workflow / automation など）は実行環境に合わせて選び、`uv run hw-genie web-gift sync` を定期実行してください（コンテナ環境ではコンテナ経由）。実行にはリポジトリの `.env` と DB への書き込み権限が必要です。詳細は [web-gift スキル](.agents/skills/web-gift/SKILL.md) を参照してください。
+- **定期実行**: `web-gift sync` は冪等なので 30〜60 分間隔での実行を推奨します（Solfors は20〜30分で反映）。全ソース失敗時は exit 1、`web-gift status` / `multi web-gift` は同期失敗を警告のみ表示して保存済みカタログを表示します。スケジューラ（cron / systemd timer / CI scheduled workflow / automation など）は実行環境に合わせて選び、`uv run hw-genie web-gift sync` を定期実行してください（コンテナ環境ではコンテナ経由）。実行にはリポジトリの `.env` と DB への書き込み権限が必要です。詳細は [web-gift スキル](.agents/skills/web-gift/SKILL.md) を参照してください。
 
 ### その他のセットアップ（Nix / direnv）
 
@@ -408,7 +409,7 @@ uv run hw-genie multi full
 
 ### Turso の利用
 
-Turso を使用する場合は、[.env.example](.env.example) をコピーして `.env` を作成し、`TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`（ローカルレプリカ同期）またはリモート URL 形式の `DATABASE_URL` を設定します（pyturso ドライバの Turso Sync を使用します）。`.env` が存在する場合、ホスト実行時は同じキーのシェル環境変数より `.env` の値が優先されるため、設定は `.env` を編集してください（Docker Compose の補間はシェル優先なので、同じキーをシェルに残さないでください）。下の設定例で、ローカル SQLite の `DATABASE_URL` とリモート URL の `DATABASE_URL` は同時に有効にせず、どちらか一方だけを有効にします。
+Turso を使用する場合は、[.env.example](.env.example) をコピーして `.env` を作成し、`TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`（ローカルレプリカ同期）またはリモート URL 形式の `DATABASE_URL` を設定します（pyturso ドライバの Turso Sync を使用します）。pyturso は `>=0.9.0rc13,<0.10.0` を要求します（`core/database.py` の Turso Sync 実装が 0.9.0rc13 以降の同期プロトコルに依存）。0.9 系の安定版・修正版は同じ範囲で自動採用し、0.10 系へ上げる際は別途互換性を確認します（ローカルレプリカ破損の追跡は [#320](https://github.com/JoichiroAkimoto/HW-Genie/issues/320)）。`.env` が存在する場合、ホスト実行時は同じキーのシェル環境変数より `.env` の値が優先されるため、設定は `.env` を編集してください（Docker Compose の補間はシェル優先なので、同じキーをシェルに残さないでください）。下の設定例で、ローカル SQLite の `DATABASE_URL` とリモート URL の `DATABASE_URL` は同時に有効にせず、どちらか一方だけを有効にします。
 
 ```dotenv
 # ローカルファイル (data/hw_genie.db) を Turso Sync レプリカとして使う

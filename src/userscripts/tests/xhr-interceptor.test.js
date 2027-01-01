@@ -6,7 +6,11 @@
 
 import { test } from "node:test";
 import assert from "node:assert";
-import { isApiUrl, installXhrInterceptor } from "../xhr-interceptor.ts";
+import {
+  MAX_CAPTURED_REQUEST_BODY_BYTES,
+  isApiUrl,
+  installXhrInterceptor,
+} from "../xhr-interceptor.ts";
 
 const API_URL = "https://heroes-wb.nextersglobal.com/api/";
 const PAGE_URL = "https://www.hero-wars.com/";
@@ -746,6 +750,57 @@ test("request body capture supports string and URLSearchParams, and onApiRespons
   xhr.responseText = '{"results":[]}';
   xhr.fire("load");
   assert.strictEqual(infos[1].req.body, "a=1&b=two");
+  assert.strictEqual(xhr._sentBody, params);
+});
+
+test("request body capture rejects bodies larger than the byte limit but still sends them", () => {
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+
+  const xhr = new XHRClass();
+  xhr.open("POST", API_URL);
+  const atLimit = "a".repeat(MAX_CAPTURED_REQUEST_BODY_BYTES);
+  xhr.send(atLimit);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[0].body, atLimit);
+  assert.strictEqual(xhr._sentBody, atLimit);
+
+  xhr.open("POST", API_URL);
+  const overLimit = "a".repeat(MAX_CAPTURED_REQUEST_BODY_BYTES + 1);
+  xhr.send(overLimit);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[1].body, null);
+  assert.strictEqual(xhr._sentBody, overLimit);
+
+  xhr.open("POST", API_URL);
+  const multibyte = "あ".repeat(Math.ceil(MAX_CAPTURED_REQUEST_BODY_BYTES / 3));
+  xhr.send(multibyte);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[2].body, null);
+  assert.strictEqual(xhr._sentBody, multibyte);
+
+  xhr.open("POST", API_URL);
+  const params = new URLSearchParams(
+    "x=" + "b".repeat(MAX_CAPTURED_REQUEST_BODY_BYTES),
+  );
+  xhr.send(params);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[3].body, null);
   assert.strictEqual(xhr._sentBody, params);
 });
 

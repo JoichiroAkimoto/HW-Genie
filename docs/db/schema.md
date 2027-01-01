@@ -195,7 +195,7 @@ Unique constraint: `(account_id, boss, slot)`
 
 ### `web_gift`
 
-Web Gift リンクのカタログ。外部ソース（公式コミュニティ API / Solfors / levvvel / hw-simulator）または userscript の `/gifts/observe` から登録されます。主キーは `(platform, gift_id)`、`platform` は `web` / `facebook`（facebook は記録・識別のみで Web タブには配布しません）。
+Web Gift リンクのカタログ。外部ソース（公式コミュニティ API / Solfors / levvvel / hw-simulator）または userscript の `/gifts/observe` から登録されます（`/gifts/observe` は既存行を更新し、未知の gift は URL に `nx_source` マーカーがある場合のみ新規登録します）。主キーは `(platform, gift_id)`、`platform` は `web` / `facebook`（facebook は記録・識別のみで Web タブには配布しません）。
 
 | カラム | 型 | 制約 | 説明 |
 |--------|----|------|------|

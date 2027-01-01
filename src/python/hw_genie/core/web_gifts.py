@@ -154,6 +154,33 @@ def _gift_ids_from_url(parsed: urllib.parse.ParseResult, host: str) -> list[str]
     return values
 
 
+def _has_official_source_marker(url: str, platform: str) -> bool:
+    """True when the gift URL carries an official ``nx_source`` marker.
+
+    Official community / Solfors / auxiliary gift links include ``nx_source``
+    in the query string (or inside the Facebook ``payload`` JSON). Requiring
+    the marker before creating a new catalog row keeps arbitrary or mistyped
+    ``?gift_id=...`` URLs from polluting the shared catalog.
+    """
+    parsed = urllib.parse.urlparse(url)
+    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    if any(str(value).strip() for value in query.get("nx_source", [])):
+        return True
+    if platform == "facebook":
+        for raw_payload in query.get("payload", []):
+            try:
+                payload = json.loads(raw_payload)
+            except (TypeError, ValueError):
+                continue
+            if (
+                isinstance(payload, dict)
+                and isinstance(payload.get("nx_source"), str)
+                and payload["nx_source"].strip()
+            ):
+                return True
+    return False
+
+
 def gift_id_from_url(url: str) -> str | None:
     """Return the gift id encoded in a gift URL query or Facebook payload."""
     try:
@@ -1818,7 +1845,13 @@ def register_observed_gift(
     now: datetime | None = None,
     _sync_read: bool = True,
 ) -> GiftRecord:
-    """Register a gift observed in the browser if it is not in the catalog yet."""
+    """Refresh an observed gift, creating it only for an official gift URL.
+
+    Existing catalog rows are updated (``seen_at``/``updated_at``, empty URL,
+    derived expiry). Unknown gift ids are registered only when the URL carries
+    an ``nx_source`` marker so arbitrary ``?gift_id=...`` URLs cannot add
+    catalog entries.
+    """
     now = now or utcnow_naive()
     gift_id = validate_gift_id(gift_id)
     platform = str(platform).strip().lower()
@@ -1845,6 +1878,10 @@ def register_observed_gift(
                         # An explicitly expired gift is intentionally not revived.
                     db.commit()
                     return _gift_from_row(existing, now=now)
+                if not _has_official_source_marker(url, platform):
+                    raise ValueError(
+                        "unknown gift URL must include an nx_source marker"
+                    )
                 record = GiftRecord(
                     platform=platform,
                     gift_id=gift_id,

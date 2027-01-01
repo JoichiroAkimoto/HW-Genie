@@ -396,7 +396,7 @@ def test_register_observed_gift_creates_entry_without_overwriting_existing():
     record = register_observed_gift(
         platform="web",
         gift_id="OBS1",
-        url="https://www.hero-wars.com/?gift_id=OBS1",
+        url="https://www.hero-wars.com/?nx_source=group_posting&gift_id=OBS1",
         source="userscript",
         now=NOW,
     )
@@ -438,6 +438,34 @@ def test_register_observed_gift_creates_entry_without_overwriting_existing():
         row = db.get(WebGift, ("web", "OBS2"))
         assert row is not None
         assert row.seen_at == NOW
+
+
+def test_register_observed_gift_rejects_unknown_gift_without_nx_source_marker():
+    _save_account()
+    for platform, url in [
+        ("web", "https://www.hero-wars.com/?gift_id=G1"),
+        ("web", "https://www.hero-wars.com/?nx_source=&gift_id=G1"),
+        ("facebook", "https://www.facebook.com/?gift_id=G1"),
+    ]:
+        with pytest.raises(ValueError, match="nx_source"):
+            register_observed_gift(
+                platform=platform,
+                gift_id="G1",
+                url=url,
+                source="url",
+                now=NOW,
+            )
+
+    # 既存行は nx_source の無い URL でも更新できる（未知の gift_id のみ拒否する）。
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    updated = register_observed_gift(
+        platform="web",
+        gift_id="G1",
+        url="https://www.hero-wars.com/?gift_id=G1",
+        source="url",
+        now=NOW + timedelta(hours=1),
+    )
+    assert updated.seen_at == NOW + timedelta(hours=1)
 
 
 def test_retention_deletes_expired_immediately_and_old_seen_rows(monkeypatch):
@@ -1098,12 +1126,12 @@ def test_register_observed_gift_rejects_invalid_url_and_platform():
     fb = register_observed_gift(
         platform="facebook",
         gift_id="OBS_FB",
-        url="https://www.facebook.com/?gift_id=OBS_FB",
+        url="https://www.facebook.com/?nx_source=group_posting&gift_id=OBS_FB",
         source="userscript",
         now=NOW,
     )
     assert fb.platform == "facebook"
-    assert fb.url == "https://www.facebook.com/?gift_id=OBS_FB"
+    assert fb.url == "https://www.facebook.com/?nx_source=group_posting&gift_id=OBS_FB"
 
 
 def test_parse_expiry_rejects_far_year_rollover_boundary():
@@ -2058,7 +2086,7 @@ def test_register_observed_gift_recomputes_expired_derived_but_not_explicit():
     register_observed_gift(
         platform="web",
         gift_id="OBS_EXPIRED",
-        url="https://www.hero-wars.com/?gift_id=OBS_EXPIRED",
+        url="https://www.hero-wars.com/?nx_source=group_posting&gift_id=OBS_EXPIRED",
         source="userscript",
         now=NOW,
     )
@@ -2070,7 +2098,7 @@ def test_register_observed_gift_recomputes_expired_derived_but_not_explicit():
     refreshed = register_observed_gift(
         platform="web",
         gift_id="OBS_EXPIRED",
-        url="https://www.hero-wars.com/?gift_id=OBS_EXPIRED",
+        url="https://www.hero-wars.com/?nx_source=group_posting&gift_id=OBS_EXPIRED",
         source="userscript",
         now=NOW,
     )
@@ -2582,7 +2610,7 @@ def test_read_helpers_use_read_replica_updated_after_writes(
     register_observed_gift(
         platform="web",
         gift_id="OBS_RYW",
-        url="https://www.hero-wars.com/?gift_id=OBS_RYW",
+        url="https://www.hero-wars.com/?nx_source=group_posting&gift_id=OBS_RYW",
         source="userscript",
         now=NOW,
     )

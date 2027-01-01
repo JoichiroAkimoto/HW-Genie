@@ -2114,7 +2114,8 @@ common options:
 usage: hw-genie web-gift sync [-h] [--dry-run] [--debug] [--quiet]
 
 Fetch the official community API, Solfors, and auxiliary sources, merge them, and update the
-catalog. --dry-run fetches and merges without writing to the database or pruning.
+catalog. --dry-run fetches and merges without writing to the database or pruning. Exits 1 when every
+source fails.
 
 options:
   -h, --help  show this help message and exit
@@ -2137,8 +2138,9 @@ examples:
 ```text
 usage: hw-genie web-gift status [-h] [--dry-run] [--raw] [--account ACCOUNT] [--debug] [--quiet]
 
-Sync the catalog (unless --dry-run) and show valid, unclaimed Web Gift links for the account. --raw
-prints the result as JSON.
+Sync the catalog (unless --dry-run) and show valid, unclaimed Web Gift links for the account. If
+every sync source fails, warnings are printed and the stored catalog is still shown (exit 0 unless
+reading the catalog fails). --raw prints the result as JSON.
 
 options:
   -h, --help            show this help message and exit
@@ -2795,8 +2797,9 @@ examples:
 usage: hw-genie multi web-gift [-h] [--dry-run] [--parallel PARALLEL] [--debug] [--quiet]
                                [accounts ...]
 
-Sync the Web Gift catalog once and show valid, unclaimed links for each selected account. --dry-run
-reads the stored catalog without syncing or writing.
+Sync the Web Gift catalog once and show valid, unclaimed links for each selected account. Sync
+source failures (including all sources failing) are warnings; the stored catalog is still shown.
+--dry-run reads the stored catalog without syncing or writing.
 
 positional arguments:
   accounts              Optional account aliases to limit the run (default: all)

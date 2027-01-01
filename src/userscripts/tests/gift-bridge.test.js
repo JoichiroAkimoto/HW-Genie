@@ -20,6 +20,7 @@ import {
   decideGiftAction,
   enqueuePendingGiftResult,
   extractGiftObservation,
+  filterPanelGifts,
   filterPresentableGifts,
   formatExpiry,
   formatRemaining,
@@ -1552,6 +1553,237 @@ test("default panel dismissal sets session key and removes panel", async () => {
       assert.ok(close);
       close.click();
       assert.strictEqual(session.data[GIFT_PANEL_DISMISSED_KEY], "1");
+      assert.strictEqual(doc.getElementById("hw-genie-gift-panel"), null);
+    } finally {
+      controller.stop();
+    }
+  });
+});
+
+test("filterPanelGifts excludes the current URL gift and active claim gift", () => {
+  const gifts = [
+    validGift(),
+    validGift({
+      gift_id: "G2",
+      url: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G2",
+    }),
+  ];
+  assert.deepStrictEqual(
+    filterPanelGifts(gifts, { urlGiftId: "G1" }).map((g) => g.gift_id),
+    ["G2"],
+  );
+  assert.deepStrictEqual(
+    filterPanelGifts(gifts, { activeGiftId: "G2" }).map((g) => g.gift_id),
+    ["G1"],
+  );
+  assert.deepStrictEqual(
+    filterPanelGifts(gifts, { urlGiftId: "G1", activeGiftId: "G2" }),
+    [],
+  );
+  assert.deepStrictEqual(filterPanelGifts(gifts, {}).map((g) => g.gift_id), [
+    "G1",
+    "G2",
+  ]);
+});
+
+test("default panel is hidden when the current URL gift is already open in this tab", async () => {
+  await withFakeDocument(async (doc) => {
+    const local = memoryStorage({ ...boundPlayer("Alice") });
+    const session = memoryStorage();
+    const controller = installGiftBridge({
+      authServerUrl: "http://127.0.0.1:8765",
+      now: () => NOW_MS,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ gifts: [validGift()] }),
+      }),
+      local,
+      session,
+      document: doc,
+      location: {
+        href: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G1",
+        search: "?nx_source=group_posting&gift_id=G1",
+      },
+      navigate: () => {},
+      log: () => {},
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 0));
+      assert.strictEqual(doc.getElementById("hw-genie-gift-panel"), null);
+      assert.strictEqual(readActiveClaim(session)?.gift_id, "G1");
+    } finally {
+      controller.stop();
+    }
+  });
+});
+
+test("default panel keeps other gifts while excluding the URL gift", async () => {
+  await withFakeDocument(async (doc) => {
+    const local = memoryStorage({ ...boundPlayer("Alice") });
+    const session = memoryStorage();
+    const other = validGift({
+      gift_id: "G2",
+      url: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G2",
+    });
+    const controller = installGiftBridge({
+      authServerUrl: "http://127.0.0.1:8765",
+      now: () => NOW_MS,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ gifts: [validGift(), other] }),
+      }),
+      local,
+      session,
+      document: doc,
+      location: {
+        href: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G1",
+        search: "?nx_source=group_posting&gift_id=G1",
+      },
+      navigate: () => {},
+      log: () => {},
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 0));
+      const panel = doc.getElementById("hw-genie-gift-panel");
+      assert.ok(panel);
+      assert.ok(panel.textContent.includes("G2"));
+      assert.ok(!panel.textContent.includes("G1"));
+    } finally {
+      controller.stop();
+    }
+  });
+});
+
+test("default panel excludes the active claim gift", async () => {
+  await withFakeDocument(async (doc) => {
+    const local = memoryStorage({ ...boundPlayer("Alice") });
+    const session = memoryStorage();
+    const other = validGift({
+      gift_id: "G2",
+      url: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G2",
+    });
+    writeActiveClaim(session, {
+      account: "Alice",
+      userId: "12345",
+      platform: "web",
+      gift_id: "G2",
+      url: other.url,
+      started_at: NOW_MS - 1000,
+      baseline: [],
+    });
+    const controller = installGiftBridge({
+      authServerUrl: "http://127.0.0.1:8765",
+      now: () => NOW_MS,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          gifts: [
+            validGift(),
+            other,
+            validGift({
+              gift_id: "G3",
+              url: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G3",
+            }),
+          ],
+        }),
+      }),
+      local,
+      session,
+      document: doc,
+      location: null,
+      navigate: () => {},
+      log: () => {},
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 0));
+      const panel = doc.getElementById("hw-genie-gift-panel");
+      assert.ok(panel);
+      assert.ok(panel.textContent.includes("G1"));
+      assert.ok(panel.textContent.includes("G3"));
+      assert.ok(!panel.textContent.includes("G2"));
+    } finally {
+      controller.stop();
+    }
+  });
+});
+
+test("dismissed panel stays hidden across later pulls", async () => {
+  await withFakeDocument(async (doc) => {
+    const local = memoryStorage({
+      ...boundPlayer("Alice"),
+      [GIFT_PULL_MINUTES_KEY]: "60",
+    });
+    const session = memoryStorage();
+    let now = NOW_MS;
+    const controller = installGiftBridge({
+      authServerUrl: "http://127.0.0.1:8765",
+      now: () => now,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ gifts: [validGift()] }),
+      }),
+      local,
+      session,
+      document: doc,
+      location: null,
+      navigate: () => {},
+      log: () => {},
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 0));
+      const close = doc.findAll("button").find((b) => b.textContent === "×");
+      assert.ok(close);
+      close.click();
+      assert.strictEqual(doc.getElementById("hw-genie-gift-panel"), null);
+      now += 60 * 60_000;
+      await controller.pull();
+      assert.strictEqual(doc.getElementById("hw-genie-gift-panel"), null);
+    } finally {
+      controller.stop();
+    }
+  });
+});
+
+test("dismissed panel stays hidden for the page when session storage writes fail", async () => {
+  await withFakeDocument(async (doc) => {
+    const local = memoryStorage({ ...boundPlayer("Alice") });
+    const session = {
+      getItem() {
+        return null;
+      },
+      setItem() {
+        throw new Error("quota exceeded");
+      },
+      removeItem() {},
+    };
+    let now = NOW_MS;
+    const controller = installGiftBridge({
+      authServerUrl: "http://127.0.0.1:8765",
+      now: () => now,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ gifts: [validGift()] }),
+      }),
+      local,
+      session,
+      document: doc,
+      location: null,
+      navigate: () => {},
+      log: () => {},
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 0));
+      const close = doc.findAll("button").find((b) => b.textContent === "×");
+      assert.ok(close);
+      close.click();
+      assert.strictEqual(doc.getElementById("hw-genie-gift-panel"), null);
+      now += 60 * 60_000;
+      await controller.pull();
       assert.strictEqual(doc.getElementById("hw-genie-gift-panel"), null);
     } finally {
       controller.stop();
