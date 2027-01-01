@@ -28,7 +28,7 @@ description: HW-Genie を使用して Web Gift リンクを公式コミュニテ
    uv run hw-genie multi web-gift
    ```
    - 有効期限・残り時間・報酬内容を表示します。`--raw` は JSON です。
-   - `web-gift status` / `multi web-gift` はソース失敗（全ソース失敗を含む）を警告のみとして保存済みカタログを表示し exit 0 です。同期時の期限切れ削除・保護対象 gift の更新・retention prune などの補助的な DB 操作は best-effort で、失敗しても警告のみで継続し exit 0 です。一方、カタログの upsert 失敗・同期全体が例外終了する場合・アカウント解決失敗・カタログ読み出し失敗などその他のエラーは exit 1 です。
+   - `web-gift status` / `multi web-gift` はソース失敗（全ソース失敗を含む）を警告のみとして保存済みカタログを表示し exit 0 です。同期中の期限切れ削除・保護対象 gift の更新・retention prune・保護対象 gift 判定用の同期中 `load_catalog` 失敗などの補助的な処理は best-effort で、失敗しても警告のみで継続し exit 0 です。一方、カタログの `upsert_catalog` 失敗・同期全体が例外終了する場合・アカウント解決失敗・status 表示時のカタログ読み出し失敗（`get_pending_gifts` 等）は exit 1 です。
    - 期限切れ・`claimed` / `already` / `expired`・`error` 3 回到達済みのリンクは表示しません。
    - `--dry-run` は同期せず保存済みカタログを読みます（multi も同様）。
 4. **受取結果の確認**:

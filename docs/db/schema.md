@@ -213,7 +213,7 @@ Web Gift リンクのカタログ。外部ソース（公式コミュニティ A
 | `seen_at` | DATETIME | NOT NULL, INDEX | 最後にソースで確認した時刻（UTC）。retention の基準 |
 | `updated_at` | DATETIME | NOT NULL | 更新日時（UTC） |
 
-`HW_GIFT_KEEP_DAYS`（既定 7、0 で経過日数による削除を無効化）より古い `seen_at` の行は `core/web_gifts.py::prune_web_gifts` が別トランザクション・best-effort で物理削除します。期限切れ行は `HW_GIFT_KEEP_DAYS` に関わらず即時削除されます。`web_gift` 行を削除しても `web_gift_claim` は削除しません。
+`HW_GIFT_KEEP_DAYS`（既定 7、0 で経過日数による削除を無効化）より古い `seen_at` の行は `core/web_gifts.py::prune_web_gifts` が別トランザクション・best-effort で物理削除します。期限切れ行は `HW_GIFT_KEEP_DAYS` に関わらず即時削除されます。`web_gift` 行を削除しても `web_gift_claim` は削除しません。同期中の期限切れ削除・保護対象 gift の更新・保護対象 gift 判定用の `load_catalog` 読み出し・retention prune は best-effort で、失敗しても警告のみで同期を継続し exit 0 です。
 
 ---
 
