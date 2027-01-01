@@ -19,7 +19,7 @@ HW-Genie のデータベース構成と各テーブルの説明です。
 
 真のリモート専用接続（`TURSO_REMOTE_ONLY=true`）は、ローカル DB ファイルやレプリカを持たずに Turso へ直接 HTTP 接続（`sqlite+turso_remote`）する opt-in 構成です。リモート URL 形式の `DATABASE_URL`、またはローカル `DATABASE_URL` + `TURSO_SYNC_URL` を接続先として指定します。`TURSO_SYNC_INTERVAL` / `TURSO_SYNC_ON_CONNECT` / `TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` は無視されます。`hw-genie sync` は何もせず終了（exit 0）し、`hw-genie sync --rebuild` はローカル Turso Sync レプリカがないためエラー終了（exit 1）します。スキーマはリモート HTTP 接続で読み取り・migration・`schema_meta` 更新が直接行われます。
 
-Turso Sync レプリカ構成（ベース構成: ローカル `DATABASE_URL` + `TURSO_SYNC_URL`、またはリモート URL 形式の `DATABASE_URL` で `TURSO_REMOTE_ONLY` 未設定）は opt-in であり、通常運用のデフォルト推奨ではありません。`TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` はローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成に付ける修飾設定で、リモート URL 形式の `DATABASE_URL` では無視されます。接続時 pull・commit 時 push・明示 `sync`・`TURSO_SYNC_INTERVAL` による周期同期は Turso の sync(s) の枠と転送量を消費します。特に全量再取得を行う `sync --rebuild` は Turso の sync(s) の枠と転送量を大きく消費します。単一マシンでは plain local SQLite、複数端末共有では真のリモート専用接続または用途を踏まえた opt-in レプリカ構成を選んでください。
+Turso Sync レプリカ構成（ベース構成: ローカル `DATABASE_URL` + `TURSO_SYNC_URL`、またはリモート URL 形式の `DATABASE_URL` で `TURSO_REMOTE_ONLY` 未設定）は opt-in の experimental 構成であり、通常運用のデフォルト推奨ではありません（新機能追加は行わず、破損検知・復旧案内・バックアップ管理を既存利用者向けの安全網として維持します）。`TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` はローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成に付ける修飾設定で、リモート URL 形式の `DATABASE_URL` では無視されます。接続時 pull・commit 時 push・明示 `sync`・`TURSO_SYNC_INTERVAL` による周期同期は Turso の sync(s) の枠と転送量を消費します。特に全量再取得を行う `sync --rebuild` は Turso の sync(s) の枠と転送量を大きく消費します。単一マシンでは plain local SQLite、複数端末共有では真のリモート専用接続または用途を踏まえた opt-in レプリカ構成を選んでください。
 
 ## スキーマバージョン
 

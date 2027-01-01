@@ -416,7 +416,7 @@ uv run hw-genie multi full
 
 - **単一マシン / 開発**: plain local SQLite（ローカル SQLite の `DATABASE_URL` + `TURSO_SYNC_URL` 未設定。既定例 `DATABASE_URL=sqlite:///./data/hw_genie.db`）。ローカルレプリカを持たず、sync(s) の枠を消費する心配がなく、DB ファイルを直接バックアップ・分析できます。
 - **複数端末で共有**: 真のリモート専用接続（`TURSO_REMOTE_ONLY=true`）を推奨します。リモート URL 形式の `DATABASE_URL`（例: `libsql://[your-db].turso.io?auth_token=...`）に `TURSO_REMOTE_ONLY=true` を設定するか、ローカル `DATABASE_URL` + `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` に `TURSO_REMOTE_ONLY=true` を付けます。ローカルレプリカを作らず、Turso へ直接 HTTP 接続（`turso-serverless` ドライバ、`sqlite+turso_remote`）するため、sync(s) の枠を消費せず、ローカル DB ファイルも作成されません。`TURSO_REMOTE_ONLY=true` ではローカルレプリカや周期同期は作られず、`TURSO_SYNC_INTERVAL` / `TURSO_SYNC_ON_CONNECT` / `TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` は無視されます（`TURSO_SYNC_URL` はリモート URL 形式の `DATABASE_URL` が無い場合の接続先としてのみ使用）。`hw-genie sync` は何もせず終了（`Nothing to sync`、exit 0）し、`hw-genie sync --rebuild` はローカル Turso Sync レプリカがないためエラー終了（exit 1）します。
-- **Turso Sync レプリカ（opt-in）**: `TURSO_REMOTE_ONLY` を付けない Turso 構成（ローカル `DATABASE_URL` + `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`、またはリモート URL 形式の `DATABASE_URL`）は、ローカル Turso Sync レプリカを作って pull/push する **opt-in 構成**です。`TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` はローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成に付ける修飾設定で、リモート URL 形式の `DATABASE_URL` では無視されます。ローカル `DATABASE_URL` 構成で `TURSO_SYNC_URL` 未設定時は効果を持ちません（`TURSO_READ_REMOTE=true` は警告を出してローカルファイルにフォールバックし、`TURSO_WRITE_REMOTE=true` は無効）。レプリカのパスは設定で異なります:
+- **Turso Sync レプリカ（opt-in / experimental）**: `TURSO_REMOTE_ONLY` を付けない Turso 構成（ローカル `DATABASE_URL` + `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`、またはリモート URL 形式の `DATABASE_URL`）は、ローカル Turso Sync レプリカを作って pull/push する **opt-in の experimental 構成**です（通常運用のデフォルト推奨ではなく、新機能追加は行わず、破損検知・復旧案内・バックアップ管理を安全網として維持します）。`TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` はローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成に付ける修飾設定で、リモート URL 形式の `DATABASE_URL` では無視されます。ローカル `DATABASE_URL` 構成で `TURSO_SYNC_URL` 未設定時は効果を持ちません（`TURSO_READ_REMOTE=true` は警告を出してローカルファイルにフォールバックし、`TURSO_WRITE_REMOTE=true` は無効）。レプリカのパスは設定で異なります:
   - リモート URL 形式の `DATABASE_URL`: 常に `data/hw_genie.remote.db` を使います。
   - ローカル `DATABASE_URL` + `TURSO_SYNC_URL`（`TURSO_READ_REMOTE` 無効）: そのローカルファイル自体（既定 `data/hw_genie.db`、カスタム `DATABASE_URL` ではそのパス）を使います。
   - `TURSO_READ_REMOTE=true`: ローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成で `<stem>.remote.db` を使います（リモート URL 形式の `DATABASE_URL` 使用時を除く。`TURSO_SYNC_URL` 未設定時は警告を出してローカルファイルにフォールバックします）。
@@ -428,14 +428,14 @@ Turso Sync レプリカは分析スキャンやオフライン閲覧には向き
 - ローカルレプリカ由来の WAL 競合・stale/corrupt 破損・バックアップ管理の負担が生じ得ます。
 - 書き込み中心の用途では、ローカルレプリカを持たずクラウドを唯一のソースにする真のリモート専用接続（`TURSO_REMOTE_ONLY=true`）を利用してください。
 
-Turso を使用する場合は、[.env.example](.env.example) をコピーして `.env` を作成し、`TURSO_REMOTE_ONLY=true`（真のリモート専用接続）、または `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`・リモート URL 形式の `DATABASE_URL`（opt-in の Turso Sync レプリカ）を設定します。真のリモート専用接続は `turso-serverless`、Turso Sync レプリカは pyturso ドライバを使用します。pyturso は `>=0.9.0rc13,<0.10.0` を要求します（`core/database.py` の Turso Sync 実装が 0.9.0rc13 以降の同期プロトコルに依存）。0.9 系の安定版・修正版は同じ範囲で自動採用し、0.10 系へ上げる際は別途互換性を確認します（ローカルレプリカ破損の追跡は [#320](https://github.com/JoichiroAkimoto/HW-Genie/issues/320)）。`.env` が存在する場合、ホスト実行時は同じキーのシェル環境変数より `.env` の値が優先されるため、設定は `.env` を編集してください（Docker Compose の補間はシェル優先なので、同じキーをシェルに残さないでください）。下の設定例で、ローカル SQLite の `DATABASE_URL` とリモート URL の `DATABASE_URL` は同時に有効にせず、どちらか一方だけを有効にします。
+Turso を使用する場合は、[.env.example](.env.example) をコピーして `.env` を作成し、`TURSO_REMOTE_ONLY=true`（真のリモート専用接続）、または `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`・リモート URL 形式の `DATABASE_URL`（opt-in / experimental の Turso Sync レプリカ）を設定します。真のリモート専用接続は `turso-serverless`、Turso Sync レプリカは pyturso ドライバを使用します。pyturso は `>=0.9.0rc13,<0.10.0` を要求します（`core/database.py` の Turso Sync 実装が 0.9.0rc13 以降の同期プロトコルに依存）。0.9 系の安定版・修正版は同じ範囲で自動採用し、0.10 系へ上げる際は別途互換性を確認します（ローカルレプリカ破損の追跡は [#320](https://github.com/JoichiroAkimoto/HW-Genie/issues/320)）。`.env` が存在する場合、ホスト実行時は同じキーのシェル環境変数より `.env` の値が優先されるため、設定は `.env` を編集してください（Docker Compose の補間はシェル優先なので、同じキーをシェルに残さないでください）。下の設定例で、ローカル SQLite の `DATABASE_URL` とリモート URL の `DATABASE_URL` は同時に有効にせず、どちらか一方だけを有効にします。
 
 ```dotenv
 # 真のリモート専用接続（ローカルレプリカなし、sync(s) の枠を消費しない）
 DATABASE_URL=libsql://[your-db].turso.io?auth_token=[your-token]
 TURSO_REMOTE_ONLY=true
 
-# Turso Sync レプリカ（opt-in。ローカルファイル data/hw_genie.db を同期）
+# Turso Sync レプリカ（opt-in / experimental。ローカルファイル data/hw_genie.db を同期）
 # DATABASE_URL=sqlite:///./data/hw_genie.db
 # TURSO_SYNC_URL=libsql://[your-db].turso.io
 # TURSO_AUTH_TOKEN=[your-token]
@@ -476,7 +476,7 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 
 #### Turso Sync レプリカの利用
 
-`TURSO_SYNC_URL` を設定すると、ローカルの SQLite ファイルをリモート DB の **Turso Sync レプリカ**として動作させられます。前述のとおり、Turso Sync レプリカは opt-in 構成であり通常運用のデフォルト推奨ではありません（複数端末共有では真のリモート専用接続 `TURSO_REMOTE_ONLY=true` を推奨）。接続時にリモートの変更を pull し、commit 時にローカルの変更を push します（自動 pull/push と明示 `sync` は sync(s) の枠を消費します）。設定例（`DATABASE_URL` / `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` / `TURSO_SYNC_ON_CONNECT` / `TURSO_WRITE_REMOTE` 等と各項目の説明）は [.env.example](.env.example) を参照してください。設定例の補足として、運用上の注意点は次のとおりです:
+`TURSO_SYNC_URL` を設定すると、ローカルの SQLite ファイルをリモート DB の **Turso Sync レプリカ**として動作させられます。前述のとおり、Turso Sync レプリカは opt-in の experimental 構成であり通常運用のデフォルト推奨ではありません（複数端末共有では真のリモート専用接続 `TURSO_REMOTE_ONLY=true` を推奨し、レプリカには新機能追加を行わず安全網のみ維持します）。接続時にリモートの変更を pull し、commit 時にローカルの変更を push します（自動 pull/push と明示 `sync` は sync(s) の枠を消費します）。設定例（`DATABASE_URL` / `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` / `TURSO_SYNC_ON_CONNECT` / `TURSO_WRITE_REMOTE` 等と各項目の説明）は [.env.example](.env.example) を参照してください。設定例の補足として、運用上の注意点は次のとおりです:
 
 - `TURSO_SYNC_INTERVAL` は長時間稼働のプロセス用です: 設定するとバックグラウンドスレッドが一定間隔で push/pull します（周期実行は sync(s) の枠を継続的に消費します）。短命な CLI コマンドでは不要です（新鮮さは接続時 pull と commit 時 push が担保します）。`docker-compose.yml` の `cli` サービスでは無効化しています。
 - 自動同期 (`TURSO_SYNC_ON_CONNECT=true`、既定) では、レプリカ接続のたびに `pull()` をブロック実行し、commit のたびに `push()` を実行します。`false` にすると自動の pull/push を止めますが、明示 `hw-genie sync` は実行できます。
@@ -591,7 +591,7 @@ HW-Genie の開発を継続・改善するために、[GitHub Sponsors](https://
 <details>
 <summary><strong>Q. 複数端末から同じ DB を使いたい</strong></summary>
 
-各端末で同じ Turso リモート URL を `.env` の `DATABASE_URL`（例: `libsql://[your-db].turso.io?auth_token=...`。`.env` がある場合はシェル環境変数より優先されるため `.env` を編集）に指定し、`TURSO_REMOTE_ONLY=true` を設定する真のリモート専用接続を推奨します（ローカル `DATABASE_URL` + `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` に `TURSO_REMOTE_ONLY=true` を付けても同じくリモート専用接続になります。トークンは URL の `auth_token` クエリでも指定できます）。真のリモート専用接続はローカルレプリカを作らず、`hw-genie sync` は何もせず終了（exit 0）、`sync --rebuild` はエラー終了（exit 1）します。`TURSO_REMOTE_ONLY` を付けない Turso 構成（リモート URL 形式の `DATABASE_URL`、またはローカル `DATABASE_URL` + `TURSO_SYNC_URL`）は Turso Sync レプリカを作って pull/push する **opt-in 構成** です。`TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` はローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成に付ける修飾設定で、リモート URL 形式の `DATABASE_URL` では無視されます。ローカル `DATABASE_URL` 構成で `TURSO_SYNC_URL` 未設定時は効果を持ちません（`TURSO_READ_REMOTE=true` は警告を出してローカルファイルにフォールバックし、`TURSO_WRITE_REMOTE=true` は無効）。レプリカのパスは設定で異なります:
+各端末で同じ Turso リモート URL を `.env` の `DATABASE_URL`（例: `libsql://[your-db].turso.io?auth_token=...`。`.env` がある場合はシェル環境変数より優先されるため `.env` を編集）に指定し、`TURSO_REMOTE_ONLY=true` を設定する真のリモート専用接続を推奨します（ローカル `DATABASE_URL` + `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` に `TURSO_REMOTE_ONLY=true` を付けても同じくリモート専用接続になります。トークンは URL の `auth_token` クエリでも指定できます）。真のリモート専用接続はローカルレプリカを作らず、`hw-genie sync` は何もせず終了（exit 0）、`sync --rebuild` はエラー終了（exit 1）します。`TURSO_REMOTE_ONLY` を付けない Turso 構成（リモート URL 形式の `DATABASE_URL`、またはローカル `DATABASE_URL` + `TURSO_SYNC_URL`）は Turso Sync レプリカを作って pull/push する **opt-in / experimental 構成** です。`TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` はローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成に付ける修飾設定で、リモート URL 形式の `DATABASE_URL` では無視されます。ローカル `DATABASE_URL` 構成で `TURSO_SYNC_URL` 未設定時は効果を持ちません（`TURSO_READ_REMOTE=true` は警告を出してローカルファイルにフォールバックし、`TURSO_WRITE_REMOTE=true` は無効）。レプリカのパスは設定で異なります:
 
 - リモート URL 形式の `DATABASE_URL`: 常に `data/hw_genie.remote.db` を使います。
 - ローカル `DATABASE_URL` + `TURSO_SYNC_URL`（`TURSO_READ_REMOTE` 無効）: そのローカルファイル自体（既定 `data/hw_genie.db`、カスタム `DATABASE_URL` ではそのパス）を使います。
