@@ -410,6 +410,19 @@ uv run hw-genie multi full
 
 ### Turso の利用
 
+#### 運用構成の選び方
+
+通常運用では次の構成を推奨します:
+
+- **単一マシン / 開発**: plain local SQLite（既定。`DATABASE_URL=sqlite:///./data/hw_genie.db`、`TURSO_SYNC_URL` なし）。ローカルレプリカや syncs 消費の心配がなく、DB ファイルを直接バックアップ・分析できます。
+- **複数端末で共有**: Turso を使う場合はリモート URL 形式の `DATABASE_URL` または `TURSO_SYNC_URL` を設定します。ただし現状の Turso 構成はどちらもローカル Turso Sync レプリカ（`data/hw_genie.db` または `data/hw_genie.remote.db`）を作って pull/push する **opt-in 構成** です。真のリモート専用接続（ローカルレプリカなし）は未提供です（[#326](https://github.com/JoichiroAkimoto/HW-Genie/issues/326)）。
+
+Turso Sync レプリカは分析スキャンやオフライン閲覧には向きますが、通常の r/w 運用では次に注意してください:
+
+- 接続時 pull・commit 時 push・明示 `sync` などで sync(s) の枠を消費します。`sync --rebuild` は全量再取得のため特に sync(s) と転送量を消費します。
+- ローカルレプリカ由来の WAL 競合・stale/corrupt 破損・バックアップ管理が発生し得ます。
+- 書き込み中心の用途ではクラウドを唯一のソースにする方が安全で、ローカルファーストの恩恵は限定的です。
+
 Turso を使用する場合は、[.env.example](.env.example) をコピーして `.env` を作成し、`TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`（ローカルレプリカ同期）またはリモート URL 形式の `DATABASE_URL` を設定します（pyturso ドライバの Turso Sync を使用します）。pyturso は `>=0.9.0rc13,<0.10.0` を要求します（`core/database.py` の Turso Sync 実装が 0.9.0rc13 以降の同期プロトコルに依存）。0.9 系の安定版・修正版は同じ範囲で自動採用し、0.10 系へ上げる際は別途互換性を確認します（ローカルレプリカ破損の追跡は [#320](https://github.com/JoichiroAkimoto/HW-Genie/issues/320)）。`.env` が存在する場合、ホスト実行時は同じキーのシェル環境変数より `.env` の値が優先されるため、設定は `.env` を編集してください（Docker Compose の補間はシェル優先なので、同じキーをシェルに残さないでください）。下の設定例で、ローカル SQLite の `DATABASE_URL` とリモート URL の `DATABASE_URL` は同時に有効にせず、どちらか一方だけを有効にします。
 
 ```dotenv
@@ -441,7 +454,7 @@ uv run hw-genie sync --rebuild
 
 plain local SQLite の破損（`database disk image is malformed` 等）は `hw-genie sync --rebuild` の対象ではありません。バックアップから復元するか、DB ファイルを作り直してください。
 
-`--rebuild` はローカル Turso Sync レプリカ（embedded replica のみ。隔離ライター/リモート用の `<stem>.write.db` / `<stem>.remote.db` も含む）とサイドカー（`-wal` / `-shm` / `-info` / `-changes` / `-wal-revert` 等）を衝突しない `*.stale-replica.bak` 名へ退避し、エンジンキャッシュをリセットしてから空レプリカを Turso から再 bootstrap します。世代は `<source.name>.stale-replica.bak` を 0、`.1`, `.2` … を 1, 2 … として数えます。バックアップは各レプリカファイルごとに `mtime` が新しい順（同一 `mtime` は世代番号が大きい方、`stat` 失敗時は世代番号の降順にフォールバック）で `HW_SYNC_BACKUP_KEEP`（既定 3、0 以下で削除無効、不正値は 3）件だけを残し、古いバックアップを自動削除します。削除は best-effort で、`OSError` 時は警告を出して rebuild を継続します。対象は設定済みレプリカの正確なファイル名と世代パターンに一致するバックアップのみで、無関係なファイルやロックファイルは削除しません。退避先のパスはコマンド出力に表示されます。plain local SQLite は対象外で、ファイルを退避・削除することはありません。`<path>-info.lock` はプロセス間ロック取得用で退避対象に含めません。実行前に auth-server や別 CLI などレプリカを使う他プロセスを停止してください。古いバックアップを手動で整理する場合は、同じく他プロセスを停止してから `rm data/*.stale-replica.bak*` のように削除してください。
+`--rebuild` はローカル Turso Sync レプリカ（embedded replica のみ。隔離ライター/リモート用の `<stem>.write.db` / `<stem>.remote.db` も含む）とサイドカー（`-wal` / `-shm` / `-info` / `-changes` / `-wal-revert` 等）を衝突しない `*.stale-replica.bak` 名へ退避し、エンジンキャッシュをリセットしてから空レプリカを Turso から再 bootstrap します。再 bootstrap は全量再取得のため sync(s) と転送量を消費します。世代は `<source.name>.stale-replica.bak` を 0、`.1`, `.2` … を 1, 2 … として数えます。バックアップは各レプリカファイルごとに `mtime` が新しい順（同一 `mtime` は世代番号が大きい方、`stat` 失敗時は世代番号の降順にフォールバック）で `HW_SYNC_BACKUP_KEEP`（既定 3、0 以下で削除無効、不正値は 3）件だけを残し、古いバックアップを自動削除します。削除は best-effort で、`OSError` 時は警告を出して rebuild を継続します。対象は設定済みレプリカの正確なファイル名と世代パターンに一致するバックアップのみで、無関係なファイルやロックファイルは削除しません。退避先のパスはコマンド出力に表示されます。plain local SQLite は対象外で、ファイルを退避・削除することはありません。`<path>-info.lock` はプロセス間ロック取得用で退避対象に含めません。実行前に auth-server や別 CLI などレプリカを使う他プロセスを停止してください。古いバックアップを手動で整理する場合は、同じく他プロセスを停止してから `rm data/*.stale-replica.bak*` のように削除してください。
 
 #### 実行ログの確認
 
@@ -456,7 +469,7 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 
 #### Turso Sync レプリカの利用
 
-`TURSO_SYNC_URL` を設定すると、ローカルの SQLite ファイルをリモート DB の **Turso Sync レプリカ**として動作させられます。接続時にリモートの変更を pull し、commit 時にローカルの変更を push します。設定例（`DATABASE_URL` / `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` / `TURSO_SYNC_ON_CONNECT` / `TURSO_WRITE_REMOTE` 等と各項目の説明）は [.env.example](.env.example) を参照してください。設定例の補足として、運用上の注意点は次のとおりです:
+`TURSO_SYNC_URL` を設定すると、ローカルの SQLite ファイルをリモート DB の **Turso Sync レプリカ**として動作させられます。前述のとおり、Turso Sync レプリカは opt-in 構成であり通常運用のデフォルト推奨ではありません。接続時にリモートの変更を pull し、commit 時にローカルの変更を push します（自動 pull/push と明示 `sync` は sync(s) の枠を消費します）。設定例（`DATABASE_URL` / `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` / `TURSO_SYNC_ON_CONNECT` / `TURSO_WRITE_REMOTE` 等と各項目の説明）は [.env.example](.env.example) を参照してください。設定例の補足として、運用上の注意点は次のとおりです:
 
 - `TURSO_SYNC_INTERVAL` は長時間稼働のプロセス用です: 設定するとバックグラウンドスレッドが一定間隔で push/pull します。短命な CLI コマンドでは不要です（新鮮さは接続時 pull と commit 時 push が担保します）。`docker-compose.yml` の `cli` サービスでは無効化しています。
 - 自動同期 (`TURSO_SYNC_ON_CONNECT=true`、既定) では、レプリカ接続のたびに `pull()` をブロック実行し、commit のたびに `push()` を実行します。`false` にすると自動の pull/push を止めますが、明示 `hw-genie sync` は実行できます。
