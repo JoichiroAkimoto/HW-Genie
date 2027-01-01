@@ -2229,8 +2229,10 @@ def test_engine_uses_shared_database_distinguishes_local_and_replica():
     assert db_module._engine_uses_shared_database(remote) is True
 
 
-def test_schema_meta_shape_error_hints_match_cause():
+def test_schema_meta_shape_error_hints_match_cause(monkeypatch):
     """replica 構成は共有 DB の修復、plain ローカルは再作成を案内する。"""
+    monkeypatch.setattr(db_module, "_env_loaded", True)
+    monkeypatch.delenv("TURSO_REMOTE_ONLY", raising=False)
     shared = db_module._schema_meta_shape_error("db", "is broken", shared=True)
     local = db_module._schema_meta_shape_error("db", "is broken")
 

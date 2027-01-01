@@ -772,6 +772,75 @@ def test_collect_checks_memory_db_reports_no_local_file(tmp_path, monkeypatch):
     assert names["Turso 認証"].status == "ok"
 
 
+@pytest.mark.parametrize(
+    "env",
+    [
+        {
+            "PATH": "",
+            "DATABASE_URL": "libsql://example.turso.io/db?auth_token=remote-secret",
+            "TURSO_REMOTE_ONLY": "true",
+        },
+        {
+            "PATH": "",
+            "DATABASE_URL": "sqlite:///./data/hw_genie.db",
+            "TURSO_SYNC_URL": "libsql://example.turso.io",
+            "TURSO_AUTH_TOKEN": "sync-secret",
+            "TURSO_REMOTE_ONLY": "true",
+        },
+    ],
+)
+def test_collect_checks_remote_only_reports_no_local_file(tmp_path, monkeypatch, env):
+    """TURSO_REMOTE_ONLY=true はローカルファイルなしの info になりエラーにしない。"""
+    module = _doctor(monkeypatch)
+    checks = module.collect_checks(root=tmp_path, env=env)
+    assert not [check for check in checks if check.status == "error"]
+    names = _checks_by_name(checks)
+    assert names["DB 設定"].status == "info"
+    assert "TURSO_REMOTE_ONLY" in names["DB 設定"].message
+    assert names["Turso 認証"].status == "ok"
+    assert names["data/"].status == "info"
+    assert "リモート専用" in names["data/"].message
+    assert "ローカルファイルなし" in names["data/"].message
+    assert "DB パス" not in names
+    assert "DB 設定エラー" not in names
+    assert "remote-secret" not in _messages(checks)
+    assert "sync-secret" not in _messages(checks)
+
+
+def test_collect_checks_remote_only_skips_invalid_sync_interval(
+    tmp_path, monkeypatch
+):
+    module = _doctor(monkeypatch)
+    env = {
+        "PATH": "",
+        "DATABASE_URL": "libsql://example.turso.io?auth_token=remote-secret",
+        "TURSO_REMOTE_ONLY": "true",
+        "TURSO_SYNC_INTERVAL": "not-a-number",
+    }
+    checks = module.collect_checks(root=tmp_path, env=env)
+    assert not [check for check in checks if check.status == "error"]
+    names = _checks_by_name(checks)
+    assert "DB 設定値" not in names
+    assert names["data/"].status == "info"
+    assert "リモート専用" in names["data/"].message
+
+
+def test_collect_checks_remote_only_reports_missing_token(tmp_path, monkeypatch):
+    module = _doctor(monkeypatch)
+    env = {
+        "PATH": "",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_REMOTE_ONLY": "true",
+    }
+    checks = module.collect_checks(root=tmp_path, env=env)
+    names = _checks_by_name(checks)
+    assert names["Turso 認証"].status == "error"
+    assert "TURSO_AUTH_TOKEN" in names["Turso 認証"].message
+    assert names["data/"].status == "info"
+    assert "リモート専用" in names["data/"].message
+    assert "DB パス" not in names
+
+
 def test_collect_checks_relative_db_url_uses_root_hermetically(tmp_path, monkeypatch):
     module = _doctor(monkeypatch)
     from hw_genie.core import database
@@ -1190,6 +1259,14 @@ def test_resolve_local_db_path_uses_database_resolution():
 
     memory_url, _ = database.build_database_config({"DATABASE_URL": "sqlite:///:memory:"})
     assert module._resolve_local_db_path(memory_url) is None
+
+    remote_only_url, _ = database.build_database_config(
+        {
+            "DATABASE_URL": "libsql://example.turso.io?auth_token=x",
+            "TURSO_REMOTE_ONLY": "true",
+        }
+    )
+    assert module._resolve_local_db_path(remote_only_url) is None
 
 
 def test_main_prints_checks_and_exit_code(monkeypatch, capsys):
