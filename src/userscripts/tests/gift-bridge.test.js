@@ -44,6 +44,8 @@ import {
   invalidateGiftPlayerNameForUser,
   sourceForOrigin,
   storeGiftPlayerName,
+  storeGiftPlayerNameForCurrentUser,
+  invalidateGiftPlayerNameIfCurrentUser,
   writeActiveClaim,
   writeMailBaseline,
   writePendingGiftResults,
@@ -140,6 +142,23 @@ test("failed auth does not activate a stale name for another user id", () => {
   const sameUser = memoryStorage(boundPlayer("Alice", "111"));
   invalidateGiftPlayerNameForUser(sameUser, "111");
   assert.strictEqual(resolveGiftAccount(sameUser), "Alice");
+});
+
+test("delayed auth response for old user does not overwrite current player name", () => {
+  const storage = memoryStorage(boundPlayer("Bob", "222"));
+  assert.strictEqual(
+    storeGiftPlayerNameForCurrentUser(storage, "111", "Alice"),
+    false,
+  );
+  assert.strictEqual(resolveGiftAccount(storage), "Bob");
+  invalidateGiftPlayerNameIfCurrentUser(storage, "111");
+  assert.strictEqual(resolveGiftAccount(storage), "Bob");
+
+  assert.strictEqual(
+    storeGiftPlayerNameForCurrentUser(storage, "222", "Bob2"),
+    true,
+  );
+  assert.strictEqual(resolveGiftAccount(storage), "Bob2");
 });
 
 test("empty playerName is not stored and resolves to the live user id", () => {

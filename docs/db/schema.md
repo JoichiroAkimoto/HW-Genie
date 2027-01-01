@@ -205,7 +205,7 @@ Web Gift リンクのカタログ。外部ソース（公式コミュニティ A
 | `source` | VARCHAR(128) | NOT NULL | 寄与したソース名（カンマ区切り） |
 | `primary_source` | VARCHAR(64) | NOT NULL | 優先ソース（`community` / `solfors` / `levvvel` / `hw_simulator` / `observe`） |
 | `created_at` | DATETIME | | ソースの作成日時（UTC） |
-| `expires_at` | DATETIME | NOT NULL, INDEX | 有効期限（UTC）。期限切れは同期時・expired 結果受信時に物理削除（claim は保持） |
+| `expires_at` | DATETIME | NOT NULL, INDEX | 有効期限（UTC）。期限切れは同期時の期限切れ・retention で物理削除（claim は保持） |
 | `reward_json` | JSON | NOT NULL | 報酬 `[{code, name, amount}]`。構造化報酬が無い場合は公式投稿タイトルのフォールバック `[{code: null, name: <title>, amount: null}]` を保存し、タイトルも無い真に不明な場合は空配列（表示時に「内容未確認」） |
 | `reward_is_title_fallback` | BOOLEAN | NOT NULL, DEFAULT 0 | `reward_json` が公式投稿タイトルのフォールバックかどうか（`1` のときは後続同期で公式タイトル変更を反映し、Solfors 等の構造化/name-only 報酬が一時的に取得できない間は既存報酬を保持する） |
 | `expires_explicit` | BOOLEAN | NOT NULL, DEFAULT 0 | `expires_at` が明示期限（投稿本文/補助ソース属性など）かどうか。明示期限は派生期限より優先し、両方明示なら明示期限ソースの優先順、両方派生なら原則として既存と fresh の早い方を採用する（既存が期限切れ `<= now` の場合は fresh の派生期限を採用して復活させる） |
@@ -231,7 +231,7 @@ Web Gift リンクのカタログ。外部ソース（公式コミュニティ A
 | `error` | VARCHAR | | `error` 時の理由 |
 | `attempts` | INTEGER | NOT NULL | `error` の連続試行回数（3 回で `/gifts/latest` から除外） |
 
-`claimed` / `already` / `expired` は再試行しません。`error` は `attempts < 3` の間は再配布対象です。`web_gift_claim` は受取履歴として保持され、対応する `web_gift` 行が削除されても（`delete_gifts` / `prune_web_gifts` / `expired` 受信時を含む）自動削除されません。`record_claim(status="expired")` は gift 行のみ期限切れにして削除し、expired claim と他アカウントの claim 履歴は保持します。userscript は `expired` を送信せず、`claimed` / `already` / `error` のみ報告します。
+`claimed` / `already` / `expired` は再試行しません。`error` は `attempts < 3` の間は再配布対象です。`web_gift_claim` は受取履歴として保持され、対応する `web_gift` 行が削除されても（`delete_gifts` / `prune_web_gifts` / 内部 `record_claim(status="expired")` 時を含む）自動削除されません。`record_claim(status="expired")` は内部 API として gift 行のみ期限切れにして削除し、expired claim と他アカウントの claim 履歴は保持しますが、HTTP の `POST /gifts/result` は `expired` を受け付けません。userscript は `expired` を送信せず、`claimed` / `already` / `error` のみ報告します。
 
 ---
 

@@ -668,6 +668,7 @@ def create_app(on_auth_success: Callable[[], None] | None = None) -> FastAPI:
 
     # ---- Web Gift links -------------------------------------------------
     _GIFT_PLATFORMS = ("web", "facebook")
+    _GIFT_RESULT_STATUSES = ("claimed", "already", "error")
 
     def _validate_gift_platform(value: Any) -> str:
         if value is None:
@@ -709,7 +710,12 @@ def create_app(on_auth_success: Callable[[], None] | None = None) -> FastAPI:
         if not isinstance(status, str) or status not in CLAIM_STATUSES:
             raise HTTPException(
                 status_code=400,
-                detail=f"status must be one of: {', '.join(CLAIM_STATUSES)}",
+                detail=f"status must be one of: {', '.join(_GIFT_RESULT_STATUSES)}",
+            )
+        if status == "expired":
+            raise HTTPException(
+                status_code=400,
+                detail="expired is not accepted via /gifts/result; catalog expiry is handled by sync",
             )
         raw_error = request_body.get("error")
         error: str | None = None

@@ -2314,13 +2314,12 @@ def _preflight_web_gift_accounts(
     for raw in accounts or []:
         acc = str(raw).strip()
         normalized = acc.lower()
-        if normalized in seen_prefailed:
-            continue
         try:
             canonical = resolve_registered_account(acc)
         except Exception as exc:  # noqa: BLE001 - per-account failure
-            seen_prefailed.add(normalized)
-            prefailed[acc] = (None, exc)
+            if normalized not in seen_prefailed:
+                seen_prefailed.add(normalized)
+                prefailed[acc] = (None, exc)
             continue
         canonical_by_input[acc] = canonical
         if canonical in seen_canonical:
@@ -2959,7 +2958,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         ) = _preflight_web_gift_accounts(accounts or [])
         # Use canonical aliases for result keys and order (deduped).
         ordered_accounts: list[str] = []
-        for acc in accounts:
+        for acc in accounts or []:
             trimmed = str(acc).strip()
             if trimmed in prefailed_results:
                 if trimmed not in ordered_accounts:

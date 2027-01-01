@@ -33,7 +33,7 @@ description: HW-Genie を使用して Web Gift リンクを公式コミュニテ
    ```bash
    uv run hw-genie web-gift result -a <アカウント名>
    ```
-   - auth-server の `POST /gifts/result` に記録された claim 履歴（`claimed` / `already` / `expired` / `error`）を表示します。userscript 自体は `expired` を送信せず、`claimed` / `already` / `error` のみを報告します。`web_gift_claim` は履歴として保持され、gift 行削除（`expired` 受信を含む）では削除されません。
+   - auth-server の `POST /gifts/result` で記録できる status は `claimed` / `already` / `error` です（`expired` は HTTP API では受け付けず、gift 行の期限切れ削除は同期時に行います。内部 `record_claim(status="expired")` 等の既存 `expired` 履歴は `web-gift result` の表示対象です）。userscript 自体は `expired` を送信せず、`claimed` / `already` / `error` のみを報告します。`web_gift_claim` は履歴として保持され、gift 行削除では削除されません。
 
 ## userscript の挙動
 - 通常版: auth-server の `GET /gifts/latest` を 60 分間隔（`localStorage["hw-genie-gift-pull-minutes"]` で 30/60 設定可、表示中タブのみ）で pull し、パネルにリンクを提示します。自動遷移・自動受取はしません（「このタブで開く」を手動クリックした場合のみ同一タブで遷移）。パネルの `×` でタブセッション中は非表示にできます（`sessionStorage["hw-genie-gift-panel-dismissed"]`）。

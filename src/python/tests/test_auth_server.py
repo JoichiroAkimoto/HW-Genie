@@ -814,6 +814,7 @@ class TestWebGifts:
             json={"account": "Alice", "gift_id": "G1", "status": "bogus"},
         )
         assert bad.status_code == 400
+        assert "expired" not in bad.json()["detail"]
         unknown = client.post(
             "/gifts/result",
             json={"account": "Alice", "gift_id": "NOPE", "status": "claimed"},
@@ -828,18 +829,21 @@ class TestWebGifts:
 
     def test_result_accepts_unknown_gift_id_and_keeps_claim_history(self, client):
         self._register()
-        for status in ("claimed", "expired"):
+        for gift_id, status in (("GONE1", "claimed"), ("GONE2", "already")):
             response = client.post(
                 "/gifts/result",
-                json={"account": "Alice", "gift_id": "GONE1", "status": status},
+                json={"account": "Alice", "gift_id": gift_id, "status": status},
             )
             assert response.status_code == 200
-            assert response.json()["claim"]["status"] == "claimed"
+            assert response.json()["claim"]["status"] == status
         from hw_genie.core.database import WebGiftClaim, get_session_local
 
         with get_session_local()() as db:
-            claims = db.query(WebGiftClaim).all()
-            assert [(c.gift_id, c.status) for c in claims] == [("GONE1", "claimed")]
+            claims = db.query(WebGiftClaim).order_by(WebGiftClaim.gift_id).all()
+            assert [(c.gift_id, c.status) for c in claims] == [
+                ("GONE1", "claimed"),
+                ("GONE2", "already"),
+            ]
 
     def test_result_lookup_race_returns_404(self, client, monkeypatch):
         import hw_genie.commands.auth_server as auth_server
@@ -887,18 +891,19 @@ class TestWebGifts:
         latest = client.get("/gifts/latest", params={"account": "Alice"}).json()
         assert latest["gifts"] == []
 
-    def test_result_expired_triggers_prune(self, client):
+    def test_result_rejects_expired_and_keeps_gift_row(self, client):
         self._register()
         self._add_gift("G1")
         response = client.post(
             "/gifts/result",
             json={"account": "Alice", "gift_id": "G1", "status": "expired"},
         )
-        assert response.status_code == 200
+        assert response.status_code == 400
+        assert "expired is not accepted" in response.json()["detail"]
         from hw_genie.core.database import WebGift, get_session_local
 
         with get_session_local()() as db:
-            assert db.query(WebGift).count() == 0
+            assert db.query(WebGift).count() == 1
 
     def test_observe_registers_only_allowed_hosts_and_validates_account(self, client):
         self._register()

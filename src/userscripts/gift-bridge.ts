@@ -213,6 +213,25 @@ export function invalidateGiftPlayerNameForUser(
   }
 }
 
+export function storeGiftPlayerNameForCurrentUser(
+  storage: StorageLike | null | undefined,
+  expectedUserId: string | null | undefined,
+  playerName: string | null | undefined,
+): boolean {
+  const uid = typeof expectedUserId === "string" ? expectedUserId.trim() : "";
+  if (!uid || currentGiftUserId(storage) !== uid) return false;
+  return storeGiftPlayerName(storage, uid, playerName);
+}
+
+export function invalidateGiftPlayerNameIfCurrentUser(
+  storage: StorageLike | null | undefined,
+  expectedUserId: string | null | undefined,
+): void {
+  const uid = typeof expectedUserId === "string" ? expectedUserId.trim() : "";
+  if (!uid || currentGiftUserId(storage) !== uid) return;
+  invalidateGiftPlayerNameForUser(storage, uid);
+}
+
 /**
  * Resolve the auth-server account alias for this tab.
  *

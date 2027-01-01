@@ -74,9 +74,9 @@ import { AUTH_USER_ID_STORAGE_KEY, ensureEngineBridge, installToeBridge } from "
 // Web Gift リンクの pull / 提示 /（DEV・オプトイン時のみ）経路 A の自動受取。
 import {
   installGiftBridge,
-  invalidateGiftPlayerNameForUser,
+  invalidateGiftPlayerNameIfCurrentUser,
   safeLocalStorage,
-  storeGiftPlayerName,
+  storeGiftPlayerNameForCurrentUser,
 } from "./gift-bridge";
 import type { GiftBridgeController } from "./gift-bridge";
 
@@ -194,7 +194,7 @@ import type { GiftBridgeController } from "./gift-bridge";
         localStorage.setItem(AUTH_USER_ID_STORAGE_KEY, value);
       } catch {}
       try {
-        invalidateGiftPlayerNameForUser(safeLocalStorage(), value);
+        invalidateGiftPlayerNameIfCurrentUser(safeLocalStorage(), value);
       } catch {}
       // A new tab has no active user key; restore this account's cached
       // schedule so the auth-server-down fallback still works.
@@ -259,7 +259,7 @@ import type { GiftBridgeController } from "./gift-bridge";
           // 確定パスで 500ms に戻るため、即送信は維持される）。
           markSendSuccess(state, serialized, MIN_SEND_INTERVAL_MS);
           try {
-            storeGiftPlayerName(
+            storeGiftPlayerNameForCurrentUser(
               safeLocalStorage(),
               userId,
               result.playerName,
@@ -284,7 +284,7 @@ import type { GiftBridgeController } from "./gift-bridge";
           // backoff growing so we do not spam the server, but still retry; a
           // re-login will change the headers and reset the backoff above.
           try {
-            invalidateGiftPlayerNameForUser(safeLocalStorage(), userId);
+            invalidateGiftPlayerNameIfCurrentUser(safeLocalStorage(), userId);
           } catch {}
           markSendFailure(state, MAX_BACKOFF_MS);
         }

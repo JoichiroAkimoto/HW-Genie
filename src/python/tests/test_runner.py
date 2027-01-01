@@ -7574,6 +7574,41 @@ def test_cmd_multi_web_gift_ambiguous_alias_shows_real_error(monkeypatch, capsys
     assert "Session not found" not in out
 
 
+def test_cmd_multi_web_gift_keeps_exact_alias_after_ambiguous_variant(
+    monkeypatch, capsys
+):
+    from hw_genie import main
+    from hw_genie.core.database import Account, get_session_local
+
+    with get_session_local()() as db:
+        db.add(Account(player_id="c1", alias="Carol", player_name="Carol"))
+        db.add(Account(player_id="c2", alias="carol", player_name="carol"))
+        db.commit()
+    records: dict = {}
+    monkeypatch.setattr(
+        "hw_genie.core.run_log.record_run_log", lambda **kwargs: records.update(kwargs)
+    )
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "web-gift",
+            "accounts": ["CAROL", "carol"],
+            "parallel": 1,
+            "debug": False,
+            "dry_run": True,
+        },
+    )()
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+    assert exc.value.code == 1
+    by_account = {entry["account"]: entry for entry in records["accounts"]}
+    assert by_account["carol"]["ok"] is True
+    assert by_account["CAROL"]["ok"] is False
+    assert "Multiple accounts registered" in by_account["CAROL"]["error"]
+    capsys.readouterr()
+
+
 def test_cmd_multi_web_gift_skips_sync_when_no_ready_accounts(monkeypatch, capsys):
     from types import SimpleNamespace
 
