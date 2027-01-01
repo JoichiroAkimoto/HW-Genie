@@ -3979,8 +3979,6 @@ _TOP_LEVEL_COMMAND_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
 class _SubcommandSectionHeading(argparse.Action):
     """Pseudo action that renders a section heading in the subcommand list."""
 
-    section_heading = True
-
     def __init__(self, title: str) -> None:
         super().__init__(
             option_strings=[],
