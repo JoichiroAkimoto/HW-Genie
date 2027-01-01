@@ -29,39 +29,39 @@ positional arguments:
   <command>             Subcommands
 
   Daily & routine:
-    daily               Daily routine
+    daily               Run the daily routine
     multi               Run a routine for all accounts inside one process
-    quests              Quest status (daily quests)
-    shop                Shop operations
-    raid                Raid operations
-    consumable          Consumable operations
-    skill               Hero skill status and upgrades
-    gift                Element gift status and batch operations
+    quests              Show quest status and run quest operations
+    shop                Buy shop items and exchange stones
+    raid                Run hero and item raids
+    consumable          Consume registered consumables
+    skill               Show skill status and upgrade hero skills
+    gift                Show element gift status and upgrade or reset gifts
 
   Events & battles:
-    arena               Arena status, teams, and attacks
-    toe                 Titan Arena (ToE) operations
-    asgard-raid         Asgard Guild Raid boss battles
-    asgard-shop         Asgard Guild Raid shop purchases
+    arena               Manage arena status, teams, and attacks
+    toe                 Run Titan Arena (ToE) operations
+    asgard-raid         Run Asgard Guild Raid boss battles
+    asgard-shop         Buy Asgard Guild Raid shop buffs
     invasion            Clear Invasion chapter 1
     seers-game          Play Seer's Game until coins run out
-    fates-wish          Fate's Wish spins and Treasure of Fate
-    power-tournament    Power Tournament group top and rewards
-    challenge           Friendly challenge: send, accept, and battle
-    web-gift            Web Gift link catalog and claim results
+    fates-wish          Spin Wish Coins and play Treasure of Fate
+    power-tournament    Show Power Tournament top and claim rewards
+    challenge           Send, accept, and battle friendly challenges
+    web-gift            Sync Web Gift links and show claim results
 
   Inspection:
     inventory           Show inventory
     chat                Show chat history
-    library             Library ID names cache
+    library             Manage Library ID names cache
     log                 Show execution run logs
 
   Authentication:
-    auth                Authentication management
+    auth                Manage stored authentication
     auth-server         Start auth capture server
 
   Maintenance & tools:
-    battle              Battle log corpus and simulation
+    battle              Manage the battle log corpus
     sync                Sync local Turso replica with cloud
     db-check            Scan account_configs for broken config JSON rows
     completion          Print shell completion script

@@ -4515,7 +4515,9 @@ def _group_subcommands(subparsers: "argparse._SubParsersAction[Any]") -> None:
     duplicates = sorted(name for name, count in Counter(ordered).items() if count > 1)
     duplicate_titles = sorted(
         title
-        for title, count in Counter(title for title, _ in _TOP_LEVEL_COMMAND_SECTIONS).items()
+        for title, count in Counter(
+            title.strip() for title, _ in _TOP_LEVEL_COMMAND_SECTIONS
+        ).items()
         if count > 1
     )
     empty_titles = sorted(title for title, names in _TOP_LEVEL_COMMAND_SECTIONS if not names)
@@ -4744,7 +4746,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_auth = _subparser(
         subparsers,
         "auth",
-        help="Authentication management",
+        help="Manage stored authentication",
         description='Manage stored Hero Wars session authentication: update credentials from a curl command or JSON headers, show account information, or list registered accounts.\nWithout --fresh, --list shows cached values; --fresh requires --list and refreshes player status first.',
         epilog="examples:\n  hw-genie auth --list\n  hw-genie auth --list --fresh\n  hw-genie auth --curl '<curl>' -a Alice",
     )
@@ -4775,7 +4777,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_raid = _subparser(
         subparsers,
         "raid",
-        help="Raid operations",
+        help="Run hero and item raids",
         usage='hw-genie raid [-h] <subcommand>',
         description='Raid operations.\nChoose hero or item; -a/--account and --debug may be placed before or after the subcommand.',
     )
@@ -4815,7 +4817,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_shop = _subparser(
         subparsers,
         "shop",
-        help="Shop operations",
+        help="Buy shop items and exchange stones",
         description='Buy the configured hero shop items and exchange stones.\nConsumes in-game resources for the selected account.',
     )
     _add_common_options(p_shop)
@@ -4825,7 +4827,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_library = _subparser(
         subparsers,
         "library",
-        help="Library ID names cache",
+        help="Manage Library ID names cache",
         usage='hw-genie library [-h] <subcommand>',
         description='Manage the cached game master data used to resolve item, hero, and skill names.\nChoose sync to fetch lib/locale JSON via CDN index URLs or local files; status to inspect the cache.',
     )
@@ -4885,7 +4887,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_consumable = _subparser(
         subparsers,
         "consumable",
-        help="Consumable operations",
+        help="Consume registered consumables",
         usage='hw-genie consumable [-h] <subcommand>',
         description='Consumable operations.\nChoose run; -a/--account and --debug may be placed before or after the subcommand.',
     )
@@ -4918,7 +4920,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_asgard_shop = _subparser(
         subparsers,
         "asgard-shop",
-        help="Asgard Guild Raid shop purchases",
+        help="Buy Asgard Guild Raid shop buffs",
         description='Buy Asgard (Guild Raid) shop buffs for the current Osh/Maestro week.\n--dry-run shows the purchase plan without buying; --gold/--no-gold control gold buff slots 1-5.',
         epilog='examples:\n  hw-genie asgard-shop -a Alice --dry-run\n  hw-genie asgard-shop -a Alice --no-gold',
     )
@@ -4933,7 +4935,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_asgard_raid = _subparser(
         subparsers,
         "asgard-raid",
-        help="Asgard Guild Raid boss battles",
+        help="Run Asgard Guild Raid boss battles",
         usage='hw-genie asgard-raid [-h] <subcommand>',
         description='Asgard Guild Raid boss battles.\nRegister up to five teams per boss with `team set`, then run the enabled teams with `run`.',
     )
@@ -5088,7 +5090,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fates = _subparser(
         subparsers,
         "fates-wish",
-        help="Fate's Wish spins and Treasure of Fate",
+        help="Spin Wish Coins and play Treasure of Fate",
         description="Spin all Wish Coins (up to 10 per request) and complete all Treasure of Fate games.\n--dry-run only shows state and balances.",
         epilog='examples:\n  hw-genie fates-wish -a Alice --dry-run\n  hw-genie fates-wish -a Alice',
     )
@@ -5164,7 +5166,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pt = _subparser(
         subparsers,
         "power-tournament",
-        help="Power Tournament group top and rewards",
+        help="Show Power Tournament top and claim rewards",
         description='Show Power Tournament state and group ranking, and claim available rewards.\n--dry-run is read-only and claims nothing.',
         epilog='examples:\n  hw-genie power-tournament -a Alice --dry-run\n  hw-genie power-tournament -a Alice --top 3',
     )
@@ -5191,7 +5193,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_arena = _subparser(
         subparsers,
         "arena",
-        help="Arena status, teams, and attacks",
+        help="Manage arena status, teams, and attacks",
         usage='hw-genie arena [-h] <subcommand>',
         description='Arena operations: status, ranking, team presets, targeted attacks, and battle-corpus planning.\n-a/--account and --debug may be placed before or after a subcommand.',
     )
@@ -5568,7 +5570,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_battle = _subparser(
         subparsers,
         "battle",
-        help="Battle log corpus and simulation",
+        help="Manage the battle log corpus",
         usage='hw-genie battle [-h] <subcommand>',
         description='Battle log corpus operations: import/import-hwa/stats/simulate/config-getters/watch/prune.\n-a/--account and --debug may be placed before or after a subcommand; the corpus is shared across accounts.',
     )
@@ -5994,7 +5996,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_challenge = _subparser(
         subparsers,
         "challenge",
-        help="Friendly challenge: send, accept, and battle",
+        help="Send, accept, and battle friendly challenges",
         usage='hw-genie challenge [-h] <subcommand>',
         description='Friendly personal-chat challenges (send/accept/list/config/battle).\n-a/--account and --debug may be placed before or after a subcommand.',
     )
@@ -6167,7 +6169,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_toe = _subparser(
         subparsers,
         "toe",
-        help="Titan Arena (ToE) operations",
+        help="Run Titan Arena (ToE) operations",
         usage='hw-genie toe [-h] <subcommand>',
         description='Titan Arena (ToE) operations.\n-a/--account and --debug may be placed before or after a subcommand.',
     )
@@ -6258,7 +6260,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_daily = _subparser(
         subparsers,
         "daily",
-        help="Daily routine",
+        help="Run the daily routine",
         description='Run the daily routine (item raid plus shopping).\nThe item raid repeats until stamina runs out unless --iterations caps it.',
         epilog='examples:\n  hw-genie daily -a Alice\n  hw-genie daily -a Alice --iterations 5',
     )
@@ -6276,7 +6278,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_quests = _subparser(
         subparsers,
         "quests",
-        help="Quest status (daily quests)",
+        help="Show quest status and run quest operations",
         description='Show quest status, or execute quest operations to complete quests.\n--execute runs operations (destructive unless --dry-run); --yes skips per-step confirmation. The --set-default/--init-defaults/--edit-defaults options manage account quest configuration in the database.',
         epilog='examples:\n  hw-genie quests -a Alice --dry-run --execute\n  hw-genie quests -a Alice --execute --yes',
     )
@@ -6298,7 +6300,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_gift = _subparser(
         subparsers,
         "gift",
-        help="Element gift status and batch operations",
+        help="Show element gift status and upgrade or reset gifts",
         usage='hw-genie gift [-h] <subcommand>',
         description='Element gift batch operations: status, up, and reset.\n-a/--account and --debug may be placed before or after a subcommand.',
     )
@@ -6345,7 +6347,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_web_gift = _subparser(
         subparsers,
         "web-gift",
-        help="Web Gift link catalog and claim results",
+        help="Sync Web Gift links and show claim results",
         usage='hw-genie web-gift [-h] <subcommand>',
         description='Sync the Web Gift link catalog from public sources and show pending links for an account.',
     )
@@ -6419,7 +6421,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_skill = _subparser(
         subparsers,
         "skill",
-        help="Hero skill status and upgrades",
+        help="Show skill status and upgrade hero skills",
         usage='hw-genie skill [-h] <subcommand>',
         description='Hero skill operations: status and up.\nSpends existing skill points on unmaxed hero skills; never buys skill points. -a/--account and --debug may be placed before or after a subcommand.',
     )

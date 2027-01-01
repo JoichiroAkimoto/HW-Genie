@@ -891,6 +891,7 @@ def test_top_level_help_shows_sections_in_order(parser, capsys):
     [
         ((("S1", ("a", "a")), ("S2", ("b",))), "duplicate=['a']"),
         ((("S", ("a",)), ("S", ("b",))), "duplicate_titles=['S']"),
+        ((("S", ("a",)), (" S ", ("b",))), "duplicate_titles=['S']"),
         ((("Empty", ()), ("S", ("a", "b"))), "empty_titles=['Empty']"),
         ((("  ", ("a", "b")),), "blank_titles=['  ']"),
         ((("S", ("a",)),), "missing=['b']"),
