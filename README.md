@@ -47,7 +47,7 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 - **Web Gift**: 公式コミュニティ API・Solfors・補助アグリゲーターから Web Gift リンクを収集・正規化し、アカウント別の未取得リンク（有効期限・残り時間・報酬内容）を表示する `web-gift sync` / `status` / `result` と `multi web-gift`。userscript は両版で registration/mailGetAll の観測・`/gifts/observe`・結果報告を行い、通常版は pull と提示のみ（自動遷移なし）、DEV 版はオプトインで経路 A の自動受取を行います。auth-server の `/gifts/*` を介して受取結果を記録します。[web-gift](.agents/skills/web-gift/SKILL.md)
 - **Hero Skill Up**: 残りのスキルポイント（`userGetInfo` の `refillable` id=2、自然回復上限 20。20 超の報告値もそのまま消費）を未 MAX スキルへ自動配分する `skill status` / `skill up`（ポイント購入は行わず、`heroUpgradeSkill` のみ送信）。実行後は状態を再読し、実測のスキル変化を RPC 成功回数と照合して報告する。`multi skill-up` は全アカウント一括（書き込みは **`--yes` 必須**）で、`--watch` を付けると既定 10 分間隔（`--interval` 分）で継続実行し、解放済みの未 MAX スキルがなくなった時点・`--max-runs` 到達・セッション切れ・キャンセルで終了します。[hero-skill](.agents/skills/hero-skill/SKILL.md)
 - **Consumable**: 所持 consumable の在庫確認（`hw-genie inventory`）と、登録済みアイテムの一括全消費（`consumable run`。1000 上限は分割、マトリョーシカ系は残りが無くなるまで自動反復、`--dry-run` 可）。[consumable](.agents/skills/consumable/SKILL.md)
-- **Library**: ゲームマスタ（Library ID 名称）を CDN の index URL またはローカル JSON から `data/library.json` へキャッシュし、クエスト報酬・ショップ・インベントリ・スキルアップ等の ID 表示をアイテム名・ヒーロー名・スキル名に解決します（`hw-genie library sync` / `library status`。未取得 ID は ID 表示へフォールバック）。[library](.agents/skills/library/SKILL.md)
+- **Library**: ゲームマスタ（Library ID 名称）を CDN の index URL またはローカル JSON から `data/library.json` へキャッシュし、クエスト報酬・ショップ・インベントリ・スキルアップ等の ID 表示をアイテム名・ヒーロー名・スキル名に解決します（`hw-genie library sync` / `library status`。未取得 ID は ID 表示へフォールバック）。`data/library.json` は git 管理し、必要時に手動同期して差分をコミットします。[library](.agents/skills/library/SKILL.md)
 - **Guild Chat**: ギルドチャット、Area of Conquest（AoC）、個人チャット（PM）の履歴を表形式と要約で表示（`--type` / `--count` / `--raw` / `--json`）。[guild-chat](.agents/skills/guild-chat/SKILL.md) / [docs/api/CHAT_API.md](docs/api/CHAT_API.md)
 - **Challenge**: 個人チャットのフレンドリーチャレンジ送信・承諾・バトル（送信側・受信側のどちらでも可、`messageId` 自動特定、`multi challenge` 一括実行）。[challenge](.agents/skills/challenge/SKILL.md) / [docs/api/CHAT_API.md](docs/api/CHAT_API.md)
 - **Titan Arena (ToE)**（開発中・実験的）: 状態確認は API のみ。Raid 攻略（`--engine hybrid`）・個別戦（`--engine live`）は Dev userscript（auth-server + ToE ブリッジ）が必要で、**通常版 userscript では動作しません**。v302 以降の個別戦/壁はゲームクライアントでの実戦が必要で、API 単独では攻略できません。Dev 版の干渉リスクは [Dev userscript（ToE / Invasion 自動化・Web Gift 自動受取用・開発中）](#dev-userscript) を参照してください。[titan-arena](.agents/skills/titan-arena/SKILL.md) / [docs/api/GUILD_API.md#titan-arena-toe](docs/api/GUILD_API.md#titan-arena-toe)
@@ -137,7 +137,7 @@ ToE の実戦（`--engine hybrid` / `--engine live`）と Invasion のボス戦�
 
 ### 4. Library マスタを同期（推奨）
 
-アイテム名・ヒーロー名・スキル名を CLI 表示に出すため、ゲームマスタの名称キャッシュを作成します。ゲームページのブラウザ DevTools で `window.NXFlashVars.index_url` を確認し、`lib_index` と `locales_index` の URL を指定して同期します（キャッシュは `data/library.json`、Turso には同期しません）。
+アイテム名・ヒーロー名・スキル名を CLI 表示に出すため、ゲームマスタの名称キャッシュを作成します。ゲームページのブラウザ DevTools で `window.NXFlashVars.index_url` を確認し、`lib_index` と `locales_index` の URL を指定して同期します（キャッシュは `data/library.json` として git 管理し、Turso には同期しません。定期自動更新は行わず、必要時に手動で同期して差分をコミットしてください）。
 
 ```bash
 uv run hw-genie library sync \
@@ -149,7 +149,7 @@ uv run hw-genie library status
 
 - Docker Compose の場合は `docker compose run --rm cli hw-genie library sync ...` で同じ操作ができ、`./data` にキャッシュが保存されます。
 - ゲーム更新で index hash が変わった場合は新しい URL で再実行してください。未同期でも ID 表示で動作します。
-- 取得元は `data/library.json` に保存されるため、URL が有効な間は `uv run hw-genie library sync` だけで再同期できます。
+- 取得元は `data/library.json` に保存されるため、URL が有効な間は `uv run hw-genie library sync` だけで再同期できます。更新後は `git diff data/library.json` を確認してコミットしてください。
 
 ### 5. 動作確認と最初の実行
 
