@@ -54,7 +54,7 @@ Python による高速な API 自動化 (CLI) と、ブラウザ画面での利�
 - **Arena（開発中）**: 順位・チーム確認、上位プレイヤーへの攻撃、`plan` / `auto` / `target-watch`。実機検証の一部が未完了です。[arena](.agents/skills/arena/SKILL.md) / [docs/api/ARENA_API.md](docs/api/ARENA_API.md)
 - **Battle Log Corpus（開発中）**: 戦闘リプレイの取り込み・編成別の勝率集計・再シミュレーション（`battle import` / `battle stats` / `battle simulate`）。[arena スキル](.agents/skills/arena/SKILL.md) / [docs/api/ARENA_API.md](docs/api/ARENA_API.md)
 - **Multi Account**: 複数アカウントのレイド・ショッピング・デイリー等の各モードを単一プロセス内でモードに応じた並列度で実行（`hw-genie multi <mode>`）。コマンド例は[一括実行（multi）の例](#一括実行multiの例)、対応モードとオプションは[コンテナ内での全アカウント一括実行（並列・逐次）](#コンテナ内での全アカウント一括実行並列逐次)を参照してください。
-- **Version / Help / Completion**: `hw-genie --version` でバージョン表示、`hw-genie help [command...]` で各階層のヘルプ、`hw-genie completion bash|zsh` でシェル補完を生成します（`-a/--account` の値と `multi` のアカウント位置は `hw-genie auth --list-names` で動的補完）。
+- **Version / Help / Completion**: `hw-genie --version` でバージョン表示、`hw-genie -h` はコマンドをカテゴリ別に表示、`hw-genie help [command...]` で各階層のヘルプ、`hw-genie completion bash|zsh` でシェル補完を生成します（`-a/--account` の値と `multi` のアカウント位置は `hw-genie auth --list-names` で動的補完）。
 - **DB Sync / DB Check / Run Log**: `hw-genie sync` でローカル Turso レプリカをクラウドと明示的に同期し、`hw-genie db-check` で壊れた config JSON を検出・一覧表示します（壊れがあれば exit 1）。`multi` 実行の結果サマリーと出力全文は DB の `run_logs` に保存され、`hw-genie log ls` / `log show <id>` で閲覧できます（保持日数は `HW_LOG_KEEP_DAYS`、既定 7 日）。[db-inspect](.agents/skills/db-inspect/SKILL.md)
 - **Auth & Session Sync**: `curl` コマンドを利用したセッション情報の管理・更新と、ユーザースクリプトによる自動同期。[hero-wars-auth](.agents/skills/hero-wars-auth/SKILL.md)
 

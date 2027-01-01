@@ -6,6 +6,7 @@ the database or the network.
 
 import argparse
 import json
+import re
 
 import pytest
 
@@ -859,6 +860,93 @@ def test_top_and_intermediate_usage_is_short(parser, capsys):
     assert capsys.readouterr().out.splitlines()[0] == "usage: hw-genie arena [-h] <subcommand>"
     _help(parser, ["multi", "-h"])
     assert capsys.readouterr().out.splitlines()[0] == "usage: hw-genie multi [-h] <mode> [options]"
+
+
+def test_top_level_commands_cover_help_sections_exactly_once(parser):
+    from hw_genie.main import _TOP_LEVEL_COMMAND_SECTIONS
+
+    flat = [name for _, names in _TOP_LEVEL_COMMAND_SECTIONS for name in names]
+    assert len(flat) == len(set(flat))
+    assert list(_subparser_choices(parser)) == flat
+
+
+def test_top_level_help_texts_are_short_single_lines(parser):
+    from hw_genie.main import _TOP_LEVEL_COMMAND_SECTIONS
+
+    subparsers_action = next(
+        action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+    )
+    helps = {action.dest: action.help for action in subparsers_action._choices_actions}
+    for _, names in _TOP_LEVEL_COMMAND_SECTIONS:
+        for name in names:
+            text = helps[name]
+            assert isinstance(text, str)
+            assert text == text.strip()
+            assert "\n" not in text
+            assert len(text) <= 60
+
+
+def test_top_level_help_shows_sections_in_order(parser, capsys):
+    from hw_genie.main import _TOP_LEVEL_COMMAND_SECTIONS
+
+    _help(parser, ["-h"])
+    out = capsys.readouterr().out
+    headings = [f"\n  {title}:\n" for title, _ in _TOP_LEVEL_COMMAND_SECTIONS]
+    indices = [out.index(heading) for heading in headings]
+    assert indices == sorted(indices)
+    for index, (title, names) in enumerate(_TOP_LEVEL_COMMAND_SECTIONS):
+        start = indices[index]
+        end = indices[index + 1] if index + 1 < len(indices) else out.index("\noptions:")
+        section = out[start:end]
+        positions = [section.index(f"\n    {name} ") for name in names]
+        assert positions == sorted(positions), title
+
+
+@pytest.mark.parametrize(
+    "sections, expected",
+    [
+        ((("S1", ("a", "a")), ("S2", ("b",))), "duplicate=['a']"),
+        ((("S", ("a",)), ("S", ("b",))), "duplicate_titles=['S']"),
+        ((("S", ("a",)), (" S ", ("b",))), "duplicate_titles=['S']"),
+        ((("Empty", ()), ("S", ("a", "b"))), "empty_titles=['Empty']"),
+        ((("  ", ("a", "b")),), "blank_titles=['  ']"),
+        ((("S", ("a",)),), "missing=['b']"),
+        ((("S", ("a", "b", "c")),), "unknown=['c']"),
+    ],
+)
+def test_group_subcommands_rejects_incomplete_sections(monkeypatch, sections, expected):
+    import hw_genie.main as main_mod
+
+    toy = argparse.ArgumentParser()
+    subparsers = toy.add_subparsers()
+    for name in ("a", "b"):
+        subparsers.add_parser(name, help=name)
+    monkeypatch.setattr(main_mod, "_TOP_LEVEL_COMMAND_SECTIONS", sections)
+    with pytest.raises(ValueError, match=re.escape(expected)):
+        main_mod._group_subcommands(subparsers)
+
+
+def test_group_subcommands_strips_heading_titles(monkeypatch):
+    import hw_genie.main as main_mod
+
+    toy = argparse.ArgumentParser(formatter_class=main_mod._ClampedHelpFormatter)
+    subparsers = toy.add_subparsers()
+    subparsers.add_parser("a", help="A")
+    monkeypatch.setattr(main_mod, "_TOP_LEVEL_COMMAND_SECTIONS", ((" S ", ("a",)),))
+    main_mod._group_subcommands(subparsers)
+    assert "  S:" in toy.format_help().splitlines()
+
+
+@pytest.mark.parametrize("help_text", [None, "", "  ", argparse.SUPPRESS])
+def test_group_subcommands_rejects_missing_help(monkeypatch, help_text):
+    import hw_genie.main as main_mod
+
+    toy = argparse.ArgumentParser()
+    subparsers = toy.add_subparsers()
+    subparsers.add_parser("a", help=help_text)
+    monkeypatch.setattr(main_mod, "_TOP_LEVEL_COMMAND_SECTIONS", (("S", ("a",)),))
+    with pytest.raises(ValueError, match=r"without help text: \['a'\]"):
+        main_mod._group_subcommands(subparsers)
 
 
 def test_multi_help_lists_all_modes(parser, capsys):
