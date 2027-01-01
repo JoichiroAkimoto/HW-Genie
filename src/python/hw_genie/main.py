@@ -15,6 +15,7 @@ import threading
 import json
 from contextlib import contextmanager
 from functools import partial
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from types import FrameType
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, overload
@@ -4005,7 +4006,7 @@ class _ClampedHelpFormatter(argparse.HelpFormatter):
 
     def _format_action(self, action: argparse.Action) -> str:
         if isinstance(action, _SubcommandSectionHeading):
-            indent = " " * max(self._current_indent - 2, 0)
+            indent = " " * max(self._current_indent - self._indent_increment, 0)
             return f"\n{indent}{action.title}:\n"
         return super()._format_action(action)
 
@@ -4505,19 +4506,29 @@ def _group_subcommands(subparsers: "argparse._SubParsersAction[Any]") -> None:
     argparse renders every subparser as one flat list. This reorders the
     choice map (used by parsing, completion, and the CLI reference) and the
     help pseudo-actions in place, inserting a heading before each section.
+    Top-level subcommands with argparse aliases are not supported because
+    alias keys cannot be mapped back to a unique help action.
     """
     choices = subparsers.choices
     actions = {action.dest: action for action in subparsers._choices_actions}  # noqa: SLF001 - argparse has no public API
     ordered = [name for _, names in _TOP_LEVEL_COMMAND_SECTIONS for name in names]
-    duplicates = sorted({name for name in ordered if ordered.count(name) > 1})
+    duplicates = sorted(name for name, count in Counter(ordered).items() if count > 1)
+    duplicate_titles = sorted(
+        title
+        for title, count in Counter(title for title, _ in _TOP_LEVEL_COMMAND_SECTIONS).items()
+        if count > 1
+    )
     missing = sorted(set(choices) - set(ordered))
     unknown = sorted(set(ordered) - set(choices))
-    if duplicates or missing or unknown:
+    if duplicates or duplicate_titles or missing or unknown:
         raise ValueError(
             "invalid top-level command sections: "
-            f"duplicate={duplicates}, missing={missing}, unknown={unknown}"
+            f"duplicate={duplicates}, duplicate_titles={duplicate_titles}, "
+            f"missing={missing}, unknown={unknown}"
         )
-    missing_help = sorted(name for name in ordered if name not in actions)
+    missing_help = sorted(
+        name for name in ordered if not (actions.get(name) and (actions[name].help or "").strip())
+    )
     if missing_help:
         raise ValueError(f"top-level commands without help text: {missing_help}")
     reordered = {name: choices[name] for name in ordered}
@@ -6329,7 +6340,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_web_gift = _subparser(
         subparsers,
         "web-gift",
-        help="Web Gift link catalog and claims",
+        help="Web Gift link catalog and claim results",
         usage='hw-genie web-gift [-h] <subcommand>',
         description='Sync the Web Gift link catalog from public sources and show pending links for an account.',
     )

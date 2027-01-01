@@ -890,6 +890,7 @@ def test_top_level_help_shows_sections_in_order(parser, capsys):
     "sections, expected",
     [
         ((("S", ("a", "a")), ("S", ("b",))), "duplicate=['a']"),
+        ((("S", ("a",)), ("S", ("b",))), "duplicate_titles=['S']"),
         ((("S", ("a",)),), "missing=['b']"),
         ((("S", ("a", "b", "c")),), "unknown=['c']"),
     ],
@@ -906,12 +907,13 @@ def test_group_subcommands_rejects_incomplete_sections(monkeypatch, sections, ex
         main_mod._group_subcommands(subparsers)
 
 
-def test_group_subcommands_rejects_missing_help(monkeypatch):
+@pytest.mark.parametrize("help_text", [None, "", "  "])
+def test_group_subcommands_rejects_missing_help(monkeypatch, help_text):
     import hw_genie.main as main_mod
 
     toy = argparse.ArgumentParser()
     subparsers = toy.add_subparsers()
-    subparsers.add_parser("a")
+    subparsers.add_parser("a", help=help_text)
     monkeypatch.setattr(main_mod, "_TOP_LEVEL_COMMAND_SECTIONS", (("S", ("a",)),))
     with pytest.raises(ValueError, match=r"without help text: \['a'\]"):
         main_mod._group_subcommands(subparsers)

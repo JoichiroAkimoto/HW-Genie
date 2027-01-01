@@ -48,7 +48,7 @@ positional arguments:
     fates-wish          Fate's Wish spins and Treasure of Fate
     power-tournament    Power Tournament group top and rewards
     challenge           Friendly challenge: send, accept, and battle
-    web-gift            Web Gift link catalog and claims
+    web-gift            Web Gift link catalog and claim results
 
   Inspection:
     inventory           Show inventory
