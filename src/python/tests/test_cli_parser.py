@@ -889,7 +889,7 @@ def test_top_level_help_shows_sections_in_order(parser, capsys):
 @pytest.mark.parametrize(
     "sections, expected",
     [
-        ((("S", ("a", "a")), ("S", ("b",))), "duplicate=['a']"),
+        ((("S1", ("a", "a")), ("S2", ("b",))), "duplicate=['a']"),
         ((("S", ("a",)), ("S", ("b",))), "duplicate_titles=['S']"),
         ((("S", ("a",)),), "missing=['b']"),
         ((("S", ("a", "b", "c")),), "unknown=['c']"),
@@ -907,7 +907,7 @@ def test_group_subcommands_rejects_incomplete_sections(monkeypatch, sections, ex
         main_mod._group_subcommands(subparsers)
 
 
-@pytest.mark.parametrize("help_text", [None, "", "  "])
+@pytest.mark.parametrize("help_text", [None, "", "  ", argparse.SUPPRESS])
 def test_group_subcommands_rejects_missing_help(monkeypatch, help_text):
     import hw_genie.main as main_mod
 

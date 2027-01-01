@@ -4526,11 +4526,13 @@ def _group_subcommands(subparsers: "argparse._SubParsersAction[Any]") -> None:
             f"duplicate={duplicates}, duplicate_titles={duplicate_titles}, "
             f"missing={missing}, unknown={unknown}"
         )
-    missing_help = sorted(
-        name for name in ordered if not (actions.get(name) and (actions[name].help or "").strip())
-    )
+    missing_help: list[str] = []
+    for name in ordered:
+        action = actions.get(name)
+        if action is None or action.help is argparse.SUPPRESS or not (action.help or "").strip():
+            missing_help.append(name)
     if missing_help:
-        raise ValueError(f"top-level commands without help text: {missing_help}")
+        raise ValueError(f"top-level commands without help text: {sorted(missing_help)}")
     reordered = {name: choices[name] for name in ordered}
     choices.clear()
     choices.update(reordered)
