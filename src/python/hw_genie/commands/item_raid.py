@@ -1,6 +1,6 @@
 from typing import Any
 
-from hw_genie.core.client import Emojis, HWClient, resolve_account
+from hw_genie.core.client import Emojis, ErrorName, HWClient, resolve_account
 from hw_genie.core.library import id_label
 from hw_genie.core.utils import print_player_status
 from hw_genie.core.session_manager import SessionManager
@@ -119,11 +119,11 @@ def run_item_raid(
     if verbose:
         print(f"\n{Emojis.FINISH}Item Raid Completed. {success_count} successful raids.", flush=True)
     else:
-        summary = f"{Emojis.FINISH}Item Raid: {success_count} successful raid(s)"
+        summary = f"{Emojis.ITEM_RAID}Item Raid: {success_count} successful raid(s)"
         if stop_reason:
             summary += f" (stopped: {stop_reason})"
         print(summary, flush=True)
-        if failure is not None:
+        if failure is not None and failure[0] != ErrorName.NOT_ENOUGH:
             print(f"{Emojis.ERROR}Item Raid failed ({failure[0]}){failure[1]}", flush=True)
 
     # Status

@@ -280,7 +280,7 @@ MULTI_MODES = [
     "consumable",
     "toe",
     "seers-game",
-    "fats-wish",
+    "fates-wish",
     "invasion",
     "power-tournament",
     "web-gift",
@@ -305,6 +305,8 @@ def test_multi_mode_minimal_parse(parser, mode):
 
 def test_multi_mode_defaults(parser):
     assert _parse(parser, ["multi", "daily"]).iterations == 9999
+    assert _parse(parser, ["multi", "fats-wish", "Alice", "--dry-run"]).mode == "fates-wish"
+    assert _parse(parser, ["fats-wish", "-a", "Alice", "--dry-run"]).command == "fates-wish"
     assert _parse(parser, ["multi", "full"]).iterations == 9999
     toe = _parse(parser, ["multi", "toe"])
     assert toe.engine == "hybrid"
@@ -332,8 +334,8 @@ def test_multi_mode_defaults(parser):
     assert seers.pick == 2
     assert seers.max_games is None
     assert seers.dry_run is False
-    fats = _parse(parser, ["multi", "fats-wish"])
-    assert fats.dry_run is False
+    fates = _parse(parser, ["multi", "fates-wish"])
+    assert fates.dry_run is False
     invasion = _parse(parser, ["multi", "invasion"])
     assert invasion.dry_run is False
     assert invasion.chapter_id is None

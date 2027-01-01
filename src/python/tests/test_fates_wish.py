@@ -91,14 +91,14 @@ def _sent_calls(mock_call) -> list[dict]:
 
 
 def test_dry_run_only_reads_state_and_prizes(mock_client, mock_sleep, capsys):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     mock_call.side_effect = [
         _res_from(_response(state="idle", wheel=25, tickets=2)),
         _res_from(_prizes_response()),
     ]
-    result = run_fats_wish(client, dry_run=True, account_alias="Alice")
+    result = run_fates_wish(client, dry_run=True, account_alias="Alice")
     calls = _sent_calls(mock_call)
     assert [c["name"] for c in calls] == [
         ApiAction.WHEEL_OF_FORTUNE_GET_STATE,
@@ -118,7 +118,7 @@ def test_dry_run_only_reads_state_and_prizes(mock_client, mock_sleep, capsys):
 def test_dry_run_choosing_with_zero_vault_completes_in_progress_game(
     mock_client, mock_sleep, capsys
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -133,7 +133,7 @@ def test_dry_run_choosing_with_zero_vault_completes_in_progress_game(
         ),
         _res_from(_prizes_response()),
     ]
-    result = run_fats_wish(client, dry_run=True, account_alias="Alice")
+    result = run_fates_wish(client, dry_run=True, account_alias="Alice")
     calls = _sent_calls(mock_call)
     assert [c["name"] for c in calls] == [
         ApiAction.WHEEL_OF_FORTUNE_GET_STATE,
@@ -149,7 +149,7 @@ def test_dry_run_choosing_with_zero_vault_completes_in_progress_game(
 def test_dry_run_choosing_with_vault_counts_in_progress_plus_tickets(
     mock_client, mock_sleep, capsys
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -164,7 +164,7 @@ def test_dry_run_choosing_with_vault_counts_in_progress_plus_tickets(
         ),
         _res_from(_prizes_response()),
     ]
-    result = run_fats_wish(client, dry_run=True, account_alias="Alice")
+    result = run_fates_wish(client, dry_run=True, account_alias="Alice")
     calls = _sent_calls(mock_call)
     assert [c["name"] for c in calls] == [
         ApiAction.WHEEL_OF_FORTUNE_GET_STATE,
@@ -182,7 +182,7 @@ def test_dry_run_choosing_with_vault_counts_in_progress_plus_tickets(
 def test_spin_chunks_by_10_and_remainder_by_1_until_zero(
     mock_client, mock_sleep
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     reward = [{"reward": {"consumable": {"20": 100}}}]
@@ -193,7 +193,7 @@ def test_spin_chunks_by_10_and_remainder_by_1_until_zero(
         _res_from(_response(wheel=1, tickets=0, spin_results=reward)),
         _res_from(_response(wheel=0, tickets=0, spin_results=reward)),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     calls = _sent_calls(mock_call)
     spin_calls = [c for c in calls if c["name"] == ApiAction.WHEEL_OF_FORTUNE_SPIN]
     assert [c["args"]["count"] for c in spin_calls] == [10, 1, 1]
@@ -205,7 +205,7 @@ def test_spin_chunks_by_10_and_remainder_by_1_until_zero(
 
 
 def test_spin_not_enough_is_clean_stop(mock_client, mock_sleep, capsys):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     mock_call.side_effect = [
@@ -213,7 +213,7 @@ def test_spin_not_enough_is_clean_stop(mock_client, mock_sleep, capsys):
         _res_from(_prizes_response()),
         _err_res("NotEnough"),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.spins == 0
     assert result.failed == 0
     assert result.spin_requests == 1
@@ -226,7 +226,7 @@ def test_spin_not_enough_is_clean_stop(mock_client, mock_sleep, capsys):
 def test_spin_choosing_finishes_then_resumes_remaining_spins(
     mock_client, mock_sleep
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -267,7 +267,7 @@ def test_spin_choosing_finishes_then_resumes_remaining_spins(
             )
         ),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     calls = _sent_calls(mock_call)
     assert [c["name"] for c in calls] == [
         ApiAction.WHEEL_OF_FORTUNE_GET_STATE,
@@ -291,7 +291,7 @@ def test_spin_choosing_finishes_then_resumes_remaining_spins(
 
 
 def test_spin_unexpected_raises_read_error(mock_client, mock_sleep):
-    from hw_genie.commands.fats_wish import FatsWishReadError, run_fats_wish
+    from hw_genie.commands.fates_wish import FatesWishReadError, run_fates_wish
 
     client, mock_call = mock_client
     mock_call.side_effect = [
@@ -299,12 +299,12 @@ def test_spin_unexpected_raises_read_error(mock_client, mock_sleep):
         _res_from(_prizes_response()),
         _unexpected_res("network_or_parse_error"),
     ]
-    with pytest.raises(FatsWishReadError):
-        run_fats_wish(client, account_alias="Alice")
+    with pytest.raises(FatesWishReadError):
+        run_fates_wish(client, account_alias="Alice")
 
 
 def test_super_game_chooses_until_black_box(mock_client, mock_sleep):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -331,7 +331,7 @@ def test_super_game_chooses_until_black_box(mock_client, mock_sleep):
             )
         ),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     calls = _sent_calls(mock_call)
     names = [c["name"] for c in calls]
     assert names == [
@@ -355,7 +355,7 @@ def test_super_game_chooses_until_black_box(mock_client, mock_sleep):
 def test_resume_choosing_then_spin_and_play_generated_ticket(
     mock_client, mock_sleep
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -393,7 +393,7 @@ def test_resume_choosing_then_spin_and_play_generated_ticket(
             )
         ),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     calls = _sent_calls(mock_call)
     assert [c["name"] for c in calls] == [
         ApiAction.WHEEL_OF_FORTUNE_GET_STATE,
@@ -418,7 +418,7 @@ def test_resume_choosing_then_spin_and_play_generated_ticket(
 
 
 def test_start_not_enough_is_clean_stop(mock_client, mock_sleep):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     mock_call.side_effect = [
@@ -426,7 +426,7 @@ def test_start_not_enough_is_clean_stop(mock_client, mock_sleep):
         _res_from(_prizes_response()),
         _err_res("NotEnough"),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.super_games == 0
     assert result.failed == 0
     assert result.last_error == "NotEnough"
@@ -434,7 +434,7 @@ def test_start_not_enough_is_clean_stop(mock_client, mock_sleep):
 
 
 def test_start_non_not_enough_error_marks_failed(mock_client, mock_sleep):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     mock_call.side_effect = [
@@ -442,7 +442,7 @@ def test_start_non_not_enough_error_marks_failed(mock_client, mock_sleep):
         _res_from(_prizes_response()),
         _err_res("LimitReached"),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.super_games == 0
     assert result.failed == 1
     assert result.last_error == "LimitReached"
@@ -453,7 +453,7 @@ def test_start_non_not_enough_error_marks_failed(mock_client, mock_sleep):
 def test_super_game_unexpected_raises_read_error(
     mock_client, mock_sleep, phase
 ):
-    from hw_genie.commands.fats_wish import FatsWishReadError, run_fats_wish
+    from hw_genie.commands.fates_wish import FatesWishReadError, run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -471,13 +471,13 @@ def test_super_game_unexpected_raises_read_error(
             _res_from(_prizes_response()),
             _unexpected_res("network_or_parse_error"),
         ]
-    with pytest.raises(FatsWishReadError):
-        run_fats_wish(client, account_alias="Alice")
+    with pytest.raises(FatesWishReadError):
+        run_fates_wish(client, account_alias="Alice")
 
 
 @pytest.mark.parametrize("error_name", ["NotEnough", "LimitReached"])
 def test_choose_error_marks_failed(mock_client, mock_sleep, error_name):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -487,7 +487,7 @@ def test_choose_error_marks_failed(mock_client, mock_sleep, error_name):
         _res_from(_response(state="choosing", tickets=0, super_game=choosing)),
         _err_res(error_name),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.failed == 1
     assert result.last_error == error_name
     assert result.super_games == 0
@@ -496,11 +496,11 @@ def test_choose_error_marks_failed(mock_client, mock_sleep, error_name):
 
 
 def test_get_state_error_sets_error(mock_client, mock_sleep):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     mock_call.side_effect = [_err_res("NotAvailable")]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.error is not None
     assert "NotAvailable" in result.error
     assert result.is_failure is True
@@ -508,11 +508,11 @@ def test_get_state_error_sets_error(mock_client, mock_sleep):
 
 
 def test_get_state_unexpected_sets_error(mock_client, mock_sleep):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     mock_call.side_effect = [_unexpected_res("network_or_parse_error")]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.error is not None
     assert "wheelOfFortune_getState" in result.error
     assert result.is_failure is True
@@ -520,14 +520,14 @@ def test_get_state_unexpected_sets_error(mock_client, mock_sleep):
 
 
 def test_prizes_failure_is_warning_only(mock_client, mock_sleep, capsys):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     mock_call.side_effect = [
         _res_from(_response(wheel=0, tickets=0)),
         _unexpected_res("network_or_parse_error"),
     ]
-    result = run_fats_wish(client, dry_run=True, account_alias="Alice")
+    result = run_fates_wish(client, dry_run=True, account_alias="Alice")
     assert result.is_failure is False
     assert result.error is None
     assert result.super_prizes_fetched is False
@@ -551,28 +551,28 @@ def test_prizes_failure_is_warning_only(mock_client, mock_sleep, capsys):
 def test_fetch_super_prizes_malformed_raises_read_error(
     mock_client, mock_sleep, response
 ):
-    from hw_genie.commands.fats_wish import (
-        FatsWishReadError,
+    from hw_genie.commands.fates_wish import (
+        FatesWishReadError,
         fetch_super_prizes,
     )
 
     client, mock_call = mock_client
     mock_call.side_effect = [_res_from(response)]
-    with pytest.raises(FatsWishReadError):
+    with pytest.raises(FatesWishReadError):
         fetch_super_prizes(client)
 
 
 def test_prizes_malformed_is_warning_only_and_unavailable(
     mock_client, mock_sleep, capsys
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     mock_call.side_effect = [
         _res_from(_response(wheel=0, tickets=0)),
         _res_from({"entries": "bad"}),
     ]
-    result = run_fats_wish(client, dry_run=True, account_alias="Alice")
+    result = run_fates_wish(client, dry_run=True, account_alias="Alice")
     assert result.is_failure is False
     assert result.super_prizes_fetched is False
     out = capsys.readouterr().out
@@ -583,7 +583,7 @@ def test_prizes_malformed_is_warning_only_and_unavailable(
 def test_total_spins_null_is_not_shown_as_zero(
     mock_client, mock_sleep, capsys
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     state = _response(state="idle", wheel=0, tickets=0, total_spins=None)
@@ -591,7 +591,7 @@ def test_total_spins_null_is_not_shown_as_zero(
         _res_from(state),
         _res_from({"entries": []}),
     ]
-    result = run_fats_wish(client, dry_run=True, account_alias="Alice")
+    result = run_fates_wish(client, dry_run=True, account_alias="Alice")
     assert result.total_spins is None
     out = capsys.readouterr().out
     assert "total spins: -" in out
@@ -613,33 +613,33 @@ def _patch_handler(monkeypatch, run_fake):
         main_mod, "_ensure_session", lambda args, account=None: {"x-auth-token": "test"}
     )
     monkeypatch.setattr(main_mod, "HWClient", lambda headers: MagicMock())
-    monkeypatch.setattr("hw_genie.commands.fats_wish.run_fats_wish", run_fake)
+    monkeypatch.setattr("hw_genie.commands.fates_wish.run_fates_wish", run_fake)
     return main_mod
 
 
-def test_cmd_fats_wish_success(monkeypatch):
-    from hw_genie.commands.fats_wish import FatsWishResult
+def test_cmd_fates_wish_success(monkeypatch):
+    from hw_genie.commands.fates_wish import FatesWishResult
 
     seen = {}
 
     def fake_run(client, dry_run=False, account_alias=None):
         seen.update(dry_run=dry_run, account_alias=account_alias)
-        return FatsWishResult(wheel_ticket_balance=0, super_game_ticket_balance=0)
+        return FatesWishResult(wheel_ticket_balance=0, super_game_ticket_balance=0)
 
     main_mod = _patch_handler(monkeypatch, fake_run)
-    main_mod.cmd_fats_wish(_handler_args(dry_run=False, account="Alice"))
+    main_mod.cmd_fates_wish(_handler_args(dry_run=False, account="Alice"))
     assert seen == {"dry_run": False, "account_alias": "Alice"}
 
 
-def test_cmd_fats_wish_passes_resolved_alias_when_account_omitted(monkeypatch):
-    from hw_genie.commands.fats_wish import FatsWishResult
+def test_cmd_fates_wish_passes_resolved_alias_when_account_omitted(monkeypatch):
+    from hw_genie.commands.fates_wish import FatesWishResult
 
     seen = {}
     resolved_calls = []
 
     def fake_run(client, dry_run=False, account_alias=None):
         seen.update(dry_run=dry_run, account_alias=account_alias)
-        return FatsWishResult(wheel_ticket_balance=0, super_game_ticket_balance=0)
+        return FatesWishResult(wheel_ticket_balance=0, super_game_ticket_balance=0)
 
     main_mod = _patch_handler(monkeypatch, fake_run)
 
@@ -648,7 +648,7 @@ def test_cmd_fats_wish_passes_resolved_alias_when_account_omitted(monkeypatch):
         return "Alice"
 
     monkeypatch.setattr(main_mod, "resolve_account", fake_resolve)
-    main_mod.cmd_fats_wish(_handler_args(dry_run=False, account=None))
+    main_mod.cmd_fates_wish(_handler_args(dry_run=False, account=None))
     assert resolved_calls == [None]
     assert seen == {"dry_run": False, "account_alias": "Alice"}
 
@@ -669,24 +669,24 @@ def _patch_main_for_real_run(monkeypatch, client):
     return main_mod
 
 
-def test_main_fats_wish_get_state_unexpected_exits_1(monkeypatch, capsys):
+def test_main_fates_wish_get_state_unexpected_exits_1(monkeypatch, capsys):
     """getState の UNEXPECTED は result.error になり、CLI は終了コード1・stderr になる。"""
     client = MagicMock()
     client.call.return_value = _unexpected_res("network_or_parse_error")
     main_mod = _patch_main_for_real_run(monkeypatch, client)
 
     with pytest.raises(SystemExit) as exc:
-        main_mod.main(["fats-wish", "-a", "Alice"])
+        main_mod.main(["fates-wish", "-a", "Alice"])
 
     assert exc.value.code == 1
     err = capsys.readouterr().err
-    assert "Fats' Wish failed:" in err
+    assert "Fate's Wish failed:" in err
     assert "wheelOfFortune_getState" in err
     assert "Unexpected Error" not in err
 
 
-def test_main_fats_wish_spin_unexpected_exits_1(monkeypatch, capsys):
-    """spin の通信・パース失敗は FatsWishReadError として main() で終了コード1になる。"""
+def test_main_fates_wish_spin_unexpected_exits_1(monkeypatch, capsys):
+    """spin の通信・パース失敗は FatesWishReadError として main() で終了コード1になる。"""
     client = MagicMock()
     client.sleep = MagicMock()
     client.call.side_effect = [
@@ -697,7 +697,7 @@ def test_main_fats_wish_spin_unexpected_exits_1(monkeypatch, capsys):
     main_mod = _patch_main_for_real_run(monkeypatch, client)
 
     with pytest.raises(SystemExit) as exc:
-        main_mod.main(["fats-wish", "-a", "Alice"])
+        main_mod.main(["fates-wish", "-a", "Alice"])
 
     assert exc.value.code == 1
     err = capsys.readouterr().err
@@ -706,71 +706,71 @@ def test_main_fats_wish_spin_unexpected_exits_1(monkeypatch, capsys):
     assert "Unexpected Error" not in err
 
 
-def test_cmd_fats_wish_failure_raises_cli_error(monkeypatch):
-    from hw_genie.commands.fats_wish import FatsWishResult
+def test_cmd_fates_wish_failure_raises_cli_error(monkeypatch):
+    from hw_genie.commands.fates_wish import FatesWishResult
     from hw_genie.core.client import HWCliError
 
     main_mod = _patch_handler(
         monkeypatch,
-        lambda *a, **k: FatsWishResult(failed=1, last_error="LimitReached"),
+        lambda *a, **k: FatesWishResult(failed=1, last_error="LimitReached"),
     )
-    with pytest.raises(HWCliError, match="Fats' Wish failed: LimitReached"):
-        main_mod.cmd_fats_wish(_handler_args())
+    with pytest.raises(HWCliError, match="Fate's Wish failed: LimitReached"):
+        main_mod.cmd_fates_wish(_handler_args())
 
 
-def test_cmd_fats_wish_failure_falls_back_to_count(monkeypatch):
-    from hw_genie.commands.fats_wish import FatsWishResult
+def test_cmd_fates_wish_failure_falls_back_to_count(monkeypatch):
+    from hw_genie.commands.fates_wish import FatesWishResult
     from hw_genie.core.client import HWCliError
 
     main_mod = _patch_handler(
         monkeypatch,
-        lambda *a, **k: FatsWishResult(failed=2),
+        lambda *a, **k: FatesWishResult(failed=2),
     )
-    with pytest.raises(HWCliError, match="Fats' Wish failed: 2 operation\\(s\\) failed"):
-        main_mod.cmd_fats_wish(_handler_args())
+    with pytest.raises(HWCliError, match="Fate's Wish failed: 2 operation\\(s\\) failed"):
+        main_mod.cmd_fates_wish(_handler_args())
 
 
-def test_cmd_fats_wish_error_result_raises_cli_error(monkeypatch):
-    from hw_genie.commands.fats_wish import FatsWishResult
+def test_cmd_fates_wish_error_result_raises_cli_error(monkeypatch):
+    from hw_genie.commands.fates_wish import FatesWishResult
     from hw_genie.core.client import HWCliError
 
     main_mod = _patch_handler(
         monkeypatch,
-        lambda *a, **k: FatsWishResult(
+        lambda *a, **k: FatesWishResult(
             error="wheelOfFortune_getState failed (NotAvailable)"
         ),
     )
     with pytest.raises(
         HWCliError,
-        match="Fats' Wish failed: wheelOfFortune_getState failed \\(NotAvailable\\)",
+        match="Fate's Wish failed: wheelOfFortune_getState failed \\(NotAvailable\\)",
     ):
-        main_mod.cmd_fats_wish(_handler_args())
+        main_mod.cmd_fates_wish(_handler_args())
 
 
-def test_fats_wish_help_and_multi_parse(monkeypatch, capsys):
+def test_fates_wish_help_and_multi_parse(monkeypatch, capsys):
     import sys
 
     import hw_genie.main as main_mod
 
-    monkeypatch.setattr(sys, "argv", ["hw-genie", "fats-wish", "--help"])
+    monkeypatch.setattr(sys, "argv", ["hw-genie", "fates-wish", "--help"])
     with pytest.raises(SystemExit) as e:
         main_mod.main()
     assert e.value.code == 0
     assert "--dry-run" in capsys.readouterr().out
 
-    args = main_mod._build_parser().parse_args(["multi", "fats-wish", "Alice", "--dry-run"])
-    assert args.mode == "fats-wish"
+    args = main_mod._build_parser().parse_args(["multi", "fates-wish", "Alice", "--dry-run"])
+    assert args.mode == "fates-wish"
     assert args.accounts == ["Alice"]
     assert args.dry_run is True
 
 
-def test_summarize_fats_wish_wraps_rewards_in_note(capsys):
-    from hw_genie.commands.fats_wish import FatsWishResult
+def test_summarize_fates_wish_wraps_rewards_in_note(capsys):
+    from hw_genie.commands.fates_wish import FatesWishResult
     from hw_genie.core.utils import display_width
-    from hw_genie.runner import summarize_fats_wish
+    from hw_genie.runner import summarize_fates_wish
 
     rewards = {f"consumable:{i}": i * 100 for i in range(1, 6)}
-    result = FatsWishResult(
+    result = FatesWishResult(
         spins=10,
         super_games=1,
         event_state="idle",
@@ -778,7 +778,7 @@ def test_summarize_fats_wish_wraps_rewards_in_note(capsys):
         super_game_ticket_balance=0,
         rewards=rewards,
     )
-    failed = summarize_fats_wish([("Alice", (result, None))])
+    failed = summarize_fates_wish([("Alice", (result, None))])
     assert failed == 0
     out = capsys.readouterr().out
     assert "🎁 consumable:1 x100, consumable:2 x200" in out
@@ -797,25 +797,25 @@ def test_summarize_fats_wish_wraps_rewards_in_note(capsys):
     assert len({display_width(line) for line in table_lines}) == 1
 
 
-def test_summarize_fats_wish_total_rewards_across_accounts(capsys):
-    from hw_genie.commands.fats_wish import FatsWishResult
-    from hw_genie.runner import summarize_fats_wish
+def test_summarize_fates_wish_total_rewards_across_accounts(capsys):
+    from hw_genie.commands.fates_wish import FatesWishResult
+    from hw_genie.runner import summarize_fates_wish
 
-    first = FatsWishResult(
+    first = FatesWishResult(
         spins=10,
         super_games=1,
         wheel_ticket_balance=0,
         super_game_ticket_balance=0,
         rewards={"consumable:20": 100, "coin:1": 5},
     )
-    second = FatsWishResult(
+    second = FatesWishResult(
         spins=5,
         super_games=0,
         wheel_ticket_balance=0,
         super_game_ticket_balance=0,
         rewards={"consumable:20": 50},
     )
-    failed = summarize_fats_wish(
+    failed = summarize_fates_wish(
         [("Alice", (first, None)), ("Bob", (second, None))]
     )
     assert failed == 0
@@ -850,32 +850,32 @@ def test_reward_note_lines_keep_oversized_single_item_intact():
     assert display_width(lines[0]) > 20
 
 
-def test_run_log_failure_for_fats_wish():
-    from hw_genie.commands.fats_wish import FatsWishResult
+def test_run_log_failure_for_fates_wish():
+    from hw_genie.commands.fates_wish import FatesWishResult
     from hw_genie.main import _run_log_account_failure
 
-    ok = FatsWishResult(spins=10, super_games=1)
-    assert _run_log_account_failure("fats-wish", ok, None) is None
-    clean = FatsWishResult(last_error="NotEnough")
-    assert _run_log_account_failure("fats-wish", clean, None) is None
-    failed = FatsWishResult(failed=1, last_error="LimitReached")
+    ok = FatesWishResult(spins=10, super_games=1)
+    assert _run_log_account_failure("fates-wish", ok, None) is None
+    clean = FatesWishResult(last_error="NotEnough")
+    assert _run_log_account_failure("fates-wish", clean, None) is None
+    failed = FatesWishResult(failed=1, last_error="LimitReached")
     assert (
-        _run_log_account_failure("fats-wish", failed, None)
-        == "fats-wish failed: LimitReached"
+        _run_log_account_failure("fates-wish", failed, None)
+        == "fates-wish failed: LimitReached"
     )
-    generic = FatsWishResult(failed=2)
+    generic = FatesWishResult(failed=2)
     assert (
-        _run_log_account_failure("fats-wish", generic, None)
+        _run_log_account_failure("fates-wish", generic, None)
         == "2 operation(s) failed"
     )
-    errored = FatsWishResult(error="wheelOfFortune_getState failed")
+    errored = FatesWishResult(error="wheelOfFortune_getState failed")
     assert (
-        _run_log_account_failure("fats-wish", errored, None)
+        _run_log_account_failure("fates-wish", errored, None)
         == "wheelOfFortune_getState failed"
     )
     assert (
-        _run_log_account_failure("fats-wish", "not a result", None)
-        == "fats-wish result unavailable"
+        _run_log_account_failure("fates-wish", "not a result", None)
+        == "fates-wish result unavailable"
     )
 
 
@@ -886,7 +886,7 @@ def _call_retries(mock_call) -> list[object]:
 def test_operation_rpcs_disable_retries_and_reads_use_default(
     mock_client, mock_sleep
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -912,7 +912,7 @@ def test_operation_rpcs_disable_retries_and_reads_use_default(
             )
         ),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.is_failure is False
     names = [c["name"] for c in _sent_calls(mock_call)]
     assert names == [
@@ -928,7 +928,7 @@ def test_operation_rpcs_disable_retries_and_reads_use_default(
 def test_start_response_stale_super_result_is_not_counted(
     mock_client, mock_sleep
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -957,13 +957,13 @@ def test_start_response_stale_super_result_is_not_counted(
             )
         ),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.super_games == 1
     assert result.rewards == {"consumable:9": 100}
 
 
 def test_start_only_stale_super_result_is_not_counted(mock_client, mock_sleep):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -989,14 +989,14 @@ def test_start_only_stale_super_result_is_not_counted(mock_client, mock_sleep):
             )
         ),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.super_games == 1
     assert result.rewards == {}
     assert result.is_failure is False
 
 
 def test_start_idle_state_raises_read_error(mock_client, mock_sleep):
-    from hw_genie.commands.fats_wish import FatsWishReadError, run_fats_wish
+    from hw_genie.commands.fates_wish import FatesWishReadError, run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -1005,14 +1005,14 @@ def test_start_idle_state_raises_read_error(mock_client, mock_sleep):
         _res_from(_prizes_response()),
         _res_from(_response(state="idle", tickets=0, super_game=choosing)),
     ]
-    with pytest.raises(FatsWishReadError):
-        run_fats_wish(client, account_alias="Alice")
+    with pytest.raises(FatesWishReadError):
+        run_fates_wish(client, account_alias="Alice")
 
 
 def test_choose_reward_not_counted_when_post_choose_balance_increases(
     mock_client, mock_sleep
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -1031,7 +1031,7 @@ def test_choose_reward_not_counted_when_post_choose_balance_increases(
             )
         ),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.super_games == 0
     assert result.failed == 1
     assert result.last_error == "superGameTicketBalance changed during choosing"
@@ -1042,7 +1042,7 @@ def test_choose_reward_not_counted_when_post_choose_balance_increases(
 def test_continued_response_stale_received_reward_is_not_counted(
     mock_client, mock_sleep
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -1072,14 +1072,14 @@ def test_continued_response_stale_received_reward_is_not_counted(
             )
         ),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.super_games == 1
     assert result.choose_calls == 2
     assert result.rewards == {"consumable:8": 100}
 
 
 def test_two_games_same_reward_total_once_each(mock_client, mock_sleep):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -1095,7 +1095,7 @@ def test_two_games_same_reward_total_once_each(mock_client, mock_sleep):
         _res_from(_response(state="choosing", tickets=0, super_game=choosing)),
         _res_from(_response(state="idle", tickets=0, super_result=final)),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.super_games == 2
     assert result.rewards == {"consumable:7": 200}
 
@@ -1103,7 +1103,7 @@ def test_two_games_same_reward_total_once_each(mock_client, mock_sleep):
 def test_post_spin_choosing_finishes_and_counts_game(
     mock_client, mock_sleep, capsys
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -1129,7 +1129,7 @@ def test_post_spin_choosing_finishes_and_counts_game(
             )
         ),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.super_games == 1
     assert result.choose_calls == 1
     assert result.rewards == {"consumable:4": 5}
@@ -1192,23 +1192,23 @@ def test_post_spin_choosing_finishes_and_counts_game(
 def test_get_state_malformed_raises_read_error(
     mock_client, mock_sleep, response
 ):
-    from hw_genie.commands.fats_wish import (
-        FatsWishReadError,
-        fetch_fats_wish_state,
+    from hw_genie.commands.fates_wish import (
+        FatesWishReadError,
+        fetch_fates_wish_state,
     )
 
     client, mock_call = mock_client
     mock_call.side_effect = [_res_from(response)]
-    with pytest.raises(FatsWishReadError):
-        fetch_fats_wish_state(client)
+    with pytest.raises(FatesWishReadError):
+        fetch_fates_wish_state(client)
 
 
 def test_get_state_malformed_sets_failure_in_run(mock_client, mock_sleep):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     mock_call.side_effect = [_res_from({})]
-    result = run_fats_wish(client, dry_run=True, account_alias="Alice")
+    result = run_fates_wish(client, dry_run=True, account_alias="Alice")
     assert result.is_failure is True
     assert result.error is not None
 
@@ -1278,7 +1278,7 @@ def test_get_state_malformed_sets_failure_in_run(mock_client, mock_sleep):
 def test_spin_malformed_raises_read_error(
     mock_client, mock_sleep, spin_response
 ):
-    from hw_genie.commands.fats_wish import FatsWishReadError, run_fats_wish
+    from hw_genie.commands.fates_wish import FatesWishReadError, run_fates_wish
 
     client, mock_call = mock_client
     mock_call.side_effect = [
@@ -1286,8 +1286,8 @@ def test_spin_malformed_raises_read_error(
         _res_from(_prizes_response()),
         _res_from(spin_response),
     ]
-    with pytest.raises(FatsWishReadError):
-        run_fats_wish(client, account_alias="Alice")
+    with pytest.raises(FatesWishReadError):
+        run_fates_wish(client, account_alias="Alice")
 
 
 @pytest.mark.parametrize("amount", [-1, "-1"])
@@ -1295,7 +1295,7 @@ def test_spin_malformed_raises_read_error(
 def test_negative_reward_amount_raises_read_error(
     mock_client, mock_sleep, amount, phase
 ):
-    from hw_genie.commands.fats_wish import FatsWishReadError, run_fats_wish
+    from hw_genie.commands.fates_wish import FatesWishReadError, run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -1328,12 +1328,12 @@ def test_negative_reward_amount_raises_read_error(
                 )
             ),
         ]
-    with pytest.raises(FatsWishReadError):
-        run_fats_wish(client, account_alias="Alice")
+    with pytest.raises(FatesWishReadError):
+        run_fates_wish(client, account_alias="Alice")
 
 
 def test_start_malformed_raises_read_error(mock_client, mock_sleep):
-    from hw_genie.commands.fats_wish import FatsWishReadError, run_fats_wish
+    from hw_genie.commands.fates_wish import FatesWishReadError, run_fates_wish
 
     client, mock_call = mock_client
     mock_call.side_effect = [
@@ -1341,8 +1341,8 @@ def test_start_malformed_raises_read_error(mock_client, mock_sleep):
         _res_from(_prizes_response()),
         _res_from({}),
     ]
-    with pytest.raises(FatsWishReadError):
-        run_fats_wish(client, account_alias="Alice")
+    with pytest.raises(FatesWishReadError):
+        run_fates_wish(client, account_alias="Alice")
 
 
 @pytest.mark.parametrize(
@@ -1422,7 +1422,7 @@ def test_start_malformed_raises_read_error(mock_client, mock_sleep):
 def test_choose_malformed_raises_read_error(
     mock_client, mock_sleep, choose_response
 ):
-    from hw_genie.commands.fats_wish import FatsWishReadError, run_fats_wish
+    from hw_genie.commands.fates_wish import FatesWishReadError, run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -1433,13 +1433,13 @@ def test_choose_malformed_raises_read_error(
         _res_from(_prizes_response()),
         _res_from(choose_response),
     ]
-    with pytest.raises(FatsWishReadError):
-        run_fats_wish(client, account_alias="Alice")
+    with pytest.raises(FatesWishReadError):
+        run_fates_wish(client, account_alias="Alice")
 
 
 @pytest.mark.parametrize("phase", ["state", "prizes", "spin", "start", "choose"])
 def test_hw_auth_error_propagates(mock_client, mock_sleep, phase):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
     from hw_genie.core.client import HWAuthError
 
     client, mock_call = mock_client
@@ -1476,13 +1476,13 @@ def test_hw_auth_error_propagates(mock_client, mock_sleep, phase):
         ]
     mock_call.side_effect = side_effect
     with pytest.raises(HWAuthError):
-        run_fats_wish(client, account_alias="Alice")
+        run_fates_wish(client, account_alias="Alice")
 
 
 def test_spin_request_limit_applies_across_choosing_reentry(
     mock_client, mock_sleep, monkeypatch
 ):
-    import hw_genie.commands.fats_wish as fw
+    import hw_genie.commands.fates_wish as fw
 
     monkeypatch.setattr(fw, "MAX_SPIN_REQUESTS", 2)
     client, mock_call = mock_client
@@ -1512,7 +1512,7 @@ def test_spin_request_limit_applies_across_choosing_reentry(
         _res_from(_response(state="idle", wheel=10, tickets=0)),
         _res_from(_response(state="idle", wheel=0, tickets=0)),
     ]
-    result = fw.run_fats_wish(client, account_alias="Alice")
+    result = fw.run_fates_wish(client, account_alias="Alice")
     spin_calls = [
         c
         for c in _sent_calls(mock_call)
@@ -1527,7 +1527,7 @@ def test_spin_request_limit_applies_across_choosing_reentry(
 
 
 def test_spin_request_limit_fails_if_balance_remains(mock_client, mock_sleep, monkeypatch):
-    import hw_genie.commands.fats_wish as fw
+    import hw_genie.commands.fates_wish as fw
 
     monkeypatch.setattr(fw, "MAX_SPIN_REQUESTS", 1)
     client, mock_call = mock_client
@@ -1536,7 +1536,7 @@ def test_spin_request_limit_fails_if_balance_remains(mock_client, mock_sleep, mo
         _res_from(_prizes_response()),
         _res_from(_response(wheel=10, tickets=0)),
     ]
-    result = fw.run_fats_wish(client, account_alias="Alice")
+    result = fw.run_fates_wish(client, account_alias="Alice")
     assert result.failed == 1
     assert result.last_error == "spin request limit exceeded"
     assert result.is_failure is True
@@ -1545,7 +1545,7 @@ def test_spin_request_limit_fails_if_balance_remains(mock_client, mock_sleep, mo
 def test_spin_request_limit_no_failure_when_final_request_empties_balance(
     mock_client, mock_sleep, monkeypatch
 ):
-    import hw_genie.commands.fats_wish as fw
+    import hw_genie.commands.fates_wish as fw
 
     monkeypatch.setattr(fw, "MAX_SPIN_REQUESTS", 1)
     client, mock_call = mock_client
@@ -1554,7 +1554,7 @@ def test_spin_request_limit_no_failure_when_final_request_empties_balance(
         _res_from(_prizes_response()),
         _res_from(_response(wheel=0, tickets=0)),
     ]
-    result = fw.run_fats_wish(client, account_alias="Alice")
+    result = fw.run_fates_wish(client, account_alias="Alice")
     assert result.failed == 0
     assert result.spins == 10
     assert result.spin_requests == 1
@@ -1563,7 +1563,7 @@ def test_spin_request_limit_no_failure_when_final_request_empties_balance(
 
 
 def test_choose_call_limit_fails(mock_client, mock_sleep, monkeypatch):
-    import hw_genie.commands.fats_wish as fw
+    import hw_genie.commands.fates_wish as fw
 
     monkeypatch.setattr(fw, "MAX_CHOOSE_CALLS", 2)
     client, mock_call = mock_client
@@ -1594,7 +1594,7 @@ def test_choose_call_limit_fails(mock_client, mock_sleep, monkeypatch):
             )
         ),
     ]
-    result = fw.run_fats_wish(client, account_alias="Alice")
+    result = fw.run_fates_wish(client, account_alias="Alice")
     assert result.choose_calls == 2
     assert result.super_games == 0
     assert result.failed == 1
@@ -1604,7 +1604,7 @@ def test_choose_call_limit_fails(mock_client, mock_sleep, monkeypatch):
 def test_choose_call_limit_allows_success_on_last_call(
     mock_client, mock_sleep, monkeypatch
 ):
-    import hw_genie.commands.fats_wish as fw
+    import hw_genie.commands.fates_wish as fw
 
     limit = 2
     monkeypatch.setattr(fw, "MAX_CHOOSE_CALLS", limit)
@@ -1638,7 +1638,7 @@ def test_choose_call_limit_allows_success_on_last_call(
             )
         ),
     ]
-    result = fw.run_fats_wish(client, account_alias="Alice")
+    result = fw.run_fates_wish(client, account_alias="Alice")
     assert result.choose_calls == limit
     assert result.super_games == 1
     assert result.failed == 0
@@ -1649,7 +1649,7 @@ def test_choose_call_limit_allows_success_on_last_call(
 
 @pytest.mark.parametrize("new_wheel", [10, 8])
 def test_spin_balance_not_decreasing_fails(mock_client, mock_sleep, new_wheel):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     mock_call.side_effect = [
@@ -1663,7 +1663,7 @@ def test_spin_balance_not_decreasing_fails(mock_client, mock_sleep, new_wheel):
             )
         ),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.spin_requests == 1
     assert result.spins == 0
     assert result.rewards == {}
@@ -1675,7 +1675,7 @@ def test_spin_balance_not_decreasing_fails(mock_client, mock_sleep, new_wheel):
 def test_super_game_loop_runs_multiple_games_with_decreasing_balance(
     mock_client, mock_sleep
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -1691,7 +1691,7 @@ def test_super_game_loop_runs_multiple_games_with_decreasing_balance(
         _res_from(_response(state="choosing", tickets=0, super_game=choosing)),
         _res_from(_response(state="idle", tickets=0, super_result=final)),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.super_games == 2
     assert result.super_game_ticket_balance == 0
     assert result.rewards == {"consumable:6": 200}
@@ -1703,7 +1703,7 @@ def test_super_game_loop_runs_multiple_games_with_decreasing_balance(
 def test_super_game_limit_no_failure_when_final_game_completes(
     mock_client, mock_sleep, monkeypatch
 ):
-    import hw_genie.commands.fats_wish as fw
+    import hw_genie.commands.fates_wish as fw
 
     monkeypatch.setattr(fw, "MAX_SUPER_GAMES", 1)
     client, mock_call = mock_client
@@ -1723,7 +1723,7 @@ def test_super_game_limit_no_failure_when_final_game_completes(
             )
         ),
     ]
-    result = fw.run_fats_wish(client, account_alias="Alice")
+    result = fw.run_fates_wish(client, account_alias="Alice")
     assert result.super_games == 1
     assert result.failed == 0
     assert result.last_error is None
@@ -1731,7 +1731,7 @@ def test_super_game_limit_no_failure_when_final_game_completes(
 
 
 def test_super_game_limit_guard_fails(mock_client, mock_sleep, monkeypatch):
-    import hw_genie.commands.fats_wish as fw
+    import hw_genie.commands.fates_wish as fw
 
     monkeypatch.setattr(fw, "MAX_SUPER_GAMES", 1)
     client, mock_call = mock_client
@@ -1747,7 +1747,7 @@ def test_super_game_limit_guard_fails(mock_client, mock_sleep, monkeypatch):
             )
         ),
     ]
-    result = fw.run_fats_wish(client, account_alias="Alice")
+    result = fw.run_fates_wish(client, account_alias="Alice")
     assert result.super_games == 1
     assert result.failed == 1
     assert result.last_error == "super game limit exceeded"
@@ -1756,7 +1756,7 @@ def test_super_game_limit_guard_fails(mock_client, mock_sleep, monkeypatch):
 def test_start_unchanged_balance_fails_immediately(
     mock_client, mock_sleep, monkeypatch, capsys
 ):
-    import hw_genie.commands.fats_wish as fw
+    import hw_genie.commands.fates_wish as fw
 
     monkeypatch.setattr(fw, "MAX_SUPER_GAMES", 5)
     client, mock_call = mock_client
@@ -1765,7 +1765,7 @@ def test_start_unchanged_balance_fails_immediately(
         _res_from(_prizes_response()),
         _res_from(_response(state="choosing", tickets=1)),
     ]
-    result = fw.run_fats_wish(client, account_alias="Alice")
+    result = fw.run_fates_wish(client, account_alias="Alice")
     names = [c["name"] for c in _sent_calls(mock_call)]
     assert names.count(ApiAction.WHEEL_OF_FORTUNE_START_SUPER_GAME) == 1
     assert result.super_games == 0
@@ -1779,7 +1779,7 @@ def test_start_unchanged_balance_fails_immediately(
 def test_start_and_post_choose_balance_change_fails(
     mock_client, mock_sleep, monkeypatch
 ):
-    import hw_genie.commands.fats_wish as fw
+    import hw_genie.commands.fates_wish as fw
 
     monkeypatch.setattr(fw, "MAX_SUPER_GAMES", 5)
     client, mock_call = mock_client
@@ -1799,7 +1799,7 @@ def test_start_and_post_choose_balance_change_fails(
             )
         ),
     ]
-    result = fw.run_fats_wish(client, account_alias="Alice")
+    result = fw.run_fates_wish(client, account_alias="Alice")
     names = [c["name"] for c in _sent_calls(mock_call)]
     assert names.count(ApiAction.WHEEL_OF_FORTUNE_START_SUPER_GAME) == 1
     assert result.super_games == 0
@@ -1813,7 +1813,7 @@ def test_start_and_post_choose_balance_change_fails(
 def test_choose_balance_change_then_revert_fails(
     mock_client, mock_sleep, from_start
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -1848,7 +1848,7 @@ def test_choose_balance_change_then_revert_fails(
             )
         ),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.super_games == 0
     assert result.choose_calls == 1
     assert result.failed == 1
@@ -1858,7 +1858,7 @@ def test_choose_balance_change_then_revert_fails(
 
 
 def test_start_balance_decrease_by_two_fails(mock_client, mock_sleep):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -1867,7 +1867,7 @@ def test_start_balance_decrease_by_two_fails(mock_client, mock_sleep):
         _res_from(_prizes_response()),
         _res_from(_response(state="choosing", tickets=0, super_game=choosing)),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     names = [c["name"] for c in _sent_calls(mock_call)]
     assert names.count(ApiAction.WHEEL_OF_FORTUNE_START_SUPER_GAME) == 1
     assert names.count(ApiAction.WHEEL_OF_FORTUNE_CHOOSE_SUPER_GAME) == 0
@@ -1881,7 +1881,7 @@ def test_start_balance_decrease_by_two_fails(mock_client, mock_sleep):
 def test_start_decrease_by_one_then_choose_same_balance_succeeds(
     mock_client, mock_sleep
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -1911,7 +1911,7 @@ def test_start_decrease_by_one_then_choose_same_balance_succeeds(
             )
         ),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.super_games == 2
     assert result.failed == 0
     assert result.rewards == {"consumable:3": 2}
@@ -1925,7 +1925,7 @@ def test_start_decrease_by_one_then_choose_same_balance_succeeds(
 def test_resume_choosing_balance_change_fails(
     mock_client, mock_sleep, initial_balance, final_balance
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -1950,7 +1950,7 @@ def test_resume_choosing_balance_change_fails(
             )
         ),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.super_games == 0
     assert result.failed == 1
     assert result.last_error == "superGameTicketBalance changed during choosing"
@@ -1959,7 +1959,7 @@ def test_resume_choosing_balance_change_fails(
 
 
 def test_post_spin_choosing_balance_change_fails(mock_client, mock_sleep):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     choosing = {"currentStep": 0, "forceBlackBox": False}
@@ -1985,7 +1985,7 @@ def test_post_spin_choosing_balance_change_fails(mock_client, mock_sleep):
             )
         ),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.spins == 10
     assert result.super_games == 0
     assert result.failed == 1
@@ -1997,7 +1997,7 @@ def test_post_spin_choosing_balance_change_fails(mock_client, mock_sleep):
 def test_result_and_error_lines_include_account_prefix(
     mock_client, mock_sleep, capsys
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     mock_call.side_effect = [
@@ -2005,7 +2005,7 @@ def test_result_and_error_lines_include_account_prefix(
         _res_from(_prizes_response()),
         _err_res("LimitReached"),
     ]
-    result = run_fats_wish(client, account_alias="Alice")
+    result = run_fates_wish(client, account_alias="Alice")
     assert result.is_failure is True
     out = capsys.readouterr().out
     result_lines = [
@@ -2015,10 +2015,10 @@ def test_result_and_error_lines_include_account_prefix(
     assert all("[Alice]" in line for line in result_lines)
 
 
-def test_summarize_fats_wish_exception_row_and_failed_reason(capsys):
-    from hw_genie.runner import summarize_fats_wish
+def test_summarize_fates_wish_exception_row_and_failed_reason(capsys):
+    from hw_genie.runner import summarize_fates_wish
 
-    failed = summarize_fats_wish([("Alice", (None, RuntimeError("boom")))])
+    failed = summarize_fates_wish([("Alice", (None, RuntimeError("boom")))])
     assert failed == 1
     out = capsys.readouterr().out
     row = next(line for line in out.splitlines() if line.startswith("Alice"))
@@ -2032,10 +2032,10 @@ def test_summarize_fats_wish_exception_row_and_failed_reason(capsys):
     assert "Alice (boom)" in out
 
 
-def test_summarize_fats_wish_unavailable_row_and_failed_reason(capsys):
-    from hw_genie.runner import summarize_fats_wish
+def test_summarize_fates_wish_unavailable_row_and_failed_reason(capsys):
+    from hw_genie.runner import summarize_fates_wish
 
-    failed = summarize_fats_wish([("Alice", ("not a result", None))])
+    failed = summarize_fates_wish([("Alice", ("not a result", None))])
     assert failed == 1
     out = capsys.readouterr().out
     row = next(line for line in out.splitlines() if line.startswith("Alice"))
@@ -2044,40 +2044,40 @@ def test_summarize_fats_wish_unavailable_row_and_failed_reason(capsys):
         "-",
         "-",
         "-",
-        "fats-wish result unavailable",
+        "fates-wish result unavailable",
     ]
-    assert "Alice (fats-wish result unavailable)" in out
+    assert "Alice (fates-wish result unavailable)" in out
 
 
-def test_summarize_fats_wish_failure_note_includes_last_error(capsys):
-    from hw_genie.commands.fats_wish import FatsWishResult
-    from hw_genie.runner import summarize_fats_wish
+def test_summarize_fates_wish_failure_note_includes_last_error(capsys):
+    from hw_genie.commands.fates_wish import FatesWishResult
+    from hw_genie.runner import summarize_fates_wish
 
-    result = FatsWishResult(failed=1, last_error="LimitReached")
-    failed = summarize_fats_wish([("Alice", (result, None))])
+    result = FatesWishResult(failed=1, last_error="LimitReached")
+    failed = summarize_fates_wish([("Alice", (result, None))])
     assert failed == 1
     out = capsys.readouterr().out
     assert "LimitReached" in out
-    assert "Alice (fats-wish failed: LimitReached)" in out
+    assert "Alice (fates-wish failed: LimitReached)" in out
 
 
-def test_summarize_fats_wish_dry_run_uses_planned(capsys):
-    from hw_genie.commands.fats_wish import FatsWishResult
-    from hw_genie.runner import summarize_fats_wish
+def test_summarize_fates_wish_dry_run_uses_planned(capsys):
+    from hw_genie.commands.fates_wish import FatesWishResult
+    from hw_genie.runner import summarize_fates_wish
 
-    result = FatsWishResult(
+    result = FatesWishResult(
         event_state="idle",
         wheel_ticket_balance=10,
         super_game_ticket_balance=0,
     )
-    failed = summarize_fats_wish([("Alice", (result, None))], dry_run=True)
+    failed = summarize_fates_wish([("Alice", (result, None))], dry_run=True)
     assert failed == 0
     out = capsys.readouterr().out
     assert "1 account(s) planned, ❌ 0 failed." in out
     assert "completed" not in out
 
 
-def test_cmd_multi_fats_wish_dispatch_and_dry_run_sequential(monkeypatch):
+def test_cmd_multi_fates_wish_dispatch_and_dry_run_sequential(monkeypatch):
     import hw_genie.main as main_mod
     import hw_genie.runner as runner_mod
 
@@ -2099,13 +2099,13 @@ def test_cmd_multi_fats_wish_dispatch_and_dry_run_sequential(monkeypatch):
         captured["summaries"].append((list(items), dry_run))
         return 0
 
-    monkeypatch.setattr("hw_genie.runner.summarize_fats_wish", fake_summarize)
+    monkeypatch.setattr("hw_genie.runner.summarize_fates_wish", fake_summarize)
 
     dry_args = type(
         "A",
         (),
         {
-            "mode": "fats-wish",
+            "mode": "fates-wish",
             "accounts": ["Alice"],
             "parallel": 4,
             "debug": False,
@@ -2117,7 +2117,7 @@ def test_cmd_multi_fats_wish_dispatch_and_dry_run_sequential(monkeypatch):
         "A",
         (),
         {
-            "mode": "fats-wish",
+            "mode": "fates-wish",
             "accounts": ["Alice"],
             "parallel": 4,
             "debug": False,
@@ -2128,8 +2128,8 @@ def test_cmd_multi_fats_wish_dispatch_and_dry_run_sequential(monkeypatch):
 
     assert captured["max_parallels"] == [1, 4]
     assert [r.func for r in captured["routines"]] == [
-        runner_mod.fats_wish_routine,
-        runner_mod.fats_wish_routine,
+        runner_mod.fates_wish_routine,
+        runner_mod.fates_wish_routine,
     ]
     assert [r.keywords for r in captured["routines"]] == [
         {"dry_run": True},
@@ -2141,7 +2141,7 @@ def test_cmd_multi_fats_wish_dispatch_and_dry_run_sequential(monkeypatch):
 def test_dry_run_displays_initial_super_result_and_zero_super_prizes(
     mock_client, mock_sleep, capsys
 ):
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
     client, mock_call = mock_client
     mock_call.side_effect = [
@@ -2158,7 +2158,7 @@ def test_dry_run_displays_initial_super_result_and_zero_super_prizes(
         ),
         _res_from({"entries": []}),
     ]
-    result = run_fats_wish(client, dry_run=True, account_alias="Alice")
+    result = run_fates_wish(client, dry_run=True, account_alias="Alice")
     assert result.rewards == {}
     out = capsys.readouterr().out
     assert "superGameResult: type=blackBox" in out
@@ -2166,17 +2166,17 @@ def test_dry_run_displays_initial_super_result_and_zero_super_prizes(
     assert "display only" in out
     assert "Super prize entries: 0" in out
 
-def test_summarize_fats_wish_resolves_library_names_and_fallback(capsys):
-    from hw_genie.commands.fats_wish import FatsWishResult
+def test_summarize_fates_wish_resolves_library_names_and_fallback(capsys):
+    from hw_genie.commands.fates_wish import FatesWishResult
     from hw_genie.core.library import save_library
-    from hw_genie.runner import summarize_fats_wish
+    from hw_genie.runner import summarize_fates_wish
 
     save_library(
         {"consumable": {"20": "Wish Shard"}, "coin": {"1": "Arena coin"}},
         locale="en",
         source={},
     )
-    result = FatsWishResult(
+    result = FatesWishResult(
         spins=1,
         super_games=0,
         wheel_ticket_balance=0,
@@ -2184,7 +2184,7 @@ def test_summarize_fats_wish_resolves_library_names_and_fallback(capsys):
         rewards={"consumable:20": 150, "coin:1": 5, "pseudo:999": 7},
     )
 
-    assert summarize_fats_wish([("Alice", (result, None))]) == 0
+    assert summarize_fates_wish([("Alice", (result, None))]) == 0
 
     out = capsys.readouterr().out
     assert (

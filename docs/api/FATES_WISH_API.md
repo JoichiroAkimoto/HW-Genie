@@ -1,14 +1,14 @@
 ---
 layout: page
-title: Fats' Wish API Reference
-description: Fats' Wish（Wheel of Fortune）の状態確認・Wish Coin spin・Treasure of Fate API
+title: Fate's Wish API Reference
+description: Fate's Wish（Wheel of Fortune）の状態確認・Wish Coin spin・Treasure of Fate API
 ---
 
-# Fats' Wish API Reference
+# Fate's Wish API Reference
 
-Fats' Wish（Wheel of Fortune）は Wish Coin を消費して `wheelOfFortune_spin` を回し、獲得した Vault of Fate を使って Amira の Treasure of Fate（`wheelOfFortune_startSuperGame` → `wheelOfFortune_chooseSuperGame`）を進めるイベントです。
+Fate's Wish（Wheel of Fortune）は Wish Coin を消費して `wheelOfFortune_spin` を回し、獲得した Vault of Fate を使って Amira の Treasure of Fate（`wheelOfFortune_startSuperGame` → `wheelOfFortune_chooseSuperGame`）を進めるイベントです。
 
-`hw-genie fats-wish` / `multi fats-wish` はこの API を使って、所持している Wish Coin をすべて spin し、Vault of Fate をすべて Treasure of Fate に使います（詳細は [fats-wish スキル](../../.agents/skills/fats-wish/SKILL.md)）。
+`hw-genie fates-wish` / `multi fates-wish` はこの API を使って、所持している Wish Coin をすべて spin し、Vault of Fate をすべて Treasure of Fate に使います（詳細は [fates-wish スキル](../../.agents/skills/fates-wish/SKILL.md)）。
 
 ## Endpoint
 
@@ -17,7 +17,7 @@ POST https://heroes-wb.nextersglobal.com/api/
 Content-Type: application/json; charset=UTF-8
 ```
 
-`HWClient.call` は送信時に、各 call に `context` が含まれている場合のみその `context.actionTs` を現在時刻に更新します。HW-Genie の Fats' Wish リクエストは下記のように `context` を含めずに送信するため、`actionTs` は付与されません。`ident` は単一コールなら `body` で構いません。
+`HWClient.call` は送信時に、各 call に `context` が含まれている場合のみその `context.actionTs` を現在時刻に更新します。HW-Genie の Fate's Wish リクエストは下記のように `context` を含めずに送信するため、`actionTs` は付与されません。`ident` は単一コールなら `body` で構いません。
 
 ---
 

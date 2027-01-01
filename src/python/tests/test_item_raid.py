@@ -104,7 +104,55 @@ def test_item_raid_compact_skips_status_and_iteration_lines(mock_client, mock_sl
     client.fetch_player_status.assert_not_called()
     out = capsys.readouterr().out
     assert "Iteration" not in out
-    assert "Item Raid: 1 successful raid(s) (stopped: limitReached)" in out
+    assert "📦 Item Raid: 1 successful raid(s) (stopped: limitReached)" in out
+
+
+def test_item_raid_compact_suppresses_not_enough_failure_line(
+    mock_client, mock_sleep, capsys
+):
+    client, mock_call = mock_client
+    res_success = MagicMock()
+    res_success.is_success = True
+    res_not_enough = MagicMock()
+    res_not_enough.is_success = False
+    res_not_enough.error_name = "NotEnough"
+    res_not_enough.detail = {"description": "Refillable 1"}
+    mock_call.side_effect = [res_success, res_not_enough]
+
+    with patch("hw_genie.commands.item_raid.resolve_account", return_value="TestUser"):
+        run_item_raid(
+            client,
+            {"calls": []},
+            status_check=False,
+            verbose=False,
+        )
+
+    out = capsys.readouterr().out
+    assert "📦 Item Raid: 1 successful raid(s)" in out
+    assert "Item Raid failed" not in out
+    assert "NotEnough" not in out
+
+
+def test_item_raid_compact_prints_non_not_enough_failure_line(
+    mock_client, mock_sleep, capsys
+):
+    client, mock_call = mock_client
+    res_error = MagicMock()
+    res_error.is_success = False
+    res_error.error_name = "ServerError"
+    res_error.detail = {"description": "boom"}
+    mock_call.side_effect = [res_error]
+
+    with patch("hw_genie.commands.item_raid.resolve_account", return_value="TestUser"):
+        run_item_raid(
+            client,
+            {"calls": []},
+            status_check=False,
+            verbose=False,
+        )
+
+    out = capsys.readouterr().out
+    assert "Item Raid failed (ServerError)" in out
 
 
 def test_item_raid_stops_on_cooperative_cancel(mock_client, mock_sleep, capsys):
@@ -133,7 +181,7 @@ def test_item_raid_stops_on_cooperative_cancel(mock_client, mock_sleep, capsys):
         runner.reset_cancel()
 
     out = capsys.readouterr().out
-    assert "Item Raid: 1 successful raid(s) (stopped: cancelled)" in out
+    assert "📦 Item Raid: 1 successful raid(s) (stopped: cancelled)" in out
 
 
 def test_item_raid_cancelled_before_start_skips_db_payload_and_api():

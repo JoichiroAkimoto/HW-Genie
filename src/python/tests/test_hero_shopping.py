@@ -491,7 +491,31 @@ def test_hero_shopping_compact_summary(mock_client, mock_sleep, capsys):
     assert len(results) == 4
     out = capsys.readouterr().out
     assert "Purchasing" not in out
-    assert "Shopping: 4 bought, 0 failed (13 hero soul(s))" in out
+    assert "🛍️ Shopping: 4 bought, 0 failed (13 hero soul(s))" in out
+
+
+def test_hero_shopping_compact_suppresses_not_enough_failure_line(
+    mock_client, mock_sleep, capsys
+):
+    client, mock_call = mock_client
+    res_all = MagicMock()
+    res_all.is_success = True
+    res_all.detail = dummy.SHOP_GET_ALL_VARIED["results"][0]["result"]
+    res_ok = MagicMock()
+    res_ok.is_success = True
+    res_not_enough = MagicMock()
+    res_not_enough.is_success = False
+    res_not_enough.error_name = "NotEnough"
+    mock_call.side_effect = [res_all, res_ok, res_not_enough]
+
+    results, _ = run_hero_shopping(
+        client, hero_shop_ids=[ShopId.ARENA, ShopId.SOUL], verbose=False
+    )
+
+    out = capsys.readouterr().out
+    assert results[-1].error == "NotEnough"
+    assert "Shopping failed" not in out
+    assert "🛍️ Shopping: 1 bought, 1 failed" in out
 
 
 def test_hero_shopping_stops_on_cooperative_cancel(mock_client, mock_sleep, capsys):
@@ -566,7 +590,7 @@ def test_hero_shopping_compact_summary_includes_resolved_item_names(
 
     assert len(results) == 4
     out = capsys.readouterr().out
-    assert "Shopping: 4 bought, 0 failed (13 hero soul(s)) |" in out
+    assert "🛍️ Shopping: 4 bought, 0 failed (13 hero soul(s)) |" in out
     assert "Hero18 x5" in out
     assert "Hero31 x3" in out
     assert "Hero44 x5" in out

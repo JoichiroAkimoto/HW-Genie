@@ -284,7 +284,7 @@ def run_hero_shopping(
                 error_name = res.error_name or "unknown"
                 if verbose:
                     print(f"  Result: {Emojis.ERROR}Failed ({error_name})", flush=True)
-                else:
+                elif error_name != ErrorName.NOT_ENOUGH:
                     print(f"{Emojis.ERROR}Shopping failed: {item.label} ({error_name})", flush=True)
                 results.append(ShopResult(action=item.label, status=ResponseStatus.ERROR, error=error_name))
                 if error_name == ErrorName.NOT_ENOUGH:
@@ -309,7 +309,7 @@ def run_hero_shopping(
                     f"{name} x{qty}" for name, qty in sorted(bought_breakdown.items())
                 )
             print(
-                f"{Emojis.FINISH}Shopping: {bought} bought, {failed} failed "
+                f"{Emojis.SHOPPING}Shopping: {bought} bought, {failed} failed "
                 f"({total_souls_bought} hero soul(s)){cancelled_note}{names_note}",
                 flush=True,
             )

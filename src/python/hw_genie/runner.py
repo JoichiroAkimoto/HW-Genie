@@ -946,23 +946,23 @@ def seers_game_routine(
     )
 
 
-def fats_wish_routine(
+def fates_wish_routine(
     client: HWClient,
     account: str,
     dry_run: bool = False,
 ) -> object:
-    """Run Fats' Wish spins and Treasure of Fate games for ``account``.
+    """Run Fate's Wish spins and Treasure of Fate games for ``account``.
 
-    Thin wrapper over :func:`hw_genie.commands.fats_wish.run_fats_wish`
+    Thin wrapper over :func:`hw_genie.commands.fates_wish.run_fates_wish`
     so it can be used directly as a ``run_all_accounts`` routine (the
     ``multi`` command binds ``dry_run`` with :func:`functools.partial`).
 
     Returns:
-        The ``FatsWishResult`` returned by ``run_fats_wish``.
+        The ``FatesWishResult`` returned by ``run_fates_wish``.
     """
-    from hw_genie.commands.fats_wish import run_fats_wish
+    from hw_genie.commands.fates_wish import run_fates_wish
 
-    return run_fats_wish(client, dry_run=dry_run, account_alias=account)
+    return run_fates_wish(client, dry_run=dry_run, account_alias=account)
 
 
 def invasion_routine(
@@ -2773,30 +2773,30 @@ def summarize_seers_game(
     return len(failed)
 
 
-# Fats' Wish summary table (per-account spins / super games / failed / note).
-_FATS_WISH_HEADERS = ["Account", "🎡 Spins", "🎁 Games", "❌ Failed", "ℹ️ Note"]
+# Fate's Wish summary table (per-account spins / super games / failed / note).
+_FATES_WISH_HEADERS = ["Account", "🎡 Spins", "🎁 Games", "❌ Failed", "ℹ️ Note"]
 
 
-def _render_fats_wish_table(rows: list[list[str]]) -> str:
-    """Render the per-account Fats' Wish summary table."""
-    return _render_table(_FATS_WISH_HEADERS, rows, _account_cell_styler)
+def _render_fates_wish_table(rows: list[list[str]]) -> str:
+    """Render the per-account Fate's Wish summary table."""
+    return _render_table(_FATES_WISH_HEADERS, rows, _account_cell_styler)
 
 
-def summarize_fats_wish(
+def summarize_fates_wish(
     results: Iterable[tuple[str, tuple[object | None, BaseException | None]]],
     dry_run: bool = False,
 ) -> int:
-    """Print a per-account Fats' Wish table and return the failed count.
+    """Print a per-account Fate's Wish table and return the failed count.
 
-    Results come from :func:`fats_wish_routine`: per account a
-    ``FatsWishResult``. Accounts whose routine errored, whose result is
+    Results come from :func:`fates_wish_routine`: per account a
+    ``FatesWishResult``. Accounts whose routine errored, whose result is
     unavailable, or whose result reports an error / failed operation count
     as failed. Resource depletion (``NotEnough``) is a clean stop only for
     ``spin`` / ``startSuperGame`` and does not count as failed; ``chooseSuperGame``
     treats ``NotEnough`` as a failed operation. With ``dry_run=True`` the footer
     says "planned" instead of "completed" since nothing was spun or played.
     """
-    from hw_genie.commands.fats_wish import FatsWishResult
+    from hw_genie.commands.fates_wish import FatesWishResult
 
     ok = 0
     failed: list[str] = []
@@ -2809,8 +2809,8 @@ def summarize_fats_wish(
             rows.append([account, "-", "-", "-", reason])
             failed.append(f"{account} ({reason})")
             continue
-        if not isinstance(res, FatsWishResult):
-            reason = "fats-wish result unavailable"
+        if not isinstance(res, FatesWishResult):
+            reason = "fates-wish result unavailable"
             rows.append([account, "-", "-", "-", reason])
             failed.append(f"{account} ({reason})")
             continue
@@ -2830,7 +2830,7 @@ def summarize_fats_wish(
         )
         if res.is_failure:
             reason = res.error or (
-                f"fats-wish failed: {res.last_error}"
+                f"fates-wish failed: {res.last_error}"
                 if res.last_error
                 else f"{res.failed} operation(s) failed"
             )
@@ -2838,12 +2838,12 @@ def summarize_fats_wish(
         else:
             ok += 1
 
-    width = _table_layout(_FATS_WISH_HEADERS, rows)[1] if rows else 48
+    width = _table_layout(_FATES_WISH_HEADERS, rows)[1] if rows else 48
 
     print("\n" + "=" * width)
-    print("📊 --- Multi fats-wish summary ---")
+    print("📊 --- Multi fates-wish summary ---")
     if rows:
-        print(_render_fats_wish_table(rows))
+        print(_render_fates_wish_table(rows))
     if totals:
         totals_str = ", ".join(
             f"{format_reward_key(key)} x{amount}"
@@ -3464,7 +3464,7 @@ __all__ = [
     "asgard_shop_routine",
     "asgard_raid_routine",
     "seers_game_routine",
-    "fats_wish_routine",
+    "fates_wish_routine",
     "invasion_routine",
     "consumable_routine",
     "gift_up_routine",
@@ -3480,7 +3480,7 @@ __all__ = [
     "summarize_asgard_shop",
     "summarize_asgard_raid",
     "summarize_seers_game",
-    "summarize_fats_wish",
+    "summarize_fates_wish",
     "summarize_invasion",
     "summarize_consumable",
     "summarize_battle",

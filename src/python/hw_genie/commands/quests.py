@@ -22,6 +22,7 @@ from rich.text import Text
 
 from hw_genie.core.client import (
     ApiAction,
+    Emojis,
     HWAuthError,
     HWClient,
     HWResponse,
@@ -1542,7 +1543,7 @@ def run_quest_execute(
 
     if not verbose:
         print(
-            f"Quests: {len(succeeded)} succeeded, {len(failures)} failed, "
+            f"{Emojis.QUEST}Quests: {len(succeeded)} succeeded, {len(failures)} failed, "
             f"{len(skipped)} skipped",
             flush=True,
         )

@@ -1,4 +1,4 @@
-"""Fats' Wish (Wheel of Fortune) の spin と Treasure of Fate の自動実行。
+"""Fate's Wish (Wheel of Fortune) の spin と Treasure of Fate の自動実行。
 
 イベント API は ``wheelOfFortune_*``。状態確認では ``wheelOfFortune_getState``
 と ``wheelOfFortune_getSuperPrizes`` を読み取り、実行時は以下を順に行う。
@@ -59,13 +59,13 @@ MAX_SUPER_GAMES = 1000
 _VALID_EVENT_STATES: frozenset[str] = frozenset({"idle", "choosing"})
 
 
-class FatsWishReadError(Exception):
+class FatesWishReadError(Exception):
     """Wheel of Fortune API の取得・パース・検証失敗を表す（認証エラーは HWAuthError のまま）。"""
 
 
 @dataclass
-class FatsWishResult:
-    """Fats' Wish の実行結果サマリ。"""
+class FatesWishResult:
+    """Fate's Wish の実行結果サマリ。"""
 
     spins: int = 0
     spin_requests: int = 0
@@ -92,10 +92,10 @@ class FatsWishResult:
 def _response_from_detail(detail: Any, action: str) -> dict[str, Any]:
     """単一コールの ``res.detail`` から ``response`` dict を取り出す。"""
     if not isinstance(detail, dict):
-        raise FatsWishReadError(f"{action} returned unexpected response (detail is not a dict)")
+        raise FatesWishReadError(f"{action} returned unexpected response (detail is not a dict)")
     response = detail.get("response")
     if not isinstance(response, dict):
-        raise FatsWishReadError(f"{action} returned unexpected response (missing 'response' dict)")
+        raise FatesWishReadError(f"{action} returned unexpected response (missing 'response' dict)")
     return response
 
 
@@ -116,7 +116,7 @@ def _send(
 def _require_nonneg_int(value: Any, *, field_name: str, action: str) -> int:
     """必須の非負整数フィールドを検証して返す。"""
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise FatsWishReadError(
+        raise FatesWishReadError(
             f"{action} returned unexpected response (invalid '{field_name}')"
         )
     return value
@@ -126,7 +126,7 @@ def _validate_balances(response: dict[str, Any], action: str) -> None:
     """応答に必須のチケット残高フィールドが正しい型で含まれるか検証する。"""
     for field_name in ("wheelTicketBalance", "superGameTicketBalance"):
         if field_name not in response:
-            raise FatsWishReadError(
+            raise FatesWishReadError(
                 f"{action} returned unexpected response (missing '{field_name}')"
             )
         _require_nonneg_int(
@@ -145,12 +145,12 @@ def _validate_event_state(response: dict[str, Any], action: str) -> str:
     """``event`` と ``event.state``（``idle`` / ``choosing``）を検証して返す。"""
     event = response.get("event")
     if not isinstance(event, dict):
-        raise FatsWishReadError(
+        raise FatesWishReadError(
             f"{action} returned unexpected response (missing 'event' dict)"
         )
     state = _event_state(response)
     if state not in _VALID_EVENT_STATES:
-        raise FatsWishReadError(
+        raise FatesWishReadError(
             f"{action} returned unexpected response (invalid 'event.state')"
         )
     if "totalSpins" in event and event.get("totalSpins") is not None:
@@ -163,7 +163,7 @@ def _validate_event_state(response: dict[str, Any], action: str) -> str:
 def _validate_reward(value: Any, *, action: str, field_name: str) -> None:
     """``{"<category>": {"<id>": <amount>}}`` 形式の報酬を検証する。"""
     if not isinstance(value, dict):
-        raise FatsWishReadError(
+        raise FatesWishReadError(
             f"{action} returned unexpected response (invalid '{field_name}')"
         )
     for category, items in value.items():
@@ -172,26 +172,26 @@ def _validate_reward(value: Any, *, action: str, field_name: str) -> None:
             or category.strip() == ""
             or not isinstance(items, dict)
         ):
-            raise FatsWishReadError(
+            raise FatesWishReadError(
                 f"{action} returned unexpected response (invalid '{field_name}')"
             )
         for item_id, amount in items.items():
             if not isinstance(item_id, str) or item_id.strip() == "":
-                raise FatsWishReadError(
+                raise FatesWishReadError(
                     f"{action} returned unexpected response (invalid '{field_name}')"
                 )
             if isinstance(amount, bool) or not isinstance(amount, (int, str)):
-                raise FatsWishReadError(
+                raise FatesWishReadError(
                     f"{action} returned unexpected response (invalid '{field_name}')"
                 )
             try:
                 parsed = int(amount)
             except (TypeError, ValueError):
-                raise FatsWishReadError(
+                raise FatesWishReadError(
                     f"{action} returned unexpected response (invalid '{field_name}')"
                 ) from None
             if parsed < 0:
-                raise FatsWishReadError(
+                raise FatesWishReadError(
                     f"{action} returned unexpected response (invalid '{field_name}')"
                 )
 
@@ -206,12 +206,12 @@ def _validate_super_result(
     super_result = response.get("superGameResult")
     if super_result is None:
         if required:
-            raise FatsWishReadError(
+            raise FatesWishReadError(
                 f"{action} returned unexpected response (missing 'superGameResult')"
             )
         return None
     if not isinstance(super_result, dict):
-        raise FatsWishReadError(
+        raise FatesWishReadError(
             f"{action} returned unexpected response (invalid 'superGameResult')"
         )
     result_type = super_result.get("type")
@@ -220,7 +220,7 @@ def _validate_super_result(
         or result_type == ""
         or result_type != result_type.strip()
     ):
-        raise FatsWishReadError(
+        raise FatesWishReadError(
             f"{action} returned unexpected response (invalid 'superGameResult.type')"
         )
     received = super_result.get("receivedReward")
@@ -233,18 +233,18 @@ def _validate_super_result(
     return super_result
 
 
-def fetch_fats_wish_state(client: HWClient) -> dict[str, Any]:
+def fetch_fates_wish_state(client: HWClient) -> dict[str, Any]:
     """``wheelOfFortune_getState`` を呼び、検証済みの ``response`` dict を返す。
 
     Raises:
         HWAuthError: 認証エラー（握りつぶさず再送出）
-        FatsWishReadError: 通信・API エラー、または予期しないレスポンス形式
+        FatesWishReadError: 通信・API エラー、または予期しないレスポンス形式
     """
     action = "wheelOfFortune_getState"
     res = _send(client, ApiAction.WHEEL_OF_FORTUNE_GET_STATE)
-    raise_if_unexpected(res, action, FatsWishReadError)
+    raise_if_unexpected(res, action, FatesWishReadError)
     if not res.is_success:
-        raise FatsWishReadError(f"{action} failed ({response_error_name(res)})")
+        raise FatesWishReadError(f"{action} failed ({response_error_name(res)})")
     response = _response_from_detail(res.detail, action)
     _validate_event_state(response, action)
     _validate_balances(response, action)
@@ -259,24 +259,24 @@ def fetch_super_prizes(client: HWClient) -> dict[str, Any]:
     """
     action = "wheelOfFortune_getSuperPrizes"
     res = _send(client, ApiAction.WHEEL_OF_FORTUNE_GET_SUPER_PRIZES)
-    raise_if_unexpected(res, action, FatsWishReadError)
+    raise_if_unexpected(res, action, FatesWishReadError)
     if not res.is_success:
-        raise FatsWishReadError(f"{action} failed ({response_error_name(res)})")
+        raise FatesWishReadError(f"{action} failed ({response_error_name(res)})")
     response = _response_from_detail(res.detail, action)
     entries = response.get("entries")
     if not isinstance(entries, list):
-        raise FatsWishReadError(
+        raise FatesWishReadError(
             f"{action} returned unexpected response (invalid 'entries')"
         )
     for entry in entries:
         if not isinstance(entry, dict):
-            raise FatsWishReadError(
+            raise FatesWishReadError(
                 f"{action} returned unexpected response (invalid 'entries')"
             )
     return response
 
 
-def _collect_spin_rewards(result: FatsWishResult, response: dict[str, Any]) -> None:
+def _collect_spin_rewards(result: FatesWishResult, response: dict[str, Any]) -> None:
     """spin 応答の ``spinResults``（その spin 分）を報酬集計に加える。"""
     spin_results = response.get("spinResults")
     if not isinstance(spin_results, list):
@@ -288,7 +288,7 @@ def _collect_spin_rewards(result: FatsWishResult, response: dict[str, Any]) -> N
 
 def _run_choose_loop(
     client: HWClient,
-    result: FatsWishResult,
+    result: FatesWishResult,
     prefix: str,
     expected_balance: int,
 ) -> dict[str, Any] | None:
@@ -298,7 +298,7 @@ def _run_choose_loop(
     ``event.state == "idle"`` かつ ``superGameResult.type != "continued"`` に
     なったら最終結果の ``receivedReward`` dict を返す。報酬は呼び出し側が
     ゲーム完了確認後に集計する。すべての ERROR（``NotEnough`` を含む）は失敗
-    計上して None、UNEXPECTED は ``FatsWishReadError`` を送出する。
+    計上して None、UNEXPECTED は ``FatesWishReadError`` を送出する。
     各 choose 応答で ``superGameTicketBalance`` が ``expected_balance`` から
     変化していれば失敗計上して None を返す。
     """
@@ -310,7 +310,7 @@ def _run_choose_loop(
             {"choice": SUPER_GAME_CHOICE},
             max_retries=0,
         )
-        raise_if_unexpected(res, action, FatsWishReadError)
+        raise_if_unexpected(res, action, FatesWishReadError)
         if not res.is_success:
             error_name = response_error_name(res)
             result.last_error = error_name
@@ -347,7 +347,7 @@ def _run_choose_loop(
     return None
 
 
-def _finish_choosing(client: HWClient, result: FatsWishResult, prefix: str) -> bool:
+def _finish_choosing(client: HWClient, result: FatesWishResult, prefix: str) -> bool:
     """進行中の ``choosing`` を完了させ、1 ゲーム分を計上する。
 
     選択開始時の ``superGameTicketBalance`` を記録し、選択中のすべての応答で
@@ -366,7 +366,7 @@ def _finish_choosing(client: HWClient, result: FatsWishResult, prefix: str) -> b
     return True
 
 
-def _apply_state(result: FatsWishResult, response: dict[str, Any]) -> None:
+def _apply_state(result: FatesWishResult, response: dict[str, Any]) -> None:
     """応答に含まれる状態・残高を result に反映する。"""
     event = response.get("event")
     if isinstance(event, dict):
@@ -397,7 +397,7 @@ def _format_reward_dict(rewards: dict[str, int]) -> str:
     )
 
 
-def _print_state(result: FatsWishResult, prefix: str) -> None:
+def _print_state(result: FatesWishResult, prefix: str) -> None:
     print(
         f"{Emojis.INFO}{prefix}State: {result.event_state or '-'} "
         f"(total spins: {result.total_spins if result.total_spins is not None else '-'}) | "
@@ -435,19 +435,19 @@ def _validate_choose_response(response: dict[str, Any], action: str) -> str:
     result_type = str(super_result["type"])
     if result_type == "continued":
         if state != "choosing":
-            raise FatsWishReadError(
+            raise FatesWishReadError(
                 f"{action} returned unexpected response "
                 "(superGameResult.type is 'continued' while event.state is not 'choosing')"
             )
     else:
         if state != "idle":
-            raise FatsWishReadError(
+            raise FatesWishReadError(
                 f"{action} returned unexpected response "
                 "(superGameResult.type is not 'continued' "
                 "while event.state is not 'idle')"
             )
         if not isinstance(super_result.get("receivedReward"), dict):
-            raise FatsWishReadError(
+            raise FatesWishReadError(
                 f"{action} returned unexpected response "
                 "(missing 'superGameResult.receivedReward')"
             )
@@ -455,7 +455,7 @@ def _validate_choose_response(response: dict[str, Any], action: str) -> str:
 
 
 def _record_invalid_start_super_game_balance(
-    result: FatsWishResult, prefix: str, action: str
+    result: FatesWishResult, prefix: str, action: str
 ) -> bool:
     result.failed += 1
     result.last_error = "superGameTicketBalance did not decrease by 1"
@@ -468,7 +468,7 @@ def _record_invalid_start_super_game_balance(
 
 
 def _record_changed_super_game_balance_during_choosing(
-    result: FatsWishResult, prefix: str
+    result: FatesWishResult, prefix: str
 ) -> bool:
     result.failed += 1
     result.last_error = "superGameTicketBalance changed during choosing"
@@ -480,7 +480,7 @@ def _record_changed_super_game_balance_during_choosing(
     return False
 
 
-def _start_super_game(client: HWClient, result: FatsWishResult, prefix: str) -> bool:
+def _start_super_game(client: HWClient, result: FatesWishResult, prefix: str) -> bool:
     """1 回の Treasure of Fate を開始し、choosing を最後まで選択する。
 
     開始応答の ``event.state`` は ``choosing`` を要求し、開始で
@@ -490,7 +490,7 @@ def _start_super_game(client: HWClient, result: FatsWishResult, prefix: str) -> 
     action = "wheelOfFortune_startSuperGame"
     balance_before = result.super_game_ticket_balance or 0
     res = _send(client, ApiAction.WHEEL_OF_FORTUNE_START_SUPER_GAME, max_retries=0)
-    raise_if_unexpected(res, action, FatsWishReadError)
+    raise_if_unexpected(res, action, FatesWishReadError)
     if not res.is_success:
         error_name = response_error_name(res)
         result.last_error = error_name
@@ -510,7 +510,7 @@ def _start_super_game(client: HWClient, result: FatsWishResult, prefix: str) -> 
     response = _response_from_detail(res.detail, action)
     state = _validate_event_state(response, action)
     if state != "choosing":
-        raise FatsWishReadError(
+        raise FatesWishReadError(
             f"{action} returned unexpected response "
             f"(event.state is not 'choosing': {state!r})"
         )
@@ -539,16 +539,16 @@ def _validate_spin_response(response: dict[str, Any], action: str) -> None:
     _validate_super_result(response, action, required=False)
     spin_results = response.get("spinResults")
     if not isinstance(spin_results, list):
-        raise FatsWishReadError(
+        raise FatesWishReadError(
             f"{action} returned unexpected response (invalid 'spinResults')"
         )
     for entry in spin_results:
         if not isinstance(entry, dict):
-            raise FatsWishReadError(
+            raise FatesWishReadError(
                 f"{action} returned unexpected response (invalid 'spinResults')"
             )
         if not isinstance(entry.get("reward"), dict):
-            raise FatsWishReadError(
+            raise FatesWishReadError(
                 f"{action} returned unexpected response (invalid 'spinResults.reward')"
             )
         _validate_reward(
@@ -558,7 +558,7 @@ def _validate_spin_response(response: dict[str, Any], action: str) -> None:
         )
 
 
-def _spin_all(client: HWClient, result: FatsWishResult, prefix: str) -> bool:
+def _spin_all(client: HWClient, result: FatesWishResult, prefix: str) -> bool:
     """Wish Coin が残っているだけ spin する（10 個以上なら 10 個ずつ、残りは 1 個ずつ）。
 
     spin 応答で ``event.state == "choosing"`` になった場合は、その場で spin を
@@ -589,7 +589,7 @@ def _spin_all(client: HWClient, result: FatsWishResult, prefix: str) -> bool:
             max_retries=0,
         )
         result.spin_requests += 1
-        raise_if_unexpected(res, action, FatsWishReadError)
+        raise_if_unexpected(res, action, FatesWishReadError)
         if not res.is_success:
             error_name = response_error_name(res)
             result.last_error = error_name
@@ -629,8 +629,8 @@ def _spin_all(client: HWClient, result: FatsWishResult, prefix: str) -> bool:
             return True
 
 
-def _print_summary(result: FatsWishResult, prefix: str) -> None:
-    print(f"\n{Emojis.FINISH}{prefix}--- Fats Wish Results Summary ---", flush=True)
+def _print_summary(result: FatesWishResult, prefix: str) -> None:
+    print(f"\n{Emojis.FINISH}{prefix}--- Fate's Wish Results Summary ---", flush=True)
     print(
         f"  {Emojis.SUCCESS}{prefix}Spins: {result.spins} coin(s) "
         f"in {result.spin_requests} request(s)",
@@ -660,11 +660,11 @@ def _print_summary(result: FatsWishResult, prefix: str) -> None:
         print(f"  {Emojis.INFO}{prefix}Stopped: {result.last_error}", flush=True)
 
 
-def run_fats_wish(
+def run_fates_wish(
     client: HWClient,
     dry_run: bool = False,
     account_alias: str | None = None,
-) -> FatsWishResult:
+) -> FatesWishResult:
     """Wish Coin をすべて spin し、Vault of Fate をすべて Treasure of Fate で使う。
 
     - ``dry_run``: ``wheelOfFortune_getState`` と ``wheelOfFortune_getSuperPrizes``
@@ -683,19 +683,19 @@ def run_fats_wish(
 
     Raises:
         HWAuthError: 認証エラー（握りつぶさず再送出）。
-        FatsWishReadError:
+        FatesWishReadError:
             ``wheelOfFortune_spin`` / ``wheelOfFortune_startSuperGame`` /
             ``wheelOfFortune_chooseSuperGame`` の通信・パース・検証失敗。
     """
     prefix = f"[{account_alias}] " if account_alias else ""
-    result = FatsWishResult()
+    result = FatesWishResult()
 
-    print(f"\n{Emojis.STEP}{prefix}--- Fetching Fats Wish state ---", flush=True)
+    print(f"\n{Emojis.STEP}{prefix}--- Fetching Fate's Wish state ---", flush=True)
     try:
-        state_response = fetch_fats_wish_state(client)
-    except FatsWishReadError as exc:
+        state_response = fetch_fates_wish_state(client)
+    except FatesWishReadError as exc:
         print(
-            f"{Emojis.ERROR}{prefix}Error: Failed to fetch Fats Wish state. {exc}",
+            f"{Emojis.ERROR}{prefix}Error: Failed to fetch Fate's Wish state. {exc}",
             flush=True,
         )
         result.error = str(exc)
@@ -707,7 +707,7 @@ def run_fats_wish(
 
     try:
         prizes_response = fetch_super_prizes(client)
-    except FatsWishReadError as exc:
+    except FatesWishReadError as exc:
         print(f"{Emojis.WARNING}{prefix}Failed to fetch super prizes: {exc}", flush=True)
     else:
         result.super_prizes = list(prizes_response["entries"])

@@ -37,7 +37,7 @@ positional arguments:
     asgard-shop         Asgard Guild Raid shop operations (Osh / Maestro weeks)
     asgard-raid         Asgard Guild Raid boss battles (register 5 teams per boss and run them)
     seers-game          Play Seer's Game until coins run out
-    fats-wish           Spin all Wish Coins and play all Treasure of Fate games
+    fates-wish          Spin all Wish Coins and play all Treasure of Fate games
     invasion            Clear Invasion chapter 1 (emblems, stall shop, boss battles)
     power-tournament    Show the Power Tournament group top and claim available rewards
     arena               Arena operations (status/top/plan/auto/target-watch/find-
@@ -661,10 +661,10 @@ examples:
   hw-genie seers-game -a Alice --pick 2 --max-games 3
 ```
 
-## `hw-genie fats-wish`
+## `hw-genie fates-wish`
 
 ```text
-usage: hw-genie fats-wish [-h] [--dry-run] [--account ACCOUNT] [--debug] [--quiet]
+usage: hw-genie fates-wish [-h] [--dry-run] [--account ACCOUNT] [--debug] [--quiet]
 
 Spin all Wish Coins (up to 10 per request) and complete all Treasure of Fate games. --dry-run only
 shows state and balances.
@@ -684,8 +684,8 @@ common options:
                         --debug is also given)
 
 examples:
-  hw-genie fats-wish -a Alice --dry-run
-  hw-genie fats-wish -a Alice
+  hw-genie fates-wish -a Alice --dry-run
+  hw-genie fates-wish -a Alice
 ```
 
 ## `hw-genie invasion`
@@ -2335,7 +2335,7 @@ positional arguments:
     consumable          Consume registered consumables for each account
     toe                 Titan Arena tier clear for each account
     seers-game          Play Seer's Game for each account until coins run out
-    fats-wish           Spin all Wish Coins and play all Treasure of Fate games for each account
+    fates-wish          Spin all Wish Coins and play all Treasure of Fate games for each account
     invasion            Clear Invasion chapter 1 for each account
     power-tournament    Power Tournament status and claimable rewards for each account
     web-gift            Show pending Web Gift links for each account
@@ -2666,11 +2666,11 @@ examples:
   hw-genie multi seers-game Alice --pick 2 --max-games 3
 ```
 
-## `hw-genie multi fats-wish`
+## `hw-genie multi fates-wish`
 
 ```text
-usage: hw-genie multi fats-wish [-h] [--dry-run] [--parallel PARALLEL] [--debug] [--quiet]
-                                [accounts ...]
+usage: hw-genie multi fates-wish [-h] [--dry-run] [--parallel PARALLEL] [--debug] [--quiet]
+                                 [accounts ...]
 
 Spin all Wish Coins (up to 10 per request) and complete all Treasure of Fate games for each selected
 account. --dry-run only shows state and balances.
@@ -2694,8 +2694,8 @@ common options:
                         --debug is also given)
 
 examples:
-  hw-genie multi fats-wish --dry-run
-  hw-genie multi fats-wish Alice
+  hw-genie multi fates-wish --dry-run
+  hw-genie multi fates-wish Alice
 ```
 
 ## `hw-genie multi invasion`

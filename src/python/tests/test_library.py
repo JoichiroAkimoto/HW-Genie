@@ -600,8 +600,8 @@ def test_resync_saved_files_rejects_locale_change_without_files():
         sync_library(locale="ja")
 
 
-def test_runner_and_fats_wish_reward_labels_resolve_cached_names():
-    from hw_genie.commands.fats_wish import _format_reward_dict
+def test_runner_and_fates_wish_reward_labels_resolve_cached_names():
+    from hw_genie.commands.fates_wish import _format_reward_dict
     from hw_genie.runner import _reward_note_lines
 
     _seed_cache()
@@ -752,6 +752,17 @@ def test_http_get_wraps_http_error(monkeypatch):
 
     monkeypatch.setattr(library.requests, "get", lambda *args, **kwargs: ErrorResponse(b""))
     with pytest.raises(LibraryError, match="failed to fetch"):
+        library._http_get("https://cdn.example.test/lib/index.json.gz")
+
+
+def test_http_get_hints_outdated_url_on_403(monkeypatch):
+    class ForbiddenResponse(_FakeResponse):
+        def raise_for_status(self) -> None:
+            response = MagicMock(status_code=403)
+            raise library.requests.HTTPError("403 Client Error", response=response)
+
+    monkeypatch.setattr(library.requests, "get", lambda *args, **kwargs: ForbiddenResponse(b""))
+    with pytest.raises(LibraryError, match="NXFlashVars.index_url"):
         library._http_get("https://cdn.example.test/lib/index.json.gz")
 
 

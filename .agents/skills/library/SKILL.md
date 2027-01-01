@@ -22,7 +22,7 @@ description: HW-Genie の Library ID（アイテム・ヒーロー・スキル�
    uv run hw-genie library status --json
    ```
 4. **表示への反映**: キャッシュから名称を解決するのは次の表示です。未登録・未取得 ID は `libId N` 等の ID 表示にフォールバックします（コマンド引数として再利用する `--heroes` 等の ID 出力は除く）。
-   - `inventory` / `inventory --all`、`consumable run` の報酬（`category:id` を名称化）、`quests` 等の報酬（`format_reward`）、`fats-wish` / `seers-game` の報酬
+   - `inventory` / `inventory --all`、`consumable run` の報酬（`category:id` を名称化）、`quests` 等の報酬（`format_reward`）、`fates-wish` / `seers-game` の報酬
    - ショッピング購入ログ（`hero-shopping` / `consumable` / `multi daily` のコンパクト集計 / runner の reward note）
    - `skill status` / `skill up` / `multi skill-up` のヒーロー・スキル表示、`element-gift` のヒーロー名・コイン名
    - `hero-raid` / `item-raid` のミッション名、`arena` / `asgard-raid` / `invasion` / `challenge` / `toe` のチーム・防衛編成・hero/pet/banner/favor 表示
