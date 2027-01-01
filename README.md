@@ -78,7 +78,7 @@ uv sync --locked
 ```
 
 - Turso を使う場合（リモート URL 形式の `DATABASE_URL` + `TURSO_REMOTE_ONLY=true`、ローカル `DATABASE_URL` + `TURSO_SYNC_URL` + `TURSO_REMOTE_ONLY=true`、またはローカル `DATABASE_URL` + `TURSO_SYNC_URL` の opt-in レプリカ構成）や、環境変数を `.env` で設定したい場合は `cp .env.example .env` で作成します（`.env` は git 管理外）。plain local SQLite だけなら `.env` なしでも動きます。ホスト実行時は `.env` がシェル環境変数より優先されますが、Docker Compose の `${VAR}` 補間では逆にシェル環境変数が `.env` より優先されるため、Compose 利用時は同じキーをシェルに残さないでください（または `.env` と一致させてください）。Docker Compose で `.env` の値がコンテナへ渡るのは、`docker-compose.yml` の `environment` で `${VAR}` 補間している変数のみです（`HW_GENIE_AUTH_PORT: 8765` のような固定値は `docker-compose.yml` の編集が必要）。`HWGENIE_TZ` 等を追加する場合は `HWGENIE_TZ: ${HWGENIE_TZ:-}` のように補間で追加するか、ホスト直接実行時に `.env` を使ってください。
-- `data/` はリポジトリに含まれるので事前作成は不要です（DB・ログ・セッション等の中身は git 管理外）。
+- `data/` はリポジトリに含まれるので事前作成は不要です。DB・ログ・セッション等のランタイムデータは未追跡（git 管理外）ですが、Library キャッシュの `data/library.json` は git 追跡され checkout に含まれます（更新は手動同期＋差分コミット運用。[Library マスタを同期](#4-library-マスタを同期推奨)）。
 - 既存の `.venv` が古い Python のままの場合は、一度 `.venv` を削除してから `uv sync --locked` を実行してください（`.github/scripts` のテストも含めた同期は[検証](#検証)を参照）。`.python-version`（3.15）は Nix の `python315` と揃えるため minor 固定です。CLI リファレンスの生成・検証は CI と同じ Python 3.15.3 で行います。ローカルで再生成する場合は `uv run --isolated --python 3.15.3 --locked python .github/scripts/generate_cli_reference.py` を実行してください（メインの `.venv` は置き換えません）。生成・検証には Python 3.15.3 が必須で、3.15.3 以外の Python で実行すると exit 2 で失敗します。
 - 手動の curl 認証だけを使う場合は、手順2・3（認証サーバーと Userscript）をスキップし、必要なら手順4の Library 同期を行ってから[認証方法](#認証方法)へ進んでください。
 
@@ -149,7 +149,7 @@ uv run hw-genie library status
 
 - Docker Compose の場合は `docker compose run --rm cli hw-genie library sync ...` で同じ操作ができ、`./data` にキャッシュが保存されます。
 - ゲーム更新で index hash が変わった場合は新しい URL で再実行してください。未同期でも ID 表示で動作します。
-- 取得元は `data/library.json` に保存されるため、URL が有効な間は `uv run hw-genie library sync` だけで再同期できます。更新後は `git diff data/library.json` を確認してコミットしてください。
+- 取得元は `data/library.json` に保存されるため、URL が有効な間は `uv run hw-genie library sync` だけで再同期できます。`data/library.json` は 1 行の minified JSON なので、整形して差分を確認してからコミットしてください（例: `diff -u <(git show HEAD:data/library.json | python3 -m json.tool) <(python3 -m json.tool data/library.json)`）。
 
 ### 5. 動作確認と最初の実行
 
@@ -325,7 +325,7 @@ uv sync --locked
 
 ### worktree での開発
 
-`git worktree` の作業ツリーには `.env` / `.envrc` / `.venv` / `data/` の中身など未追跡・gitignore 対象がありません。そのため Nix / direnv 環境の `uv` や `hw-genie` はそのままでは使えません。worktree のルートで次を実行すると、main worktree の設定を引き継ぎつつ worktree 専用の `.venv` を準備します。
+`git worktree` の作業ツリーには `.env` / `.envrc` / `.venv` / `data/` 内の未追跡・gitignore 対象（DB・ログ・セッション等のランタイムデータ）がありません。一方で `data/library.json` は git 追跡されているため、worktree の checkout にも含まれます（更新は手動同期＋差分コミット運用）。そのため Nix / direnv 環境の `uv` や `hw-genie` はそのままでは使えません。worktree のルートで次を実行すると、main worktree の設定を引き継ぎつつ worktree 専用の `.venv` を準備します。
 
 ```bash
 ./scripts/setup_worktree.sh

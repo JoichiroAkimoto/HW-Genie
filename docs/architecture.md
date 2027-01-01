@@ -22,7 +22,7 @@ flowchart LR
     CMD --> SESSION["core/session_manager.py"]
     CMD --> LIB["core/library.py<br/>Library ID 名称解決"]
     RUN --> LIB
-    LIB --> LCACHE[("data/library.json<br/>ローカルキャッシュ（Turso 同期対象外）")]
+    LIB --> LCACHE[("data/library.json<br/>git 管理キャッシュ（checkout に含まれる・Turso 同期対象外・手動同期＋差分コミット）")]
     CLI -->|"library sync/status"| LIB
     RUN --> SESSION
     CLIENT --> SIGN["core/signing.py"]
@@ -63,7 +63,7 @@ flowchart LR
 | [core/web_gifts.py][web_gifts] | Web Gift リンクの外部ソース取得・正規化・マージ、期限/報酬補完、retention、claim 記録 | `core/database.py`, `requests` |
 | [core/shop.py][shop] / [core/inventory.py][inventory] | ショップ・在庫の取得と解釈の共通ヘルパー | `core/client.py`（`core/inventory.py` は `core/consumables.py` にも依存） |
 | [core/consumables.py][consumables] | consumable の libId → `(名前, メソッド)` 定義レジストリ（名称は `core/library.py` のマスタ優先、レジストリへフォールバック） | `core/library.py`（遅延 import） |
-| [core/library.py][library] | Library ID マスタ（lib / locale JSON）の取得、`data/library.json` キャッシュ、ID→名称解決 | `core/utils.py`（`PKG_ROOT`）, `requests`（HTTP 取得） |
+| [core/library.py][library] | Library ID マスタ（lib / locale JSON）の取得、git 管理する `data/library.json` キャッシュ（手動同期＋差分コミット）、ID→名称解決 | `core/utils.py`（`PKG_ROOT`）, `requests`（HTTP 取得） |
 | [core/utils.py][utils] | 表示幅・色・タイムゾーンなどの表示ユーティリティ、パッケージルート解決（`find_pkg_root` / `PKG_ROOT`） | なし |
 | [core/reload_schedule.py][reload_schedule] | Userscript に返すリロード時刻の計算 | なし |
 | [battle/engine.py][battle_engine] | 戦闘の推定・シミュレーション（ToE の live 対戦用ブリッジ / Invasion の progress 計算 / Playwright エンジンを含む） | `runner.py`（`is_cancelled` の遅延 import により engine ↔ runner は相互依存）。`main.py` / `runner.py` から定数・エンジン取得の import は engine への一方向 |
@@ -108,7 +108,9 @@ flowchart LR
 | Web Gift カタログ・受取結果 | `web_gift` / `web_gift_claim` | `core/web_gifts.py`, `commands/auth_server.py` |
 | 戦闘ログ・チーム構成 | `battle_records` / `battle_comparisons` / `team_configs` / `team_config_heroes` | `core/battle_log.py` |
 | スキーマ版 | `schema_meta` | `core/database.py` |
-| Library ID 名称マスタ | `data/library.json`（Turso 同期対象外のローカルキャッシュ） | `core/library.py`（`hw-genie library sync`） |
+| Library ID 名称マスタ | `data/library.json`（git 追跡され checkout に含まれる。Turso 同期対象外。手動同期＋差分コミット） | `core/library.py`（`hw-genie library sync`） |
+
+`data/` 内の DB・ログ・セッション等のランタイムデータは未追跡（gitignore 対象）ですが、`data/library.json` は git 追跡され checkout に含まれます。Library キャッシュは自動更新せず、必要時に手動で同期して差分をコミットします。
 
 DB の構成、正とレプリカの関係、同期と migration は [DB スキーマ](./db/schema.html) を参照してください。`TURSO_REMOTE_ONLY=true` の真のリモート専用接続では、ローカル DB ファイルやレプリカを持たず、リモート URL 形式の `DATABASE_URL` または `TURSO_SYNC_URL` へ `sqlite+turso_remote` で直接 HTTP 接続します（`TURSO_SYNC_INTERVAL` / `TURSO_SYNC_ON_CONNECT` / `TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` は無視され、`hw-genie sync` は何もせず exit 0、`sync --rebuild` はエラー終了 exit 1）。`TURSO_REMOTE_ONLY` を付けない場合、`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL` による Turso Sync レプリカ構成になり（リモート URL 形式の `DATABASE_URL` は `data/hw_genie.remote.db` の隔離レプリカを checkout ごとに pull）、`TURSO_WRITE_REMOTE=true` で書きを隔離ライターレプリカ（`<stem>.write.db`、例: `data/hw_genie.write.db`）へ分離できます（ローカル `DATABASE_URL` + `TURSO_SYNC_URL` かつ `TURSO_READ_REMOTE` 無効時のみ）。`TURSO_READ_REMOTE=true` では読み書きとも隔離レプリカ（`<stem>.remote.db`、checkout ごとに pull）を使い、リモート URL 形式の `DATABASE_URL` でも読み書きとも同じ隔離レプリカ `<stem>.remote.db` を共有します（これらの構成では `TURSO_WRITE_REMOTE` は効果を持たず、リモート URL では `TURSO_SYNC_URL` も無視されます。README「Turso Sync レプリカの利用」を参照）。
 

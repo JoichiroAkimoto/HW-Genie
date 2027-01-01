@@ -226,7 +226,7 @@ def run_hero_shopping(
         if verbose:
             print(f"{Emojis.INFO}No items to purchase at this time.", flush=True)
         else:
-            print(f"{Emojis.INFO}Shopping: nothing to buy", flush=True)
+            print(f"{Emojis.SHOPPING}Shopping: nothing to buy", flush=True)
     else:
         total_souls_bought = 0
         skipped_shops_due_to_funds = set()

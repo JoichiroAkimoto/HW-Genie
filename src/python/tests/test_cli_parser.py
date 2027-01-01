@@ -328,6 +328,15 @@ def test_fats_wish_alias_only_rewrites_command_and_multi_mode_positions(parser):
     assert args.accounts == ["fats-wish"]
 
 
+def test_fats_wish_alias_after_double_dash_matches_canonical(parser):
+    args = _parse(parser, ["--", "fats-wish"])
+    assert args.command == "fates-wish"
+
+    args = _parse(parser, ["--", "multi", "fats-wish"])
+    assert args.command == "multi"
+    assert args.mode == "fates-wish"
+
+
 def test_multi_mode_defaults(parser):
     assert _parse(parser, ["multi", "daily"]).iterations == 9999
     assert _parse(parser, ["multi", "fats-wish", "Alice", "--dry-run"]).mode == "fates-wish"

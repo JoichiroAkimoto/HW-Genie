@@ -587,6 +587,25 @@ def test_hero_shopping_stops_on_cooperative_cancel(mock_client, mock_sleep, caps
     assert "(cancelled)" in out
 
 
+def test_hero_shopping_compact_nothing_to_buy_uses_shopping_emoji(
+    mock_client, mock_sleep, capsys
+):
+    client, mock_call = mock_client
+    res_all = MagicMock()
+    res_all.is_success = True
+    res_all.detail = {"response": {}}
+    mock_call.side_effect = [res_all]
+
+    results, _ = run_hero_shopping(
+        client, hero_shop_ids=[ShopId.ARENA], verbose=False
+    )
+
+    assert results == []
+    out = capsys.readouterr().out
+    assert "Shopping: nothing to buy" in out
+    assert "🛍️ Shopping: nothing to buy" in out
+
+
 def test_hero_shopping_compact_summary_includes_resolved_item_names(
     mock_client, mock_sleep, capsys
 ):

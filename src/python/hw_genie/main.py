@@ -4262,6 +4262,9 @@ def _normalize_fates_wish_alias(argv: list[str]) -> list[str]:
     i = 0
     while i < len(result):
         tok = result[i]
+        if tok == "--":
+            i += 1
+            continue
         if tok in ("-a", "--account"):
             i += 2
             continue
@@ -6986,7 +6989,7 @@ def main(argv: Iterable[str] | None = None) -> None:
     effective_argv = list(sys.argv[1:]) if argv is None else list(argv)
     args = parser.parse_args(effective_argv)
     _normalize_parsed_args(args)
-    args._cli_argv = effective_argv
+    args._cli_argv = _normalize_fates_wish_alias(effective_argv)
     if not getattr(args, "command", None):
         parser.print_help()
         sys.exit(0)

@@ -1793,6 +1793,50 @@ def test_cmd_multi_rerun_line_for_failed_account(monkeypatch, capsys):
     assert "Alice" not in rerun
 
 
+def test_main_old_fats_wish_alias_rerun_line_uses_normalized_argv(
+    monkeypatch, capsys
+):
+    """旧 fats-wish エイリアス実行でも再実行コマンドは正式名で表示される。"""
+    from hw_genie import main as main_mod
+    from hw_genie.core import database as db_mod
+
+    captured = {}
+
+    def fake_cmd_multi(args):
+        captured["argv"] = list(args._cli_argv)
+        captured["mode"] = args.mode
+        main_mod._print_failed_accounts(
+            args,
+            [{"account": "Alice", "ok": True}, {"account": "Bob", "ok": False}],
+        )
+
+    orig_build = main_mod._build_parser
+
+    def build_with_fake_multi():
+        parser = orig_build()
+        multi_parser = main_mod._subparser_choices(parser)["multi"]
+        multi_parser.set_defaults(func=fake_cmd_multi)
+        for leaf in main_mod._subparser_choices(multi_parser).values():
+            leaf.set_defaults(func=fake_cmd_multi)
+        return parser
+
+    monkeypatch.setattr(main_mod, "_build_parser", build_with_fake_multi)
+    monkeypatch.setattr(main_mod, "setup_logging", lambda *a, **k: None)
+    monkeypatch.setattr(main_mod, "set_quiet", lambda *a, **k: None)
+    monkeypatch.setattr(db_mod, "ensure_env_loaded", lambda: None)
+    monkeypatch.setattr(db_mod, "init_db", lambda *a, **k: None)
+    monkeypatch.setattr(db_mod, "install_token_masking_filter", lambda: None)
+
+    main_mod.main(["multi", "fats-wish", "Alice", "Bob"])
+
+    assert captured == {
+        "argv": ["multi", "fates-wish", "Alice", "Bob"],
+        "mode": "fates-wish",
+    }
+    out = capsys.readouterr().out
+    assert "Rerun failed account(s): hw-genie multi fates-wish Bob" in out
+
+
 @pytest.mark.usefixtures("bypass_multi_preflight")
 def test_cmd_multi_rerun_line_keeps_option_value_named_like_account(monkeypatch, capsys):
     """--team の値と同名アカウントがあっても値だけが残りアカウントは除去される。"""
