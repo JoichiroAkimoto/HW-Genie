@@ -15,6 +15,29 @@ import {
 const API_URL = "https://heroes-wb.nextersglobal.com/api/";
 const PAGE_URL = "https://www.hero-wars.com/";
 
+// [文字, URLSearchParams での percent-encoding 後の長さ]
+const URL_ENCODED_LENGTH_CASES = [
+  [" ", 1],
+  ["*", 1],
+  ["-", 1],
+  [".", 1],
+  ["_", 1],
+  ["~", 3],
+  ["!", 3],
+  ["'", 3],
+  ["(", 3],
+  [")", 3],
+  ["+", 3],
+  ["&", 3],
+  ["=", 3],
+  ["%", 3],
+  ["\u007f", 3],
+  ["é", 6],
+  ["あ", 9],
+  ["😀", 12],
+  ["\uD800", 9],
+];
+
 class NativeXHR {
   constructor() {
     this._headers = {};
@@ -862,6 +885,225 @@ test("request body capture rejects huge URLSearchParams without serializing them
     "x=" + "b".repeat(MAX_CAPTURED_REQUEST_BODY_BYTES - 2),
   );
   assert.strictEqual(xhr._sentBody, withinLimit);
+});
+
+test("URLSearchParams capture streams multibyte percent-encoded length without serializing oversized bodies", () => {
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+  const xhr = new XHRClass();
+
+  const hugeMultibyte = new URLSearchParams();
+  hugeMultibyte.append("x", "あ".repeat(25000));
+  let hugeToStringCalls = 0;
+  hugeMultibyte.toString = () => {
+    hugeToStringCalls += 1;
+    throw new Error("must not serialize oversized multibyte URLSearchParams");
+  };
+  xhr.open("POST", API_URL);
+  xhr.send(hugeMultibyte);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[0].body, null);
+  assert.strictEqual(hugeToStringCalls, 0);
+  assert.strictEqual(xhr._sentBody, hugeMultibyte);
+
+  const encodedCharsPerChar = 9;
+  const fitsCount = Math.floor(
+    (MAX_CAPTURED_REQUEST_BODY_BYTES - 2) / encodedCharsPerChar,
+  );
+  const within = new URLSearchParams();
+  within.append("x", "あ".repeat(fitsCount));
+  xhr.open("POST", API_URL);
+  xhr.send(within);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[1].body, within.toString());
+  assert.strictEqual(xhr._sentBody, within);
+
+  const overByOne = new URLSearchParams();
+  overByOne.append("x", "あ".repeat(fitsCount + 1));
+  let overToStringCalls = 0;
+  overByOne.toString = () => {
+    overToStringCalls += 1;
+    throw new Error("must not serialize URLSearchParams over byte limit");
+  };
+  xhr.open("POST", API_URL);
+  xhr.send(overByOne);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[2].body, null);
+  assert.strictEqual(overToStringCalls, 0);
+  assert.strictEqual(xhr._sentBody, overByOne);
+});
+
+test("URLSearchParams capture enforces the exact byte limit at every encoded character length", () => {
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+  const xhr = new XHRClass();
+
+  for (const [char, encodedLength] of URL_ENCODED_LENGTH_CASES) {
+    // "x=" is 2 bytes; pad with safe ASCII to land exactly on the limit.
+    const paddingForLimit = MAX_CAPTURED_REQUEST_BODY_BYTES - 2 - encodedLength;
+    const atLimit = new URLSearchParams();
+    atLimit.append("x", char + "a".repeat(paddingForLimit));
+    const expectedAtLimit = atLimit.toString();
+    assert.strictEqual(
+      expectedAtLimit.length,
+      MAX_CAPTURED_REQUEST_BODY_BYTES,
+      `unexpected URLSearchParams encoding length for ${JSON.stringify(char)}`,
+    );
+
+    xhr.open("POST", API_URL);
+    xhr.send(atLimit);
+    xhr.status = 200;
+    xhr.responseText = "{}";
+    xhr.fire("load");
+    assert.strictEqual(
+      infos[infos.length - 1].body,
+      expectedAtLimit,
+      `body at limit should be captured for ${JSON.stringify(char)}`,
+    );
+    assert.strictEqual(xhr._sentBody, atLimit);
+
+    const overLimit = new URLSearchParams();
+    overLimit.append("x", char + "a".repeat(paddingForLimit + 1));
+    assert.strictEqual(
+      overLimit.toString().length,
+      MAX_CAPTURED_REQUEST_BODY_BYTES + 1,
+    );
+    let overLimitToStringCalls = 0;
+    overLimit.toString = () => {
+      overLimitToStringCalls += 1;
+      throw new Error("must not serialize URLSearchParams over byte limit");
+    };
+
+    xhr.open("POST", API_URL);
+    xhr.send(overLimit);
+    xhr.status = 200;
+    xhr.responseText = "{}";
+    xhr.fire("load");
+    assert.strictEqual(
+      infos[infos.length - 1].body,
+      null,
+      `body over limit should be rejected for ${JSON.stringify(char)}`,
+    );
+    assert.strictEqual(overLimitToStringCalls, 0);
+    assert.strictEqual(xhr._sentBody, overLimit);
+  }
+});
+
+test("URLSearchParams capture enforces exact byte limits for multiple entries and long names", () => {
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+  const xhr = new XHRClass();
+
+  const sendAndCapture = (params) => {
+    const index = infos.length;
+    xhr.open("POST", API_URL);
+    xhr.send(params);
+    xhr.status = 200;
+    xhr.responseText = "{}";
+    xhr.fire("load");
+    assert.strictEqual(infos.length, index + 1);
+    assert.strictEqual(xhr._sentBody, params);
+    return infos[index].body;
+  };
+
+  const assertRejectedWithoutSerializing = (params) => {
+    assert.strictEqual(
+      params.toString().length,
+      MAX_CAPTURED_REQUEST_BODY_BYTES + 1,
+    );
+    let toStringCalls = 0;
+    params.toString = () => {
+      toStringCalls += 1;
+      throw new Error("must not serialize URLSearchParams over byte limit");
+    };
+    assert.strictEqual(sendAndCapture(params), null);
+    assert.strictEqual(toStringCalls, 0);
+  };
+
+  // 空でない name/value 2 組: "alpha=" + "&beta=" = 12 バイトの固定長。
+  const twoEntriesFixedLength = 12;
+  const remaining = MAX_CAPTURED_REQUEST_BODY_BYTES - twoEntriesFixedLength;
+  const firstValueLength = Math.floor(remaining / 2);
+  const secondValueLength = remaining - firstValueLength;
+  const twoEntries = new URLSearchParams();
+  twoEntries.append("alpha", "b".repeat(firstValueLength));
+  twoEntries.append("beta", "c".repeat(secondValueLength));
+  const twoEntriesSerialized = twoEntries.toString();
+  assert.strictEqual(
+    twoEntriesSerialized.length,
+    MAX_CAPTURED_REQUEST_BODY_BYTES,
+  );
+  assert.strictEqual(sendAndCapture(twoEntries), twoEntriesSerialized);
+
+  const overTwoEntries = new URLSearchParams();
+  overTwoEntries.append("alpha", "b".repeat(firstValueLength + 1));
+  overTwoEntries.append("beta", "c".repeat(secondValueLength));
+  assertRejectedWithoutSerializing(overTwoEntries);
+
+  // 空 name / 空 value を含む組: "=" + "&k=v" + "&=" = 7 バイトの固定長。
+  const emptyPartsFixedLength = 7;
+  const padLength =
+    MAX_CAPTURED_REQUEST_BODY_BYTES - emptyPartsFixedLength;
+  const emptyParts = new URLSearchParams();
+  emptyParts.append("", "");
+  emptyParts.append("k", "v");
+  emptyParts.append("", "a".repeat(padLength));
+  const emptyPartsSerialized = emptyParts.toString();
+  assert.strictEqual(
+    emptyPartsSerialized.length,
+    MAX_CAPTURED_REQUEST_BODY_BYTES,
+  );
+  assert.strictEqual(sendAndCapture(emptyParts), emptyPartsSerialized);
+
+  const overEmptyParts = new URLSearchParams();
+  overEmptyParts.append("", "");
+  overEmptyParts.append("k", "v");
+  overEmptyParts.append("", "a".repeat(padLength + 1));
+  assertRejectedWithoutSerializing(overEmptyParts);
+
+  // 長い name + 空 value: name 長 = 上限で "=" を足すと MAX+1 になる境界。
+  const longNameOver = new URLSearchParams();
+  longNameOver.append("n".repeat(MAX_CAPTURED_REQUEST_BODY_BYTES), "");
+  assertRejectedWithoutSerializing(longNameOver);
+
+  const longNameAtLimit = new URLSearchParams();
+  longNameAtLimit.append("n".repeat(MAX_CAPTURED_REQUEST_BODY_BYTES - 1), "");
+  const longNameAtLimitSerialized = longNameAtLimit.toString();
+  assert.strictEqual(
+    longNameAtLimitSerialized.length,
+    MAX_CAPTURED_REQUEST_BODY_BYTES,
+  );
+  assert.strictEqual(
+    sendAndCapture(longNameAtLimit),
+    longNameAtLimitSerialized,
+  );
 });
 
 test("request body byte limit counts UTF-8 bytes without TextEncoder", () => {

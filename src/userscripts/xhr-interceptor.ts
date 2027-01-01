@@ -71,18 +71,74 @@ function utf8ByteLengthExceeds(text: string, limit: number): boolean {
   return false;
 }
 
-function urlSearchParamsLowerBoundExceeds(
+function isUrlEncodedSafeAsciiByte(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    code === 0x2a ||
+    code === 0x2d ||
+    code === 0x2e ||
+    code === 0x5f
+  );
+}
+
+/**
+ * Consume the URLSearchParams-serialized length of ``text`` from ``remaining``.
+ * Returns the remaining budget, or -1 once the encoded length exceeds it.
+ */
+function consumeUrlEncodedLength(text: string, remaining: number): number {
+  let left = remaining;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    let encodedLength: number;
+    if (code < 0x80) {
+      encodedLength =
+        code === 0x20 || isUrlEncodedSafeAsciiByte(code) ? 1 : 3;
+    } else {
+      // URLSearchParams exposes USVString values (lone surrogates are already
+      // U+FFFD), but keep the defensive fallback for other iterables/callers.
+      let codePoint = code;
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          codePoint =
+            0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+          i += 1;
+        } else {
+          codePoint = 0xfffd;
+        }
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        codePoint = 0xfffd;
+      }
+      const utf8Bytes =
+        codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
+      encodedLength = utf8Bytes * 3;
+    }
+    left -= encodedLength;
+    if (left < 0) return -1;
+  }
+  return left;
+}
+
+function urlSearchParamsSerializedExceeds(
   params: URLSearchParams,
   limit: number,
 ): boolean {
-  // Serialized URLSearchParams is ASCII (percent-encoded), and each encoded
-  // name/value is at least as long as its decoded string plus "=" and "&".
-  let lowerBound = 0;
-  let entries = 0;
+  let remaining = limit;
+  let first = true;
   for (const [name, value] of params) {
-    lowerBound += (entries === 0 ? 0 : 1) + name.length + value.length + 1;
-    if (lowerBound > limit) return true;
-    entries += 1;
+    if (!first) {
+      remaining -= 1;
+      if (remaining < 0) return true;
+    }
+    remaining = consumeUrlEncodedLength(name, remaining);
+    if (remaining < 0) return true;
+    remaining -= 1;
+    if (remaining < 0) return true;
+    remaining = consumeUrlEncodedLength(value, remaining);
+    if (remaining < 0) return true;
+    first = false;
   }
   return false;
 }
@@ -93,7 +149,7 @@ function captureRequestBody(body: unknown): string | null {
     text = body;
   } else if (body instanceof URLSearchParams) {
     if (
-      urlSearchParamsLowerBoundExceeds(body, MAX_CAPTURED_REQUEST_BODY_BYTES)
+      urlSearchParamsSerializedExceeds(body, MAX_CAPTURED_REQUEST_BODY_BYTES)
     ) {
       return null;
     }

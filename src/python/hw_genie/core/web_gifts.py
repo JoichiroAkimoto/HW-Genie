@@ -186,17 +186,17 @@ def _with_nx_source(url: str, platform: str, *, default_nx_source: str) -> str:
 
     A URL whose only marker is a single non-empty ``nx_source`` is returned
     unchanged. Blank or duplicate top-level ``nx_source`` parameters are
-    normalized, and for Facebook URLs an empty/whitespace ``payload``
-    ``nx_source`` is replaced with the chosen marker. A non-empty ``payload``
-    marker takes precedence so top-level duplicates are removed while the
-    order of the other query parameters is preserved.
+    normalized in place (the first ``nx_source`` position is preserved), and
+    for Facebook URLs an empty/whitespace ``payload`` ``nx_source`` is
+    replaced with the chosen marker. A non-empty ``payload`` marker takes
+    precedence so top-level duplicates are removed while the order of the
+    other query parameters is preserved.
     """
     platform_key = str(platform).strip().lower()
     parsed = urllib.parse.urlparse(url)
     raw_segments = parsed.query.split("&") if parsed.query else []
 
     top_values: list[str] = []
-    has_top_nx = False
     payload_entries: list[tuple[int, str, dict[str, Any]]] = []
     payload_nx_values: list[Any] = []
 
@@ -204,7 +204,6 @@ def _with_nx_source(url: str, platform: str, *, default_nx_source: str) -> str:
         key_raw, sep, raw_value = segment.partition("=")
         key = urllib.parse.unquote_plus(key_raw)
         if key == "nx_source":
-            has_top_nx = True
             top_values.append(
                 urllib.parse.unquote_plus(raw_value) if sep else ""
             )
@@ -264,10 +263,19 @@ def _with_nx_source(url: str, platform: str, *, default_nx_source: str) -> str:
         add_top_marker = top_marker or default_nx_source
 
     rebuilt: list[str] = []
+    marker = (
+        urllib.parse.urlencode({"nx_source": add_top_marker})
+        if add_top_marker is not None
+        else None
+    )
+    marker_added = False
     for idx, segment in enumerate(raw_segments):
         key_raw, _sep, _raw_value = segment.partition("=")
         key = urllib.parse.unquote_plus(key_raw)
         if key == "nx_source":
+            if marker is not None and not marker_added:
+                rebuilt.append(marker)
+                marker_added = True
             continue
         if idx in modified_payloads:
             encoded_payload = urllib.parse.quote(
@@ -278,12 +286,8 @@ def _with_nx_source(url: str, platform: str, *, default_nx_source: str) -> str:
         else:
             rebuilt.append(segment)
 
-    if add_top_marker is not None:
-        marker = urllib.parse.urlencode({"nx_source": add_top_marker})
-        if has_top_nx:
-            rebuilt.append(marker)
-        else:
-            rebuilt.insert(0, marker)
+    if marker is not None and not marker_added:
+        rebuilt.insert(0, marker)
     query = "&".join(rebuilt)
     return urllib.parse.urlunparse(parsed._replace(query=query))
 

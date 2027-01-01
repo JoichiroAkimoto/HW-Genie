@@ -1423,10 +1423,10 @@ def test_auxiliary_replaces_blank_nx_source_without_duplicating():
     )
     parsed = {g.gift_id: g for g in parse_levvvel_html(html, now=NOW)}
     assert parsed["AUX_EMPTY"].url == (
-        "https://www.hero-wars.com/?gift_id=AUX_EMPTY&nx_source=group_posting"
+        "https://www.hero-wars.com/?nx_source=group_posting&gift_id=AUX_EMPTY"
     )
     assert parsed["AUX_SPACE"].url == (
-        "https://www.hero-wars.com/?gift_id=AUX_SPACE&extra=1&nx_source=group_posting"
+        "https://www.hero-wars.com/?nx_source=group_posting&gift_id=AUX_SPACE&extra=1"
     )
     assert parsed["AUX_KEEP"].url == (
         "https://www.hero-wars.com/?nx_source=group_posting_boxweb&gift_id=AUX_KEEP&extra=2"
@@ -1456,6 +1456,31 @@ def test_auxiliary_does_not_fallback_to_canonical_on_non_length_validation_error
         assert parse_levvvel_html(html, now=NOW) == []
 
 
+def test_auxiliary_preserves_first_nx_source_position_when_normalizing():
+    html = (
+        '<li class="gift-item">'
+        '<a href="https://www.hero-wars.com/?gift_id=AUX_MID&nx_source=&extra=1">'
+        "mid</a></li>"
+        '<li class="gift-item">'
+        '<a href="https://www.hero-wars.com/?gift_id=AUX_MID_DUP&nx_source=one&extra=1&nx_source=two">'
+        "dup</a></li>"
+        '<li class="gift-item">'
+        '<a href="https://www.hero-wars.com/?gift_id=AUX_MIX&nx_source=&nx_source=two&extra=1">'
+        "mix</a></li>"
+    )
+    parsed = {g.gift_id: g for g in parse_levvvel_html(html, now=NOW)}
+    assert set(parsed) == {"AUX_MID", "AUX_MID_DUP", "AUX_MIX"}
+    assert parsed["AUX_MID"].url == (
+        "https://www.hero-wars.com/?gift_id=AUX_MID&nx_source=group_posting&extra=1"
+    )
+    assert parsed["AUX_MID_DUP"].url == (
+        "https://www.hero-wars.com/?gift_id=AUX_MID_DUP&nx_source=one&extra=1"
+    )
+    assert parsed["AUX_MIX"].url == (
+        "https://www.hero-wars.com/?gift_id=AUX_MIX&nx_source=two&extra=1"
+    )
+
+
 def test_auxiliary_normalizes_duplicate_top_level_nx_source():
     html = (
         '<li class="gift-item">'
@@ -1465,7 +1490,7 @@ def test_auxiliary_normalizes_duplicate_top_level_nx_source():
     parsed = parse_levvvel_html(html, now=NOW)
     assert len(parsed) == 1
     assert parsed[0].url == (
-        "https://www.hero-wars.com/?gift_id=AUX_DUP&nx_source=one"
+        "https://www.hero-wars.com/?nx_source=one&gift_id=AUX_DUP"
     )
 
 
