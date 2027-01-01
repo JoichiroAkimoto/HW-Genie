@@ -4518,13 +4518,14 @@ def _group_subcommands(subparsers: "argparse._SubParsersAction[Any]") -> None:
         for title, count in Counter(title for title, _ in _TOP_LEVEL_COMMAND_SECTIONS).items()
         if count > 1
     )
+    empty_titles = sorted(title for title, names in _TOP_LEVEL_COMMAND_SECTIONS if not names)
     missing = sorted(set(choices) - set(ordered))
     unknown = sorted(set(ordered) - set(choices))
-    if duplicates or duplicate_titles or missing or unknown:
+    if duplicates or duplicate_titles or empty_titles or missing or unknown:
         raise ValueError(
             "invalid top-level command sections: "
             f"duplicate={duplicates}, duplicate_titles={duplicate_titles}, "
-            f"missing={missing}, unknown={unknown}"
+            f"empty_titles={empty_titles}, missing={missing}, unknown={unknown}"
         )
     missing_help: list[str] = []
     for name in ordered:
