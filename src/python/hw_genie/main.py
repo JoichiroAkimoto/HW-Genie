@@ -3936,7 +3936,60 @@ _MULTI_MODES = (
     "arena-watch",
 )
 
+# Top-level command sections shown in ``hw-genie -h`` and ``docs/cli.md``.
+# Every top-level subcommand must appear in exactly one section; the parser
+# build fails otherwise.
+_TOP_LEVEL_COMMAND_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Daily & routine",
+        ("daily", "multi", "quests", "shop", "raid", "consumable", "skill", "gift"),
+    ),
+    (
+        "Events & battles",
+        (
+            "arena",
+            "toe",
+            "asgard-raid",
+            "asgard-shop",
+            "invasion",
+            "seers-game",
+            "fates-wish",
+            "power-tournament",
+            "challenge",
+            "web-gift",
+        ),
+    ),
+    (
+        "Inspection",
+        ("inventory", "chat", "library", "log"),
+    ),
+    (
+        "Authentication",
+        ("auth", "auth-server"),
+    ),
+    (
+        "Maintenance & tools",
+        ("battle", "sync", "db-check", "completion"),
+    ),
+)
+
 # argparse の非公開属性に依存する（対象は CI で使う Python 3.15 で検証済み）。
+
+
+class _SubcommandSectionHeading(argparse.Action):
+    """Pseudo action that renders a section heading in the subcommand list."""
+
+    section_heading = True
+
+    def __init__(self, title: str) -> None:
+        super().__init__(
+            option_strings=[],
+            dest=argparse.SUPPRESS,
+            nargs=0,
+            help="",
+            metavar="",
+        )
+        self.title = title
 
 
 class _ClampedHelpFormatter(argparse.HelpFormatter):
@@ -3951,6 +4004,12 @@ class _ClampedHelpFormatter(argparse.HelpFormatter):
             max_help_position=max_help_position,
             width=width,
         )
+
+    def _format_action(self, action: argparse.Action) -> str:
+        if isinstance(action, _SubcommandSectionHeading):
+            indent = " " * max(self._current_indent - 2, 0)
+            return f"\n{indent}{action.title}:\n"
+        return super()._format_action(action)
 
     def _fill_text(self, text: str, width: int, indent: str) -> str:
         """Wrap description/epilog text line by line.
@@ -4442,6 +4501,37 @@ def _normalize_parsed_args(args: argparse.Namespace) -> None:
             args.accounts = []
 
 
+def _group_subcommands(subparsers: "argparse._SubParsersAction[Any]") -> None:
+    """Order top-level subcommands into help sections.
+
+    argparse renders every subparser as one flat list. This reorders the
+    choice map (used by parsing, completion, and the CLI reference) and the
+    help pseudo-actions in place, inserting a heading before each section.
+    """
+    choices = subparsers.choices
+    actions = {action.dest: action for action in subparsers._choices_actions}  # noqa: SLF001 - argparse has no public API
+    ordered = [name for _, names in _TOP_LEVEL_COMMAND_SECTIONS for name in names]
+    duplicates = sorted({name for name in ordered if ordered.count(name) > 1})
+    missing = sorted(set(choices) - set(ordered))
+    unknown = sorted(set(ordered) - set(choices))
+    if duplicates or missing or unknown:
+        raise ValueError(
+            "invalid top-level command sections: "
+            f"duplicate={duplicates}, missing={missing}, unknown={unknown}"
+        )
+    missing_help = sorted(name for name in ordered if name not in actions)
+    if missing_help:
+        raise ValueError(f"top-level commands without help text: {missing_help}")
+    reordered = {name: choices[name] for name in ordered}
+    choices.clear()
+    choices.update(reordered)
+    grouped_actions: list[argparse.Action] = []
+    for title, names in _TOP_LEVEL_COMMAND_SECTIONS:
+        grouped_actions.append(_SubcommandSectionHeading(title))
+        grouped_actions.extend(actions[name] for name in names)
+    subparsers._choices_actions[:] = grouped_actions  # noqa: SLF001 - argparse has no public API
+
+
 def _order_parser_option_groups(parser: argparse.ArgumentParser) -> None:
     """Order custom option groups as execution, output, then common.
 
@@ -4721,7 +4811,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_library = _subparser(
         subparsers,
         "library",
-        help="Game master data (Library ID names) cache",
+        help="Library ID names cache",
         usage='hw-genie library [-h] <subcommand>',
         description='Manage the cached game master data used to resolve item, hero, and skill names.\nChoose sync to fetch lib/locale JSON via CDN index URLs or local files; status to inspect the cache.',
     )
@@ -4767,7 +4857,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_inventory = _subparser(
         subparsers,
         "inventory",
-        help="Show inventory (consumable by default)",
+        help="Show inventory",
         description='Show consumable inventory.\nBy default only consumables are shown; --all includes every category and --raw prints JSON.',
         epilog='examples:\n  hw-genie inventory -a Alice\n  hw-genie inventory -a Alice --all --min 1',
     )
@@ -4814,7 +4904,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_asgard_shop = _subparser(
         subparsers,
         "asgard-shop",
-        help="Asgard Guild Raid shop operations (Osh / Maestro weeks)",
+        help="Asgard Guild Raid shop purchases",
         description='Buy Asgard (Guild Raid) shop buffs for the current Osh/Maestro week.\n--dry-run shows the purchase plan without buying; --gold/--no-gold control gold buff slots 1-5.',
         epilog='examples:\n  hw-genie asgard-shop -a Alice --dry-run\n  hw-genie asgard-shop -a Alice --no-gold',
     )
@@ -4829,7 +4919,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_asgard_raid = _subparser(
         subparsers,
         "asgard-raid",
-        help="Asgard Guild Raid boss battles (register 5 teams per boss and run them)",
+        help="Asgard Guild Raid boss battles",
         usage='hw-genie asgard-raid [-h] <subcommand>',
         description='Asgard Guild Raid boss battles.\nRegister up to five teams per boss with `team set`, then run the enabled teams with `run`.',
     )
@@ -4984,7 +5074,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fates = _subparser(
         subparsers,
         "fates-wish",
-        help="Spin all Wish Coins and play all Treasure of Fate games",
+        help="Fate's Wish spins and Treasure of Fate",
         description="Spin all Wish Coins (up to 10 per request) and complete all Treasure of Fate games.\n--dry-run only shows state and balances.",
         epilog='examples:\n  hw-genie fates-wish -a Alice --dry-run\n  hw-genie fates-wish -a Alice',
     )
@@ -5000,7 +5090,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_inv = _subparser(
         subparsers,
         "invasion",
-        help="Clear Invasion chapter 1 (emblems, stall shop, boss battles)",
+        help="Clear Invasion chapter 1",
         description=f"Clear an Invasion chapter from start to finish: auto-detect Titan/Hero, select emblems, buy fragments in the detected stall shop, and battle bosses through the game-engine bridge.\n--farm repeats chapter clears by re-entering after chapter completion, lives exhausted, {_INV_MAX_LOSSES_PER_BOSS} consecutive losses to the same boss, insufficient units, or --stop-before-last/--surrender-before-last until the remaining event quest wins are reached (or --max-wins N, which explicitly adds N wins without reading quest progress). When --max-wins is omitted it stops immediately if the win quest is already complete and falls back to {_INV_DEFAULT_FARM_MAX_WINS} wins only when quest progress cannot be determined (invasion_getInfo / questGetAll read or parse failure, unknown event id, etc.).\n--dry-run only shows state, shop, and team plans without changing anything.",
         epilog='examples:\n  hw-genie invasion -a Alice --dry-run\n  hw-genie invasion -a Alice',
     )
@@ -5060,7 +5150,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pt = _subparser(
         subparsers,
         "power-tournament",
-        help="Show the Power Tournament group top and claim available rewards",
+        help="Power Tournament group top and rewards",
         description='Show Power Tournament state and group ranking, and claim available rewards.\n--dry-run is read-only and claims nothing.',
         epilog='examples:\n  hw-genie power-tournament -a Alice --dry-run\n  hw-genie power-tournament -a Alice --top 3',
     )
@@ -5087,8 +5177,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_arena = _subparser(
         subparsers,
         "arena",
-        help="Arena operations "
-            "(status/top/plan/auto/target-watch/find-enemies/snapshot/team/attack)",
+        help="Arena status, teams, and attacks",
         usage='hw-genie arena [-h] <subcommand>',
         description='Arena operations: status, ranking, team presets, targeted attacks, and battle-corpus planning.\n-a/--account and --debug may be placed before or after a subcommand.',
     )
@@ -5465,8 +5554,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_battle = _subparser(
         subparsers,
         "battle",
-        help="Battle log corpus "
-            "(import/import-hwa/stats/simulate/config-getters/watch/prune)",
+        help="Battle log corpus and simulation",
         usage='hw-genie battle [-h] <subcommand>',
         description='Battle log corpus operations: import/import-hwa/stats/simulate/config-getters/watch/prune.\n-a/--account and --debug may be placed before or after a subcommand; the corpus is shared across accounts.',
     )
@@ -5848,7 +5936,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_chat = _subparser(
         subparsers,
         "chat",
-        help="Show chat history (chatGetAll)",
+        help="Show chat history",
         description='Show guild, Area of Conquest, or personal chat history.\n--raw and --json are mutually exclusive output formats.',
         epilog='examples:\n  hw-genie chat -a Alice --type clan\n  hw-genie chat -a Alice --type personal --json',
     )
@@ -5892,7 +5980,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_challenge = _subparser(
         subparsers,
         "challenge",
-        help="Friendly personal-chat challenge (send / accept / list / battle)",
+        help="Friendly challenge: send, accept, and battle",
         usage='hw-genie challenge [-h] <subcommand>',
         description='Friendly personal-chat challenges (send/accept/list/config/battle).\n-a/--account and --debug may be placed before or after a subcommand.',
     )
@@ -6196,7 +6284,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_gift = _subparser(
         subparsers,
         "gift",
-        help="Element gift batch operations (status / up / reset)",
+        help="Element gift status and batch operations",
         usage='hw-genie gift [-h] <subcommand>',
         description='Element gift batch operations: status, up, and reset.\n-a/--account and --debug may be placed before or after a subcommand.',
     )
@@ -6243,7 +6331,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_web_gift = _subparser(
         subparsers,
         "web-gift",
-        help="Web Gift link catalog (sync / status / result)",
+        help="Web Gift link catalog and claims",
         usage='hw-genie web-gift [-h] <subcommand>',
         description='Sync the Web Gift link catalog from public sources and show pending links for an account.',
     )
@@ -6317,7 +6405,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_skill = _subparser(
         subparsers,
         "skill",
-        help="Hero skill upgrades (status / up)",
+        help="Hero skill status and upgrades",
         usage='hw-genie skill [-h] <subcommand>',
         description='Hero skill operations: status and up.\nSpends existing skill points on unmaxed hero skills; never buys skill points. -a/--account and --debug may be placed before or after a subcommand.',
     )
@@ -6365,7 +6453,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_db_check = _subparser(
         subparsers,
         "db-check",
-        help="Scan account_configs for broken config JSON rows (exit 1 if any)",
+        help="Scan account_configs for broken config JSON rows",
         description='Scan account_configs for broken config JSON rows.\nExits 1 when any broken row is found; read-only.',
     )
     _output_group(p_db_check).add_argument("--json", action="store_true", help="Print the broken rows as JSON")
@@ -6381,7 +6469,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi = _subparser(
         subparsers,
         "multi",
-        help="Run a routine for all accounts inside one process (mode-specific concurrency)",
+        help="Run a routine for all accounts inside one process",
         description="Run one routine against every registered account (or the listed accounts) "
             "in a single process, with concurrency following each mode's default "
             "(multi asgard-raid runs one account at a time by default).\n"
@@ -6927,7 +7015,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_log = _subparser(
         subparsers,
         "log",
-        help="Show execution run logs (stored in the database)",
+        help="Show execution run logs",
         usage='hw-genie log [-h] <subcommand>',
         description='Show execution run logs stored in the database.\nChoose ls or show. --debug may be placed before or after `ls`/`show`.',
     )
@@ -6985,6 +7073,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_common_options(p_completion_zsh, account=False)
     p_completion_zsh.set_defaults(func=cmd_completion)
+    _group_subcommands(subparsers)
     _order_parser_option_groups(parser)
     return parser
 
