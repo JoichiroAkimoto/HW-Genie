@@ -5106,7 +5106,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_inv = _subparser(
         subparsers,
         "invasion",
-        help="Clear Invasion chapter 1",
+        help="Clear an Invasion chapter",
         description=f"Clear an Invasion chapter from start to finish: auto-detect Titan/Hero, select emblems, buy fragments in the detected stall shop, and battle bosses through the game-engine bridge.\n--farm repeats chapter clears by re-entering after chapter completion, lives exhausted, {_INV_MAX_LOSSES_PER_BOSS} consecutive losses to the same boss, insufficient units, or --stop-before-last/--surrender-before-last until the remaining event quest wins are reached (or --max-wins N, which explicitly adds N wins without reading quest progress). When --max-wins is omitted it stops immediately if the win quest is already complete and falls back to {_INV_DEFAULT_FARM_MAX_WINS} wins only when quest progress cannot be determined (invasion_getInfo / questGetAll read or parse failure, unknown event id, etc.).\n--dry-run only shows state, shop, and team plans without changing anything.",
         epilog='examples:\n  hw-genie invasion -a Alice --dry-run\n  hw-genie invasion -a Alice',
     )

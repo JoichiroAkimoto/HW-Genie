@@ -43,7 +43,7 @@ positional arguments:
     toe                 Run Titan Arena (ToE) operations
     asgard-raid         Run Asgard Guild Raid boss battles
     asgard-shop         Buy Asgard Guild Raid shop buffs
-    invasion            Clear Invasion chapter 1
+    invasion            Clear an Invasion chapter
     seers-game          Play Seer's Game until coins run out
     fates-wish          Spin Wish Coins and play Treasure of Fate
     power-tournament    Show Power Tournament top and claim rewards

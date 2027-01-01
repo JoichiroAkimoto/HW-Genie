@@ -870,6 +870,22 @@ def test_top_level_commands_cover_help_sections_exactly_once(parser):
     assert list(_subparser_choices(parser)) == flat
 
 
+def test_top_level_help_texts_are_short_single_lines(parser):
+    from hw_genie.main import _TOP_LEVEL_COMMAND_SECTIONS
+
+    subparsers_action = next(
+        action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+    )
+    helps = {action.dest: action.help for action in subparsers_action._choices_actions}
+    for _, names in _TOP_LEVEL_COMMAND_SECTIONS:
+        for name in names:
+            text = helps[name]
+            assert isinstance(text, str)
+            assert text == text.strip()
+            assert "\n" not in text
+            assert len(text) <= 60
+
+
 def test_top_level_help_shows_sections_in_order(parser, capsys):
     from hw_genie.main import _TOP_LEVEL_COMMAND_SECTIONS
 
