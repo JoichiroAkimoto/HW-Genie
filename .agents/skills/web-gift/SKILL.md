@@ -13,7 +13,7 @@ description: HW-Genie を使用して Web Gift リンクを公式コミュニテ
    ```
    - ソース別件数と警告（1 ソース失敗しても他ソースで継続）を表示します。全ソース失敗時は exit 1 です。
    - 期限切れ候補・アフィリエイト行（`status != normal`）は除外されます。
-   - 公式コミュニティ API の投稿は URL に `nx_source` マーカーがある gift のみ候補にし、bare な `?gift_id=...` はスキップします。補助ソース（levvvel / hw-simulator）の bare URL は `nx_source` 付きの公式 URL へ正規化します（既存クエリパラメータは保持し、既に `nx_source` がある URL は変更しません。Facebook URL も同様です）。
+   - 公式コミュニティ API の投稿は URL に `nx_source` マーカーがある gift のみ候補にし、bare な `?gift_id=...` はスキップします。補助ソース（levvvel / hw-simulator）の bare URL は `nx_source` 付きの公式 URL へ正規化します（既存クエリパラメータは保持し、既に `nx_source` がある URL は変更しません。Facebook URL も同様です。正規化後に URL 長上限（1024 文字）を超える場合は追加クエリを省略した最短の正規 URL にフォールバックします）。
 2. **カタログ同期**:
    ```bash
    uv run hw-genie web-gift sync
