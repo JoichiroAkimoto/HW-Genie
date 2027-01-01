@@ -49,7 +49,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | [main.py][main] | CLI ツリーの定義（`_build_parser`）、共通オプションの正規化、`init_db()`、`args.func` へのディスパッチ、単一アカウント向けハンドラ、`multi`（`cmd_multi`）のモード分岐と `run_logs` 記録 | `commands/*`, `runner.py`, `battle/engine.py`, `core/*` |
 | [runner.py][runner] | `multi` の実行基盤。並列度は `main.cmd_multi` がモード別に決定した `max_parallel`（未指定時は通常 `runner` 側で `HW_MAX_PARALLEL` を解決するが、`multi asgard-raid` は `main` 側で既定 1 を設定し環境変数を適用しない。詳細は実行フロー参照）でアカウントごとの routine をスレッドプールで実行し、要約表・キャンセル・認証再取得を担う | `commands/*`, `battle/engine.py`, `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, `core/library.py` |
-| [commands/*][commands] | 機能単位の実装。`HWClient` を受け取り、RPC の組み立てと表示を行う。CLI と `multi` の双方から呼ばれる | `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, `core/library.py`, 機能別の `core/*`（`shop` / `inventory` / `consumables` / `hwa_log` / `utils`）, `core/database.py`（一部）, `runner.py`（`is_cancelled` の遅延 import により commands ↔ runner は相互依存） |
+| [commands/*][commands] | 機能単位の実装。`HWClient` を受け取り、RPC の組み立てと表示を行う。CLI と `multi` の双方から呼ばれる | `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, `core/library.py`, 機能別の `core/*`（`shop` / `inventory` / `consumables` / `hwa_log` / `utils` / `web_gifts`）, `core/database.py`（一部）, `runner.py`（`is_cancelled` の遅延 import により commands ↔ runner は相互依存） |
 | [core/client.py][client] | `HWClient.call`（payload の前処理・リトライ・署名付き送信）、`sleep()`（レート制限）、`ResponseStatus` / `Emojis` / `HWAuthError`、アカウント解決 | `core/signing.py`, `core/session_manager.py` |
 | [core/signing.py][signing] | 送信するバイト列に対するリクエスト署名の計算 | なし |
 | [core/session_manager.py][session_manager] | アカウント単位のヘッダー・設定の保存と読み出し。署名ヘッダーの除去など境界の正規化 | `core/repository.py`, `core/signing.py` |
@@ -59,13 +59,14 @@ flowchart LR
 | [core/battle_log.py][battle_log] | 戦闘ログ・チーム構成の取り込み、正規化、照合統計 | `core/database.py` |
 | [core/hwa_log.py][hwa_log] | HWAssistant スナップショットの取り込み | `core/battle_log.py`, `core/database.py` |
 | [core/run_log.py][run_log] | 実行履歴（`run_logs`）の記録・一覧 | `core/database.py` |
+| [core/web_gifts.py][web_gifts] | Web Gift リンクの外部ソース取得・正規化・マージ、期限/報酬補完、retention、claim 記録 | `core/database.py`, `requests` |
 | [core/shop.py][shop] / [core/inventory.py][inventory] | ショップ・在庫の取得と解釈の共通ヘルパー | `core/client.py`（`core/inventory.py` は `core/consumables.py` にも依存） |
 | [core/consumables.py][consumables] | consumable の libId → `(名前, メソッド)` 定義レジストリ（名称は `core/library.py` のマスタ優先、レジストリへフォールバック） | `core/library.py`（遅延 import） |
 | [core/library.py][library] | Library ID マスタ（lib / locale JSON）の取得、`data/library.json` キャッシュ、ID→名称解決 | `core/utils.py`（`PKG_ROOT`）, `requests`（HTTP 取得） |
 | [core/utils.py][utils] | 表示幅・色・タイムゾーンなどの表示ユーティリティ、パッケージルート解決（`find_pkg_root` / `PKG_ROOT`） | なし |
 | [core/reload_schedule.py][reload_schedule] | Userscript に返すリロード時刻の計算 | なし |
 | [battle/engine.py][battle_engine] | 戦闘の推定・シミュレーション（ToE の live 対戦用ブリッジ / Invasion の progress 計算 / Playwright エンジンを含む） | `runner.py`（`is_cancelled` の遅延 import により engine ↔ runner は相互依存）。`main.py` / `runner.py` から定数・エンジン取得の import は engine への一方向 |
-| [commands/auth_server.py][auth_server] + [`src/userscripts/`][userscripts] | ブラウザ側で認証ヘッダーを捕捉して DB に渡す経路と、ToE / Invasion のジョブキュー | `core/auth.py`, `core/database.py`, `core/reload_schedule.py` |
+| [commands/auth_server.py][auth_server] + [`src/userscripts/`][userscripts] | ブラウザ側で認証ヘッダーを捕捉して DB に渡す経路、ToE / Invasion のジョブキュー、Web Gift の `/gifts/*` 配布。`gift-bridge.ts` は両版で registration/mailGetAll を観測して `/gifts/observe` と結果報告を行い、通常版は pull/提示のみ（自動遷移なし）、DEV 版はオプトインで経路 A の自動受取 | `core/auth.py`, `core/client.py`, `core/database.py`, `core/reload_schedule.py`, `core/web_gifts.py` |
 
 ## 実行フロー
 
@@ -103,6 +104,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | 認証ヘッダー・プレイヤー情報・アカウント設定・Asgard チーム | `accounts`（プレイヤー情報）/ `account_configs`（headers・設定）/ `asgard_raid_teams` | `SessionManager` / `SessionRepository` |
 | 実行履歴 | `run_logs` | `core/run_log.py` |
+| Web Gift カタログ・受取結果 | `web_gift` / `web_gift_claim` | `core/web_gifts.py`, `commands/auth_server.py` |
 | 戦闘ログ・チーム構成 | `battle_records` / `battle_comparisons` / `team_configs` / `team_config_heroes` | `core/battle_log.py` |
 | スキーマ版 | `schema_meta` | `core/database.py` |
 | Library ID 名称マスタ | `data/library.json`（Turso 同期対象外のローカルキャッシュ） | `core/library.py`（`hw-genie library sync`） |
@@ -150,6 +152,7 @@ DB の構成、正とレプリカの関係、同期と migration は [DB スキ�
 [battle_log]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/battle_log.py
 [hwa_log]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/hwa_log.py
 [run_log]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/run_log.py
+[web_gifts]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/web_gifts.py
 [shop]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/shop.py
 [inventory]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/inventory.py
 [consumables]: https://github.com/JoichiroAkimoto/HW-Genie/blob/main/src/python/hw_genie/core/consumables.py

@@ -40,11 +40,21 @@ const HW_GENIE_ACTIVE = Symbol("hw-genie-active-setRequestHeader");
 // リスナーが積み重ならないようにする（非 API への再オープン時もリスナーは
 // 残すが、ACTIVE=false のため発火しない）。
 const HW_GENIE_RESPONSE_LISTENER = Symbol("hw-genie-response-listener");
+const HW_GENIE_SEND_WRAPPED = Symbol("hw-genie-wrapped-send");
+const HW_GENIE_REQUEST_INFO = Symbol("hw-genie-request-info");
 
-/** API レスポンス受信時に呼ばれるコールバック (status / responseText)。 */
+/** API リクエストの最小情報（gift-bridge の registration/mailGetAll 観測用）。 */
+export interface ApiRequestInfo {
+  method: string;
+  url: string;
+  body: string | null;
+}
+
+/** API レスポンス受信時に呼ばれるコールバック (status / responseText / request)。 */
 export type ApiResponseCallback = (
   status: number,
   responseText: string,
+  request?: ApiRequestInfo,
 ) => void;
 
 /** API URL かどうかをホスト+パスで判定する（部分文字列一致にしない）。 */
@@ -113,8 +123,15 @@ export function installXhrInterceptor(
         [HW_GENIE_WRAPPED]?: (name: string, value: string) => void;
         [HW_GENIE_ACTIVE]?: boolean;
         [HW_GENIE_RESPONSE_LISTENER]?: boolean;
+        [HW_GENIE_SEND_WRAPPED]?: (body?: unknown) => void;
+        [HW_GENIE_REQUEST_INFO]?: ApiRequestInfo;
       };
       self[HW_GENIE_ACTIVE] = true;
+      self[HW_GENIE_REQUEST_INFO] = {
+        method: String(method),
+        url: urlString,
+        body: null,
+      };
       const currentSetRequestHeader = self.setRequestHeader;
       if (currentSetRequestHeader !== self[HW_GENIE_WRAPPED]) {
         const setRequestHeaderRef = currentSetRequestHeader.bind(self);
@@ -134,6 +151,35 @@ export function installXhrInterceptor(
         self[HW_GENIE_WRAPPED] = wrapper;
         self.setRequestHeader = wrapper;
       }
+      // Request body capture: wrap send() once per instance (same chaining
+      // rule as setRequestHeader) so request bodies can be observed without
+      // interfering with other userscripts' send wrappers.
+      const selfForSend = self as XMLHttpRequest & {
+        [HW_GENIE_SEND_WRAPPED]?: (body?: unknown) => void;
+        [HW_GENIE_REQUEST_INFO]?: ApiRequestInfo;
+        [HW_GENIE_ACTIVE]?: boolean;
+      };
+      const currentSend = selfForSend.send;
+      if (currentSend !== selfForSend[HW_GENIE_SEND_WRAPPED]) {
+        const sendRef = currentSend.bind(selfForSend);
+        const sendWrapper = function (body?: unknown): void {
+          if (selfForSend[HW_GENIE_ACTIVE]) {
+            const info = selfForSend[HW_GENIE_REQUEST_INFO];
+            if (info) {
+              info.body =
+                typeof body === "string"
+                  ? body
+                  : body instanceof URLSearchParams
+                    ? body.toString()
+                    : null;
+            }
+          }
+          return sendRef(body as XMLHttpRequestBodyInit | null | undefined);
+        };
+        selfForSend[HW_GENIE_SEND_WRAPPED] = sendWrapper;
+        selfForSend.send = sendWrapper;
+      }
+
       // API レスポンス監視: load 時に onApiResponse を呼ぶリスナーを
       // インスタンスに 1 回だけ付与する。非 API への再オープン時もリスナーは
       // 残すが、ACTIVE=false のため発火しない。
@@ -156,7 +202,22 @@ export function installXhrInterceptor(
                 return;
               }
               try {
-                onApiResponse(status, responseText);
+                const info = (
+                  self as XMLHttpRequest & {
+                    [HW_GENIE_REQUEST_INFO]?: ApiRequestInfo;
+                  }
+                )[HW_GENIE_REQUEST_INFO];
+                onApiResponse(
+                  status,
+                  responseText,
+                  info
+                    ? {
+                        method: info.method,
+                        url: info.url,
+                        body: info.body,
+                      }
+                    : undefined,
+                );
               } catch (e) {
                 // コールバックの例外はゲームのリクエストを壊さないよう握りつぶす。
                 console.debug("[HW-Genie] onApiResponse error (ignored):", e);
@@ -177,13 +238,20 @@ export function installXhrInterceptor(
       // 発火しない。次の API open で ACTIVE=true になり捕捉が復帰する。
       const self = this as XMLHttpRequest & {
         [HW_GENIE_WRAPPED]?: (name: string, value: string) => void;
+        [HW_GENIE_SEND_WRAPPED]?: (body?: unknown) => void;
         [HW_GENIE_ACTIVE]?: boolean;
+        [HW_GENIE_REQUEST_INFO]?: ApiRequestInfo;
       };
       self[HW_GENIE_ACTIVE] = false;
+      self[HW_GENIE_REQUEST_INFO] = undefined;
       if (self[HW_GENIE_WRAPPED] && self.setRequestHeader === self[HW_GENIE_WRAPPED]) {
         delete self[HW_GENIE_WRAPPED];
         // 自前の own プロパティとして張ったラッパーを外し、プロトタイプ解決に戻す。
         delete (self as unknown as { setRequestHeader?: unknown }).setRequestHeader;
+      }
+      if (self[HW_GENIE_SEND_WRAPPED] && self.send === self[HW_GENIE_SEND_WRAPPED]) {
+        delete self[HW_GENIE_SEND_WRAPPED];
+        delete (self as unknown as { send?: unknown }).send;
       }
     }
 

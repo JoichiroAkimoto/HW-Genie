@@ -163,13 +163,33 @@ def test_session_save_exact_match_preferred_over_case_fallback():
 
 
 def test_resolve_account_blank_input_raises():
-    """空白のみの入力は None 指定と同じく AccountNotFoundError。"""
+    """明示的な空白入力は単一アカウント自動選択にフォールバックせず常にエラー。"""
     from hw_genie.core.client import AccountNotFoundError
 
+    with pytest.raises(AccountNotFoundError):
+        resolve_account("")
     with pytest.raises(AccountNotFoundError):
         resolve_account("   ")
     with pytest.raises(AccountNotFoundError):
         resolve_account("\t\n ")
+
+
+def test_resolve_alias_by_player_ref_missing_and_ambiguous():
+    from hw_genie.core.client import AccountAmbiguityError
+    from hw_genie.core.session_manager import SessionManager
+
+    assert SessionManager.resolve_alias_by_player_ref("Missing") is None
+    SessionManager.save(
+        "Alice",
+        {"headers": {"x-auth-token": "t"}, "player": {"id": "a1", "name": "Shared"}},
+    )
+    SessionManager.save(
+        "Bob",
+        {"headers": {"x-auth-token": "t"}, "player": {"id": "b2", "name": "Shared"}},
+    )
+    assert SessionManager.resolve_alias_by_player_ref("a1") == "Alice"
+    with pytest.raises(AccountAmbiguityError):
+        SessionManager.resolve_alias_by_player_ref("Shared")
 
 
 # --- Account.update_from_dict (player_name の strip) ---
@@ -185,3 +205,30 @@ def test_update_from_dict_keeps_non_string_name():
     account = Account(player_id="p1", alias="X")
     account.update_from_dict({"name": 123})
     assert account.player_name == 123
+
+
+def test_resolve_account_case_insensitive_duplicate_is_ambiguous():
+    from hw_genie.core.client import AccountAmbiguityError
+
+    _register("Carol", "c1")
+    _register("carol", "c2")
+    with pytest.raises(AccountAmbiguityError):
+        resolve_account("CAROL")
+    assert resolve_account("Carol") == "Carol"
+    assert resolve_account("carol") == "carol"
+
+
+def test_resolve_registered_account_canonicalizes_and_rejects_unregistered():
+    from hw_genie.core.client import (
+        AccountAmbiguityError,
+        AccountNotFoundError,
+        resolve_registered_account,
+    )
+
+    _register("Carol", "c1")
+    assert resolve_registered_account(" carol ") == "Carol"
+    with pytest.raises(AccountNotFoundError):
+        resolve_registered_account("Ghost")
+    _register("carol", "c2")
+    with pytest.raises(AccountAmbiguityError):
+        resolve_registered_account("CAROL")

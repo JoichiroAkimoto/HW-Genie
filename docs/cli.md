@@ -50,6 +50,7 @@ positional arguments:
     daily               Daily routine
     quests              Quest status (daily quests)
     gift                Element gift batch operations (status / up / reset)
+    web-gift            Web Gift link catalog (sync / status / result)
     skill               Hero skill upgrades (status / up)
     sync                Sync local Turso replica with cloud
     db-check            Scan account_configs for broken config JSON rows (exit 1 if any)
@@ -2082,6 +2083,112 @@ examples:
   hw-genie gift reset -a Alice --max-power 50000 --yes
 ```
 
+## `hw-genie web-gift`
+
+```text
+usage: hw-genie web-gift [-h] <subcommand>
+
+Sync the Web Gift link catalog from public sources and show pending links for an account.
+
+positional arguments:
+  <subcommand>
+    sync                Sync the Web Gift catalog from all sources
+    status              Show pending Web Gift links for an account
+    result              Show recorded Web Gift claim results
+
+options:
+  -h, --help            show this help message and exit
+
+common options:
+  --account, -a ACCOUNT
+                        Account alias
+  --debug               Enable debug logging
+  --quiet               Suppress progress/step logs (result summaries and errors are still shown;
+                        step logs printed inside routines are not suppressed; has no effect when
+                        --debug is also given)
+```
+
+## `hw-genie web-gift sync`
+
+```text
+usage: hw-genie web-gift sync [-h] [--dry-run] [--debug] [--quiet]
+
+Fetch the official community API, Solfors, and auxiliary sources, merge them, and update the
+catalog. --dry-run fetches and merges without writing to the database or pruning.
+
+options:
+  -h, --help  show this help message and exit
+
+execution control:
+  --dry-run   Fetch and merge without database writes or pruning
+
+common options:
+  --debug     Enable debug logging
+  --quiet     Suppress progress/step logs (result summaries and errors are still shown; step logs
+              printed inside routines are not suppressed; has no effect when --debug is also given)
+
+examples:
+  hw-genie web-gift sync --dry-run
+  hw-genie web-gift sync
+```
+
+## `hw-genie web-gift status`
+
+```text
+usage: hw-genie web-gift status [-h] [--dry-run] [--raw] [--account ACCOUNT] [--debug] [--quiet]
+
+Sync the catalog (unless --dry-run) and show valid, unclaimed Web Gift links for the account. --raw
+prints the result as JSON.
+
+options:
+  -h, --help            show this help message and exit
+
+execution control:
+  --dry-run             Use the stored catalog without syncing or writing
+
+output:
+  --raw, --json         Print the pending links as JSON
+
+common options:
+  --account, -a ACCOUNT
+                        Account alias
+  --debug               Enable debug logging
+  --quiet               Suppress progress/step logs (result summaries and errors are still shown;
+                        step logs printed inside routines are not suppressed; has no effect when
+                        --debug is also given)
+
+examples:
+  hw-genie web-gift status -a Alice
+  hw-genie web-gift status -a Alice --raw
+```
+
+## `hw-genie web-gift result`
+
+```text
+usage: hw-genie web-gift result [-h] [--limit LIMIT] [--raw] [--account ACCOUNT] [--debug] [--quiet]
+
+Show Web Gift claim results recorded by the userscript via the auth server.
+
+options:
+  -h, --help            show this help message and exit
+  --limit, -n LIMIT     Max claim rows to show (default: 50)
+
+output:
+  --raw, --json         Print claim results as JSON
+
+common options:
+  --account, -a ACCOUNT
+                        Account alias
+  --debug               Enable debug logging
+  --quiet               Suppress progress/step logs (result summaries and errors are still shown;
+                        step logs printed inside routines are not suppressed; has no effect when
+                        --debug is also given)
+
+examples:
+  hw-genie web-gift result
+  hw-genie web-gift result -a Alice --raw
+```
+
 ## `hw-genie skill`
 
 ```text
@@ -2166,13 +2273,15 @@ examples:
 ## `hw-genie sync`
 
 ```text
-usage: hw-genie sync [-h] [--debug] [--quiet]
+usage: hw-genie sync [-h] [--rebuild] [--debug] [--quiet]
 
 Sync the local Turso replica with the cloud database. Run this when the replica is behind the client
-SCHEMA_VERSION.
+SCHEMA_VERSION. --rebuild backs up and resets a stale embedded replica before syncing.
 
 options:
   -h, --help  show this help message and exit
+  --rebuild   Back up the local Turso Sync replica and sidecars, reset caches, and bootstrap a fresh
+              replica before syncing (plain SQLite is never touched)
 
 common options:
   --debug     Enable debug logging
@@ -2222,6 +2331,7 @@ positional arguments:
     fats-wish           Spin all Wish Coins and play all Treasure of Fate games for each account
     invasion            Clear Invasion chapter 1 for each account
     power-tournament    Power Tournament status and claimable rewards for each account
+    web-gift            Show pending Web Gift links for each account
     gift-up             Max element gifts for each account (requires --yes)
     gift-reset          Drop low-power element gifts for each account (requires --yes)
     skill-up            Spend leftover skill points for each account (requires --yes)
@@ -2677,6 +2787,38 @@ common options:
 examples:
   hw-genie multi power-tournament --dry-run
   hw-genie multi power-tournament Alice --top 3
+```
+
+## `hw-genie multi web-gift`
+
+```text
+usage: hw-genie multi web-gift [-h] [--dry-run] [--parallel PARALLEL] [--debug] [--quiet]
+                               [accounts ...]
+
+Sync the Web Gift catalog once and show valid, unclaimed links for each selected account. --dry-run
+reads the stored catalog without syncing or writing.
+
+positional arguments:
+  accounts              Optional account aliases to limit the run (default: all)
+
+options:
+  -h, --help            show this help message and exit
+
+execution control:
+  --dry-run             Read the stored catalog without syncing or writing
+
+common options:
+  --parallel, -p PARALLEL
+                        Max concurrent accounts (default: HW_MAX_PARALLEL / unbounded); --dry-run
+                        forces sequential
+  --debug               Enable debug logging
+  --quiet               Suppress progress/step logs (result summaries and errors are still shown;
+                        step logs printed inside routines are not suppressed; has no effect when
+                        --debug is also given)
+
+examples:
+  hw-genie multi web-gift --dry-run
+  hw-genie multi web-gift Alice
 ```
 
 ## `hw-genie multi gift-up`

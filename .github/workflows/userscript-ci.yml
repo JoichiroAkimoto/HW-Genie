@@ -55,6 +55,22 @@ jobs:
             ./dist/hw-genie-auth-capture.user.js \
             "$VERSION" \
             "example/example"
+          grep -qF '[HW-Genie/ToE]' ./dist/hw-genie-auth-capture.user.js
+          grep -qF '[HW-Genie/Gift]' ./dist/hw-genie-auth-capture.user.js
+        working-directory: src/userscripts
+
+      - name: Build DEV artifact and verify sentinels and log prefixes
+        run: |
+          bash ./build.sh --dev
+          DEV=./dist/hw-genie-auth-capture-dev.user.js
+          grep -qE 'TOE_VARIANT\s*=\s*"__TOE_VARIANT_DEV__"' "$DEV"
+          grep -qE 'GIFT_VARIANT\s*=\s*"__GIFT_VARIANT_DEV__"' "$DEV"
+          grep -qF '[HW-Genie/ToE Dev]' "$DEV"
+          grep -qF '[HW-Genie/Gift Dev]' "$DEV"
+          if grep -qF '[HW-Genie/ToE]' "$DEV" || grep -qF '[HW-Genie/Gift]' "$DEV"; then
+            echo "ERROR: normal log prefix leaked into DEV build" >&2
+            exit 1
+          fi
         working-directory: src/userscripts
 
       - name: Run actionlint

@@ -17,7 +17,7 @@ dependencies = [
     "sqlalchemy~=2.0.49",
     "rich~=15.0",
     "ijson>=3.3,<4",
-    "pyturso[sqlalchemy]>=0.8.4,<0.9.0",
+    "pyturso[sqlalchemy]>=0.9.0rc13,<0.10.0",
 ]
 
 [project.optional-dependencies]

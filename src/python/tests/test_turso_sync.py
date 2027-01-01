@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.engine.url import make_url
 
 from hw_genie.core import database
 from hw_genie.core.database import build_database_config
@@ -403,6 +404,7 @@ def test_install_token_masking_filter_masks_child_logger():
     stream = io.StringIO()
     handler = _logging.StreamHandler(stream)
     root = _logging.getLogger()
+    previous_level = root.level
     root.addHandler(handler)
     root.setLevel(_logging.DEBUG)
     try:
@@ -415,6 +417,7 @@ def test_install_token_masking_filter_masks_child_logger():
         output = stream.getvalue()
     finally:
         root.removeHandler(handler)
+        root.setLevel(previous_level)
 
     assert "CHILDSECRET" not in output
     assert "auth_token=***" in output
@@ -3485,3 +3488,796 @@ def test_read_schema_version_keeps_connection_when_auto_sync_disabled(
         assert invalidated == []
     finally:
         engine.dispose()
+
+
+def test_is_stale_replica_error_markers():
+    assert database.is_stale_replica_error(
+        database.TursoError(
+            "unable to checkpoint synced portion of WAL: wal_max_frame=1"
+        )
+    )
+    assert database.is_stale_replica_error(
+        RuntimeError("wal_max_frame 12 exceeds watermark 8")
+    )
+    assert not database.is_stale_replica_error(
+        database.TursoError("network error: timed out")
+    )
+
+
+def test_pull_best_effort_stale_replica_warns_with_rebuild(caplog):
+    import logging as _logging
+
+    conn = _FakeSyncConn(
+        pull_error=database.TursoError(
+            "unable to checkpoint synced portion of WAL"
+        )
+    )
+
+    with caplog.at_level(_logging.WARNING, logger=database.__name__):
+        assert database._pull_best_effort(conn, label="on connect") is False
+
+    assert "stale" in caplog.text
+    assert "hw-genie sync --rebuild" in caplog.text
+    assert "continuing with locally cached data" in caplog.text
+    assert "unable to checkpoint synced portion of WAL" in caplog.text
+    assert "on connect" in caplog.text
+    assert "pull() failed on connect" not in caplog.text
+
+
+def test_sync_engine_once_stale_replica_raises_stale_replica_error(caplog):
+    import logging as _logging
+
+    def boom():
+        raise database.TursoError(
+            "unable to checkpoint synced portion of WAL"
+        )
+
+    class _StaleConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        connection = type(
+            "C",
+            (),
+            {
+                "dbapi_connection": type(
+                    "DBAPI",
+                    (),
+                    {"push": staticmethod(boom), "pull": staticmethod(boom)},
+                )()
+            },
+        )()
+
+    class _StaleEngine:
+        url = make_url("sqlite+turso_sync:////tmp/replica.db")
+
+        def connect(self):
+            return _StaleConn()
+
+    eng = _StaleEngine()
+    with pytest.raises(database.StaleReplicaError) as exc:
+        database.sync_engine_once(eng, raise_errors=True)
+    assert isinstance(exc.value, RuntimeError)
+    assert "hw-genie sync --rebuild" in str(exc.value)
+
+    with caplog.at_level(_logging.WARNING, logger=database.__name__):
+        assert database.sync_engine_once(eng) is False
+    assert "hw-genie sync --rebuild" in caplog.text
+
+
+def test_frame_watermark_backfill_error_is_stale_everywhere(caplog):
+    import logging as _logging
+
+    message = (
+        "frame_watermark Some(0) is smaller than WAL backfill amount 1"
+    )
+    err = database.TursoError(message)
+    assert database.is_stale_replica_error(err) is True
+
+    class _Conn:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        connection = type(
+            "C", (), {"dbapi_connection": type("D", (), {
+                "pull": staticmethod(lambda: (_ for _ in ()).throw(err)),
+                "push": staticmethod(lambda: (_ for _ in ()).throw(err)),
+            })()}
+        )()
+
+    class _Eng:
+        url = make_url("sqlite+turso_sync:////tmp/replica.db")
+        def connect(self):
+            return _Conn()
+
+    engine = _Eng()
+    with caplog.at_level(_logging.WARNING, logger=database.__name__):
+        assert database.pull_engine_once(engine) is False
+    assert "hw-genie sync --rebuild" in caplog.text
+    with pytest.raises(database.StaleReplicaError):
+        database.pull_engine_once(engine, raise_errors=True)
+    with pytest.raises(database.StaleReplicaError):
+        database.sync_engine_once(engine, raise_errors=True)
+
+
+def test_rebuild_local_replica_backs_up_replica_and_sidecars(tmp_path):
+    db_path = tmp_path / "hw_genie.db"
+    sidecars = ["", "-wal", "-shm", "-info", "-changes", "-wal-revert"]
+    for suffix in sidecars:
+        (tmp_path / f"hw_genie.db{suffix}").write_text(f"content{suffix}")
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+    }
+
+    moved = database.rebuild_local_replica(env)
+    assert len(moved) == len(sidecars)
+    for source, backup in moved:
+        assert not source.exists()
+        assert backup.exists()
+        assert backup.name.endswith(".stale-replica.bak")
+        assert backup.read_text() == f"content{source.name[len('hw_genie.db'):]}"
+
+    # A second rebuild must not overwrite the previous backups.
+    for suffix in sidecars:
+        (tmp_path / f"hw_genie.db{suffix}").write_text(f"second{suffix}")
+    moved_again = database.rebuild_local_replica(env)
+    assert len(moved_again) == len(sidecars)
+    backups = [backup for _source, backup in moved_again]
+    assert all(".stale-replica.bak." in backup.name for backup in backups)
+    first_backup = tmp_path / "hw_genie.db.stale-replica.bak"
+    assert first_backup.exists()
+    assert first_backup.read_text() == "content"
+
+
+def test_rebuild_local_replica_never_touches_plain_sqlite(tmp_path):
+    plain = tmp_path / "plain.db"
+    plain.write_text("keep me")
+    env = {"DATABASE_URL": f"sqlite:///{plain}"}
+    with pytest.raises(ValueError, match="no local Turso Sync replica"):
+        database.rebuild_local_replica(env)
+    assert plain.exists()
+    assert plain.read_text() == "keep me"
+
+
+def test_rebuild_local_replica_includes_isolated_writer_replica(tmp_path):
+    read_path = tmp_path / "hw_genie.db"
+    write_path = tmp_path / "hw_genie.write.db"
+    read_path.write_text("read")
+    write_path.write_text("write")
+    env = {
+        "DATABASE_URL": f"sqlite:///{read_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "TURSO_WRITE_REMOTE": "true",
+    }
+    moved = database.rebuild_local_replica(env)
+    assert {source for source, _backup in moved} == {read_path, write_path}
+    assert not read_path.exists()
+    assert not write_path.exists()
+
+
+def test_cmd_sync_rebuild_displays_backups_and_syncs(monkeypatch, capsys):
+    from argparse import Namespace
+    from pathlib import Path
+
+    from hw_genie import main as main_mod
+
+    calls = []
+    monkeypatch.setattr(
+        database,
+        "rebuild_local_replica",
+        lambda: [
+            (Path("/tmp/hw_genie.db"), Path("/tmp/hw_genie.db.stale-replica.bak"))
+        ],
+    )
+    monkeypatch.setattr(
+        main_mod,
+        "_sync_replica",
+        lambda quiet=False: calls.append(quiet) or True,
+    )
+    main_mod.cmd_sync(Namespace(rebuild=True))
+    out = capsys.readouterr().out
+    assert "/tmp/hw_genie.db -> /tmp/hw_genie.db.stale-replica.bak" in out
+    assert calls == [False]
+
+
+def test_cmd_sync_rebuild_failure_raises_cli_error(monkeypatch):
+    from argparse import Namespace
+
+    from hw_genie import main as main_mod
+    from hw_genie.core.client import HWCliError
+
+    def boom():
+        raise ValueError("no local Turso Sync replica is configured")
+
+    monkeypatch.setattr(database, "rebuild_local_replica", boom)
+    with pytest.raises(HWCliError, match="replica rebuild failed"):
+        main_mod.cmd_sync(Namespace(rebuild=True))
+
+
+def test_rebuild_local_replica_remote_database_url(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DEFAULT_DB_PATH", str(tmp_path / "hw_genie.db"))
+    remote_path = tmp_path / "hw_genie.remote.db"
+    remote_path.write_text("remote replica")
+    (tmp_path / "hw_genie.remote.db-wal").write_text("wal")
+    env = {
+        "DATABASE_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+    }
+    moved = database.rebuild_local_replica(env)
+    assert {source for source, _backup in moved} == {
+        remote_path,
+        tmp_path / "hw_genie.remote.db-wal",
+    }
+    assert not remote_path.exists()
+    assert any(
+        backup.name == "hw_genie.remote.db.stale-replica.bak"
+        for _source, backup in moved
+    )
+
+
+def test_rebuild_local_replica_turso_read_remote(tmp_path):
+    read_path = tmp_path / "hw_genie.db"
+    remote_path = tmp_path / "hw_genie.remote.db"
+    read_path.write_text("read")
+    remote_path.write_text("remote")
+    env = {
+        "DATABASE_URL": f"sqlite:///{read_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "TURSO_READ_REMOTE": "true",
+    }
+    moved = database.rebuild_local_replica(env)
+    assert {source for source, _backup in moved} == {remote_path}
+    assert not remote_path.exists()
+    assert read_path.exists()
+
+
+def test_dispose_runtime_engines_clears_caches_and_stops_background_sync():
+    import threading
+
+    disposed: list[str] = []
+
+    class FakeEngine:
+        def __init__(self, name):
+            self.name = name
+
+        def dispose(self):
+            disposed.append(self.name)
+
+    read_engine = FakeEngine("read")
+    write_engine = FakeEngine("write")
+    stop_event = threading.Event()
+    database._engine = read_engine
+    database._SessionLocal = object()
+    database._write_engine = write_engine
+    database._WriteSessionLocal = object()
+    database._background_sync_state[read_engine] = (stop_event, None)
+
+    database._dispose_runtime_engines()
+
+    assert set(disposed) == {"read", "write"}
+    assert stop_event.is_set()
+    assert database._engine is None
+    assert database._SessionLocal is None
+    assert database._write_engine is None
+    assert database._WriteSessionLocal is None
+
+
+def test_rebuild_local_replica_acquires_info_lock_and_keeps_lock_file(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("db")
+    lock_file = tmp_path / "hw_genie.db-info.lock"
+    lock_file.write_text("lock")
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+    }
+    entered = []
+    original_lock = database._interprocess_file_lock
+
+    @contextmanager
+    def spy(lock_path):
+        entered.append(Path(lock_path))
+        with original_lock(lock_path):
+            yield
+
+    monkeypatch.setattr(database, "_interprocess_file_lock", spy)
+    moved = database.rebuild_local_replica(env)
+    assert lock_file in entered
+    assert lock_file.exists()
+    assert lock_file.read_text() == "lock"
+    assert [source for source, _backup in moved] == [db_path]
+    assert not db_path.exists()
+
+
+def test_rebuild_local_replica_rolls_back_moved_files_on_oserror(tmp_path, monkeypatch):
+    db_path = tmp_path / "hw_genie.db"
+    wal_path = tmp_path / "hw_genie.db-wal"
+    db_path.write_text("db-content")
+    wal_path.write_text("wal-content")
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+    }
+    original_replace = Path.replace
+    calls = []
+
+    def flaky_replace(self, target):
+        calls.append((self, target))
+        if len(calls) == 2:
+            raise OSError("disk full")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", flaky_replace)
+    with pytest.raises(OSError, match="disk full"):
+        database.rebuild_local_replica(env)
+    assert db_path.exists()
+    assert db_path.read_text() == "db-content"
+    assert wal_path.exists()
+    assert wal_path.read_text() == "wal-content"
+    assert not list(tmp_path.glob("*.stale-replica.bak*"))
+
+
+def test_rebuild_local_replica_logs_when_rollback_fails(tmp_path, monkeypatch, caplog):
+    import logging as _logging
+
+    db_path = tmp_path / "hw_genie.db"
+    wal_path = tmp_path / "hw_genie.db-wal"
+    db_path.write_text("db-content")
+    wal_path.write_text("wal-content")
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+    }
+    original_replace = Path.replace
+    calls = []
+
+    def failing_replace(self, target):
+        calls.append((self, target))
+        if len(calls) >= 2:
+            raise OSError("persistent failure")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", failing_replace)
+    with caplog.at_level(_logging.WARNING, logger=database.__name__):
+        with pytest.raises(OSError, match="persistent failure"):
+            database.rebuild_local_replica(env)
+    assert "Failed to roll back replica rebuild file" in caplog.text
+    assert list(tmp_path.glob("*.stale-replica.bak*"))
+
+
+def test_stop_background_sync_joins_threads_before_dispose(monkeypatch):
+    import threading
+
+    events = []
+
+    class FakeThread:
+        def __init__(self, name):
+            self.name = name
+            self.alive = True
+
+        def is_alive(self):
+            return self.alive
+
+        def join(self, timeout=None):
+            events.append(("join", self.name, timeout))
+            self.alive = False
+
+    class FakeEngine:
+        def __init__(self, name):
+            self.name = name
+
+        def dispose(self):
+            events.append(("dispose", self.name))
+
+    read_engine = FakeEngine("read")
+    write_engine = FakeEngine("write")
+    stop_read = threading.Event()
+    stop_write = threading.Event()
+    thread_read = FakeThread("read-thread")
+    thread_write = FakeThread("write-thread")
+    database._engine = read_engine
+    database._write_engine = write_engine
+    database._SessionLocal = object()
+    database._WriteSessionLocal = object()
+    database._background_sync_state[read_engine] = (stop_read, thread_read)
+    database._background_sync_state[write_engine] = (stop_write, thread_write)
+
+    database._dispose_runtime_engines()
+
+    assert stop_read.is_set()
+    assert stop_write.is_set()
+    join_indices = [i for i, event in enumerate(events) if event[0] == "join"]
+    dispose_indices = [i for i, event in enumerate(events) if event[0] == "dispose"]
+    assert len(join_indices) == 2
+    assert len(dispose_indices) == 2
+    assert max(join_indices) < min(dispose_indices)
+    assert all(event[2] is not None and event[2] > 0 for event in events if event[0] == "join")
+    assert database._engine is None
+    assert database._write_engine is None
+
+
+def test_stop_background_sync_skips_join_for_current_thread(monkeypatch):
+    import threading
+    import weakref
+
+    class FakeThread:
+        name = "fake-current-thread"
+
+        def __init__(self):
+            self.joined = False
+
+        def is_alive(self):
+            return True
+
+        def join(self, timeout=None):
+            self.joined = True
+
+    class Engine:
+        pass
+
+    state = weakref.WeakKeyDictionary()
+    monkeypatch.setattr(database, "_background_sync_state", state)
+    thread = FakeThread()
+    stop_event = threading.Event()
+    engine = Engine()
+    state[engine] = (stop_event, thread)
+    monkeypatch.setattr(database.threading, "current_thread", lambda: thread)
+
+    assert database._stop_background_sync(engine) is False
+
+    assert stop_event.is_set()
+    assert thread.joined is False
+    assert state.get(engine) == (stop_event, thread)
+
+
+class _BootstrapDBAPI:
+    def __init__(self, calls):
+        self.calls = calls
+
+    def pull(self):
+        self.calls.append("pull")
+
+    def push(self):
+        self.calls.append("push")
+
+
+class _BootstrapSAConn:
+    def __init__(self, dbapi):
+        from types import SimpleNamespace
+
+        self.connection = SimpleNamespace(dbapi_connection=dbapi)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+class _BootstrapEngine:
+    def __init__(self, url, calls):
+        self.url = url
+        self._dbapi = _BootstrapDBAPI(calls)
+
+    def connect(self):
+        return _BootstrapSAConn(self._dbapi)
+
+
+@pytest.mark.parametrize(
+    "env_kind",
+    ["remote_database_url", "turso_read_remote"],
+)
+def test_sync_engine_once_empty_pull_on_checkout_replica_bootstraps_with_pull(
+    tmp_path, monkeypatch, env_kind
+):
+    monkeypatch.setattr(database, "DEFAULT_DB_PATH", str(tmp_path / "hw_genie.db"))
+    local_path = tmp_path / "hw_genie.db"
+    if env_kind == "remote_database_url":
+        env = {
+            "DATABASE_URL": "libsql://example.turso.io",
+            "TURSO_AUTH_TOKEN": "token",
+        }
+    else:
+        env = {
+            "DATABASE_URL": f"sqlite:///{local_path}",
+            "TURSO_SYNC_URL": "libsql://example.turso.io",
+            "TURSO_AUTH_TOKEN": "token",
+            "TURSO_READ_REMOTE": "true",
+        }
+    db_url, _connect_args = database.build_database_config(env)
+    assert "pull_on_checkout=true" in db_url
+    calls = []
+    engine = _BootstrapEngine(make_url(db_url), calls)
+    monkeypatch.setattr(database, "_is_embedded_replica", lambda eng: True)
+    assert database.sync_engine_once(engine) is True
+    assert calls == ["pull", "push"]
+
+
+def test_rebuild_then_sync_bootstraps_empty_replica(tmp_path, monkeypatch, capsys):
+    from hw_genie import main as main_mod
+
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("stale")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path}")
+    monkeypatch.setenv("TURSO_SYNC_URL", "libsql://example.turso.io")
+    monkeypatch.setenv("TURSO_AUTH_TOKEN", "token")
+    monkeypatch.setattr(database, "ensure_env_loaded", lambda: None)
+
+    moved = database.rebuild_local_replica()
+    assert [source for source, _backup in moved] == [db_path]
+    assert not db_path.exists()
+
+    db_url, _ = database.build_database_config(
+        {
+            "DATABASE_URL": f"sqlite:///{db_path}",
+            "TURSO_SYNC_URL": "libsql://example.turso.io",
+            "TURSO_AUTH_TOKEN": "token",
+        }
+    )
+    calls = []
+    engine = _BootstrapEngine(make_url(db_url), calls)
+    monkeypatch.setattr(database, "get_engine", lambda: engine)
+    monkeypatch.setattr(database, "get_write_engine", lambda: engine)
+    assert main_mod._sync_replica(quiet=True) is True
+    assert calls == ["pull", "push"]
+    capsys.readouterr()
+
+
+def test_rebuild_local_replica_stops_background_sync_before_wal_lock(
+    tmp_path, monkeypatch
+):
+    import threading
+    import weakref
+
+    events = []
+
+    class FakeThread:
+        def __init__(self, name):
+            self.name = name
+            self.alive = True
+
+        def is_alive(self):
+            return self.alive
+
+        def join(self, timeout=None):
+            events.append(("join", self.name))
+            self.alive = False
+
+    class FakeEngine:
+        def __init__(self, name):
+            self.name = name
+
+        def dispose(self):
+            events.append(("dispose", self.name))
+
+    class RecordingLock:
+        def __init__(self):
+            self._lock = threading.RLock()
+
+        def __enter__(self):
+            events.append(("wal_lock",))
+            return self._lock.__enter__()
+
+        def __exit__(self, *exc_info):
+            return self._lock.__exit__(*exc_info)
+
+    state = weakref.WeakKeyDictionary()
+    read_engine = FakeEngine("read")
+    write_engine = FakeEngine("write")
+    read_thread = FakeThread("read-thread")
+    write_thread = FakeThread("write-thread")
+    state[read_engine] = (threading.Event(), read_thread)
+    state[write_engine] = (threading.Event(), write_thread)
+    monkeypatch.setattr(database, "_background_sync_state", state)
+    monkeypatch.setattr(database, "_engine", read_engine)
+    monkeypatch.setattr(database, "_write_engine", write_engine)
+    monkeypatch.setattr(database, "_SessionLocal", object())
+    monkeypatch.setattr(database, "_WriteSessionLocal", object())
+    monkeypatch.setattr(database, "_wal_io_lock", RecordingLock())
+
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("db")
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+    }
+    moved = database.rebuild_local_replica(env)
+
+    assert [source for source, _backup in moved] == [db_path]
+    join_indices = [i for i, event in enumerate(events) if event[0] == "join"]
+    lock_indices = [i for i, event in enumerate(events) if event[0] == "wal_lock"]
+    dispose_indices = [i for i, event in enumerate(events) if event[0] == "dispose"]
+    assert len(join_indices) == 2
+    assert len(lock_indices) == 1
+    assert len(dispose_indices) == 2
+    assert max(join_indices) < lock_indices[0] < min(dispose_indices)
+
+
+def test_rebuild_local_replica_aborts_when_dispose_reports_failure(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("db-content")
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+    }
+    monkeypatch.setattr(database, "_stop_runtime_background_syncs", lambda: True)
+    monkeypatch.setattr(database, "_dispose_runtime_engines", lambda: False)
+    with pytest.raises(RuntimeError, match="refusing to rebuild"):
+        database.rebuild_local_replica(env)
+    assert db_path.exists()
+    assert db_path.read_text() == "db-content"
+
+
+def test_rebuild_local_replica_aborts_when_background_sync_thread_still_alive(
+    tmp_path, monkeypatch
+):
+    import threading
+    import weakref
+
+    events = []
+
+    class StuckThread:
+        def is_alive(self):
+            return True
+
+        def join(self, timeout=None):
+            events.append(("join", timeout))
+
+    class FakeEngine:
+        def dispose(self):
+            events.append(("dispose",))
+
+    state = weakref.WeakKeyDictionary()
+    engine = FakeEngine()
+    thread = StuckThread()
+    state[engine] = (threading.Event(), thread)
+    monkeypatch.setattr(database, "_background_sync_state", state)
+    monkeypatch.setattr(database, "_engine", engine)
+    monkeypatch.setattr(database, "_write_engine", None)
+    monkeypatch.setattr(database, "_BACKGROUND_SYNC_STOP_TIMEOUT", 0.01)
+
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("keep me")
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+    }
+    with pytest.raises(
+        RuntimeError, match="background Turso replica sync thread did not stop"
+    ):
+        database.rebuild_local_replica(env)
+
+    assert db_path.exists()
+    assert db_path.read_text() == "keep me"
+    assert not list(tmp_path.glob("*.stale-replica.bak*"))
+    assert events == [("join", 0.01)]
+    assert state.get(engine) is not None
+
+
+def test_dispose_runtime_engines_waits_for_lock_waiting_background_thread(
+    monkeypatch,
+):
+    import threading
+    import weakref
+
+    events = []
+    ready = threading.Event()
+    finished = threading.Event()
+
+    def background():
+        ready.set()
+        with database._wal_io_lock:
+            events.append("sync")
+        finished.set()
+
+    class FakeEngine:
+        def dispose(self):
+            events.append("dispose")
+
+    state = weakref.WeakKeyDictionary()
+    engine = FakeEngine()
+    thread = threading.Thread(target=background, daemon=True)
+    state[engine] = (threading.Event(), thread)
+    monkeypatch.setattr(database, "_background_sync_state", state)
+    monkeypatch.setattr(database, "_engine", engine)
+    monkeypatch.setattr(database, "_write_engine", None)
+    monkeypatch.setattr(database, "_SessionLocal", None)
+    monkeypatch.setattr(database, "_WriteSessionLocal", None)
+    monkeypatch.setattr(database, "_BACKGROUND_SYNC_STOP_TIMEOUT", 0.05)
+
+    with database._wal_io_lock:
+        thread.start()
+        assert ready.wait(2)
+        assert database._dispose_runtime_engines() is False
+        assert "dispose" not in events
+
+    assert finished.wait(2)
+    thread.join(2)
+    assert not thread.is_alive()
+    assert events == ["sync"]
+
+    assert database._dispose_runtime_engines() is True
+    assert events == ["sync", "dispose"]
+    assert database._engine is None
+
+
+def test_sync_engine_once_real_dialect_connect_creating_file_still_bootstraps(
+    tmp_path, monkeypatch
+):
+    """実 TursoReplicaDialect で connect が空ファイルを作っても pull→push を維持する。"""
+    import turso.sync as turso_sync
+
+    db_path = tmp_path / "replica.db"
+    calls: list[str] = []
+
+    class FakeConnection:
+        def cursor(self):
+            return self
+
+        def execute(self, *args, **kwargs):
+            return self
+
+        def fetchone(self):
+            return (1,)
+
+        def fetchall(self):
+            return [(1,)]
+
+        def close(self):
+            calls.append("close")
+
+        def commit(self):
+            calls.append("commit")
+
+        def rollback(self):
+            calls.append("rollback")
+
+        def pull(self):
+            calls.append("pull")
+            return False
+
+        def push(self):
+            calls.append("push")
+
+    def fake_connect(*args, **kwargs):
+        Path(args[0]).write_text("created by connect")
+        calls.append("connect")
+        return FakeConnection()
+
+    monkeypatch.setattr(turso_sync, "connect", fake_connect)
+    monkeypatch.delenv("TURSO_SYNC_ON_CONNECT", raising=False)
+    db_url, connect_args = build_database_config(
+        {
+            "DATABASE_URL": f"sqlite:///{db_path}",
+            "TURSO_SYNC_URL": "libsql://example.turso.io",
+            "TURSO_AUTH_TOKEN": "token",
+        }
+    )
+    engine = database._create_runtime_engine(db_url, connect_args)
+    try:
+        assert database.sync_engine_once(engine) is True
+    finally:
+        engine.dispose()
+    assert [call for call in calls if call in ("pull", "push")] == [
+        "pull",
+        "push",
+    ]
+    assert calls.index("connect") < calls.index("pull")

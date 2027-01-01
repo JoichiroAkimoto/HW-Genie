@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert";
-import { sendHeadersToServer } from "../auth-client.ts";
+import { readBodyWithTimeout, sendHeadersToServer } from "../auth-client.ts";
 
 const BASE = "http://localhost:8765";
 
@@ -296,4 +296,46 @@ test("不正な reload_schedule は null になり、認証成功は維持され
   const result = await sendHeadersToServer(BASE, { "x-auth-token": "t" }, 5000, fetchImpl);
   assert.strictEqual(result.ok, true);
   assert.strictEqual(result.reloadSchedule, null);
+});
+
+
+test("readBodyWithTimeout clears its timer when body accessor throws synchronously", async () => {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const timerId = { fakeTimer: true };
+  let scheduled = 0;
+  let cleared = 0;
+  globalThis.setTimeout = (fn, delay, ...args) => {
+    if (delay === 5000) {
+      scheduled += 1;
+      return timerId;
+    }
+    return realSetTimeout(fn, delay, ...args);
+  };
+  globalThis.clearTimeout = (id) => {
+    if (id === timerId) {
+      cleared += 1;
+      return;
+    }
+    realClearTimeout(id);
+  };
+  try {
+    await assert.rejects(
+      () =>
+        readBodyWithTimeout(
+          {
+            text: () => {
+              throw new Error("synchronous body error");
+            },
+          },
+          5000,
+        ),
+      /synchronous body error/,
+    );
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  }
+  assert.strictEqual(scheduled, 1);
+  assert.strictEqual(cleared, 1);
 });

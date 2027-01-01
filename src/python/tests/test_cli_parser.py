@@ -207,6 +207,61 @@ def test_debuggable_only_commands_reject_account(parser, argv):
     assert exc.value.code == 2
 
 
+def test_sync_rebuild_flag(parser):
+    assert _parse(parser, ["sync"]).rebuild is False
+    assert _parse(parser, ["sync", "--rebuild"]).rebuild is True
+
+
+def test_web_gift_sync_leaf_rejects_account(parser):
+    for argv in (
+        ["web-gift", "sync", "-a", "Alice"],
+        ["web-gift", "sync", "--account", "Alice"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(argv)
+        assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["web-gift", "-a", "Alice", "status"],
+        ["web-gift", "-a", "Alice", "result"],
+        ["web-gift", "status", "-a", "Alice"],
+        ["web-gift", "result", "-a", "Alice"],
+    ],
+)
+def test_web_gift_status_and_result_accept_account(parser, argv):
+    assert _parse(parser, argv).account == "Alice"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["web-gift", "-a", "Alice", "sync"],
+        ["-a", "Alice", "web-gift", "sync"],
+        ["web-gift", "sync", "-a", "Alice"],
+    ],
+)
+def test_web_gift_sync_rejects_account_cli(argv):
+    with pytest.raises(SystemExit) as exc:
+        main(argv)
+    assert exc.value.code == 2
+
+
+def test_web_gift_result_limit_parsing(parser):
+    assert _parse(parser, ["web-gift", "result", "--limit", "1"]).limit == 1
+    assert _parse(parser, ["web-gift", "result", "-n", "10"]).limit == 10
+    assert _parse(parser, ["web-gift", "result", "--limit", "999999"]).limit == 999999
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "-100", "abc", "1.5"])
+def test_web_gift_result_limit_rejects_invalid_values(parser, value):
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["web-gift", "result", "--limit", value])
+    assert exc.value.code == 2
+
+
 def test_auth_server_debug_is_a_plain_flag(parser):
     args = _parse(parser, ["auth-server", "--debug", "--port", "8766"])
     assert args.debug is True
@@ -228,6 +283,7 @@ MULTI_MODES = [
     "fats-wish",
     "invasion",
     "power-tournament",
+    "web-gift",
     "gift-up",
     "gift-reset",
     "skill-up",
@@ -842,7 +898,7 @@ def test_epilog_examples_parse(parser):
             tokens = shlex.split(_strip_trailing_comment(stripped))
             assert tokens and tokens[0] == "hw-genie"
             examples.append((sub.prog, tokens[1:]))
-    assert len(examples) == 106
+    assert len(examples) == 114
     failures = []
     for prog, argv in examples:
         try:
@@ -1095,6 +1151,8 @@ def test_runner_quiet_suppresses_progress_dashboard(capsys):
         (["chat", "--json"], "json"),
         (["power-tournament", "--json"], "json"),
         (["gift", "status", "--json"], "raw"),
+        (["web-gift", "status", "--json"], "raw"),
+        (["web-gift", "result", "--json"], "raw"),
         (["skill", "status", "--json"], "raw"),
         (["inventory", "--json"], "raw"),
         (["arena", "top", "--json"], "raw"),
@@ -1102,6 +1160,12 @@ def test_runner_quiet_suppresses_progress_dashboard(capsys):
 )
 def test_json_options_parse(parser, argv, attr):
     assert getattr(_parse(parser, argv), attr) is True
+
+
+def test_web_gift_sync_has_no_json_option(parser):
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["web-gift", "sync", "--json"])
+    assert exc.value.code == 2
 
 
 def test_multi_has_no_json_option(parser):
@@ -1790,3 +1854,36 @@ def test_library_cli_status_corrupt_cache_falls_back(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "Library cache is not initialized." in out
     assert init_calls == []
+
+
+def test_web_gift_sync_all_sources_failed_cli_exit_1(monkeypatch, capsys):
+    import hw_genie.main as main_mod
+    from hw_genie.core.web_gifts import SyncResult
+
+    monkeypatch.setattr(
+        "hw_genie.commands.web_gifts.sync_catalog",
+        lambda **kwargs: SyncResult(
+            source_counts={
+                "community": 0,
+                "solfors": 0,
+                "levvvel": 0,
+                "hw_simulator": 0,
+            },
+            source_failures={
+                "community": "down",
+                "solfors": "down",
+                "levvvel": "down",
+                "hw_simulator": "down",
+            },
+        ),
+    )
+    monkeypatch.setattr(main_mod, "setup_logging", lambda *args, **kwargs: None)
+    monkeypatch.setattr("hw_genie.core.database.init_db", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "hw_genie.core.database.install_token_masking_filter", lambda: None
+    )
+    with pytest.raises(SystemExit) as exc:
+        main_mod.main(["web-gift", "sync", "--dry-run"])
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "all sources failed" in err

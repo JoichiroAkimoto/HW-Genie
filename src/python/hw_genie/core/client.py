@@ -54,38 +54,40 @@ def resolve_account(account_alias: str | None = None) -> str:
     alias. When the casing or surrounding whitespace differs, the canonical
     (registered) alias is returned so downstream ``update_config_merged``
     calls do not fail with ``Account not found`` (see run_logs failed cases
-    for ``carol`` / ``Carol␣``). When ``None`` (no ``--account`` given)
-    the behaviour is:
+    for ``carol`` / ``Carol␣``). When ``None`` (no ``--account`` given), the
+    single registered account is selected automatically; multiple registered
+    accounts raise ``AccountAmbiguityError`` asking for an explicit
+    ``--account`` and no registered accounts raise ``AccountNotFoundError``.
 
-    - exactly one registered account -> that account is used automatically;
-    - multiple registered accounts -> raise ``AccountAmbiguityError`` asking for
-      an explicit ``--account``;
-    - no registered accounts -> raise ``AccountNotFoundError``.
-
-    An alias that is blank after stripping (e.g. ``"   "``) is treated as no
-    account at all and raises ``AccountNotFoundError`` as well.
+    An explicit empty or whitespace-only alias (e.g. ``""`` / ``"   "``)
+    never falls back to the single-account auto-selection: it always raises
+    ``AccountNotFoundError``.
 
     The ``default`` pseudo-alias is gone: every account is stored under its real
     player name (or an explicitly chosen alias), so nothing falls back to a
     literal ``"default"`` row.
     """
-    if account_alias:
+    if account_alias is not None:
         stripped = account_alias.strip()
-        # 空白のみの入力は None 指定と同じ扱いにする: このまま通すと
-        # ``Account not found`` / 空文字エイリアスの新規行作成につながる。
+        # 空白のみの明示指定は None 指定（単一アカウント自動選択）へ
+        # フォールバックさせず常にエラーにする。
         if not stripped:
-            # None 指定時と同じ ``AccountNotFoundError``
             raise AccountNotFoundError(
                 f"Account alias is blank after trimming ({account_alias!r}). "
-                "Pass an explicit --account."
+                "Pass a non-blank --account."
             )
         accounts = SessionManager.list_accounts()
         if stripped in accounts:
             return stripped
-        # case-insensitive / whitespace-insensitive fallback to canonical alias
-        match = next((a for a in accounts if a.strip().lower() == stripped.lower()), None)
-        if match:
-            return match
+        # case-insensitive / whitespace-insensitive fallback to canonical alias.
+        # Multiple aliases differing only by case/whitespace are ambiguous.
+        matches = [
+            a for a in accounts if a.strip().lower() == stripped.lower()
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise AccountAmbiguityError(matches)
         return stripped
     accounts = SessionManager.list_accounts()
     if len(accounts) == 1:
@@ -111,7 +113,8 @@ class AccountNotFoundError(AccountResolutionError):
 
 
 class AccountAmbiguityError(AccountResolutionError):
-    """Raised when ``--account`` is omitted but multiple accounts exist."""
+    """Raised when accounts are ambiguous (omitted ``--account`` with multiple
+    accounts, or an explicit alias matching multiple case/whitespace variants)."""
 
     def __init__(self, accounts: list[str]):
         self.accounts = accounts
@@ -123,6 +126,40 @@ class AccountAmbiguityError(AccountResolutionError):
 
 class SessionNotFoundError(AccountResolutionError):
     """Raised when no stored session headers exist for the resolved account."""
+
+
+def resolve_registered_account(account_alias: str | None = None) -> str:
+    """Resolve an account alias to a canonical alias registered in the DB.
+
+    ``None`` auto-selects the single registered account (multiple accounts
+    raise ``AccountAmbiguityError``). Explicit aliases are matched exactly
+    first, then case/whitespace-insensitively; duplicate case variants are
+    ambiguous. Raises ``AccountNotFoundError`` when the alias is not registered.
+    """
+    # resolve_account already canonicalizes case/whitespace variants and raises
+    # AccountAmbiguityError for duplicate variants. Re-read the aliases here so
+    # a concurrent registration between the two reads is still accepted,
+    # including a concurrently registered case/whitespace variant.
+    resolved = resolve_account(account_alias)
+    aliases = [
+        alias for alias in SessionManager.list_accounts() if isinstance(alias, str)
+    ]
+    if resolved in aliases:
+        return resolved
+    wanted = resolved.strip().lower()
+    matches = [
+        alias
+        for alias in aliases
+        if alias.strip().lower() == wanted
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise AccountAmbiguityError(matches)
+    raise AccountNotFoundError(
+        f"Account '{resolved}' is not registered in the database. "
+        "Use `auth --list` to see registered accounts."
+    )
 
 
 class CurlExtractionError(HWCliError):

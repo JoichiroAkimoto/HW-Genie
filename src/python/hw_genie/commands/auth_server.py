@@ -4,7 +4,8 @@ Also hosts a tiny in-memory ToE / Invasion bridge job queue so the Python
 CLI can request a ``progress/result`` from the userscript's in-page battle
 engine over HTTP (Invasion sim jobs can carry an explicit ``configGetter``).
 Routes: ``POST /toe/job``, ``GET /toe/next``, ``GET /toe/job/{id}``,
-``POST /toe/job/{id}/result``.
+``POST /toe/job/{id}/result``. Web Gift links are served via
+``GET /gifts/latest``, ``POST /gifts/result``, ``POST /gifts/observe``.
 """
 from __future__ import annotations
 
@@ -27,10 +28,25 @@ from starlette.requests import Request as StarletteRequest
 from starlette.responses import Response
 
 from hw_genie.core.auth import update_session_with_headers
+from hw_genie.core.client import (
+    AccountAmbiguityError,
+    AccountNotFoundError,
+    resolve_registered_account,
+)
 from hw_genie.core.database import RunLog, ensure_env_loaded, init_db, mask_sensitive
 from hw_genie.core.reload_schedule import build_reload_schedule
 from hw_genie.core.run_log import get_run_log, list_run_logs
 from hw_genie.core.session_manager import SessionManager
+from hw_genie.core.web_gifts import (
+    CLAIM_STATUSES,
+    get_pending_gifts,
+    record_claim,
+    register_observed_gift,
+    utcnow_naive,
+    validate_gift_id,
+    validate_gift_source,
+    validate_gift_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -302,26 +318,30 @@ def _validate_auto_buy_targets(value: Any) -> list[dict[str, str]]:
     return targets
 
 
-def _resolve_registered_account(account: Any) -> str:
-    """Resolve an account alias case-insensitively, or raise 404/422."""
+def _resolve_registered_account(account: Any, *, allow_player_ref: bool = False) -> str:
+    """Map the shared registered-account resolver to HTTP 422/404/409.
+
+    ``allow_player_ref=True`` (used by ``/gifts/*``) falls back to
+    ``Account.player_id`` or a unique ``player_name`` when the input is not an
+    alias; other endpoints resolve aliases only.
+    """
     if not isinstance(account, str) or not account.strip():
         raise HTTPException(status_code=422, detail="account is required")
-    stripped = account.strip()
-    aliases = [
-        alias
-        for alias in SessionManager.list_accounts()
-        if isinstance(alias, str)
-    ]
-    for alias in aliases:
-        if alias == stripped:
-            return alias
-    wanted = stripped.lower()
-    matches = [alias for alias in aliases if alias.strip().lower() == wanted]
-    if len(matches) == 1:
-        return matches[0]
-    if len(matches) > 1:
-        raise HTTPException(status_code=409, detail=f"ambiguous account: {account}")
-    raise HTTPException(status_code=404, detail=f"account not found: {account}")
+    try:
+        return resolve_registered_account(account)
+    except AccountAmbiguityError as exc:
+        raise HTTPException(status_code=409, detail=f"ambiguous account: {account}") from exc
+    except AccountNotFoundError as exc:
+        if allow_player_ref:
+            try:
+                fallback = SessionManager.resolve_alias_by_player_ref(account)
+            except AccountAmbiguityError as amb:
+                raise HTTPException(
+                    status_code=409, detail=f"ambiguous account: {account}"
+                ) from amb
+            if fallback is not None:
+                return fallback
+        raise HTTPException(status_code=404, detail=f"account not found: {account}") from exc
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -645,6 +665,119 @@ def create_app(on_auth_success: Callable[[], None] | None = None) -> FastAPI:
     # pinned versions (they get treated as query parameters and 422). Use plain
     # ``dict[str, Any]`` and validate manually instead. The models still live as
     # type aliases for downstream clients.
+
+    # ---- Web Gift links -------------------------------------------------
+    _GIFT_PLATFORMS = ("web", "facebook")
+    _GIFT_RESULT_STATUSES = ("claimed", "already", "error")
+
+    def _validate_gift_platform(value: Any) -> str:
+        if value is None:
+            platform = "web"
+        elif not isinstance(value, str):
+            raise HTTPException(status_code=400, detail="platform must be web or facebook")
+        else:
+            platform = value.strip().lower()
+        if platform not in _GIFT_PLATFORMS:
+            raise HTTPException(status_code=400, detail="platform must be web or facebook")
+        return platform
+
+    def _require_gift_id(value: Any) -> str:
+        try:
+            return validate_gift_id(value)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/gifts/latest")
+    def get_gifts_latest(request: Request, account: str = "") -> dict[str, Any]:
+        _require_local_host(request)
+        resolved = _resolve_registered_account(account, allow_player_ref=True)
+        now = utcnow_naive()
+        gifts = get_pending_gifts(resolved, platform="web", now=now)
+        return {
+            "account": resolved,
+            "gifts": [gift.to_api(now) for gift in gifts],
+        }
+
+    @app.post("/gifts/result")
+    def post_gifts_result(request: Request, request_body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        _require_local_host(request)
+        resolved = _resolve_registered_account(
+            request_body.get("account"), allow_player_ref=True
+        )
+        platform = _validate_gift_platform(request_body.get("platform"))
+        gift_id = _require_gift_id(request_body.get("gift_id"))
+        status = request_body.get("status")
+        if not isinstance(status, str) or status not in CLAIM_STATUSES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"status must be one of: {', '.join(_GIFT_RESULT_STATUSES)}",
+            )
+        if status == "expired":
+            raise HTTPException(
+                status_code=400,
+                detail="expired is not accepted via /gifts/result; catalog expiry is handled by sync",
+            )
+        raw_error = request_body.get("error")
+        error: str | None = None
+        if raw_error is not None:
+            if not isinstance(raw_error, str):
+                raise HTTPException(status_code=400, detail="error must be a string")
+            error = raw_error[:500]
+        try:
+            claim = record_claim(
+                account=resolved,
+                platform=platform,
+                gift_id=gift_id,
+                status=status,
+                error=error,
+            )
+        except LookupError as exc:
+            raise HTTPException(
+                status_code=404, detail=f"account not found: {resolved}"
+            ) from exc
+        return {"status": "ok", "claim": claim}
+
+    @app.post("/gifts/observe")
+    def post_gifts_observe(request: Request, request_body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        _require_local_host(request)
+        resolved = _resolve_registered_account(
+            request_body.get("account"), allow_player_ref=True
+        )
+        platform = _validate_gift_platform(request_body.get("platform"))
+        gift_id = _require_gift_id(request_body.get("gift_id"))
+        raw_url = request_body.get("url")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            raise HTTPException(status_code=400, detail="url is required")
+        try:
+            url = validate_gift_url(raw_url, platform, gift_id=gift_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raw_source = request_body.get("source")
+        if raw_source is None or (isinstance(raw_source, str) and not raw_source.strip()):
+            source = "userscript"
+        else:
+            try:
+                source = validate_gift_source(raw_source)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if source not in ("userscript", "url", "registration", "result"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="source must be one of: userscript, url, registration, result",
+                )
+        now = utcnow_naive()
+        record = register_observed_gift(
+            platform=platform,
+            gift_id=gift_id,
+            url=url,
+            source=source,
+            now=now,
+        )
+        return {
+            "status": "ok",
+            "account": resolved,
+            "gift": record.to_api(now),
+        }
 
     @app.post("/toe/job")
     def post_toe_job(job_request: dict[str, Any] = Body(...)) -> dict[str, str]:

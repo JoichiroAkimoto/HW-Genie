@@ -63,10 +63,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 # dev+inject の組み合わせは副作用（tsc/bun/dist 書き込み）の前に即失敗させる。
-# --minify は bun の定数畳み込みが番兵リテラルを消去し sentinel gate が検証
-# 不能になるため、引数解析直後に明示拒否する（副作用の前に fail-fast）。
+# --minify は bun の定数畳み込みが番兵リテラル（TOE_VARIANT / GIFT_VARIANT）を
+# 消去し sentinel gate が検証不能になるため、引数解析直後に明示拒否する
+# （副作用の前に fail-fast）。
 if [[ -n "$BUN_MINIFY" ]]; then
-  echo "ERROR: --minify is incompatible with the ToE / Invasion sentinel gate (bun folds the sentinel literal away, so the NORMAL/DEV rewrite cannot be verified)" >&2
+  echo "ERROR: --minify is incompatible with the ToE / Invasion / Web Gift sentinel gate (TOE_VARIANT / GIFT_VARIANT; bun folds the sentinel literals away, so the NORMAL/DEV rewrite cannot be verified)" >&2
   exit 1
 fi
 if [[ "$VARIANT" == "dev" ]] && [[ -n "$INJECT_DOWNLOAD_URL" || -n "$INJECT_UPDATE_URL" ]]; then
@@ -136,7 +137,7 @@ build_entry() {
   # modules) in a single IIFE so no declarations leak onto the page's global
   # scope — important because other userscripts share the page (e.g. HW
   # Goodwin) and the userscript runs with @grant none.
-  # --minify は ToE / Invasion sentinel gate と非互換のため引数解析時点で拒否される
+  # --minify は ToE / Invasion / Web Gift sentinel gate と非互換のため引数解析時点で拒否される
   # （上記 fail-fast）。$BUN_MINIFY は常に空のはずだが、構造検証コメントと
   # して残す: IIFE 構造検証はどちらの形式でも通る設計だった。
   bun build "$SCRIPT_DIR/$entry" --outfile "$DIST_DIR/bundle.tmp.js" --format=iife --target=browser $BUN_MINIFY
@@ -146,7 +147,7 @@ build_entry() {
     echo "$metadata"
     if [[ -n "$dev_name" ]]; then
       # 開発版バナー: Tampermonkey のプレビューや先頭行で開発版と分かるようにする。
-      echo "// ⚠️ DEV BUILD — ToE / Invasion自動化の都度ON/OFFする開発版。常用時はOFFにすること。"
+      echo "// ⚠️ DEV BUILD — ToE / Invasion自動化・Web Gift自動受取をオプトインする開発版。常用時はOFFにすること。"
     fi
     echo ""
     cat "$DIST_DIR/bundle.tmp.js"
@@ -156,30 +157,46 @@ build_entry() {
     # 開発版のコンソールprefixを分離し、通常版のログと混ざらないようにする。
     if [[ "$OSTYPE" == "darwin"* ]]; then
       sed -i '' "s|\[HW-Genie/ToE\]|[HW-Genie/ToE Dev]|g" "$output"
+      sed -i '' "s|\[HW-Genie/Gift\]|[HW-Genie/Gift Dev]|g" "$output"
     else
       sed -i "s|\[HW-Genie/ToE\]|[HW-Genie/ToE Dev]|g" "$output"
+      sed -i "s|\[HW-Genie/Gift\]|[HW-Genie/Gift Dev]|g" "$output"
     fi
-    # DEV 版のみ ToE / Invasion ブリッジを有効化する（通常版は認証キャプチャ専用）。
-    # Goodwin 干渉の分離 (#134)。非 minify ビルドでは番兵文字列はリテラルとして残る。
+    # DEV 版のみ ToE / Invasion ブリッジと Web Gift 経路 A（自動受取）を有効化する。
+    # 通常版は認証キャプチャ + Web Gift の pull/提示のみ。Goodwin 干渉の分離 (#134)。
+    # 非 minify ビルドでは番兵文字列はリテラルとして残る。
     if [[ "$OSTYPE" == "darwin"* ]]; then
       sed -i '' "s|__TOE_VARIANT_NORMAL__|__TOE_VARIANT_DEV__|g" "$output"
+      sed -i '' "s|__GIFT_VARIANT_NORMAL__|__GIFT_VARIANT_DEV__|g" "$output"
     else
       sed -i "s|__TOE_VARIANT_NORMAL__|__TOE_VARIANT_DEV__|g" "$output"
+      sed -i "s|__GIFT_VARIANT_NORMAL__|__GIFT_VARIANT_DEV__|g" "$output"
     fi
     if ! grep -qE 'TOE_VARIANT\s*=\s*"__TOE_VARIANT_DEV__"' "$output"; then
       echo "ERROR: TOE sentinel rewrite failed ($output)" >&2
       exit 1
     fi
+    if ! grep -qE 'GIFT_VARIANT\s*=\s*"__GIFT_VARIANT_DEV__"' "$output"; then
+      echo "ERROR: GIFT sentinel rewrite failed ($output)" >&2
+      exit 1
+    fi
   else
-    # 通常版の TOE_VARIANT 代入が NORMAL であることを保証する。
-    # TOE_VARIANT_DEV 定数の宣言行（`TOE_VARIANT_DEV: string = ...`）は
-    # `TOE_VARIANT\s*=` にマッチしない（直後が `_` のため）ので区別できる。
+    # 通常版の TOE_VARIANT / GIFT_VARIANT 代入が NORMAL であることを保証する。
+    # *_VARIANT_DEV 定数の宣言行は `VARIANT\s*=` にマッチしない（直後が `_`）。
     if ! grep -qE 'TOE_VARIANT\s*=\s*"__TOE_VARIANT_NORMAL__"' "$output"; then
       echo "ERROR: TOE variant assignment is not NORMAL ($output)" >&2
       exit 1
     fi
     if grep -qE 'TOE_VARIANT\s*=\s*"__TOE_VARIANT_DEV__"' "$output"; then
       echo "ERROR: DEV sentinel leaked into normal build ($output)" >&2
+      exit 1
+    fi
+    if ! grep -qE 'GIFT_VARIANT\s*=\s*"__GIFT_VARIANT_NORMAL__"' "$output"; then
+      echo "ERROR: GIFT variant assignment is not NORMAL ($output)" >&2
+      exit 1
+    fi
+    if grep -qE 'GIFT_VARIANT\s*=\s*"__GIFT_VARIANT_DEV__"' "$output"; then
+      echo "ERROR: GIFT DEV sentinel leaked into normal build ($output)" >&2
       exit 1
     fi
   fi

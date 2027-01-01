@@ -18,8 +18,8 @@ npm run build
 
 `dist/hw-genie-auth-capture.user.js` が生成されます。ビルドは `bun build`（IIFE
 形式）に加えて `tsc --noEmit` の型チェックを実行し、IIFE ラップとメタデータ
-抽出を自動検証します。`--minify` は ToE 番兵ゲートと非互換のため非対応です
-（`build.sh` が明示エラーで拒否します）。
+抽出を自動検証します。`--minify` は ToE / Invasion / Web Gift の番兵ゲートと
+非互換のため非対応です（`build.sh` が明示エラーで拒否します）。
 
 ### リリース用 URL 注入
 
@@ -202,25 +202,38 @@ python3 .github/scripts/render_brand_assets.py --check
 
 したがって**アイコンの変更を既存インストールに届けるには `@version` のバンプとタグリリースが必要**。手順は RELEASE_PROCESS.md（Source of Truth）に記載どおりであり、本READMEでは繰り返さない。
 
-### DEV版ビルド（ToE / Invasion 自動化時のみONにする開発版）
+### DEV版ビルド（ToE / Invasion 自動化と Web Gift 自動受取をオプトインする開発版）
 
-**DEV 版は ToE / Invasion 自動化のための開発中・実験的なビルドです。** ToE / Invasion
-の bridge 機能は通常版では実行されず、DEV 版でのみ有効になります。HW Goodwin / HWH
-など他のユーザースクリプトとの干渉を避けるため、ToE / Invasion 自動化を行うときだけ
-DEV 版を有効化し、終わったら無効化して通常版に戻す運用を推奨します。DEV 版はゲーム
-エンジン計算用のフック（`Object.prototype` へのトラップ設置や `/toe/*` polling 等）を
-有効化するため、**HW Goodwin / HWH 等の他ユーザースクリプトと干渉し、それらの機能を
-壊すリスクがあります**。またゲーム更新等により予告なく動作しなくなる可能性があります。
+**DEV 版は ToE / Invasion 自動化と Web Gift の経路 A 自動受取をオプトインする
+開発中・実験的なビルドです。** ToE / Invasion の bridge 機能と Web Gift の自動遷移は
+通常版では実行されず、DEV 版でのみ有効になります。HW Goodwin / HWH など他の
+ユーザースクリプトとの干渉を避けるため、ToE / Invasion 自動化や Web Gift 自動受取を
+行うときだけ DEV 版を有効化し、終わったら無効化して通常版に戻す運用を推奨します。
+DEV 版はゲームエンジン計算用のフック（`Object.prototype` へのトラップ設置や
+`/toe/*` polling 等）を有効化するため、**HW Goodwin / HWH 等の他ユーザースクリプトと
+干渉し、それらの機能を壊すリスクがあります**。またゲーム更新等により予告なく動作
+しなくなる可能性があります。
 
-**通常版では ToE / Invasion の bridge 機能は実行されません**（#134）。通常版の
-バンドルは ToE / Invasion 用のトラップ設置もポーリングも一切行わず、認証
-キャプチャ専用です（コード自体はバンドルに残ります）。ToE / Invasion の実行に
-必要なエンジントラップ（`Object.prototype` への設置）は Goodwin 等の自動攻略と
-干渉するため、DEV 版でのみ有効化されます（ビルド時番兵 `TOE_VARIANT`
-（`__TOE_VARIANT_NORMAL__`/`__TOE_VARIANT_DEV__`）。`TOE_ENABLED` は派生フラグ。
-通常版ビルドに DEV 番兵が混入していないことは `build.sh` が検証します）。
-Invasion の `--engine hybrid` 実戦には `configGetter` 対応の DEV 版 1.0.40 以降が
-必須です。
+**通常版の挙動**: 通常版は認証キャプチャ、時刻リロード、Web Gift の pull とパネル
+提示（手動で「このタブで開く」を押した場合のみ遷移）を行います。Web Gift の
+registration/mailGetAll 観測・`/gifts/observe`・結果報告は通常版でも行います。ToE / Invasion の
+bridge 機能（`Object.prototype` へのエンジントラップ、`/toe/*` polling、エンジン
+計算）は実行せず、Web Gift の自動受取（経路 A）も無効です（コード自体はバンドルに
+残ります）。ToE / Invasion の実行に必要なエンジントラップは Goodwin 等の自動攻略と
+干渉するため、DEV 版でのみ有効化されます。
+
+ビルド時番兵は ToE と Web Gift で別々に持ちます:
+
+- `TOE_VARIANT`（`__TOE_VARIANT_NORMAL__` / `__TOE_VARIANT_DEV__`）: `TOE_ENABLED`
+  の派生元。DEV 版のみ ToE / Invasion ブリッジを有効化
+- `GIFT_VARIANT`（`__GIFT_VARIANT_NORMAL__` / `__GIFT_VARIANT_DEV__`）:
+  `GIFT_AUTO_CLAIM_ENABLED` の派生元。DEV 版のみ Web Gift の経路 A を有効化
+  （さらに `localStorage.setItem("hw-genie-gift-auto-claim", "1")` での明示
+  オプトインが必要。通常版は pull と提示のみ）
+
+通常版ビルドに DEV 番兵が混入していないこと、DEV 版ビルドで両方が DEV に書き換わる
+ことは `build.sh` が検証します。Invasion の `--engine hybrid` 実戦には
+`configGetter` 対応の DEV 版 1.0.40 以降が必須です。
 
 ```bash
 bash build.sh --dev
@@ -233,16 +246,18 @@ npm run build:dev
 - `@name` が `HW-Genie Auth Capture (Dev)`、`@namespace` が `.../HW-Genie-dev`
   （通常版と並行インストール可能）
 - `@version` に `-dev` サフィックス（例: `1.0.7-dev`）
-- 先頭行に `// ⚠️ DEV BUILD ...` バナー、コンソールログは `[HW-Genie/ToE Dev]`
-  プレフィックス（通常版の `[HW-Genie/ToE]` と混ざらない）
+- 先頭行に `// ⚠️ DEV BUILD ...` バナー、コンソールログは ToE が
+  `[HW-Genie/ToE Dev]`、Web Gift が `[HW-Genie/Gift Dev]` プレフィックス
+  （通常版の `[HW-Genie/ToE]` / `[HW-Genie/Gift]` と混ざらない。認証キャプチャ等の
+  共通ログは両版とも `[HW-Genie]`）
 - `@downloadURL` / `@updateURL` は DEV 専用アセット（`-dev.user.js`）を指す
   URL のみ注入可。通常版 latest を指す URL はビルドエラー。
   自動更新で通常版を上書きしないための保護です
 
-運用手順: ToE / Invasion 実行前にDEV版をON → 実行後にOFF → 通常版に戻す。
-認証キャプチャなど共通機能の挙動は通常版と同一に保ちますが、ToE / Invasion の
-bridge 機能（トラップ設置・`/toe/*` polling・エンジン計算）は DEV 版限定で、
-通常版では実行されません。
+運用手順: ToE / Invasion 実行や Web Gift 自動受取の前に DEV 版を ON → 実行後に
+OFF → 通常版に戻す。認証キャプチャなど共通機能の挙動は通常版と同一に保ちますが、
+ToE / Invasion の bridge 機能と Web Gift の経路 A 自動受取は DEV 版限定で、通常版
+では実行されません。
 
 ### DEV版の pre-release 配布
 
@@ -259,7 +274,7 @@ bash ./build.sh --dev \
   --inject-update-url "$BASE"
 gh release create "$TAG" --prerelease \
   --title "DEV build ($TAG)" \
-  --notes "開発版（ToE / Invasion 自動化用）。通常版と併用時は ToE / Invasion 実行時のみ ON にすること。" \
+  --notes "開発版（ToE / Invasion 自動化・Web Gift 自動受取用）。通常版と併用時は必要なときだけ ON にすること。" \
   ./dist/hw-genie-auth-capture-dev.user.js
 ```
 
@@ -355,6 +370,7 @@ bun test tests/
 - `tests/auth-recovery.test.js`: セッション失効判定と自動リロード可否を検証します。
 - `tests/reload-schedule.test.js`: 時刻リロードの境界計算・margin・catch-up・二重リロード防止を検証します。
 - `tests/reload-controller.test.js`: スケジュールの永続化・復元、kill-switch、storage 不調時の suppress、時計補正、壊れた境界値のログを検証します。
+- `tests/gift-bridge.test.js`: Web Gift の pull 間隔・提示判定・URL 検証・受取観測・結果報告の再送/破棄を検証します。
 
 ## 既知の制限
 

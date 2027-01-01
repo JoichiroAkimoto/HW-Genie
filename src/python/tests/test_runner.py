@@ -58,6 +58,26 @@ def bypass_multi_preflight(monkeypatch):
             "_preflight_multi_accounts",
             lambda accounts: (list(dict.fromkeys(accounts or [])), {}),
         )
+    if hasattr(_main, "_preflight_web_gift_accounts"):
+        def _fake_web_gift_preflight(accounts):
+            ready = list(dict.fromkeys(accounts or []))
+            return ready, {}, {str(acc).strip(): str(acc).strip() for acc in ready}
+
+        monkeypatch.setattr(
+            _main,
+            "_preflight_web_gift_accounts",
+            _fake_web_gift_preflight,
+        )
+
+
+@pytest.fixture
+def freeze_web_gift_clock(monkeypatch):
+    from datetime import datetime
+
+    now = datetime(2026, 12, 31, 8, 0, 0)
+    monkeypatch.setattr("hw_genie.core.web_gifts.utcnow_naive", lambda: now)
+    monkeypatch.setattr("hw_genie.commands.web_gifts.utcnow_naive", lambda: now)
+    return now
 
 
 def test_resolve_max_parallel_unbounded():
@@ -2000,6 +2020,8 @@ def test_cmd_multi_quests_dry_run_runs_sequentially(monkeypatch):
         ("invasion", False, 4, 4),
         ("power-tournament", True, 4, 1),
         ("power-tournament", False, 4, 4),
+        ("web-gift", True, 4, 1),
+        ("web-gift", False, 4, 4),
         ("gift-up", True, 4, 1),
         ("gift-up", False, 4, 4),
         ("gift-reset", True, 4, 1),
@@ -2020,38 +2042,52 @@ def test_cmd_multi_mode_parallel_policy_for_dry_run_and_real(
 ):
     from hw_genie import main, runner
 
-    builder_by_mode = {
-        "consumable": "consumable_routine",
-        "seers-game": "seers_game_routine",
-        "fats-wish": "fats_wish_routine",
-        "invasion": "invasion_routine",
-        "power-tournament": "power_tournament_routine",
-        "gift-up": "gift_up_routine",
-        "gift-reset": "gift_reset_routine",
-        "skill-up": "skill_up_routine",
-        "challenge": "challenge_routine",
-        "arena-watch": "arena_watch_routine",
-    }
-    summarizer_by_mode = {
-        "consumable": "summarize_consumable",
-        "seers-game": "summarize_seers_game",
-        "fats-wish": "summarize_fats_wish",
-        "invasion": "summarize_invasion",
-        "power-tournament": "summarize_power_tournament",
-        "gift-up": "summarize_gift",
-        "gift-reset": "summarize_gift",
-        "skill-up": "summarize_skill",
-        "challenge": "summarize_challenge",
-        "arena-watch": "summarize_arena_watch",
-    }
-    monkeypatch.setattr(
-        f"hw_genie.runner.{builder_by_mode[mode]}",
-        lambda *a, **k: (lambda client, account: None),
-    )
-    monkeypatch.setattr(
-        f"hw_genie.runner.{summarizer_by_mode[mode]}",
-        lambda *a, **k: 0,
-    )
+    if mode == "web-gift":
+        monkeypatch.setattr(
+            "hw_genie.runner.web_gift_status_routine",
+            lambda client, account: None,
+        )
+        monkeypatch.setattr("hw_genie.runner.summarize_web_gifts", lambda *a, **k: 0)
+        if not dry_run:
+            from types import SimpleNamespace
+
+            monkeypatch.setattr(
+                "hw_genie.core.web_gifts.sync_catalog",
+                lambda *a, **k: SimpleNamespace(warnings=[]),
+            )
+    else:
+        builder_by_mode = {
+            "consumable": "consumable_routine",
+            "seers-game": "seers_game_routine",
+            "fats-wish": "fats_wish_routine",
+            "invasion": "invasion_routine",
+            "power-tournament": "power_tournament_routine",
+            "gift-up": "gift_up_routine",
+            "gift-reset": "gift_reset_routine",
+            "skill-up": "skill_up_routine",
+            "challenge": "challenge_routine",
+            "arena-watch": "arena_watch_routine",
+        }
+        summarizer_by_mode = {
+            "consumable": "summarize_consumable",
+            "seers-game": "summarize_seers_game",
+            "fats-wish": "summarize_fats_wish",
+            "invasion": "summarize_invasion",
+            "power-tournament": "summarize_power_tournament",
+            "gift-up": "summarize_gift",
+            "gift-reset": "summarize_gift",
+            "skill-up": "summarize_skill",
+            "challenge": "summarize_challenge",
+            "arena-watch": "summarize_arena_watch",
+        }
+        monkeypatch.setattr(
+            f"hw_genie.runner.{builder_by_mode[mode]}",
+            lambda *a, **k: (lambda client, account: None),
+        )
+        monkeypatch.setattr(
+            f"hw_genie.runner.{summarizer_by_mode[mode]}",
+            lambda *a, **k: 0,
+        )
     captured = {}
 
     def fake_run(routine, accounts=None, max_parallel=None, cooperative_wait=False):
@@ -5016,6 +5052,7 @@ def test_cmd_multi_pending_marker_exits_zero(monkeypatch, capsys, mode):
         "seers-game",
         "fats-wish",
         "power-tournament",
+        "web-gift",
         "gift-up",
         "gift-reset",
         "skill-up",
@@ -5046,6 +5083,7 @@ def test_pending_interrupt_marker_fails_other_modes(mode, capsys):
         "seers-game": lambda items: runner.summarize_seers_game(items),
         "fats-wish": lambda items: runner.summarize_fats_wish(items),
         "power-tournament": lambda items: runner.summarize_power_tournament(items),
+        "web-gift": lambda items: runner.summarize_web_gifts(items),
         "gift-up": lambda items: runner.summarize_gift(items, mode="up"),
         "gift-reset": lambda items: runner.summarize_gift(items, mode="reset"),
         "skill-up": lambda items: runner.summarize_skill(items),
@@ -7298,3 +7336,470 @@ def test_render_summary_table_energy_header_uses_emoji_variation_selector():
 
     assert "⚡️Energy" in _SUMMARY_HEADERS
     assert "\u26a1\ufe0fEnergy" in _SUMMARY_HEADERS
+
+
+def test_web_gift_run_log_failure_mapping():
+    from hw_genie.commands.web_gifts import WebGiftStatusResult
+    from hw_genie.main import _build_run_log_summary, _run_log_account_failure
+
+    ok = WebGiftStatusResult(account="a", gifts=[])
+    failed = WebGiftStatusResult(account="a", gifts=[], error="db unavailable")
+    assert _run_log_account_failure("web-gift", ok, None) is None
+    assert _run_log_account_failure("web-gift", failed, None) == "db unavailable"
+    assert (
+        _run_log_account_failure("web-gift", None, None)
+        == "web-gift result unavailable"
+    )
+    entries, summary = _build_run_log_summary("web-gift", {"a": (failed, None)})
+    assert entries == [
+        {
+            "account": "a",
+            "ok": False,
+            "error": "db unavailable",
+            "interrupted": False,
+        }
+    ]
+    assert summary == "1 account(s) failed: a (db unavailable)"
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_web_gift_sync_warning_is_recorded(monkeypatch):
+    from types import SimpleNamespace
+
+    from hw_genie import main
+
+    records = {}
+
+    def fake_record(**kwargs):
+        records.update(kwargs)
+        return None
+
+    monkeypatch.setattr(
+        "hw_genie.core.web_gifts.sync_catalog",
+        lambda *a, **k: SimpleNamespace(warnings=["solfors: down"]),
+    )
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", lambda *a, **k: {})
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", fake_record)
+    args = type(
+        "A",
+        (),
+        {"mode": "web-gift", "accounts": ["a"], "parallel": 4, "debug": False, "dry_run": False},
+    )()
+    main.cmd_multi(args)
+    assert records["status"] == "ok"
+    assert "solfors: down" in (records["log_text"] or "")
+
+
+@pytest.mark.usefixtures("bypass_multi_preflight")
+def test_cmd_multi_web_gift_sync_failure_is_recorded(monkeypatch):
+    from hw_genie import main
+
+    records = {}
+
+    def fake_record(**kwargs):
+        records.update(kwargs)
+        return None
+
+    def boom(*a, **k):
+        raise RuntimeError("sync boom")
+
+    monkeypatch.setattr("hw_genie.core.web_gifts.sync_catalog", boom)
+    monkeypatch.setattr("hw_genie.core.run_log.record_run_log", fake_record)
+    args = type(
+        "A",
+        (),
+        {"mode": "web-gift", "accounts": ["a", "b"], "parallel": 4, "debug": False, "dry_run": False},
+    )()
+    with pytest.raises(RuntimeError, match="sync boom"):
+        main.cmd_multi(args)
+    assert records["status"] == "failed"
+    assert records["exit_code"] == 1
+    assert records["error_summary"] == "sync boom"
+    assert records["accounts"] == [
+        {"account": "a", "ok": False, "error": "sync boom", "interrupted": False},
+        {"account": "b", "ok": False, "error": "sync boom", "interrupted": False},
+    ]
+    assert "sync boom" in (records["log_text"] or "")
+
+
+def test_cmd_multi_web_gift_succeeds_for_registered_account_without_session(
+    monkeypatch, capsys, freeze_web_gift_clock
+):
+    from datetime import datetime, timedelta
+
+    from hw_genie import main
+    from hw_genie.core.database import Account, get_write_session_local
+    from hw_genie.core.web_gifts import GiftRecord, upsert_catalog
+
+    now = datetime(2026, 12, 31, 8, 0, 0)
+    with get_write_session_local()() as db:
+        db.add(Account(player_id="p-alice", alias="Alice"))
+        db.commit()
+    upsert_catalog(
+        [
+            GiftRecord(
+                platform="web",
+                gift_id="G1",
+                url="https://www.hero-wars.com/?gift_id=G1",
+                source="community",
+                primary_source="community",
+                created_at=now,
+                expires_at=now + timedelta(hours=24),
+                reward=[],
+                seen_at=now,
+            )
+        ],
+        now=now,
+    )
+    records: dict = {}
+    monkeypatch.setattr(
+        "hw_genie.core.run_log.record_run_log", lambda **kwargs: records.update(kwargs)
+    )
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "web-gift",
+            "accounts": ["Alice"],
+            "parallel": 1,
+            "debug": False,
+            "dry_run": True,
+        },
+    )()
+    main.cmd_multi(args)
+    assert records["status"] == "ok"
+    assert records["exit_code"] == 0
+    assert records["accounts"] == [
+        {"account": "Alice", "ok": True, "error": None, "interrupted": False}
+    ]
+    assert "G1" in (records["log_text"] or "")
+    capsys.readouterr()
+
+
+def test_cmd_multi_web_gift_unregistered_account_fails(monkeypatch, capsys):
+    from hw_genie import main
+
+    records: dict = {}
+    monkeypatch.setattr(
+        "hw_genie.core.run_log.record_run_log", lambda **kwargs: records.update(kwargs)
+    )
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "web-gift",
+            "accounts": ["Ghost"],
+            "parallel": 1,
+            "debug": False,
+            "dry_run": True,
+        },
+    )()
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+    assert exc.value.code == 1
+    assert records["status"] == "failed"
+    assert records["exit_code"] == 1
+    assert records["accounts"][0]["account"] == "Ghost"
+    assert records["accounts"][0]["ok"] is False
+    assert "not registered" in (records["accounts"][0]["error"] or "")
+    out = capsys.readouterr().out
+    assert "not registered" in out
+    assert "Session not found" not in out
+
+
+def test_cmd_multi_web_gift_canonicalizes_lowercase_and_dedupes_case(monkeypatch, capsys):
+    from hw_genie import main
+    from hw_genie.core.database import Account, get_write_session_local
+
+    with get_write_session_local()() as db:
+        db.add(Account(player_id="p-alice", alias="Alice"))
+        db.commit()
+    records: dict = {}
+    monkeypatch.setattr(
+        "hw_genie.core.run_log.record_run_log", lambda **kwargs: records.update(kwargs)
+    )
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "web-gift",
+            "accounts": ["alice", "ALICE", "Alice"],
+            "parallel": 1,
+            "debug": False,
+            "dry_run": True,
+        },
+    )()
+    main.cmd_multi(args)
+    assert records["status"] == "ok"
+    assert records["accounts"] == [
+        {"account": "Alice", "ok": True, "error": None, "interrupted": False}
+    ]
+    capsys.readouterr()
+
+
+def test_cmd_multi_web_gift_ambiguous_alias_shows_real_error(monkeypatch, capsys):
+    from hw_genie import main
+    from hw_genie.core.session_manager import SessionManager
+
+    SessionManager.save(
+        "Carol",
+        {"headers": {"x-auth-token": "t"}, "player": {"id": "c1", "name": "Carol"}},
+    )
+    SessionManager.save(
+        "carol",
+        {"headers": {"x-auth-token": "t"}, "player": {"id": "c2", "name": "carol"}},
+    )
+    records: dict = {}
+    monkeypatch.setattr(
+        "hw_genie.core.run_log.record_run_log", lambda **kwargs: records.update(kwargs)
+    )
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "web-gift",
+            "accounts": ["CAROL"],
+            "parallel": 1,
+            "debug": False,
+            "dry_run": True,
+        },
+    )()
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+    assert exc.value.code == 1
+    assert records["status"] == "failed"
+    assert "Multiple accounts registered" in (records["accounts"][0]["error"] or "")
+    out = capsys.readouterr().out
+    assert "Multiple accounts registered" in out
+    assert "Session not found" not in out
+
+
+def test_cmd_multi_web_gift_keeps_exact_alias_after_ambiguous_variant(
+    monkeypatch, capsys
+):
+    from hw_genie import main
+    from hw_genie.core.database import Account, get_session_local
+
+    with get_session_local()() as db:
+        db.add(Account(player_id="c1", alias="Carol", player_name="Carol"))
+        db.add(Account(player_id="c2", alias="carol", player_name="carol"))
+        db.commit()
+    records: dict = {}
+    monkeypatch.setattr(
+        "hw_genie.core.run_log.record_run_log", lambda **kwargs: records.update(kwargs)
+    )
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "web-gift",
+            "accounts": ["CAROL", "carol"],
+            "parallel": 1,
+            "debug": False,
+            "dry_run": True,
+        },
+    )()
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+    assert exc.value.code == 1
+    by_account = {entry["account"]: entry for entry in records["accounts"]}
+    assert by_account["carol"]["ok"] is True
+    assert by_account["CAROL"]["ok"] is False
+    assert "Multiple accounts registered" in by_account["CAROL"]["error"]
+    capsys.readouterr()
+
+
+def test_cmd_multi_web_gift_skips_sync_when_no_ready_accounts(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from hw_genie import main
+
+    calls: list[int] = []
+    records: dict = {}
+    monkeypatch.setattr(
+        "hw_genie.core.web_gifts.sync_catalog",
+        lambda *a, **k: calls.append(1) or SimpleNamespace(warnings=[]),
+    )
+    monkeypatch.setattr(
+        "hw_genie.core.run_log.record_run_log", lambda **kwargs: records.update(kwargs)
+    )
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "web-gift",
+            "accounts": ["Ghost"],
+            "parallel": 1,
+            "debug": False,
+            "dry_run": False,
+        },
+    )()
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+    assert exc.value.code == 1
+    assert calls == []
+    assert records["status"] == "failed"
+    capsys.readouterr()
+
+
+def test_cmd_multi_web_gift_dedupes_unregistered_alias_case_insensitively(
+    monkeypatch, capsys
+):
+    from hw_genie import main
+
+    records: dict = {}
+    monkeypatch.setattr(
+        "hw_genie.core.run_log.record_run_log", lambda **kwargs: records.update(kwargs)
+    )
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "web-gift",
+            "accounts": ["ghost", "GHOST", " ghost "],
+            "parallel": 1,
+            "debug": False,
+            "dry_run": True,
+        },
+    )()
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+    assert exc.value.code == 1
+    assert records["status"] == "failed"
+    assert len(records["accounts"]) == 1
+    assert records["accounts"][0]["account"] == "ghost"
+    assert "not registered" in (records["accounts"][0]["error"] or "")
+    out = capsys.readouterr().out
+    assert out.count("not registered") >= 1
+    assert "Session not found" not in out
+
+
+def test_cmd_multi_web_gift_uses_read_replica_updated_after_write(
+    monkeypatch, capsys, freeze_web_gift_clock, isolated_web_gift_replica
+):
+    from datetime import datetime, timedelta
+
+    from hw_genie import main
+    from hw_genie.core.database import Account, get_write_session_local
+    from hw_genie.core.web_gifts import GiftRecord, upsert_catalog
+
+    replica = isolated_web_gift_replica
+    now = datetime(2026, 12, 31, 8, 0, 0)
+    with get_write_session_local()() as db:
+        db.add(Account(player_id="p-alice", alias="Alice"))
+        db.commit()
+    upsert_catalog(
+        [
+            GiftRecord(
+                platform="web",
+                gift_id="G_RYW",
+                url="https://www.hero-wars.com/?gift_id=G_RYW",
+                source="community",
+                primary_source="community",
+                created_at=now,
+                expires_at=now + timedelta(hours=24),
+                reward=[],
+                seen_at=now,
+            )
+        ],
+        now=now,
+    )
+
+    records: dict = {}
+    monkeypatch.setattr(
+        "hw_genie.core.run_log.record_run_log", lambda **kwargs: records.update(kwargs)
+    )
+    args = type(
+        "A",
+        (),
+        {
+            "mode": "web-gift",
+            "accounts": ["Alice"],
+            "parallel": 1,
+            "debug": False,
+            "dry_run": True,
+        },
+    )()
+    main.cmd_multi(args)
+    assert records["status"] == "ok"
+    assert "G_RYW" in (records["log_text"] or "")
+    assert replica.read_pull_count() >= 1
+    replica.assert_write_engine_never_pulled()
+    capsys.readouterr()
+
+
+def test_summarize_web_gifts_sanitizes_all_table_cells(monkeypatch, capsys):
+    from datetime import datetime, timedelta
+
+    from hw_genie import runner
+    from hw_genie.commands.web_gifts import WebGiftStatusResult
+    from hw_genie.core import web_gifts as core_web_gifts
+    from hw_genie.core.web_gifts import GiftRecord
+
+    now = datetime(2026, 12, 31, 8, 0, 0)
+    monkeypatch.setattr(core_web_gifts, "utcnow_naive", lambda: now)
+    gift = GiftRecord(
+        platform="web",
+        gift_id="G1",
+        url="https://www.hero-wars.com/?gift_id=G1",
+        source="community",
+        primary_source="community",
+        created_at=now,
+        expires_at=now + timedelta(hours=24),
+        reward=[
+            {
+                "code": None,
+                "name": "\x1b[31mGold\x1b[0m\n|Pipe",
+                "amount": 1,
+            }
+        ],
+        seen_at=now,
+    )
+    bad_res_account = "B\x1b[31mob\n|X"
+    bad_exc_account = "C\x1b[31marol\n|Y"
+    results = {
+        "Alice": (WebGiftStatusResult(account="Alice", gifts=[gift]), None),
+        bad_res_account: (
+            WebGiftStatusResult(
+                account=bad_res_account, error="boom\x1b[31m\n|err"
+            ),
+            None,
+        ),
+        bad_exc_account: (
+            None,
+            RuntimeError("failed\x1b[31m|exc"),
+        ),
+    }
+    failed = runner.summarize_web_gifts(results.items())
+    assert failed == 2
+    out = capsys.readouterr().out
+    assert "\x1b" not in out
+    assert "[31m" not in out
+    assert "Gold" in out
+    assert "\\|Pipe" in out
+    assert "boom" in out
+    assert "\\|err" in out
+    assert "\n|err" not in out
+    assert "failed" in out
+    assert "\\|exc" in out
+    assert "\n|exc" not in out
+    assert "B ob \\|X" in out
+    assert "C arol \\|Y" in out
+    assert "❌ Failed (2): B ob \\|X, C arol \\|Y" in out
+
+
+def test_summarize_web_gifts_empty_and_unavailable_rows(capsys):
+    from hw_genie import runner
+    from hw_genie.commands.web_gifts import WebGiftStatusResult
+
+    results = {
+        "Alice": (WebGiftStatusResult(account="Alice", gifts=[]), None),
+        "Bob": (object(), None),
+    }
+    failed = runner.summarize_web_gifts(results.items())
+    assert failed == 1
+    out = capsys.readouterr().out
+    assert "Alice" in out
+    assert "0" in out
+    assert "result unavailable" in out
+    assert "Failed (1): Bob" in out

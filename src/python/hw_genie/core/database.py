@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 import weakref
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -139,6 +139,31 @@ def is_wal_contention(exc: BaseException) -> bool:
     """True when ``exc`` indicates SQLite WAL single-writer contention."""
     msg = str(exc).lower()
     return any(marker in msg for marker in _WAL_CONTENTION_MARKERS)
+
+
+# Turso Sync (pyturso) can leave a local replica WAL in a state where pull()
+# fails permanently with a checkpoint error (wal_max_frame / watermark revert
+# left behind). The snapshot cannot advance until the local replica is rebuilt.
+_STALE_REPLICA_PATTERNS = (
+    re.compile(r"unable to checkpoint synced portion of wal", re.IGNORECASE),
+    re.compile(r"wal_max_frame.*watermark", re.IGNORECASE),
+    re.compile(
+        r"frame_watermark.*smaller than.*wal backfill", re.IGNORECASE
+    ),
+)
+
+
+def is_stale_replica_error(exc: BaseException) -> bool:
+    """True when ``exc`` indicates a permanently stale Turso Sync replica WAL."""
+    msg = str(exc)
+    return any(pattern.search(msg) for pattern in _STALE_REPLICA_PATTERNS)
+
+
+class StaleReplicaError(RuntimeError):
+    """The local Turso Sync replica cannot checkpoint its WAL and is stale.
+
+    Recovery is to rebuild the local replica with ``hw-genie sync --rebuild``.
+    """
 
 
 @contextmanager
@@ -300,7 +325,16 @@ def _pull_best_effort(conn: Any, *, label: str) -> bool:
     """
     try:
         _run_sync_method(conn, "pull")
-    except _BEST_EFFORT_SYNC_ERRORS:
+    except _BEST_EFFORT_SYNC_ERRORS as exc:
+        if is_stale_replica_error(exc):
+            logger.warning(
+                "Turso Sync replica is stale: pull() is blocked by a WAL "
+                "checkpoint error %s: %s; continuing with locally cached data. "
+                "Rebuild the local replica with `hw-genie sync --rebuild`.",
+                label,
+                exc,
+            )
+            return False
         logger.warning(
             "Turso replica pull() failed %s; continuing with locally cached data.",
             label,
@@ -331,12 +365,12 @@ def _push_after_commit(conn: Any) -> bool:
     return True
 
 
-def _unique_backup_path(path: Path) -> Path:
+def _unique_backup_path(path: Path, suffix: str = "pre-pyturso.bak") -> Path:
     """Return a non-existing sibling backup path for ``path``."""
-    candidate = path.with_name(f"{path.name}.pre-pyturso.bak")
+    candidate = path.with_name(f"{path.name}.{suffix}")
     counter = 1
     while candidate.exists():
-        candidate = path.with_name(f"{path.name}.pre-pyturso.bak.{counter}")
+        candidate = path.with_name(f"{path.name}.{suffix}.{counter}")
         counter += 1
     return candidate
 
@@ -717,6 +751,57 @@ class RunLog(Base):
     log_file: Mapped[str | None] = mapped_column(String, nullable=True)
     # 実行環境識別子（例: "ak@ak-mac"）。HWGENIE_HOST で明示上書き可能。
     hostname: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
+class WebGift(Base):
+    """One Web Gift link in the shared catalog.
+
+    Keyed by ``(platform, gift_id)``. ``platform`` is ``web`` or ``facebook``
+    (facebook rows are recorded for identification only and never served to
+    web tabs). ``expires_at`` is naive UTC; rows past expiry or older than
+    ``HW_GIFT_KEEP_DAYS`` are pruned by ``core/web_gifts.py``.
+    """
+
+    __tablename__ = "web_gift"
+    platform: Mapped[str] = mapped_column(String(16), primary_key=True, nullable=False)
+    gift_id: Mapped[str] = mapped_column(String(128), primary_key=True, nullable=False)
+    url: Mapped[str] = mapped_column(String(1024), nullable=False)
+    source: Mapped[str] = mapped_column(String(128), nullable=False)
+    primary_source: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    reward_json: Mapped[Any] = mapped_column(JSON, nullable=False)
+    reward_is_title_fallback: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    expires_explicit: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    explicit_source: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    seen_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    __table_args__ = (
+        Index("ix_web_gift_expires_at", "expires_at"),
+        Index("ix_web_gift_seen_at", "seen_at"),
+    )
+
+
+class WebGiftClaim(Base):
+    """Per-account result of a Web Gift attempt (claimed/already/expired/error)."""
+
+    __tablename__ = "web_gift_claim"
+    account_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True, nullable=False
+    )
+    platform: Mapped[str] = mapped_column(String(16), primary_key=True, nullable=False)
+    gift_id: Mapped[str] = mapped_column(String(128), primary_key=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    claimed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    error: Mapped[str | None] = mapped_column(String, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    __table_args__ = (
+        Index("ix_web_gift_claim_claimed_at", "claimed_at"),
+    )
 
 
 class TeamConfig(Base):
@@ -1678,6 +1763,7 @@ _background_sync_state: weakref.WeakKeyDictionary[
     Engine, tuple[threading.Event, threading.Thread | None]
 ] = weakref.WeakKeyDictionary()
 _background_sync_lock = threading.Lock()
+_BACKGROUND_SYNC_STOP_TIMEOUT = 5.0
 
 
 def _on_checkout_pull(
@@ -1689,12 +1775,48 @@ def _on_checkout_pull(
     _pull_best_effort(dbapi_connection, label="on checkout")
 
 
-def _stop_background_sync(engine: Engine) -> None:
-    """Stop the background sync thread associated with ``engine`` (if any)."""
+def _stop_background_sync(
+    engine: Engine, *, timeout: float | None = None
+) -> bool:
+    """Stop and join the background sync thread associated with ``engine``.
+
+    Returns ``True`` when no background sync thread remains alive for the
+    engine. The registration is kept while a thread is still alive after the
+    join timeout so a later call can retry stopping it.
+    """
+    if timeout is None:
+        timeout = _BACKGROUND_SYNC_STOP_TIMEOUT
     with _background_sync_lock:
-        state = _background_sync_state.pop(engine, None)
-    if state is not None:
-        state[0].set()
+        state = _background_sync_state.get(engine)
+    if state is None:
+        return True
+    stop_event, thread = state
+    stop_event.set()
+    stopped = True
+    if thread is not None and thread is threading.current_thread():
+        stopped = False
+        logger.warning(
+            "Background Turso replica sync stop requested from its own thread; "
+            "leaving it registered until it exits."
+        )
+    elif (
+        thread is not None
+        and callable(getattr(thread, "is_alive", None))
+        and callable(getattr(thread, "join", None))
+    ):
+        if thread.is_alive():
+            thread.join(timeout=timeout)
+            if thread.is_alive():
+                stopped = False
+                logger.warning(
+                    "Background Turso replica sync thread did not stop within %.1fs.",
+                    timeout,
+                )
+    if stopped:
+        with _background_sync_lock:
+            if _background_sync_state.get(engine) is state:
+                del _background_sync_state[engine]
+    return stopped
 
 
 def _start_background_sync(engine: Engine, interval: float | None) -> None:
@@ -1846,6 +1968,157 @@ def get_write_session_local() -> sessionmaker[Session]:
     return _WriteSessionLocal
 
 
+_REPLICA_FILE_SUFFIXES = (
+    "",
+    "-wal",
+    "-shm",
+    "-info",
+    "-changes",
+    "-wal-revert",
+    "-journal",
+)
+
+
+def _runtime_engines() -> list[Engine]:
+    """Return the currently cached read/write engines without duplicates."""
+    engines: list[Engine] = []
+    for engine in (_write_engine, _engine):
+        if engine is not None and all(engine is not seen for seen in engines):
+            engines.append(engine)
+    return engines
+
+
+def _stop_runtime_background_syncs(*, timeout: float | None = None) -> bool:
+    """Stop and join background sync threads for cached runtime engines.
+
+    Call this before taking ``_wal_io_lock`` when disposing engines or moving
+    replica files so a background thread waiting for the lock can finish
+    instead of waking up after disposal. Returns ``True`` when all threads
+    stopped.
+    """
+    with _init_lock:
+        engines = _runtime_engines()
+    all_stopped = True
+    for engine in engines:
+        if not _stop_background_sync(engine, timeout=timeout):
+            all_stopped = False
+    return all_stopped
+
+
+def _dispose_runtime_engines() -> bool:
+    """Stop background sync threads, then dispose cached engines.
+
+    All background sync threads are stopped and joined before any engine is
+    disposed. An engine whose background thread is still alive after the join
+    timeout is left undisposed and the caches are kept so a later call can
+    retry; returns ``False`` in that case. On success the module-level
+    engine/session caches are reset and ``True`` is returned.
+    """
+    global _engine, _SessionLocal, _write_engine, _WriteSessionLocal
+    with _init_lock:
+        engines = _runtime_engines()
+        stopped = {id(engine): _stop_background_sync(engine) for engine in engines}
+        if not all(stopped.values()):
+            return False
+        for engine in engines:
+            try:
+                engine.dispose()
+            except Exception:
+                logger.warning(
+                    "Failed to dispose a runtime engine during replica rebuild.",
+                    exc_info=True,
+                )
+        _engine = None
+        _SessionLocal = None
+        _write_engine = None
+        _WriteSessionLocal = None
+        return True
+
+
+def rebuild_local_replica(
+    env: Mapping[str, str] | None = None,
+) -> list[tuple[Path, Path]]:
+    """Move the local Turso Sync replica and sidecars aside for a fresh bootstrap.
+
+    Only embedded Turso Sync replicas (``sqlite+turso_sync`` configurations,
+    including isolated read/write replicas) are touched; plain local SQLite is
+    never moved or deleted. Runtime background sync threads are stopped and
+    joined before ``_wal_io_lock`` is acquired; if any thread is still alive
+    after the join timeout, no files are moved and ``RuntimeError`` is raised.
+    Runtime engines are then disposed and the module-level engine/session
+    caches are reset so the next ``sync`` opens an empty replica and
+    bootstraps it from the remote. Returns ``(original, backup)`` pairs for
+    every moved file. Raises ``ValueError`` when no embedded replica is
+    configured.
+    """
+    if env is None:
+        ensure_env_loaded()
+        env = os.environ
+    replica_paths: list[Path] = []
+    for builder in (build_database_config, build_write_database_config):
+        db_url, _ = builder(env)
+        parsed = _parse_url_parts(db_url)
+        if parsed.scheme.lower() != "sqlite+turso_sync":
+            continue
+        path = _resolve_local_db_path(db_url)
+        if os.name != "nt":
+            raw_path = str(path)
+            if raw_path.startswith("//") and not raw_path.startswith("///"):
+                path = Path("/" + raw_path.lstrip("/"))
+        if path not in replica_paths:
+            replica_paths.append(path)
+    if not replica_paths:
+        raise ValueError(
+            "no local Turso Sync replica is configured; --rebuild only "
+            "applies to embedded replicas (plain local SQLite is never touched)"
+        )
+    if not _stop_runtime_background_syncs():
+        raise RuntimeError(
+            "background Turso replica sync thread did not stop; "
+            "refusing to rebuild the local replica"
+        )
+    moved: list[tuple[Path, Path]] = []
+    with _wal_io_lock:
+        # Serialise with other processes via each replica's ``<path>-info.lock``
+        # (the lock file itself is not in ``_REPLICA_FILE_SUFFIXES`` and is
+        # never moved). Stop other processes using the replica before running.
+        with ExitStack() as stack:
+            for lock_path in sorted(
+                Path(f"{path}-info.lock") for path in replica_paths
+            ):
+                stack.enter_context(_interprocess_file_lock(lock_path))
+            if not _dispose_runtime_engines():
+                raise RuntimeError(
+                    "background Turso replica sync thread did not stop; "
+                    "refusing to rebuild the local replica"
+                )
+            for path in replica_paths:
+                for suffix in _REPLICA_FILE_SUFFIXES:
+                    source = Path(f"{path}{suffix}")
+                    if not source.exists():
+                        continue
+                    backup = _unique_backup_path(source, "stale-replica.bak")
+                    try:
+                        source.replace(backup)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        for original, saved in reversed(moved):
+                            try:
+                                saved.replace(original)
+                            except OSError:
+                                logger.warning(
+                                    "Failed to roll back replica rebuild file %s; "
+                                    "backup remains at %s",
+                                    original,
+                                    saved,
+                                    exc_info=True,
+                                )
+                        raise
+                    moved.append((source, backup))
+    return moved
+
+
 class SchemaVersionError(RuntimeError):
     """The stored schema version cannot be used by this client.
 
@@ -1866,7 +2139,7 @@ class SchemaVersionError(RuntimeError):
 # 索引・列を追加・変更したら必ず +1 する。``init_db`` は
 # 起動時にまずメモリ DB 以外の各 engine のローカル値を読み、すべて一致して
 # いれば ``create_all`` と ``_apply_light_migrations`` をスキップする。
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # スキーマバージョンの読み書き SQL。読み取りは書き込み側の UPSERT と同じ
 # 数値解釈（``CAST``）に揃え、``"2abc"`` のような値が毎回 migration を
@@ -1887,6 +2160,11 @@ _SCHEMA_VERSION_UPSERT = (
 _ADDITIONAL_COLUMNS: dict[str, dict[str, str]] = {
     "run_logs": {"hostname": "VARCHAR"},
     "battle_records": {"viewer_role": "VARCHAR(16)"},
+    "web_gift": {
+        "reward_is_title_fallback": "BOOLEAN NOT NULL DEFAULT 0",
+        "expires_explicit": "BOOLEAN NOT NULL DEFAULT 0",
+        "explicit_source": "VARCHAR(64)",
+    },
 }
 
 # 既存 DB にも後から張る索引はモデルの ``Index``（``__table_args__`` /
@@ -2723,23 +3001,33 @@ def sync_engine_once(
     """Push local changes and pull remote changes once for a replica engine.
 
     A non-replica engine with a SQLAlchemy URL returns ``False`` before opening
-    a connection (nothing to sync). For a Turso Sync replica the explicit sync
-    runs exactly one ``push()`` followed by one ``pull()`` on a connection;
-    automatic pull-on-connect/checkout and push-after-commit are suspended for
-    the call so a single invocation cannot sync twice. The return value
-    reflects whether this sync succeeded. A failure is logged as a warning and
-    returns ``False``; ``raise_errors=True`` re-raises it so a CLI caller can
-    print the underlying cause. ``attempts`` controls the transient-error retry
-    count (``hw-genie sync`` uses more attempts than the startup check).
+    a connection (nothing to sync). For a non-empty Turso Sync replica the
+    explicit sync runs one ``push()`` followed by one ``pull()`` on a
+    connection. For an empty/missing local replica it runs a bootstrap
+    ``pull()`` before ``push()`` so the snapshot is created from the remote
+    (the empty check is evaluated once before ``connect()`` and fixed across
+    retries); automatic pull-on-connect/checkout and push-after-commit are
+    suspended for the call so a single invocation cannot sync twice. The
+    return value reflects whether this sync succeeded. A failure is logged as a
+    warning and returns ``False``; ``raise_errors=True`` re-raises it so a CLI
+    caller can print the underlying cause. ``attempts`` controls the
+    transient-error retry count (``hw-genie sync`` uses more attempts than the
+    startup check).
     """
     if getattr(engine, "url", None) is not None and not _is_embedded_replica(engine):
         return False
+
+    # Decide the bootstrap order before connect() can create the replica file.
+    # Keep it fixed across retry attempts too.
+    local_path = _local_db_file_path(engine)
+    bootstrap_pull = local_path is not None and _empty_local_db_file(local_path)
+    method_names = ("pull", "push") if bootstrap_pull else ("push", "pull")
 
     def _sync() -> None:
         with _suspend_on_connect_sync():
             with engine.connect() as conn:
                 raw = conn.connection.dbapi_connection
-                for method_name in ("push", "pull"):
+                for method_name in method_names:
                     method = getattr(raw, method_name, None)
                     if not callable(method):
                         raise RuntimeError(
@@ -2756,12 +3044,73 @@ def sync_engine_once(
         retry_on_wal_contention(
             _sync, attempts=attempts, base_delay=0.25, logger=logger
         )
-    except Exception:
+    except Exception as exc:
+        if is_stale_replica_error(exc):
+            message = (
+                "local Turso Sync replica is stale: its WAL cannot be "
+                f"checkpointed ({exc}). Rebuild the local replica with "
+                "`hw-genie sync --rebuild`."
+            )
+            if raise_errors:
+                raise StaleReplicaError(message) from exc
+            logger.warning("%s", message)
+            return False
         if raise_errors:
             raise
         logger.warning(
             "Failed to sync a local replica; its snapshot may be stale until "
             "the next successful sync.",
+            exc_info=True,
+        )
+        return False
+    return True
+
+
+def pull_engine_once(
+    engine: Engine, *, raise_errors: bool = False, attempts: int = 3
+) -> bool:
+    """Pull remote changes once into a read replica without ever pushing.
+
+    Used after a web_gift write on an isolated writer replica: the read
+    replica must observe the pushed write without sending its own (stale)
+    local state back to the remote.
+    """
+    if getattr(engine, "url", None) is not None and not _is_embedded_replica(engine):
+        return False
+
+    def _pull() -> None:
+        with _suspend_on_connect_sync():
+            with engine.connect() as conn:
+                raw = conn.connection.dbapi_connection
+                method = getattr(raw, "pull", None)
+                if not callable(method):
+                    raise RuntimeError(
+                        "the Turso Sync connection does not expose pull(); "
+                        "the replica snapshot cannot be synchronised"
+                    )
+                with _wal_io_lock:
+                    method()
+
+    try:
+        retry_on_wal_contention(
+            _pull, attempts=attempts, base_delay=0.25, logger=logger
+        )
+    except Exception as exc:
+        if is_stale_replica_error(exc):
+            message = (
+                "local Turso Sync replica is stale: its WAL cannot be "
+                f"checkpointed ({exc}). Rebuild the local replica with "
+                "`hw-genie sync --rebuild`."
+            )
+            if raise_errors:
+                raise StaleReplicaError(message) from exc
+            logger.warning("%s", message)
+            return False
+        if raise_errors:
+            raise
+        logger.warning(
+            "Failed to pull a read replica; its snapshot may be stale until "
+            "the next successful pull.",
             exc_info=True,
         )
         return False
@@ -3135,7 +3484,8 @@ def _shared_schema_unverified(
         hint=hint
         or (
             "The Turso Sync replica may be stale, so the shared schema cannot be "
-            "confirmed. Check your network, run `hw-genie sync`, then restart."
+            "confirmed. Check your network, run `hw-genie sync` (or "
+            "`hw-genie sync --rebuild` if the replica is stale), then restart."
         ),
     )
 
@@ -3258,7 +3608,8 @@ def init_db(enforce_version: bool = True) -> None:
                     f"version {SCHEMA_VERSION}.",
                     hint=(
                         "`--no-sync` skips the replica update. Run "
-                        "`hw-genie sync` to refresh it, then restart."
+                        "`hw-genie sync` (or `hw-genie sync --rebuild` if the "
+                        "replica is stale) to refresh it, then restart."
                     ),
                 )
             raise _shared_schema_unverified(
@@ -3334,6 +3685,7 @@ def init_db(enforce_version: bool = True) -> None:
                 f"version {SCHEMA_VERSION}.",
                 hint=(
                     "`--no-sync` skips the replica update. Run `hw-genie sync` "
+                    "(or `hw-genie sync --rebuild` if the replica is stale) "
                     "to refresh it, then restart."
                 ),
             )

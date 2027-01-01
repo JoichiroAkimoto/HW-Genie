@@ -699,3 +699,127 @@ test("既存 load リスナー＋onload プロパティと共存する（Goodwin
   assert.strictEqual(otherLoadCalls.length, 1);
   assert.strictEqual(onloadCalls, 1);
 });
+
+// --- request body capture / ApiRequestInfo / send wrapper coexistence ---
+
+function installOtherSendWrapper(XHRClass, seen) {
+  const protoSend = XHRClass.prototype.send;
+  XHRClass.prototype.send = function (body) {
+    seen.push(body);
+    return protoSend.call(this, body);
+  };
+}
+
+test("request body capture supports string and URLSearchParams, and onApiResponse receives ApiRequestInfo", () => {
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) =>
+    infos.push({ s, t, req }),
+  );
+
+  const xhr = new XHRClass();
+  xhr.open("POST", API_URL);
+  xhr.send('{"calls":[{"name":"mailGetAll"}]}');
+  xhr.status = 200;
+  xhr.responseText = '{"results":[]}';
+  xhr.fire("load");
+  assert.deepStrictEqual(infos[0], {
+    s: 200,
+    t: '{"results":[]}',
+    req: {
+      method: "POST",
+      url: API_URL,
+      body: '{"calls":[{"name":"mailGetAll"}]}',
+    },
+  });
+
+  xhr.open("POST", API_URL);
+  const params = new URLSearchParams("a=1&b=two");
+  xhr.send(params);
+  xhr.status = 200;
+  xhr.responseText = '{"results":[]}';
+  xhr.fire("load");
+  assert.strictEqual(infos[1].req.body, "a=1&b=two");
+  assert.strictEqual(xhr._sentBody, params);
+});
+
+test("send wrapper chains in both install orders", () => {
+  for (const genieFirst of [true, false]) {
+    class BodyXHR extends EventedXHR {
+      send(body) {
+        this._sentBody = body;
+      }
+    }
+    const XHRClass = class extends BodyXHR {};
+    const captured = [];
+    const seen = [];
+    const infos = [];
+    const onApiResponse = (s, t, req) => infos.push(req);
+    if (genieFirst) {
+      installGenieWithResponse(XHRClass, captured, onApiResponse);
+      installOtherSendWrapper(XHRClass, seen);
+    } else {
+      installOtherSendWrapper(XHRClass, seen);
+      installGenieWithResponse(XHRClass, captured, onApiResponse);
+    }
+
+    const xhr = new XHRClass();
+    xhr.open("POST", API_URL);
+    xhr.send("payload-" + String(genieFirst));
+    xhr.status = 200;
+    xhr.responseText = '{"results":[]}';
+    xhr.fire("load");
+
+    assert.deepStrictEqual(seen, ["payload-" + String(genieFirst)]);
+    assert.strictEqual(xhr._sentBody, "payload-" + String(genieFirst));
+    assert.strictEqual(infos[0].body, "payload-" + String(genieFirst));
+  }
+});
+
+test("non-API reopen removes own send/setRequestHeader wrappers and clears markers", () => {
+  const XHRClass = freshEventedXHRClass();
+  const captured = [];
+  const seen = [];
+  const infos = [];
+  installOtherSendWrapper(XHRClass, seen);
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+
+  const xhr = new XHRClass();
+  xhr.open("POST", API_URL);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(xhr, "send"), true);
+  assert.strictEqual(
+    Object.prototype.hasOwnProperty.call(xhr, "setRequestHeader"),
+    true,
+  );
+
+  xhr.open("POST", "https://other.example.com/");
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(xhr, "send"), false);
+  assert.strictEqual(
+    Object.prototype.hasOwnProperty.call(xhr, "setRequestHeader"),
+    false,
+  );
+  assert.strictEqual(xhr.send, XHRClass.prototype.send);
+  assert.strictEqual(xhr.setRequestHeader, XHRClass.prototype.setRequestHeader);
+
+  // 非 API 送信は捕捉せず、他スクリプトの send ラッパーだけが通る。
+  xhr.send("non-api");
+  assert.deepStrictEqual(seen, ["non-api"]);
+  assert.strictEqual(infos.length, 0);
+
+  // 再び API にすると自前ラッパーが再設置され、他スクリプトと連鎖する。
+  xhr.open("POST", API_URL);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(xhr, "send"), true);
+  xhr.send("api-again");
+  xhr.status = 200;
+  xhr.responseText = '{"results":[]}';
+  xhr.fire("load");
+  assert.deepStrictEqual(seen, ["non-api", "api-again"]);
+  assert.strictEqual(infos.length, 1);
+  assert.strictEqual(infos[0].body, "api-again");
+});
