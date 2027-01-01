@@ -4263,8 +4263,10 @@ def _normalize_fates_wish_alias(argv: list[str]) -> list[str]:
     while i < len(result):
         tok = result[i]
         if tok == "--":
+            # After ``--`` the next token is the command positional even if it
+            # starts with ``-``; stop skipping leading options.
             i += 1
-            continue
+            break
         if tok in ("-a", "--account"):
             i += 2
             continue
@@ -4286,11 +4288,14 @@ def _normalize_fates_wish_alias(argv: list[str]) -> list[str]:
     j = i + 1
     while j < len(result):
         tok = result[j]
+        if tok == "--":
+            j += 1
+            break
         if tok in ("--parallel", "-p"):
             j += 2
             continue
         if (
-            tok in ("--debug", "--quiet", "-h", "--help", "--")
+            tok in ("--debug", "--quiet", "-h", "--help")
             or tok.startswith("--parallel=")
             or (tok.startswith("-p") and len(tok) > 2)
         ):

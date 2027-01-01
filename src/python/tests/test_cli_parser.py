@@ -329,12 +329,33 @@ def test_fats_wish_alias_only_rewrites_command_and_multi_mode_positions(parser):
 
 
 def test_fats_wish_alias_after_double_dash_matches_canonical(parser):
+    from hw_genie.main import _normalize_fates_wish_alias
+
     args = _parse(parser, ["--", "fats-wish"])
     assert args.command == "fates-wish"
 
     args = _parse(parser, ["--", "multi", "fats-wish"])
     assert args.command == "multi"
     assert args.mode == "fates-wish"
+
+    args = _parse(parser, ["multi", "--", "fats-wish"])
+    assert args.mode == "fates-wish"
+
+    # After ``--`` option-like tokens are command/mode positionals, so alias
+    # normalization must not skip them as options.
+    assert _normalize_fates_wish_alias(["--", "-a", "fats-wish", "fats-wish"]) == [
+        "--",
+        "-a",
+        "fats-wish",
+        "fats-wish",
+    ]
+    assert _normalize_fates_wish_alias(["multi", "--", "-p", "fats-wish", "fats-wish"]) == [
+        "multi",
+        "--",
+        "-p",
+        "fats-wish",
+        "fats-wish",
+    ]
 
 
 def test_multi_mode_defaults(parser):
