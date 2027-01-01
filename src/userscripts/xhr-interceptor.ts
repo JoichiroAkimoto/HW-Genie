@@ -143,23 +143,47 @@ function urlSearchParamsSerializedExceeds(
   return false;
 }
 
+function decodeBinaryBody(body: ArrayBuffer | ArrayBufferView): string | null {
+  if (body.byteLength > MAX_CAPTURED_REQUEST_BODY_BYTES) return null;
+  if (typeof TextDecoder === "undefined") return null;
+  return new TextDecoder("utf-8").decode(body);
+}
+
 function captureRequestBody(body: unknown): string | null {
-  let text: string | null = null;
-  if (typeof body === "string") {
-    text = body;
-  } else if (body instanceof URLSearchParams) {
-    if (
-      urlSearchParamsSerializedExceeds(body, MAX_CAPTURED_REQUEST_BODY_BYTES)
-    ) {
-      return null;
+  try {
+    if (typeof body === "string") {
+      if (utf8ByteLengthExceeds(body, MAX_CAPTURED_REQUEST_BODY_BYTES)) {
+        return null;
+      }
+      return body;
     }
-    text = body.toString();
-  }
-  if (text === null) return null;
-  if (utf8ByteLengthExceeds(text, MAX_CAPTURED_REQUEST_BODY_BYTES)) {
+    if (
+      typeof URLSearchParams !== "undefined" &&
+      body instanceof URLSearchParams
+    ) {
+      if (
+        urlSearchParamsSerializedExceeds(body, MAX_CAPTURED_REQUEST_BODY_BYTES)
+      ) {
+        return null;
+      }
+      const text = body.toString();
+      if (utf8ByteLengthExceeds(text, MAX_CAPTURED_REQUEST_BODY_BYTES)) {
+        return null;
+      }
+      return text;
+    }
+    const isBinary =
+      typeof ArrayBuffer !== "undefined" &&
+      (body instanceof ArrayBuffer ||
+        Object.prototype.toString.call(body) === "[object ArrayBuffer]" ||
+        ArrayBuffer.isView(body));
+    if (isBinary) {
+      return decodeBinaryBody(body as ArrayBuffer | ArrayBufferView);
+    }
+    return null;
+  } catch {
     return null;
   }
-  return text;
 }
 
 /** API リクエストの最小情報（gift-bridge の registration/mailGetAll 観測用）。 */

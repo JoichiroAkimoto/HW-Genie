@@ -20,6 +20,7 @@ import {
   decideGiftAction,
   enqueuePendingGiftResult,
   extractGiftObservation,
+  mailKey,
   filterPanelGifts,
   filterPresentableGifts,
   formatExpiry,
@@ -1291,6 +1292,447 @@ test("observer resolves already when mail list is empty under mail field", () =>
     },
   ]);
   assert.strictEqual(readActiveClaim(session), null);
+});
+
+test("observer resolves claimed when mail is empty and letters holds the new freebie", () => {
+  const local = memoryStorage({ ...boundPlayer("Alice") });
+  const session = memoryStorage();
+  writeMailBaseline(local, "Alice", ["id:old"]);
+  writeActiveClaim(session, {
+    account: "Alice",
+    platform: "web",
+    gift_id: "G1",
+    url: validGift().url,
+    started_at: NOW_MS - 5000,
+    baseline: ["id:old"],
+  });
+  const reports = [];
+  const observer = createGiftObserver({
+    local,
+    session,
+    getAccount: () => "Alice",
+    now: () => NOW_MS,
+    report: (p) => reports.push(p),
+  });
+  const requestBody = JSON.stringify({
+    calls: [{ name: "mailGetAll", args: {}, ident: "mail" }],
+  });
+  const responseText = JSON.stringify({
+    results: [
+      {
+        ident: "mail",
+        result: {
+          response: {
+            mail: [],
+            letters: [
+              { id: "old", type: "freebie", senderId: -306, ctime: 1, reward: {} },
+              {
+                id: "new",
+                type: "freebie",
+                senderId: -306,
+                ctime: NOW_MS / 1000,
+                reward: {},
+              },
+            ],
+          },
+        },
+      },
+    ],
+  });
+  observer.handleApiResponse(200, responseText, { method: "POST", body: requestBody });
+  assert.deepStrictEqual(reports, [
+    {
+      giftId: "G1",
+      status: "claimed",
+      platform: "web",
+      account: "Alice",
+      url: validGift().url,
+      source: "result",
+    },
+  ]);
+  assert.strictEqual(readActiveClaim(session), null);
+  assert.deepStrictEqual(readMailBaseline(local, "Alice"), ["id:old", "id:new"]);
+});
+
+test("observer resolves active claim as already for empty or all-null letters lists", () => {
+  for (const letters of [[], [null]]) {
+    const local = memoryStorage({ ...boundPlayer("Alice") });
+    const session = memoryStorage();
+    writeMailBaseline(local, "Alice", ["id:old"]);
+    writeActiveClaim(session, {
+      account: "Alice",
+      platform: "web",
+      gift_id: "G1",
+      url: validGift().url,
+      started_at: NOW_MS - 5000,
+      baseline: ["id:old"],
+    });
+    const reports = [];
+    const observer = createGiftObserver({
+      local,
+      session,
+      getAccount: () => "Alice",
+      now: () => NOW_MS,
+      report: (p) => reports.push(p),
+    });
+    const requestBody = JSON.stringify({
+      calls: [{ name: "mailGetAll", args: {}, ident: "mail" }],
+    });
+    const responseText = JSON.stringify({
+      results: [
+        { ident: "mail", result: { response: { letters } } },
+      ],
+    });
+    observer.handleApiResponse(200, responseText, {
+      method: "POST",
+      body: requestBody,
+    });
+    assert.deepStrictEqual(reports, [
+      {
+        giftId: "G1",
+        status: "already",
+        platform: "web",
+        account: "Alice",
+        url: validGift().url,
+        source: "result",
+      },
+    ]);
+    assert.strictEqual(readActiveClaim(session), null);
+    assert.deepStrictEqual(readMailBaseline(local, "Alice"), []);
+  }
+});
+
+test("extractGiftObservation extracts letters mail lists, filters nulls, and rejects malformed lists", () => {
+  const requestBody = JSON.stringify({
+    calls: [{ name: "mailGetAll", args: {}, ident: "mail" }],
+  });
+  const freebie = {
+    id: "new",
+    type: "freebie",
+    senderId: -306,
+    ctime: 1,
+    reward: {},
+  };
+  const obs = extractGiftObservation(
+    JSON.stringify({
+      results: [
+        {
+          ident: "mail",
+          result: { response: { mail: [], letters: [freebie, null] } },
+        },
+      ],
+    }),
+    requestBody,
+  );
+  assert.deepStrictEqual(obs.mails, [freebie]);
+
+  const emptyObs = extractGiftObservation(
+    JSON.stringify({
+      results: [
+        { ident: "mail", result: { response: { letters: [] } } },
+      ],
+    }),
+    requestBody,
+  );
+  assert.deepStrictEqual(emptyObs.mails, []);
+
+  const nullOnlyObs = extractGiftObservation(
+    JSON.stringify({
+      results: [
+        { ident: "mail", result: { response: { letters: [null] } } },
+      ],
+    }),
+    requestBody,
+  );
+  assert.deepStrictEqual(nullOnlyObs.mails, []);
+
+  const malformedObs = extractGiftObservation(
+    JSON.stringify({
+      results: [
+        {
+          ident: "mail",
+          result: { response: { mail: { letters: "bad", x: [] } } },
+        },
+      ],
+    }),
+    requestBody,
+  );
+  assert.strictEqual(malformedObs, null);
+});
+
+test("extractGiftObservation accepts all mail list keys in direct, envelope, and nested shapes", () => {
+  const requestBody = JSON.stringify({
+    calls: [{ name: "mailGetAll", args: {}, ident: "mail" }],
+  });
+  const freebie = {
+    id: "new",
+    type: "freebie",
+    senderId: -306,
+    ctime: 1,
+    reward: {},
+  };
+  for (const key of ["mail", "mails", "messages", "list", "letters"]) {
+    const details = [
+      { results: [{ ident: "mail", response: { [key]: [freebie] } }] },
+      {
+        results: [
+          {
+            ident: "mail",
+            result: { response: { [key]: [freebie] } },
+          },
+        ],
+      },
+      {
+        results: [
+          {
+            ident: "mail",
+            result: { response: { [key]: { letters: [freebie] } } },
+          },
+        ],
+      },
+      {
+        results: [
+          {
+            ident: "mail",
+            result: { response: { mail: { [key]: [freebie] } } },
+          },
+        ],
+      },
+    ];
+    for (const detail of details) {
+      const obs = extractGiftObservation(JSON.stringify(detail), requestBody);
+      assert.ok(obs, `expected observation for key ${key}`);
+      assert.deepStrictEqual(obs.mails, [freebie]);
+    }
+  }
+});
+
+test("extractGiftObservation treats empty candidates under every mail list key as empty", () => {
+  const requestBody = JSON.stringify({
+    calls: [{ name: "mailGetAll", args: {}, ident: "mail" }],
+  });
+  const freebie = {
+    id: "new",
+    type: "freebie",
+    senderId: -306,
+    ctime: 1,
+    reward: {},
+  };
+  for (const key of ["mail", "mails", "messages", "list", "letters"]) {
+    for (const response of [
+      { [key]: [] },
+      { [key]: [null] },
+      { [key]: { letters: [] } },
+    ]) {
+      const obs = extractGiftObservation(
+        JSON.stringify({
+          results: [{ ident: "mail", result: { response } }],
+        }),
+        requestBody,
+      );
+      assert.ok(obs, `expected observation for key ${key}`);
+      assert.deepStrictEqual(obs.mails, []);
+    }
+    const other = key === "letters" ? "mail" : "letters";
+    const combined = extractGiftObservation(
+      JSON.stringify({
+        results: [
+          {
+            ident: "mail",
+            result: { response: { [key]: [], [other]: [freebie] } },
+          },
+        ],
+      }),
+      requestBody,
+    );
+    assert.ok(combined, `expected observation for combined key ${key}`);
+    assert.deepStrictEqual(combined.mails, [freebie]);
+  }
+});
+
+test("extractGiftObservation rejects malformed lists under every mail list key", () => {
+  const requestBody = JSON.stringify({
+    calls: [{ name: "mailGetAll", args: {}, ident: "mail" }],
+  });
+  const freebie = {
+    id: "new",
+    type: "freebie",
+    senderId: -306,
+    ctime: 1,
+    reward: {},
+  };
+  for (const key of ["mail", "mails", "messages", "list", "letters"]) {
+    for (const response of [
+      { [key]: "bad" },
+      { [key]: ["not-a-mail"] },
+      { [key]: [{ foo: "bar" }] },
+      { [key]: [{ id: "x", result: {}, ident: "body" }] },
+      { [key]: { foo: [freebie] } },
+      { [key]: { foo: [] } },
+    ]) {
+      const obs = extractGiftObservation(
+        JSON.stringify({
+          results: [{ ident: "mail", result: { response } }],
+        }),
+        requestBody,
+      );
+      assert.strictEqual(obs, null, `expected null for key ${key}`);
+    }
+  }
+});
+
+test("extractGiftObservation accepts nested mail letters and rejects unrelated arrays and deep nesting", () => {
+  const requestBody = JSON.stringify({
+    calls: [{ name: "mailGetAll", args: {}, ident: "mail" }],
+  });
+  const freebie = {
+    id: "new",
+    type: "freebie",
+    senderId: -306,
+    ctime: 1,
+    reward: {},
+  };
+  const nestedObs = extractGiftObservation(
+    JSON.stringify({
+      results: [
+        {
+          ident: "mail",
+          result: { response: { mail: { letters: [freebie] } } },
+        },
+      ],
+    }),
+    requestBody,
+  );
+  assert.deepStrictEqual(nestedObs.mails, [freebie]);
+
+  for (const response of [{ unrelated: [] }, { unrelated: [{ id: "x" }] }]) {
+    const obs = extractGiftObservation(
+      JSON.stringify({
+        results: [{ ident: "mail", result: { response } }],
+      }),
+      requestBody,
+    );
+    assert.strictEqual(obs, null);
+  }
+
+  let deep = { mail: [freebie] };
+  for (let i = 0; i < 8; i += 1) deep = { wrap: deep };
+  const deepObs = extractGiftObservation(
+    JSON.stringify({
+      results: [{ ident: "mail", result: { response: deep } }],
+    }),
+    requestBody,
+  );
+  assert.strictEqual(deepObs, null);
+});
+
+test("extractGiftObservation ignores unrelated deep siblings in mail responses", () => {
+  const requestBody = JSON.stringify({
+    calls: [{ name: "mailGetAll", args: {}, ident: "mail" }],
+  });
+  let unrelated = { leaf: 1 };
+  for (let i = 0; i < 8; i += 1) unrelated = { wrap: unrelated };
+  const deepObs = extractGiftObservation(
+    JSON.stringify({
+      results: [
+        {
+          ident: "mail",
+          result: { response: { letters: [], unrelated } },
+        },
+      ],
+    }),
+    requestBody,
+  );
+  assert.ok(deepObs);
+  assert.deepStrictEqual(deepObs.mails, []);
+});
+
+test("extractGiftObservation accepts depth 6 and rejects depth 7 nesting", () => {
+  const requestBody = JSON.stringify({
+    calls: [{ name: "mailGetAll", args: {}, ident: "mail" }],
+  });
+  const freebie = {
+    id: "new",
+    type: "freebie",
+    senderId: -306,
+    ctime: 1,
+    reward: {},
+  };
+  let accepted = { letters: [freebie] };
+  for (let i = 0; i < 6; i += 1) accepted = { wrap: accepted };
+  const acceptedObs = extractGiftObservation(
+    JSON.stringify({
+      results: [{ ident: "mail", result: accepted }],
+    }),
+    requestBody,
+  );
+  assert.ok(acceptedObs);
+  assert.deepStrictEqual(acceptedObs.mails, [freebie]);
+
+  let rejected = { letters: [freebie] };
+  for (let i = 0; i < 7; i += 1) rejected = { wrap: rejected };
+  const rejectedObs = extractGiftObservation(
+    JSON.stringify({
+      results: [{ ident: "mail", result: rejected }],
+    }),
+    requestBody,
+  );
+  assert.strictEqual(rejectedObs, null);
+});
+
+test("extractGiftObservation does not leak mail-key context into nested non-mail keys", () => {
+  const requestBody = JSON.stringify({
+    calls: [{ name: "mailGetAll", args: {}, ident: "mail" }],
+  });
+  const freebie = {
+    id: "new",
+    type: "freebie",
+    senderId: -306,
+    ctime: 1,
+    reward: {},
+  };
+  const okObs = extractGiftObservation(
+    JSON.stringify({
+      results: [
+        {
+          ident: "mail",
+          result: { response: { mail: { letters: [freebie] } } },
+        },
+      ],
+    }),
+    requestBody,
+  );
+  assert.deepStrictEqual(okObs.mails, [freebie]);
+
+  for (const response of [
+    { mail: { foo: [freebie] } },
+    { mail: { foo: [] } },
+    { mail: { letters: "bad", foo: [freebie] } },
+  ]) {
+    const obs = extractGiftObservation(
+      JSON.stringify({
+        results: [{ ident: "mail", result: { response } }],
+      }),
+      requestBody,
+    );
+    assert.strictEqual(obs, null);
+  }
+});
+
+test("mailKey maps null and missing ctime to an empty string", () => {
+  const reward = { starmoney: 10 };
+  assert.strictEqual(
+    mailKey({ type: "freebie", ctime: null, reward }),
+    `ctime::${JSON.stringify(reward)}`,
+  );
+  assert.strictEqual(
+    mailKey({ type: "freebie", reward }),
+    `ctime::${JSON.stringify(reward)}`,
+  );
+  assert.strictEqual(
+    mailKey({ type: "freebie", ctime: 123, reward }),
+    `ctime:123:${JSON.stringify(reward)}`,
+  );
 });
 
 test("observeGiftOutcome POSTs to /gifts/observe once and classifies failure", async () => {
@@ -5366,6 +5808,25 @@ test("extractGiftObservation reads top-level error-only response", () => {
   assert.ok(obs && obs.registration);
   assert.strictEqual(obs.registration.ok, false);
   assert.strictEqual(obs.registration.errorName, "InvalidSession");
+});
+
+test("extractGiftObservation trims registration error names", () => {
+  const requestBody = JSON.stringify({
+    calls: [{ name: "registration", args: { giftId: "G1" } }],
+  });
+  for (const [error, expected] of [
+    ["  Boom  ", "Boom"],
+    [{ name: "  Boom  " }, "Boom"],
+    [{ name: "   " }, "registration error"],
+  ]) {
+    const obs = extractGiftObservation(
+      JSON.stringify({ result: { error } }),
+      requestBody,
+    );
+    assert.ok(obs && obs.registration);
+    assert.strictEqual(obs.registration.ok, false);
+    assert.strictEqual(obs.registration.errorName, expected);
+  }
 });
 
 test("extractGiftObservation treats nameless registration errors as failures", () => {

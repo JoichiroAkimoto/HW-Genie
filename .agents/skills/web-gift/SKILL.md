@@ -1,6 +1,6 @@
 ---
 name: web-gift
-description: HW-Genie を使用して Web Gift リンクを公式コミュニティ API・Solfors・補助ソースから同期し、アカウント別の未取得リンク（有効期限・残り時間・報酬内容）を表示し、userscript 経由の受取結果を確認します。
+description: HW-Genie を使用して Web Gift リンクを公式コミュニティ API・Solfors・補助ソースから同期し、アカウント別の未取得リンク（有効期限・残り時間・報酬内容）を表示し、直接 RPC または userscript 経由で受取結果を確認・記録します。
 ---
 # Web Gift Skill (HW-Genie 版)
 
@@ -31,7 +31,20 @@ description: HW-Genie を使用して Web Gift リンクを公式コミュニテ
    - `web-gift status` / `multi web-gift` はソース失敗（全ソース失敗を含む）を警告のみとして保存済みカタログを表示し exit 0 です。同期中の期限切れ削除・保護対象 gift の更新・retention prune・保護対象 gift 判定用の同期中 `load_catalog` 失敗などの補助的な処理は best-effort で、失敗しても警告のみで継続し exit 0 です。一方、カタログの `upsert_catalog` 失敗・同期全体が例外終了する場合・アカウント解決失敗・status 表示時のカタログ読み出し失敗（`get_pending_gifts` 等）は exit 1 です。
    - 期限切れ・`claimed` / `already` / `expired`・`error` 3 回到達済みのリンクは表示しません。
    - `--dry-run` は同期せず保存済みカタログを読みます（multi も同様）。
-4. **受取結果の確認**:
+4. **Python からの直接 RPC 受取（任意）**:
+   ```bash
+   uv run hw-genie web-gift claim -a <アカウント名> --dry-run
+   uv run hw-genie web-gift claim -a <アカウント名>
+   uv run hw-genie multi web-gift --claim --dry-run
+   uv run hw-genie multi web-gift --claim
+   ```
+   - `--dry-run` は同期・RPC・DB 書き込みを行わず、保存済みカタログの対象リンクを `planned` として表示します（セッション不要）。`multi web-gift --claim --dry-run` のサマリーはアカウント別の planned な gift_id 一覧を表示します。
+   - 実実行は保存済みセッションを確認し（保存済みヘッダー dict が存在し `x-auth-*` キーが1つ以上あれば ready）、カタログ同期後に `get_pending_gifts` の有効期限内・未受取 Web リンクを1件ずつ、そのセッションの `x-auth-*` ヘッダーで `registration{giftId}` に直接 POST します（ブラウザ不要。`registration` 自体はセッションを無効化・ローテーションしません。保存済みヘッダーは引き続き利用可能ですが自然失効は `HWAuthError` として表面化します）。`mailGetAll` の freebie メール（`type=freebie` / `senderId=-306`）のキーと件数の多重集合（`Counter` 差分）を受取前後で比較して（id なしの重複メールも検出）`claimed` / `already` を判定し、`web_gift_claim` に記録します。判定は受取直後の1回の `mailGetAll` 差分で行います（実測で即時反映）。
+   - `registration` エラー（例外・失敗応答・SUCCESS 応答内の detail error を含む）や受取後の `mailGetAll` 失敗（例外・失敗応答・SUCCESS 応答内の detail error（`detail.error` または `detail.result.error`）を含む）は、そのリンクを `error`（attempts 加算）として記録して他のリンクへ継続し、baseline を無効化します。baseline 無効化後は次のリンクの `registration` 前に baseline を再取得し、その再取得に失敗した場合はアカウント単位のエラーとして残りの未試行リンクを記録せず終了します。初回の `mailGetAll` に失敗した場合もアカウント単位のエラーとして終了し、リンクを登録しません。受取履歴の `record_claim` に失敗した場合はそのリンクを結果に残してアカウントエラーとし、残りのリンクを処理せず終了します。認証切れ（`HWAuthError`）はそのまま伝播します。単体 `web-gift claim` はアカウントエラー時も処理済み項目の表を表示してからエラーを1回だけ表示し exit 1 します。`--raw` のアカウント単位エラー（`result.error`）はエラー行のみを stderr に出力して JSON を出さず exit 1、項目単位エラー（`result.failed > 0`）は JSON を stdout に出力した後にエラー行を stderr に出力して exit 1 します。
+   - 保存済みセッションが必要です（保存済みヘッダー dict が存在し `x-auth-*` キーが1つ以上あれば ready、保存済みセッションがない・`x-auth-*` キーが1つもない場合は `Session not found for account '<account>'. Re-sync via auth-server/curl, then retry.` を返すため auth-server 起動または `curl` 更新後に再実行してください）。`multi web-gift --claim` も同様に保存済みセッションが必要で、カタログ同期は ready なアカウントがあるとき 1 回だけ行います。`multi web-gift --claim` のサマリーはアカウントエラー時も処理済みの claimed / already 件数と項目エラー・アカウントエラーを表示します（`--dry-run` は planned の gift_id 一覧を表示します）。単体 `web-gift claim` の `--raw` / `--json` では同期警告を stderr に出力します（`multi web-gift` には `--raw` / `--json` はありません）。
+   - exit 条件: 項目エラー（`registration` / `mailGetAll` 失敗）、baseline エラー、`record_claim` 失敗、セッションなし、認証切れ（`HWAuthError`）は exit 1 です。全項目が `claimed` / `already`（dry-run は `planned`）なら exit 0 です。同期ソースの失敗（全ソース失敗を含む）は警告のみで claim を継続し、exit は claim 結果で決まります。
+   - 無料ギフトの受取のみのため `--yes` は不要です（`multi power-tournament` の報酬受取と同様の例外）。
+5. **受取結果の確認**:
    ```bash
    uv run hw-genie web-gift result -a <アカウント名>
    ```

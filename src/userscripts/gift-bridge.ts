@@ -968,39 +968,98 @@ function resultForCall(
     : null;
 }
 
-function findMailList(node: unknown, depth = 0): unknown[] | null {
-  if (depth > 6 || node === null || node === undefined) return null;
+const MAIL_LIST_KEYS = ["mail", "mails", "messages", "list", "letters"] as const;
+const MAIL_OBJECT_KEYS = ["id", "type", "senderId", "ctime", "reward"] as const;
+
+function isMailObject(item: unknown): boolean {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const record = item as Record<string, unknown>;
+  const hasMailKey = MAIL_OBJECT_KEYS.some((key) => key in record);
+  return hasMailKey && !("result" in record) && !("ident" in record);
+}
+
+interface MailListScan {
+  found: unknown[] | null;
+  empty: boolean;
+  malformed: boolean;
+}
+
+function scanMailList(node: unknown, depth: number): MailListScan {
+  if (node === null || node === undefined) {
+    return { found: null, empty: false, malformed: false };
+  }
+  if (typeof node !== "object") {
+    return { found: null, empty: false, malformed: false };
+  }
+  if (depth > 6) {
+    return { found: null, empty: false, malformed: false };
+  }
   if (Array.isArray(node)) {
-    if (
-      node.every((item) => item === null || typeof item === "object") &&
-      node.some(
-        (item) =>
-          item &&
-          typeof item === "object" &&
-          ["type", "senderId", "ctime", "reward", "id"].some((k) => k in (item as object)),
-      )
-    ) {
-      return node;
+    let empty = false;
+    let malformed = false;
+    for (const item of node) {
+      const result = scanMailList(item, depth + 1);
+      if (result.found) {
+        return { found: result.found, empty: false, malformed: false };
+      }
+      empty = empty || result.empty;
+      malformed = malformed || result.malformed;
     }
-    return null;
+    return { found: null, empty, malformed };
   }
-  if (typeof node !== "object") return null;
   const obj = node as Record<string, unknown>;
-  for (const key of ["mail", "mails", "messages", "list"]) {
-    if (key in obj && Array.isArray(obj[key]) && obj[key].length === 0) {
-      return [];
+  let empty = false;
+  let malformed = false;
+  const seenKeys = new Set<string>();
+  for (const key of MAIL_LIST_KEYS) {
+    if (!(key in obj)) continue;
+    seenKeys.add(key);
+    const value = obj[key];
+    if (value === null || value === undefined) continue;
+    if (!Array.isArray(value)) {
+      const result = scanMailList(value, depth + 1);
+      if (result.found) return { found: result.found, empty: false, malformed: false };
+      malformed = malformed || result.malformed;
+      if (result.empty) {
+        empty = true;
+        continue;
+      }
+      malformed = true;
+      continue;
     }
-  }
-  for (const key of ["mail", "mails", "messages", "list", "response", "result"]) {
-    if (key in obj) {
-      const found = findMailList(obj[key], depth + 1);
-      if (found) return found;
+    if (value.length === 0) {
+      empty = true;
+      continue;
     }
+    const nonNull = value.filter((item) => item !== null && item !== undefined);
+    if (nonNull.length === 0) {
+      empty = true;
+      continue;
+    }
+    if (nonNull.every(isMailObject)) {
+      return { found: nonNull, empty: false, malformed: false };
+    }
+    malformed = true;
+    const result = scanMailList(value, depth + 1);
+    if (result.found) return { found: result.found, empty: false, malformed: false };
+    empty = empty || result.empty;
+    malformed = malformed || result.malformed;
   }
-  for (const value of Object.values(obj)) {
-    const found = findMailList(value, depth + 1);
-    if (found) return found;
+  for (const [key, value] of Object.entries(obj)) {
+    if (seenKeys.has(key)) continue;
+    const result = scanMailList(value, depth + 1);
+    if (result.found) return { found: result.found, empty: false, malformed: false };
+    empty = empty || result.empty;
+    malformed = malformed || result.malformed;
   }
+  return { found: null, empty, malformed };
+}
+
+function findMailList(node: unknown): unknown[] | null {
+  const scan = scanMailList(node, 0);
+  if (scan.found) return scan.found;
+  if (scan.malformed) return null;
+  if (scan.empty) return [];
   return null;
 }
 
@@ -1053,12 +1112,12 @@ export function extractGiftObservation(
       if (error !== undefined && error !== null) {
         hasError = true;
         if (typeof error === "string") {
-          errorName = error.trim() ? error : "registration error";
+          errorName = error.trim() || "registration error";
         } else if (error && typeof error === "object") {
           const name = (error as Record<string, unknown>).name;
           errorName =
-            typeof name === "string" && name.trim()
-              ? name
+            typeof name === "string"
+              ? name.trim() || "registration error"
               : "registration error";
         } else {
           errorName = "registration error";
@@ -1091,7 +1150,7 @@ export function mailKey(mail: unknown): string {
   if (!mail || typeof mail !== "object") return "";
   const m = mail as Record<string, unknown>;
   if (m.id !== undefined && m.id !== null && String(m.id)) return `id:${String(m.id)}`;
-  const ctime = m.ctime !== undefined ? String(m.ctime) : "";
+  const ctime = m.ctime === undefined || m.ctime === null ? "" : String(m.ctime);
   const reward = JSON.stringify(m.reward ?? null);
   return `ctime:${ctime}:${reward}`;
 }

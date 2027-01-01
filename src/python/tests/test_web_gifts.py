@@ -18,6 +18,7 @@ from hw_genie.core.web_gifts import (
     format_reward,
     gift_keep_days,
     get_pending_gifts,
+    list_claims,
     merge_gifts,
     parse_community_posts,
     parse_expiry_text,
@@ -3959,3 +3960,2124 @@ def test_explicit_duration_and_auxiliary_explicit_expiry_precedence():
     assert merged.expires_at == datetime(2027, 1, 3, 8, 0)
     assert merged.explicit_expiry is True
     assert merged.explicit_source == "levvvel"
+
+
+# --- Web Gift direct RPC claim -------------------------------------------
+
+
+def _gift_fake_client(responses):
+    class FakeClient:
+        def __init__(self, items):
+            self.responses = list(items)
+            self.calls = []
+            self.sleeps = 0
+
+        def call(self, payload, *, max_retries=None):
+            self.calls.append((payload, max_retries))
+            item = self.responses.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        def sleep(self):
+            self.sleeps += 1
+
+    return FakeClient(responses)
+
+
+def _mail_get_all_response(letters):
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    return HWResponse(
+        status=ResponseStatus.SUCCESS, detail={"response": {"letters": letters}}
+    )
+
+
+def _registration_success():
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    return HWResponse(
+        status=ResponseStatus.SUCCESS,
+        detail={"response": {"isNewUser": False, "userId": "a1"}},
+    )
+
+
+def _freebie_mail(mail_id, ctime="100", **extra):
+    mail = {
+        "id": mail_id,
+        "type": "freebie",
+        "senderId": "-306",
+        "ctime": ctime,
+        "reward": {"starmoney": 10},
+    }
+    mail.update(extra)
+    return mail
+
+
+def test_build_registration_call_uses_gift_url_nx_source():
+    from hw_genie.commands.web_gifts import build_registration_call
+
+    gift = _gift_record("G1")
+    gift.url = (
+        "https://www.hero-wars.com/?nx_source=group_posting_boxweb&gift_id=G1"
+    )
+    call = build_registration_call(gift)
+    assert call == {
+        "name": "registration",
+        "args": {
+            "giftId": "G1",
+            "user": {
+                "sex": "male",
+                "email": None,
+                "firstName": "",
+                "lastName": "",
+                "birthday": None,
+                "photoUrl": None,
+                "referrer": {
+                    "type": "group_posting_boxweb",
+                    "id": None,
+                    "urlCustomParams": None,
+                },
+                "locale": "en",
+                "timeZone": 9,
+                "isDelayedUser": False,
+                "deviceType": "desktop",
+            },
+        },
+        "ident": "body",
+    }
+
+    gift.url = "https://www.hero-wars.com/?gift_id=G1"
+    fallback = build_registration_call(gift)
+    assert fallback["args"]["user"]["referrer"]["type"] == "group_posting"
+    # Each call must return a fresh user dict so callers cannot mutate defaults.
+    call["args"]["user"]["referrer"]["type"] = "changed"
+    assert build_registration_call(gift)["args"]["user"]["referrer"]["type"] == "group_posting"
+
+
+def test_build_registration_call_rejects_non_web_gift():
+    from hw_genie.commands.web_gifts import build_registration_call
+
+    gift = _gift_record("FB1", platform="facebook")
+    with pytest.raises(
+        ValueError, match="direct RPC registration claim supports web gifts only"
+    ):
+        build_registration_call(gift)
+
+
+def test_nx_source_from_url_edge_cases():
+    from hw_genie.core.web_gifts import DEFAULT_NX_SOURCE, nx_source_from_url
+
+    assert DEFAULT_NX_SOURCE == "group_posting"
+    assert nx_source_from_url(None) == DEFAULT_NX_SOURCE
+    assert nx_source_from_url("") == DEFAULT_NX_SOURCE
+    assert nx_source_from_url("https://www.hero-wars.com/?gift_id=G1") == DEFAULT_NX_SOURCE
+    assert (
+        nx_source_from_url(
+            "https://www.hero-wars.com/?nx_source=&nx_source=%20&gift_id=G1"
+        )
+        == DEFAULT_NX_SOURCE
+    )
+    assert (
+        nx_source_from_url(
+            "https://www.hero-wars.com/?nx_source=first&nx_source=second&gift_id=G1"
+        )
+        == "first"
+    )
+    assert nx_source_from_url("http://[bad") == DEFAULT_NX_SOURCE
+    assert (
+        nx_source_from_url(
+            "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G1"
+        )
+        == "group_posting"
+    )
+    assert (
+        nx_source_from_url(
+            "https://www.hero-wars.com/?nx_source=bad%20value&gift_id=G1"
+        )
+        == DEFAULT_NX_SOURCE
+    )
+    assert (
+        nx_source_from_url(
+            "https://www.hero-wars.com/?nx_source=bad%2Fslash&gift_id=G1"
+        )
+        == DEFAULT_NX_SOURCE
+    )
+    assert (
+        nx_source_from_url(
+            f"https://www.hero-wars.com/?nx_source={'a' * 65}&gift_id=G1"
+        )
+        == DEFAULT_NX_SOURCE
+    )
+    assert (
+        nx_source_from_url(
+            f"https://www.hero-wars.com/?nx_source={'a' * 64}&gift_id=G1"
+        )
+        == "a" * 64
+    )
+    assert (
+        nx_source_from_url(
+            "https://www.hero-wars.com/?nx_source=%20foo%20&gift_id=G1"
+        )
+        == DEFAULT_NX_SOURCE
+    )
+    assert (
+        nx_source_from_url(
+            "https://www.hero-wars.com/?nx_source=%20&nx_source=later&gift_id=G1"
+        )
+        == "later"
+    )
+    assert (
+        nx_source_from_url(
+            "https://www.hero-wars.com/?nx_source=bad%20value&nx_source=valid&gift_id=G1"
+        )
+        == DEFAULT_NX_SOURCE
+    )
+    assert (
+        nx_source_from_url(
+            "https://www.hero-wars.com/?nx_source=%67roup_posting&gift_id=G1"
+        )
+        == "group_posting"
+    )
+    assert (
+        nx_source_from_url(
+            "https://www.hero-wars.com/?nx_source=foo+bar&gift_id=G1"
+        )
+        == DEFAULT_NX_SOURCE
+    )
+
+
+@pytest.mark.parametrize("key", ["mail", "mails", "messages", "list", "letters"])
+def test_mail_list_scanner_accepts_all_mail_list_keys(key):
+    from hw_genie.commands.web_gifts import _mail_list_from_detail, parse_freebie_mail_keys
+
+    mail = _freebie_mail("m1")
+    details = (
+        {"response": {key: [mail]}},
+        {"results": [{"ident": "body", "result": {"response": {key: [mail]}}}]},
+        {"response": {key: {"letters": [mail]}}},
+        {"response": {"mail": {key: [mail]}}},
+    )
+    for detail in details:
+        assert _mail_list_from_detail(detail) == [mail]
+        assert parse_freebie_mail_keys(detail) == ["id:m1"]
+
+
+@pytest.mark.parametrize("key", ["mail", "mails", "messages", "list", "letters"])
+def test_mail_list_scanner_empty_candidates_for_all_keys(key):
+    from hw_genie.commands.web_gifts import _mail_list_from_detail, parse_freebie_mail_keys
+
+    mail = _freebie_mail("m1")
+    other = "letters" if key != "letters" else "mail"
+    for detail in (
+        {"response": {key: []}},
+        {"response": {key: [None]}},
+        {"response": {key: {"letters": []}}},
+    ):
+        assert _mail_list_from_detail(detail) == []
+        assert parse_freebie_mail_keys(detail) == []
+    combined = {"response": {key: [], other: [mail]}}
+    assert _mail_list_from_detail(combined) == [mail]
+    assert parse_freebie_mail_keys(combined) == ["id:m1"]
+
+
+@pytest.mark.parametrize("key", ["mail", "mails", "messages", "list", "letters"])
+def test_mail_list_scanner_rejects_malformed_for_all_keys(key):
+    from hw_genie.commands.web_gifts import _mail_list_from_detail, parse_freebie_mail_keys
+
+    mail = _freebie_mail("m1")
+    for detail in (
+        {"response": {key: "bad"}},
+        {"response": {key: ["not-a-mail"]}},
+        {"response": {key: [{"foo": "bar"}]}},
+        {"response": {key: [{"id": "x", "result": {}, "ident": "body"}]}},
+        {"response": {key: {"foo": [mail]}}},
+        {"response": {key: {"foo": []}}},
+    ):
+        with pytest.raises(ValueError, match="unexpected mailGetAll response shape"):
+            _mail_list_from_detail(detail)
+        with pytest.raises(ValueError, match="unexpected mailGetAll response shape"):
+            parse_freebie_mail_keys(detail)
+
+
+def test_mail_list_from_detail_supports_envelopes_and_rejects_malformed():
+    from hw_genie.commands.web_gifts import _mail_list_from_detail, parse_freebie_mail_keys
+
+    mail = _freebie_mail("m1")
+    assert parse_freebie_mail_keys({"response": {"mail": [mail]}}) == ["id:m1"]
+    assert parse_freebie_mail_keys({"response": {"letters": [mail]}}) == ["id:m1"]
+    assert parse_freebie_mail_keys({"response": {"mails": []}}) == []
+    assert parse_freebie_mail_keys({"letters": []}) == []
+    assert parse_freebie_mail_keys({"response": {"mail": [], "letters": []}}) == []
+    letters_mail = _freebie_mail("m-letter")
+    assert parse_freebie_mail_keys(
+        {"response": {"mail": [], "letters": [letters_mail]}}
+    ) == ["id:m-letter"]
+    assert _mail_list_from_detail(
+        {"response": {"mail": [], "letters": [letters_mail]}}
+    ) == [letters_mail]
+    assert parse_freebie_mail_keys({"response": {"letters": [{"id": "m1"}]}}) == []
+    assert _mail_list_from_detail({"response": {"letters": [{"id": "m1"}]}}) == [
+        {"id": "m1"}
+    ]
+    assert _mail_list_from_detail({"response": {"mail": [mail]}}) == [mail]
+    assert _mail_list_from_detail({"response": {"mails": []}}) == []
+    assert parse_freebie_mail_keys(
+        {"results": [{"ident": "body", "result": {"response": {"letters": [mail]}}}]}
+    ) == ["id:m1"]
+    assert parse_freebie_mail_keys(
+        {"results": [{"ident": "body", "result": {"response": {"mail": [mail]}}}]}
+    ) == ["id:m1"]
+    assert parse_freebie_mail_keys(
+        {
+            "results": [
+                {
+                    "ident": "body",
+                    "id": 1,
+                    "result": {"response": {"letters": [mail]}},
+                }
+            ]
+        }
+    ) == ["id:m1"]
+    assert _mail_list_from_detail(
+        {"results": [{"ident": "body", "result": {"response": {"mail": [mail]}}}]}
+    ) == [mail]
+    assert parse_freebie_mail_keys(
+        {"response": {"mail": [{"foo": "bar"}], "letters": [letters_mail]}}
+    ) == ["id:m-letter"]
+    assert _mail_list_from_detail(
+        {"response": {"mail": [{"foo": "bar"}], "letters": [letters_mail]}}
+    ) == [letters_mail]
+    assert parse_freebie_mail_keys(
+        {"response": {"mail": "bad", "letters": [letters_mail]}}
+    ) == ["id:m-letter"]
+    for bad in (
+        {"response": {"mail": "bad"}},
+        {"response": {"letters": ["not-a-mail"]}},
+        {"response": {"mail": [{"foo": "bar"}]}},
+        {"response": {"mail": [], "letters": [{"foo": "bar"}]}},
+        {"response": {"mail": [], "letters": "bad"}},
+        {"response": {"letters": [mail, "not-a-mail"]}},
+        {
+            "response": {
+                "mail": [{"id": "x", "result": {}, "ident": "body"}]
+            }
+        },
+        {"response": {"letters": [{"id": "x", "result": {}}]}},
+        {"response": {"mails": [{"id": "x", "ident": "body"}]}},
+        {"response": {"unrelated": []}},
+        {"response": {"unrelated": [{"id": "x"}]}},
+        {
+            "results": [
+                {
+                    "ident": "body",
+                    "result": {"response": {"mail": [{"foo": 1}]}},
+                }
+            ]
+        },
+    ):
+        with pytest.raises(ValueError, match="unexpected mailGetAll response shape"):
+            _mail_list_from_detail(bad)
+
+
+def test_mail_list_rejects_mail_key_flag_leak_into_nested_non_mail_keys():
+    from hw_genie.commands.web_gifts import _mail_list_from_detail, parse_freebie_mail_keys
+
+    mail = _freebie_mail("m1")
+    assert _mail_list_from_detail(
+        {"response": {"mail": {"letters": [mail]}}}
+    ) == [mail]
+    assert parse_freebie_mail_keys(
+        {"response": {"mail": {"letters": [mail]}}}
+    ) == ["id:m1"]
+    for bad in (
+        {"response": {"mail": {"foo": [mail]}}},
+        {"response": {"mail": {"foo": []}}},
+        {"response": {"mail": {"letters": "bad", "foo": [mail]}}},
+        {"response": {"mail": {"foo": [mail], "letters": "bad"}}},
+    ):
+        with pytest.raises(ValueError, match="unexpected mailGetAll response shape"):
+            _mail_list_from_detail(bad)
+        with pytest.raises(ValueError, match="unexpected mailGetAll response shape"):
+            parse_freebie_mail_keys(bad)
+
+
+def test_mail_list_accepts_nested_mail_dict_and_ignores_none_elements():
+    from hw_genie.commands.web_gifts import _mail_list_from_detail, parse_freebie_mail_keys
+
+    mail = _freebie_mail("m1")
+    assert _mail_list_from_detail(
+        {"response": {"mail": {"letters": [{"id": "x"}]}}}
+    ) == [{"id": "x"}]
+    assert parse_freebie_mail_keys(
+        {"response": {"mail": {"letters": [mail]}}}
+    ) == ["id:m1"]
+    assert _mail_list_from_detail({"letters": [{"id": "x"}, None]}) == [
+        {"id": "x"}
+    ]
+    assert parse_freebie_mail_keys(
+        {"response": {"letters": [mail, None]}}
+    ) == ["id:m1"]
+    assert _mail_list_from_detail(
+        {"response": {"mail": [None], "letters": [mail]}}
+    ) == [mail]
+    assert parse_freebie_mail_keys(
+        {"response": {"mail": [None], "letters": [mail]}}
+    ) == ["id:m1"]
+    assert _mail_list_from_detail({"response": {"mail": [None]}}) == []
+    assert _mail_list_from_detail({"response": {"letters": [None, None]}}) == []
+    assert _mail_list_from_detail(
+        {"response": {"mail": {"letters": []}}}
+    ) == []
+    with pytest.raises(ValueError, match="unexpected mailGetAll response shape"):
+        _mail_list_from_detail({"letters": [{"id": "x"}, "not-a-mail"]})
+
+
+def test_mail_list_rejects_none_deep_nesting_and_nested_malformed_with_empty_array():
+    from hw_genie.commands.web_gifts import _mail_list_from_detail, parse_freebie_mail_keys
+
+    for detail in (None, {}, "bad"):
+        with pytest.raises(ValueError, match="unexpected mailGetAll response shape"):
+            _mail_list_from_detail(detail)
+        with pytest.raises(ValueError, match="unexpected mailGetAll response shape"):
+            parse_freebie_mail_keys(detail)
+
+    nested: object = [_freebie_mail("m1")]
+    for _ in range(7):
+        nested = {"wrap": nested}
+    with pytest.raises(ValueError, match="unexpected mailGetAll response shape"):
+        _mail_list_from_detail({"response": {"mail": nested}})
+
+    with pytest.raises(ValueError, match="unexpected mailGetAll response shape"):
+        _mail_list_from_detail({"response": {"mail": {"letters": "bad", "x": []}}})
+
+
+def test_mail_list_depth_limit_ignores_unrelated_deep_siblings():
+    from hw_genie.commands.web_gifts import _mail_list_from_detail
+
+    unrelated: object = {"leaf": 1}
+    for _ in range(8):
+        unrelated = {"wrap": unrelated}
+    assert _mail_list_from_detail({"response": {"letters": [], "unrelated": unrelated}}) == []
+    unrelated_deep_primitive: object = 1
+    for _ in range(8):
+        unrelated_deep_primitive = {"wrap": unrelated_deep_primitive}
+    assert (
+        _mail_list_from_detail(
+            {"response": {"letters": [], "unrelated": unrelated_deep_primitive}}
+        )
+        == []
+    )
+
+
+def test_mail_list_depth_limit_accepts_six_and_rejects_seven():
+    from hw_genie.commands.web_gifts import _mail_list_from_detail, parse_freebie_mail_keys
+
+    mail = _freebie_mail("m1")
+    accepted: object = {"letters": [mail]}
+    for _ in range(6):
+        accepted = {"wrap": accepted}
+    assert _mail_list_from_detail(accepted) == [mail]
+    assert parse_freebie_mail_keys(accepted) == ["id:m1"]
+
+    rejected: object = {"letters": [mail]}
+    for _ in range(7):
+        rejected = {"wrap": rejected}
+    with pytest.raises(ValueError, match="unexpected mailGetAll response shape"):
+        _mail_list_from_detail(rejected)
+    with pytest.raises(ValueError, match="unexpected mailGetAll response shape"):
+        parse_freebie_mail_keys(rejected)
+
+
+def test_require_claim_session_headers_rejects_non_dict_or_empty_headers(monkeypatch):
+    from hw_genie.commands import web_gifts as commands
+    from hw_genie.core.client import SessionNotFoundError, session_not_found_message
+
+    _save_account("Alice")
+    for stored in ([], "x", {}):
+        monkeypatch.setattr(commands, "load_session_headers", lambda account: stored)
+        with pytest.raises(SessionNotFoundError) as exc:
+            commands.require_claim_session_headers("Alice")
+        assert str(exc.value) == session_not_found_message("Alice")
+
+
+def test_mail_key_falls_back_for_blank_id_and_none_reward():
+    from hw_genie.commands.web_gifts import _mail_key
+
+    assert _mail_key({"id": "", "ctime": "100", "reward": {"a": 1}}) == (
+        'ctime:100:{"a":1}'
+    )
+    assert _mail_key({"id": "", "ctime": None, "reward": None}) == "ctime::null"
+    assert _mail_key({"id": None, "ctime": 200, "reward": None}) == "ctime:200:null"
+    assert _mail_key({"id": "m1", "ctime": "100", "reward": None}) == "id:m1"
+
+
+def test_parse_freebie_mail_keys_filters_and_keys_mails():
+    from hw_genie.commands.web_gifts import parse_freebie_mail_keys
+
+    detail = {
+        "response": {
+            "letters": [
+                {
+                    "id": "1",
+                    "type": "freebie",
+                    "senderId": "-306",
+                    "ctime": "100",
+                    "reward": {"b": 2, "a": 1},
+                },
+                {"id": "2", "type": "dailyGift", "senderId": "-1", "ctime": "200"},
+                {"type": "Freebie", "ctime": "200", "reward": {"starmoney": 5}},
+                {"senderId": -306, "ctime": 300, "reward": {"consumable": {"1": 2}}},
+            ]
+        }
+    }
+    assert parse_freebie_mail_keys(detail) == [
+        'id:1',
+        'ctime:200:{"starmoney":5}',
+        'ctime:300:{"consumable":{"1":2}}',
+    ]
+
+    for bad in ({}, {"response": {}}, {"response": {"letters": "bad"}}):
+        with pytest.raises(ValueError):
+            parse_freebie_mail_keys(bad)
+
+
+def test_run_web_gift_claim_claims_and_marks_already():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+
+    _save_account("Alice")
+    upsert_catalog(
+        [
+            _gift_record("G1", expires_at=NOW + timedelta(hours=2)),
+            _gift_record("G2"),
+        ],
+        now=NOW,
+    )
+    old_mail = _freebie_mail("old")
+    new_mail = _freebie_mail("new", ctime="200")
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([old_mail]),
+            _registration_success(),
+            _mail_get_all_response([old_mail, new_mail]),
+            _registration_success(),
+            _mail_get_all_response([old_mail, new_mail]),
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert result.error is None
+    assert result.failed == 0
+    assert [(item.gift_id, item.status, item.error) for item in result.items] == [
+        ("G1", "claimed", None),
+        ("G2", "already", None),
+    ]
+    assert result.claimed == 1
+    assert result.already == 1
+    names = [call[0]["calls"][0]["name"] for call in client.calls]
+    assert names == [
+        "mailGetAll",
+        "registration",
+        "mailGetAll",
+        "registration",
+        "mailGetAll",
+    ]
+    assert [call[1] for call in client.calls] == [None, 0, None, 0, None]
+    reg_gift_ids = [
+        call[0]["calls"][0]["args"]["giftId"]
+        for call in client.calls
+        if call[0]["calls"][0]["name"] == "registration"
+    ]
+    assert reg_gift_ids == ["G1", "G2"]
+    assert client.sleeps == 4
+    claims = {row["gift_id"]: row for row in list_claims("Alice")}
+    assert claims["G1"]["status"] == "claimed"
+    assert claims["G2"]["status"] == "already"
+    assert claims["G1"]["attempts"] == 0
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        {"response": {"unrelated": []}},
+        {"response": {"letters": ["not-a-mail"]}},
+    ],
+)
+def test_run_web_gift_claim_initial_baseline_malformed_is_account_error(detail):
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    client = _gift_fake_client([HWResponse(status=ResponseStatus.SUCCESS, detail=detail)])
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert result.error is not None
+    assert result.error.startswith("mailGetAll failed:")
+    assert result.items == []
+    names = [call[0]["calls"][0]["name"] for call in client.calls]
+    assert names == ["mailGetAll"]
+    assert list_claims("Alice") == []
+
+
+def test_run_web_gift_claim_post_registration_malformed_invalidates_baseline():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    _save_account("Alice")
+    upsert_catalog(
+        [
+            _gift_record("G1", expires_at=NOW + timedelta(hours=2)),
+            _gift_record("G2"),
+        ],
+        now=NOW,
+    )
+    old_mail = _freebie_mail("old")
+    delayed_mail = _freebie_mail("delayed", ctime="200")
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([old_mail]),
+            _registration_success(),
+            HWResponse(
+                status=ResponseStatus.SUCCESS,
+                detail={"response": {"unrelated": []}},
+            ),
+            _mail_get_all_response([old_mail, delayed_mail]),
+            _registration_success(),
+            _mail_get_all_response([old_mail, delayed_mail]),
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert result.error is None
+    assert [(item.gift_id, item.status, item.error) for item in result.items] == [
+        ("G1", "error", "mailGetAll failed: unexpected mailGetAll response shape"),
+        ("G2", "already", None),
+    ]
+    names = [call[0]["calls"][0]["name"] for call in client.calls]
+    assert names == [
+        "mailGetAll",
+        "registration",
+        "mailGetAll",
+        "mailGetAll",
+        "registration",
+        "mailGetAll",
+    ]
+    claims = {row["gift_id"]: row for row in list_claims("Alice")}
+    assert claims["G1"]["status"] == "error"
+    assert claims["G2"]["status"] == "already"
+
+
+def test_run_web_gift_claim_empty_baseline_new_freebie_is_claimed():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    new_mail = _freebie_mail("new")
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([]),
+            _registration_success(),
+            _mail_get_all_response([new_mail]),
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert result.error is None
+    assert [(item.gift_id, item.status, item.error) for item in result.items] == [
+        ("G1", "claimed", None)
+    ]
+    assert list_claims("Alice")[0]["status"] == "claimed"
+
+
+def test_run_web_gift_claim_empty_baseline_still_empty_is_already():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([]),
+            _registration_success(),
+            _mail_get_all_response([]),
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert result.error is None
+    assert [(item.gift_id, item.status, item.error) for item in result.items] == [
+        ("G1", "already", None)
+    ]
+    assert list_claims("Alice")[0]["status"] == "already"
+
+
+@pytest.mark.parametrize("letters", ["nonempty", "empty"])
+@pytest.mark.parametrize(
+    "error_detail",
+    [
+        {"error": {"name": "Boom"}},
+        {"result": {"error": {"name": "Boom"}}},
+    ],
+)
+def test_fetch_freebie_mail_keys_raises_on_success_detail_error(
+    letters, error_detail
+):
+    from hw_genie.commands.web_gifts import _fetch_freebie_mail_keys
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    detail = {
+        "response": {
+            "letters": [_freebie_mail("old")] if letters == "nonempty" else []
+        },
+        **error_detail,
+    }
+
+    def call_rpc(payload):
+        assert payload == {
+            "calls": [{"name": "mailGetAll", "args": {}, "ident": "body"}]
+        }
+        return HWResponse(status=ResponseStatus.SUCCESS, detail=detail)
+
+    with pytest.raises(RuntimeError, match="^Boom$"):
+        _fetch_freebie_mail_keys(call_rpc)
+
+
+def test_run_web_gift_claim_baseline_success_detail_error_is_account_error():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    client = _gift_fake_client(
+        [
+            HWResponse(
+                status=ResponseStatus.SUCCESS,
+                detail={
+                    "response": {"letters": [_freebie_mail("old")]},
+                    "error": {"name": "Boom"},
+                },
+            )
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert result.error == "mailGetAll failed: Boom"
+    assert result.items == []
+    assert list_claims("Alice") == []
+
+
+def test_run_web_gift_claim_dry_run_plans_without_client_calls():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    client = _gift_fake_client([])
+    result = run_web_gift_claim(client, account_alias="Alice", dry_run=True, now=NOW)
+    assert [(item.gift_id, item.status) for item in result.items] == [
+        ("G1", "planned")
+    ]
+    assert client.calls == []
+    assert list_claims("Alice") == []
+
+
+def test_run_web_gift_claim_skips_rpc_when_no_pending_gifts():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+
+    _save_account("Alice")
+    client = _gift_fake_client([])
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert result.items == []
+    assert result.failed == 0
+    assert client.calls == []
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (RuntimeError("db down"), "db down"),
+        (RuntimeError(), "RuntimeError"),
+    ],
+)
+def test_run_web_gift_claim_pending_gifts_failure_records_account_error(
+    monkeypatch, exc, expected
+):
+    from hw_genie.commands import web_gifts as commands
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+
+    def boom(*args, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(commands, "get_pending_gifts", boom)
+    client = _gift_fake_client([_registration_success()])
+    result = commands.run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert result.error == expected
+    assert result.items == []
+    assert client.calls == []
+    assert list_claims("Alice") == []
+
+
+def test_run_web_gift_claim_records_registration_error_and_continues():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    _save_account("Alice")
+    upsert_catalog(
+        [
+            _gift_record("G1", expires_at=NOW + timedelta(hours=2)),
+            _gift_record("G2"),
+        ],
+        now=NOW,
+    )
+    old_mail = _freebie_mail("old")
+    new_mail = _freebie_mail("new", ctime="200")
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([old_mail]),
+            HWResponse(status=ResponseStatus.ERROR, error_name="NotAvailable"),
+            _mail_get_all_response([old_mail]),
+            _registration_success(),
+            _mail_get_all_response([old_mail, new_mail]),
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert [(item.gift_id, item.status, item.error) for item in result.items] == [
+        ("G1", "error", "NotAvailable"),
+        ("G2", "claimed", None),
+    ]
+    assert result.failed == 1
+    names = [call[0]["calls"][0]["name"] for call in client.calls]
+    assert names == [
+        "mailGetAll",
+        "registration",
+        "mailGetAll",
+        "registration",
+        "mailGetAll",
+    ]
+    assert client.sleeps == 4
+    claims = {row["gift_id"]: row for row in list_claims("Alice")}
+    assert claims["G1"]["status"] == "error"
+    assert claims["G1"]["error"] == "NotAvailable"
+    assert claims["G1"]["attempts"] == 1
+    assert claims["G2"]["status"] == "claimed"
+
+
+def test_registration_error_name_success_detail_shapes():
+    from hw_genie.commands.web_gifts import _registration_error_name
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    for detail in (None, [], "unexpected", 123):
+        response = HWResponse(status=ResponseStatus.SUCCESS, detail=detail)
+        assert _registration_error_name(response) is None
+    assert (
+        _registration_error_name(
+            HWResponse(
+                status=ResponseStatus.SUCCESS,
+                detail={"error": {"name": "NotAvailable"}},
+            )
+        )
+        == "NotAvailable"
+    )
+    assert (
+        _registration_error_name(
+            HWResponse(
+                status=ResponseStatus.SUCCESS,
+                detail={"error": "NotAvailable"},
+            )
+        )
+        == "NotAvailable"
+    )
+
+
+def test_success_detail_error_name_inspects_results_envelope():
+    from hw_genie.commands.web_gifts import _success_detail_error_name
+
+    assert (
+        _success_detail_error_name(
+            {
+                "results": [
+                    {"ident": "body", "result": {"error": {"name": "NotAvailable"}}}
+                ]
+            },
+            fallback="registration error",
+        )
+        == "NotAvailable"
+    )
+    assert (
+        _success_detail_error_name(
+            {"results": [{"error": "  Boom  "}]}, fallback="registration error"
+        )
+        == "Boom"
+    )
+    assert (
+        _success_detail_error_name(
+            {"results": [{"result": {"response": {}}}]}, fallback="registration error"
+        )
+        is None
+    )
+    assert (
+        _success_detail_error_name(
+            {"results": [{"error": {"name": "   "}}]}, fallback="mailGetAll error"
+        )
+        == "mailGetAll error"
+    )
+
+
+
+
+@pytest.mark.parametrize(
+    ("detail", "expected"),
+    [
+        ({"error": {"name": "NotAvailable"}}, "NotAvailable"),
+        ({"error": "NotAvailable"}, "NotAvailable"),
+        ({"error": "  Boom  "}, "Boom"),
+        ({"error": {"name": "  Boom  "}}, "Boom"),
+        ({"error": {"name": "   "}}, "registration error"),
+        ({"error": {}}, "registration error"),
+        ({"error": {"message": "denied"}}, "registration error"),
+        ({"error": ""}, "registration error"),
+        ({"error": 123}, "registration error"),
+        ({"result": {"error": {"name": "NotAvailable"}}}, "NotAvailable"),
+        ({"result": {"error": {}}}, "registration error"),
+        ({"result": {"error": {"message": "denied"}}}, "registration error"),
+        ({"result": {"error": ""}}, "registration error"),
+        ({"result": {"error": 123}}, "registration error"),
+    ],
+)
+def test_run_web_gift_claim_registration_success_detail_error(detail, expected):
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([_freebie_mail("old")]),
+            HWResponse(status=ResponseStatus.SUCCESS, detail=detail),
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert [(item.gift_id, item.status, item.error) for item in result.items] == [
+        ("G1", "error", expected)
+    ]
+    names = [call[0]["calls"][0]["name"] for call in client.calls]
+    assert names == ["mailGetAll", "registration"]
+    assert client.sleeps == 1
+    claims = {row["gift_id"]: row for row in list_claims("Alice")}
+    assert claims["G1"]["status"] == "error"
+    assert claims["G1"]["error"] == expected
+    assert claims["G1"]["attempts"] == 1
+
+
+@pytest.mark.parametrize("status_name", ["ERROR", "UNEXPECTED"])
+@pytest.mark.parametrize("error_name", [None, ""])
+def test_run_web_gift_claim_non_success_registration_falls_back_to_registration_error(
+    status_name, error_name
+):
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    status = getattr(ResponseStatus, status_name)
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([_freebie_mail("old")]),
+            HWResponse(status=status, error_name=error_name),
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert [(item.gift_id, item.status, item.error) for item in result.items] == [
+        ("G1", "error", "registration error")
+    ]
+    claims = {row["gift_id"]: row for row in list_claims("Alice")}
+    assert claims["G1"]["status"] == "error"
+    assert claims["G1"]["error"] == "registration error"
+
+
+def test_run_web_gift_claim_non_success_registration_trims_error_name():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([_freebie_mail("old")]),
+            HWResponse(status=ResponseStatus.ERROR, error_name="  NotAvailable  "),
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert [(item.gift_id, item.status, item.error) for item in result.items] == [
+        ("G1", "error", "NotAvailable")
+    ]
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        {"error": {}},
+        {"error": ""},
+        {"error": 123},
+        {"result": {"error": {}}},
+    ],
+)
+def test_fetch_freebie_mail_keys_success_detail_error_fallback_label(detail):
+    from hw_genie.commands.web_gifts import _fetch_freebie_mail_keys
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    def call_rpc(payload):
+        return HWResponse(status=ResponseStatus.SUCCESS, detail=detail)
+
+    with pytest.raises(RuntimeError, match="^mailGetAll error$"):
+        _fetch_freebie_mail_keys(call_rpc)
+
+
+@pytest.mark.parametrize("status_name", ["ERROR", "UNEXPECTED"])
+@pytest.mark.parametrize("error_name", [None, "", "   ", 123, {"name": "X"}])
+def test_fetch_freebie_mail_keys_non_success_error_name_fallback(
+    status_name, error_name
+):
+    from hw_genie.commands.web_gifts import _fetch_freebie_mail_keys
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    def call_rpc(payload):
+        return HWResponse(
+            status=getattr(ResponseStatus, status_name), error_name=error_name
+        )
+
+    with pytest.raises(RuntimeError, match="^mailGetAll error$"):
+        _fetch_freebie_mail_keys(call_rpc)
+
+
+def test_run_web_gift_claim_mail_get_all_malformed_detail_error_fallback_label():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    client = _gift_fake_client(
+        [HWResponse(status=ResponseStatus.SUCCESS, detail={"error": {}})]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert result.error == "mailGetAll failed: mailGetAll error"
+    assert result.items == []
+    assert list_claims("Alice") == []
+
+
+@pytest.mark.parametrize(
+    ("registration_result", "expected_error"),
+    [
+        (RuntimeError("network"), "registration failed: network"),
+        (
+            "UNEXPECTED",
+            "Timeout",
+        ),
+    ],
+)
+def test_run_web_gift_claim_registration_failure_invalidates_baseline(
+    registration_result, expected_error
+):
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    _save_account("Alice")
+    upsert_catalog(
+        [
+            _gift_record("G1", expires_at=NOW + timedelta(hours=2)),
+            _gift_record("G2"),
+        ],
+        now=NOW,
+    )
+    old_mail = _freebie_mail("old")
+    delayed_mail = _freebie_mail("delayed", ctime="200")
+    if registration_result == "UNEXPECTED":
+        registration_result = HWResponse(
+            status=ResponseStatus.UNEXPECTED, error_name="Timeout"
+        )
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([old_mail]),
+            registration_result,
+            _mail_get_all_response([old_mail, delayed_mail]),
+            _registration_success(),
+            _mail_get_all_response([old_mail, delayed_mail]),
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert result.error is None
+    assert [(item.gift_id, item.status, item.error) for item in result.items] == [
+        ("G1", "error", expected_error),
+        ("G2", "already", None),
+    ]
+    names = [call[0]["calls"][0]["name"] for call in client.calls]
+    assert names == [
+        "mailGetAll",
+        "registration",
+        "mailGetAll",
+        "registration",
+        "mailGetAll",
+    ]
+    claims = {row["gift_id"]: row for row in list_claims("Alice")}
+    assert claims["G1"]["status"] == "error"
+    assert claims["G2"]["status"] == "already"
+
+
+def test_run_web_gift_claim_success_detail_error_refreshes_baseline_before_next_gift():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    _save_account("Alice")
+    upsert_catalog(
+        [
+            _gift_record("G1", expires_at=NOW + timedelta(hours=2)),
+            _gift_record("G2"),
+        ],
+        now=NOW,
+    )
+    old_mail = _freebie_mail("old")
+    delayed_mail = _freebie_mail("delayed", ctime="200")
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([old_mail]),
+            HWResponse(
+                status=ResponseStatus.SUCCESS,
+                detail={"error": {"name": "NotAvailable"}},
+            ),
+            _mail_get_all_response([old_mail, delayed_mail]),
+            _registration_success(),
+            _mail_get_all_response([old_mail, delayed_mail]),
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert result.error is None
+    assert [(item.gift_id, item.status, item.error) for item in result.items] == [
+        ("G1", "error", "NotAvailable"),
+        ("G2", "already", None),
+    ]
+    names = [call[0]["calls"][0]["name"] for call in client.calls]
+    assert names == [
+        "mailGetAll",
+        "registration",
+        "mailGetAll",
+        "registration",
+        "mailGetAll",
+    ]
+    claims = {row["gift_id"]: row for row in list_claims("Alice")}
+    assert claims["G1"]["status"] == "error"
+    assert claims["G2"]["status"] == "already"
+
+
+def test_run_web_gift_claim_baseline_refresh_failure_stops_before_unattempted_gift():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    _save_account("Alice")
+    upsert_catalog(
+        [
+            _gift_record("G1", expires_at=NOW + timedelta(hours=2)),
+            _gift_record("G2", expires_at=NOW + timedelta(hours=3)),
+            _gift_record("G3"),
+        ],
+        now=NOW,
+    )
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([_freebie_mail("old")]),
+            _registration_success(),
+            HWResponse(status=ResponseStatus.ERROR, error_name="mailFail"),
+            HWResponse(status=ResponseStatus.ERROR, error_name="refreshFail"),
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert result.error == "mailGetAll failed: refreshFail"
+    assert [(item.gift_id, item.status, item.error) for item in result.items] == [
+        ("G1", "error", "mailGetAll failed: mailFail")
+    ]
+    names = [call[0]["calls"][0]["name"] for call in client.calls]
+    assert names == ["mailGetAll", "registration", "mailGetAll", "mailGetAll"]
+    claims = {row["gift_id"]: row for row in list_claims("Alice")}
+    assert set(claims) == {"G1"}
+
+
+@pytest.mark.parametrize("stage", ["registration", "post_mail"])
+def test_run_web_gift_claim_propagates_auth_error_at_each_stage(stage):
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWAuthError
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    responses = [_mail_get_all_response([_freebie_mail("old")])]
+    if stage == "registration":
+        responses.append(HWAuthError("expired"))
+    else:
+        responses.extend([_registration_success(), HWAuthError("expired")])
+    client = _gift_fake_client(responses)
+    with pytest.raises(HWAuthError):
+        run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert list_claims("Alice") == []
+
+
+@pytest.mark.parametrize("stage", ["registration_failure", "post_mail_failure"])
+def test_run_web_gift_claim_baseline_refresh_auth_error_propagates(stage):
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWAuthError, HWResponse, ResponseStatus
+
+    _save_account("Alice")
+    upsert_catalog(
+        [
+            _gift_record("G1", expires_at=NOW + timedelta(hours=2)),
+            _gift_record("G2"),
+        ],
+        now=NOW,
+    )
+    old_mail = _freebie_mail("old")
+    responses = [_mail_get_all_response([old_mail])]
+    if stage == "registration_failure":
+        responses.append(HWResponse(status=ResponseStatus.ERROR, error_name="regFail"))
+    else:
+        responses.extend(
+            [
+                _registration_success(),
+                HWResponse(status=ResponseStatus.ERROR, error_name="mailFail"),
+            ]
+        )
+    responses.append(HWAuthError("expired"))
+    client = _gift_fake_client(responses)
+    with pytest.raises(HWAuthError):
+        run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    names = [call[0]["calls"][0]["name"] for call in client.calls]
+    expected_names = (
+        ["mailGetAll", "registration", "mailGetAll"]
+        if stage == "registration_failure"
+        else ["mailGetAll", "registration", "mailGetAll", "mailGetAll"]
+    )
+    assert names == expected_names
+    reg_gift_ids = [
+        call[0]["calls"][0]["args"]["giftId"]
+        for call in client.calls
+        if call[0]["calls"][0]["name"] == "registration"
+    ]
+    assert reg_gift_ids == ["G1"]
+    claims = {row["gift_id"]: row for row in list_claims("Alice")}
+    assert set(claims) == {"G1"}
+    assert claims["G1"]["status"] == "error"
+
+
+def test_run_web_gift_claim_counts_duplicate_no_id_freebie_mails():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+
+    _save_account("Alice")
+    upsert_catalog(
+        [
+            _gift_record("G1", expires_at=NOW + timedelta(hours=2)),
+            _gift_record("G2"),
+        ],
+        now=NOW,
+    )
+    no_id = {
+        "type": "freebie",
+        "senderId": "-306",
+        "ctime": "100",
+        "reward": {"starmoney": 10},
+    }
+    duplicated = dict(no_id)
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([no_id]),
+            _registration_success(),
+            _mail_get_all_response([no_id, duplicated]),
+            _registration_success(),
+            _mail_get_all_response([no_id, duplicated]),
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert [(item.gift_id, item.status) for item in result.items] == [
+        ("G1", "claimed"),
+        ("G2", "already"),
+    ]
+
+
+def test_run_web_gift_claim_baseline_mail_failure_is_account_error():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    client = _gift_fake_client(
+        [HWResponse(status=ResponseStatus.ERROR, error_name="boom")]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert result.error == "mailGetAll failed: boom"
+    assert result.items == []
+    assert len(client.calls) == 1
+    assert client.sleeps == 0
+    assert list_claims("Alice") == []
+
+
+def test_run_web_gift_claim_post_registration_mail_failure_records_error():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([_freebie_mail("old")]),
+            _registration_success(),
+            HWResponse(status=ResponseStatus.ERROR, error_name="mailFail"),
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert [(item.gift_id, item.status, item.error) for item in result.items] == [
+        ("G1", "error", "mailGetAll failed: mailFail")
+    ]
+    assert result.failed == 1
+    assert client.sleeps == 2
+    claims = {row["gift_id"]: row for row in list_claims("Alice")}
+    assert claims["G1"]["status"] == "error"
+    assert claims["G1"]["error"] == "mailGetAll failed: mailFail"
+    assert claims["G1"]["attempts"] == 1
+
+
+def test_fetch_freebie_mail_keys_propagates_call_rpc_exception():
+    from hw_genie.commands.web_gifts import _fetch_freebie_mail_keys
+
+    def call_rpc(payload):
+        raise RuntimeError("transport down")
+
+    with pytest.raises(RuntimeError, match="transport down"):
+        _fetch_freebie_mail_keys(call_rpc)
+
+
+def test_run_web_gift_claim_initial_baseline_exception_is_account_error():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    client = _gift_fake_client([RuntimeError("transport down")])
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert result.error == "mailGetAll failed: transport down"
+    assert result.items == []
+    assert len(client.calls) == 1
+    assert list_claims("Alice") == []
+
+
+def test_run_web_gift_claim_post_registration_mail_exception_invalidates_baseline():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+
+    _save_account("Alice")
+    upsert_catalog(
+        [
+            _gift_record("G1", expires_at=NOW + timedelta(hours=2)),
+            _gift_record("G2"),
+        ],
+        now=NOW,
+    )
+    old_mail = _freebie_mail("old")
+    delayed_mail = _freebie_mail("delayed", ctime="200")
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([old_mail]),
+            _registration_success(),
+            RuntimeError("transport down"),
+            _mail_get_all_response([old_mail, delayed_mail]),
+            _registration_success(),
+            _mail_get_all_response([old_mail, delayed_mail]),
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert result.error is None
+    assert [(item.gift_id, item.status, item.error) for item in result.items] == [
+        ("G1", "error", "mailGetAll failed: transport down"),
+        ("G2", "already", None),
+    ]
+    names = [call[0]["calls"][0]["name"] for call in client.calls]
+    assert names == [
+        "mailGetAll",
+        "registration",
+        "mailGetAll",
+        "mailGetAll",
+        "registration",
+        "mailGetAll",
+    ]
+    claims = {row["gift_id"]: row for row in list_claims("Alice")}
+    assert claims["G1"]["status"] == "error"
+    assert claims["G2"]["status"] == "already"
+
+
+def test_run_web_gift_claim_propagates_auth_error():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWAuthError
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    client = _gift_fake_client([HWAuthError("expired")])
+    with pytest.raises(HWAuthError):
+        run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert list_claims("Alice") == []
+
+
+def test_run_web_gift_claim_refreshes_baseline_after_post_mail_failure():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import HWResponse, ResponseStatus
+
+    _save_account("Alice")
+    upsert_catalog(
+        [
+            _gift_record("G1", expires_at=NOW + timedelta(hours=2)),
+            _gift_record("G2"),
+        ],
+        now=NOW,
+    )
+    old_mail = _freebie_mail("old")
+    delayed_mail = _freebie_mail("delayed", ctime="200")
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([old_mail]),
+            _registration_success(),
+            HWResponse(status=ResponseStatus.ERROR, error_name="mailFail"),
+            _mail_get_all_response([old_mail, delayed_mail]),
+            _registration_success(),
+            _mail_get_all_response([old_mail, delayed_mail]),
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert result.error is None
+    assert [(item.gift_id, item.status, item.error) for item in result.items] == [
+        ("G1", "error", "mailGetAll failed: mailFail"),
+        ("G2", "already", None),
+    ]
+    names = [call[0]["calls"][0]["name"] for call in client.calls]
+    assert names == [
+        "mailGetAll",
+        "registration",
+        "mailGetAll",
+        "mailGetAll",
+        "registration",
+        "mailGetAll",
+    ]
+    assert client.sleeps == 5
+    claims = {row["gift_id"]: row for row in list_claims("Alice")}
+    assert claims["G1"]["status"] == "error"
+    assert claims["G2"]["status"] == "already"
+
+
+def test_run_web_gift_claim_record_claim_failure_stops_and_keeps_items(monkeypatch):
+    import hw_genie.commands.web_gifts as commands
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+
+    _save_account("Alice")
+    upsert_catalog(
+        [
+            _gift_record("G1", expires_at=NOW + timedelta(hours=2)),
+            _gift_record("G2", expires_at=NOW + timedelta(hours=3)),
+            _gift_record("G3"),
+        ],
+        now=NOW,
+    )
+    old_mail = _freebie_mail("old")
+    new_mail = _freebie_mail("new", ctime="200")
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([old_mail]),
+            _registration_success(),
+            _mail_get_all_response([old_mail, new_mail]),
+            _registration_success(),
+            _mail_get_all_response([old_mail, new_mail]),
+        ]
+    )
+    real_record_claim = commands.record_claim
+
+    def fake_record_claim(**kwargs):
+        if kwargs["gift_id"] == "G2":
+            raise RuntimeError("db down")
+        return real_record_claim(**kwargs)
+
+    monkeypatch.setattr(commands, "record_claim", fake_record_claim)
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert [(item.gift_id, item.status) for item in result.items] == [
+        ("G1", "claimed"),
+        ("G2", "already"),
+    ]
+    assert result.error == "failed to record claim for G2: db down"
+    names = [call[0]["calls"][0]["name"] for call in client.calls]
+    assert names == [
+        "mailGetAll",
+        "registration",
+        "mailGetAll",
+        "registration",
+        "mailGetAll",
+    ]
+    assert client.sleeps == 4
+    claims = {row["gift_id"]: row for row in list_claims("Alice")}
+    assert set(claims) == {"G1"}
+
+
+def test_run_web_gift_claim_registration_exception_sleep_count():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    client = _gift_fake_client(
+        [
+            _mail_get_all_response([_freebie_mail("old")]),
+            RuntimeError("network"),
+        ]
+    )
+    result = run_web_gift_claim(client, account_alias="Alice", now=NOW)
+    assert [(item.gift_id, item.status, item.error) for item in result.items] == [
+        ("G1", "error", "registration failed: network")
+    ]
+    assert client.sleeps == 1
+
+
+def test_cmd_web_gift_claim_dry_run_raw_does_not_sync_or_require_session(
+    monkeypatch, capsys
+):
+    from hw_genie.commands import web_gifts as commands
+    from hw_genie.core.database import Account
+
+    with get_write_session_local()() as db:
+        db.add(Account(player_id="dave-1", alias="Dave"))
+        db.commit()
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    monkeypatch.setattr(
+        commands,
+        "sync_catalog",
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError("must not sync")),
+    )
+    commands.cmd_web_gift_claim(
+        Namespace(account="dave", dry_run=True, raw=True)
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "account": "Dave",
+        "dry_run": True,
+        "error": None,
+        "items": [{"gift_id": "G1", "status": "planned", "error": None}],
+    }
+
+
+def test_cmd_web_gift_claim_dry_run_non_raw_renders_plan(monkeypatch, capsys):
+    from hw_genie.commands import web_gifts as commands
+    from hw_genie.core.database import Account
+
+    with get_write_session_local()() as db:
+        db.add(Account(player_id="dave-1", alias="Dave"))
+        db.commit()
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    monkeypatch.setattr(
+        commands,
+        "sync_catalog",
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError("must not sync")),
+    )
+    commands.cmd_web_gift_claim(
+        Namespace(account="dave", dry_run=True, raw=False)
+    )
+    out = capsys.readouterr().out
+    assert "Web Gift claim (dry-run)" in out
+    assert "Gift ID | Status | Error" in out
+    assert "| planned |" in out
+    assert "No pending" not in out
+
+
+def test_cmd_web_gift_claim_live_syncs_renders_and_raises_on_failure(
+    monkeypatch, capsys
+):
+    from hw_genie.commands import web_gifts as commands
+    from hw_genie.core.client import HWCliError, SessionNotFoundError
+    from hw_genie.core.web_gifts import SyncResult
+
+    _save_account("Alice")
+    calls = []
+    monkeypatch.setattr(
+        commands,
+        "sync_catalog",
+        lambda **kwargs: calls.append("sync")
+        or SyncResult(warnings=["levvvel: down"]),
+    )
+    monkeypatch.setattr(
+        commands,
+        "run_web_gift_claim",
+        lambda client, **kwargs: (
+            calls.append(("run", kwargs["account_alias"], kwargs["dry_run"]))
+            or commands.WebGiftClaimResult(
+                account="Alice",
+                items=[commands.WebGiftClaimItem(gift_id="G1", status="claimed")],
+            )
+        ),
+    )
+    commands.cmd_web_gift_claim(
+        Namespace(account="Alice", dry_run=False, raw=False)
+    )
+    out = capsys.readouterr().out
+    assert "Warning: levvvel: down" in out
+    assert "G1" in out
+    assert "claimed" in out
+    assert calls == ["sync", ("run", "Alice", False)]
+
+    monkeypatch.setattr(
+        commands,
+        "run_web_gift_claim",
+        lambda client, **kwargs: commands.WebGiftClaimResult(
+            account="Alice",
+            items=[commands.WebGiftClaimItem(gift_id="G1", status="error", error="boom")],
+        ),
+    )
+    with pytest.raises(HWCliError, match="1 claim"):
+        commands.cmd_web_gift_claim(
+            Namespace(account="Alice", dry_run=False, raw=False)
+        )
+
+    monkeypatch.setattr(commands, "load_session_headers", lambda account: None)
+    with pytest.raises(SessionNotFoundError):
+        commands.cmd_web_gift_claim(
+            Namespace(account="Alice", dry_run=False, raw=False)
+        )
+
+
+def test_web_gift_claim_routine_live_calls_run_with_resolved_alias(monkeypatch):
+    from hw_genie.commands import web_gifts as commands
+    from hw_genie.runner import web_gift_claim_routine
+
+    _save_account("Alice")
+    calls = []
+
+    def fake_run(client, **kwargs):
+        calls.append((client, kwargs))
+        return commands.WebGiftClaimResult(account=kwargs["account_alias"])
+
+    monkeypatch.setattr(commands, "run_web_gift_claim", fake_run)
+    sentinel = object()
+    routine = web_gift_claim_routine(dry_run=False)
+    result = routine(sentinel, "alice")
+    assert result.account == "Alice"
+    assert calls == [(sentinel, {"account_alias": "Alice", "dry_run": False})]
+
+
+def test_run_web_gift_claim_requires_client_when_not_dry_run():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    with pytest.raises(ValueError, match="client is required unless dry_run"):
+        run_web_gift_claim(None, account_alias="Alice", now=NOW)
+
+
+def test_run_web_gift_claim_requires_client_even_with_no_pending_gifts():
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+
+    _save_account("Alice")
+    with pytest.raises(ValueError, match="client is required unless dry_run"):
+        run_web_gift_claim(None, account_alias="Alice", now=NOW)
+
+
+def test_formatted_claim_error_line_identical_for_raw_and_non_raw(monkeypatch, capsys):
+    from hw_genie.commands import web_gifts as commands
+    from hw_genie.core.web_gifts import SyncResult
+
+    _save_account("Alice")
+    monkeypatch.setattr(
+        commands, "sync_catalog", lambda **kwargs: SyncResult(warnings=[])
+    )
+    monkeypatch.setattr(
+        commands,
+        "run_web_gift_claim",
+        lambda client, **kwargs: commands.WebGiftClaimResult(
+            account="Alice", error="mailGetAll failed: boom"
+        ),
+    )
+    expected = commands._format_web_gift_claim_error_line(
+        "Alice", "mailGetAll failed: boom"
+    )
+    with pytest.raises(SystemExit):
+        commands.cmd_web_gift_claim(
+            Namespace(account="Alice", dry_run=False, raw=False)
+        )
+    non_raw_lines = capsys.readouterr().out.splitlines()
+    with pytest.raises(SystemExit):
+        commands.cmd_web_gift_claim(
+            Namespace(account="Alice", dry_run=False, raw=True)
+        )
+    raw_lines = capsys.readouterr().err.splitlines()
+    assert non_raw_lines.count(expected) == 1
+    assert raw_lines == [expected]
+
+
+def test_web_gift_claim_routine_and_multi_summary(capsys):
+    from hw_genie.commands.web_gifts import (
+        WebGiftClaimItem,
+        WebGiftClaimResult,
+    )
+    from hw_genie.runner import summarize_web_gifts, web_gift_claim_routine
+
+    _save_account("Alice")
+    upsert_catalog([_gift_record("G1")], now=NOW)
+    routine = web_gift_claim_routine(dry_run=True)
+    assert getattr(routine, "requires_session", True) is False
+    assert getattr(web_gift_claim_routine(dry_run=False), "requires_session", True) is True
+    result = routine(None, "alice")  # type: ignore[arg-type]
+    assert result.account == "Alice"
+    assert [(item.gift_id, item.status) for item in result.items] == [
+        ("G1", "planned")
+    ]
+
+    ok = WebGiftClaimResult(
+        account="Alice",
+        items=[
+            WebGiftClaimItem(gift_id="G1", status="claimed"),
+            WebGiftClaimItem(gift_id="G2", status="already"),
+        ],
+    )
+    failed = WebGiftClaimResult(
+        account="Bob",
+        items=[WebGiftClaimItem(gift_id="G3", status="error", error="boom")],
+    )
+    broken = WebGiftClaimResult(account="Carol", error="db unavailable")
+    failed_count = summarize_web_gifts(
+        [("Alice", (ok, None)), ("Bob", (failed, None)), ("Carol", (broken, None))],
+        claim=True,
+    )
+    assert failed_count == 2
+    out = capsys.readouterr().out
+    assert "Alice" in out
+    assert "Bob" in out
+    assert "Carol" in out
+    assert "❌ Failed (2): Bob, Carol" in out
+
+    planned = WebGiftClaimResult(
+        account="Carol",
+        dry_run=True,
+        items=[WebGiftClaimItem(gift_id="G1", status="planned")],
+    )
+    assert summarize_web_gifts([("Carol", (planned, None))], claim=True, dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert "Multi web-gift claim summary (dry-run)" in out
+    assert "Planned gifts" in out
+    assert "G1" in out
+    assert "account(s) planned" in out
+
+    partial = WebGiftClaimResult(
+        account="Dave",
+        items=[
+            WebGiftClaimItem(gift_id="G4", status="claimed"),
+            WebGiftClaimItem(gift_id="G5", status="error", error="boom"),
+        ],
+        error="failed to record claim for G5: db down",
+    )
+    assert summarize_web_gifts([("Dave", (partial, None))], claim=True) == 1
+    out = capsys.readouterr().out
+    assert "account(s) succeeded" in out
+    dave_line = next(line for line in out.splitlines() if line.startswith("Dave"))
+    assert "1" in dave_line
+    assert "0" in dave_line
+    assert "failed to record claim for G5: db down" in out
+    assert "G5: boom" in out
+    assert "Failed (1): Dave" in out
+
+
+def test_web_gift_claim_run_log_failure_mapping():
+    from hw_genie.commands.web_gifts import (
+        WebGiftClaimItem,
+        WebGiftClaimResult,
+    )
+    from hw_genie.main import _run_log_account_failure
+
+    ok = WebGiftClaimResult(
+        account="a",
+        items=[WebGiftClaimItem(gift_id="G1", status="claimed")],
+    )
+    failed = WebGiftClaimResult(
+        account="a",
+        items=[WebGiftClaimItem(gift_id="G1", status="error", error="boom")],
+    )
+    broken = WebGiftClaimResult(account="a", error="db unavailable")
+    assert _run_log_account_failure("web-gift", ok, None) is None
+    assert _run_log_account_failure("web-gift", failed, None) == "1 claim(s) failed"
+    assert _run_log_account_failure("web-gift", broken, None) == "db unavailable"
+
+
+def test_print_web_gift_claim_result_status_labels(capsys):
+    from hw_genie.commands import web_gifts as commands
+
+    result = commands.WebGiftClaimResult(
+        account="Alice",
+        items=[
+            commands.WebGiftClaimItem(gift_id="G1", status="claimed"),
+            commands.WebGiftClaimItem(gift_id="G2", status="already"),
+            commands.WebGiftClaimItem(gift_id="G3", status="error", error="boom"),
+            commands.WebGiftClaimItem(gift_id="G4", status="planned"),
+        ],
+    )
+    commands.print_web_gift_claim_result(result)
+    out = capsys.readouterr().out
+    assert "success (claimed)" in out
+    assert "| already |" in out
+    assert "| error | boom" in out
+    assert "| planned |" in out
+
+    commands.print_web_gift_claim_result(
+        commands.WebGiftClaimResult(account="Alice", error="secret error")
+    )
+    out = capsys.readouterr().out
+    error_line = (
+        f"{commands.Emojis.ERROR}[Alice] Failed to claim Web Gift links: "
+        "secret error"
+    )
+    assert out.count(error_line) == 1
+    assert "No pending Web Gift links." not in out
+    assert "Gift ID | Status" not in out
+
+    commands.print_web_gift_claim_result(
+        commands.WebGiftClaimResult(
+            account="Alice",
+            items=[commands.WebGiftClaimItem(gift_id="G1", status="claimed")],
+            error="failed to record claim for G2: db down",
+        )
+    )
+    out = capsys.readouterr().out
+    assert "Gift ID | Status" in out
+    assert "G1" in out
+    assert "success (claimed)" in out
+    error_line = (
+        f"{commands.Emojis.ERROR}[Alice] Failed to claim Web Gift links: "
+        "failed to record claim for G2: db down"
+    )
+    assert out.count(error_line) == 1
+    assert out.count("Web Gift claim") == 1
+    assert "No pending Web Gift links." not in out
+
+    commands.print_web_gift_claim_result(commands.WebGiftClaimResult(account="Alice"))
+    out = capsys.readouterr().out
+    assert "No pending Web Gift links." in out
+    assert out.count("Web Gift claim") == 1
+
+
+def test_cmd_web_gift_claim_result_error_output_contract(monkeypatch, capsys):
+    from hw_genie.commands import web_gifts as commands
+    from hw_genie.core.web_gifts import SyncResult
+
+    _save_account("Alice")
+    monkeypatch.setattr(
+        commands, "sync_catalog", lambda **kwargs: SyncResult(warnings=[])
+    )
+    monkeypatch.setattr(
+        commands,
+        "run_web_gift_claim",
+        lambda client, **kwargs: commands.WebGiftClaimResult(
+            account="Alice", error="mailGetAll failed: boom"
+        ),
+    )
+    with pytest.raises(SystemExit) as exc:
+        commands.cmd_web_gift_claim(
+            Namespace(account="Alice", dry_run=False, raw=False)
+        )
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    line = "[Alice] Failed to claim Web Gift links: mailGetAll failed: boom"
+    assert captured.out.count(line) == 1
+    assert captured.err == ""
+    assert "Gift ID | Status" not in captured.out
+    assert "No pending Web Gift links." not in captured.out
+    assert captured.out.count("Web Gift claim") == 1
+
+    with pytest.raises(SystemExit) as exc:
+        commands.cmd_web_gift_claim(
+            Namespace(account="Alice", dry_run=False, raw=True)
+        )
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.count(line) == 1
+
+
+def test_cmd_web_gift_claim_raw_account_error_with_items_prints_only_error(
+    monkeypatch, capsys
+):
+    from hw_genie.commands import web_gifts as commands
+    from hw_genie.core.web_gifts import SyncResult
+
+    _save_account("Alice")
+    monkeypatch.setattr(
+        commands, "sync_catalog", lambda **kwargs: SyncResult(warnings=[])
+    )
+    monkeypatch.setattr(
+        commands,
+        "run_web_gift_claim",
+        lambda client, **kwargs: commands.WebGiftClaimResult(
+            account="Alice",
+            items=[commands.WebGiftClaimItem(gift_id="G1", status="claimed")],
+            error="failed to record claim for G1: db down",
+        ),
+    )
+    with pytest.raises(SystemExit) as exc:
+        commands.cmd_web_gift_claim(
+            Namespace(account="Alice", dry_run=False, raw=True)
+        )
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    line = (
+        f"{commands.Emojis.ERROR}[Alice] Failed to claim Web Gift links: "
+        "failed to record claim for G1: db down"
+    )
+    assert captured.out == ""
+    assert captured.err == line + "\n"
+    assert captured.err.count(line) == 1
+
+
+def test_cmd_web_gift_claim_partial_error_prints_items_then_error_once(
+    monkeypatch, capsys
+):
+    from hw_genie.commands import web_gifts as commands
+    from hw_genie.core.web_gifts import SyncResult
+
+    _save_account("Alice")
+    monkeypatch.setattr(
+        commands, "sync_catalog", lambda **kwargs: SyncResult(warnings=[])
+    )
+    monkeypatch.setattr(
+        commands,
+        "run_web_gift_claim",
+        lambda client, **kwargs: commands.WebGiftClaimResult(
+            account="Alice",
+            items=[commands.WebGiftClaimItem(gift_id="G1", status="claimed")],
+            error="failed to record claim for G2: db down",
+        ),
+    )
+    with pytest.raises(SystemExit) as exc:
+        commands.cmd_web_gift_claim(
+            Namespace(account="Alice", dry_run=False, raw=False)
+        )
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "Gift ID | Status" in captured.out
+    assert "G1" in captured.out
+    assert "success (claimed)" in captured.out
+    line = "[Alice] Failed to claim Web Gift links: failed to record claim for G2: db down"
+    assert captured.out.count(line) == 1
+    assert captured.out.count("Web Gift claim") == 1
+    assert captured.out.count("Gift ID | Status") == 1
+    assert "No pending Web Gift links." not in captured.out
+
+    with pytest.raises(SystemExit) as exc:
+        commands.cmd_web_gift_claim(
+            Namespace(account="Alice", dry_run=False, raw=True)
+        )
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    raw_line = (
+        f"{commands.Emojis.ERROR}[Alice] Failed to claim Web Gift links: "
+        "failed to record claim for G2: db down"
+    )
+    assert captured.err == raw_line + "\n"
+
+
+def test_cmd_web_gift_claim_item_error_exits_after_output_and_raw_warnings_stderr(
+    monkeypatch, capsys
+):
+    from hw_genie.commands import web_gifts as commands
+    from hw_genie.core.client import HWCliError
+    from hw_genie.core.web_gifts import SyncResult
+
+    _save_account("Alice")
+    monkeypatch.setattr(
+        commands,
+        "sync_catalog",
+        lambda **kwargs: SyncResult(warnings=["levvvel: down"]),
+    )
+    monkeypatch.setattr(
+        commands,
+        "run_web_gift_claim",
+        lambda client, **kwargs: commands.WebGiftClaimResult(
+            account="Alice",
+            items=[
+                commands.WebGiftClaimItem(
+                    gift_id="G1", status="error", error="boom"
+                )
+            ],
+        ),
+    )
+    with pytest.raises(HWCliError, match="1 claim"):
+        commands.cmd_web_gift_claim(
+            Namespace(account="Alice", dry_run=False, raw=False)
+        )
+    captured = capsys.readouterr()
+    assert "G1" in captured.out
+    assert "Warning: levvvel: down" in captured.out
+
+    with pytest.raises(HWCliError, match="1 claim"):
+        commands.cmd_web_gift_claim(
+            Namespace(account="Alice", dry_run=False, raw=True)
+        )
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["items"] == [
+        {"gift_id": "G1", "status": "error", "error": "boom"}
+    ]
+    assert "Warning: levvvel: down" in captured.err
+    assert "Warning" not in captured.out
+
+
+def test_cmd_web_gift_claim_rejects_missing_or_partial_session_before_sync(
+    monkeypatch, capsys
+):
+    from hw_genie.commands import web_gifts as commands
+    from hw_genie.core.client import SessionNotFoundError
+    from hw_genie.core.database import Account
+    from hw_genie.core.session_manager import SessionManager
+
+    SessionManager.save(
+        "Bob",
+        {
+            "headers": {"content-type": "application/json"},
+            "player": {"id": "b1", "name": "Bob"},
+        },
+    )
+    with get_write_session_local()() as db:
+        db.add(Account(player_id="c1", alias="Carol"))
+        db.commit()
+    sync_calls: list[str] = []
+    monkeypatch.setattr(
+        commands,
+        "sync_catalog",
+        lambda **kwargs: sync_calls.append("sync"),
+    )
+    for alias, canonical in (("bob", "Bob"), ("Carol", "Carol")):
+        with pytest.raises(SessionNotFoundError) as exc:
+            commands.cmd_web_gift_claim(
+                Namespace(account=alias, dry_run=False, raw=False)
+            )
+        assert str(exc.value) == (
+            f"Session not found for account '{canonical}'. "
+            "Re-sync via auth-server/curl, then retry."
+        )
+    assert sync_calls == []
+    capsys.readouterr()
+
+
+def test_cmd_web_gift_claim_accepts_single_x_auth_header_and_rejects_other_headers(
+    monkeypatch, capsys
+):
+    from hw_genie.commands import web_gifts as commands
+    from hw_genie.core.client import SessionNotFoundError
+    from hw_genie.core.database import Account, get_write_session_local
+    from hw_genie.core.web_gifts import SyncResult
+
+    SessionManager.save(
+        "Alice",
+        {"headers": {"x-auth-token": "t"}, "player": {"id": "a1", "name": "Alice"}},
+    )
+    with get_write_session_local()() as db:
+        if db.query(Account).filter(Account.alias == "Bob").first() is None:
+            db.add(Account(player_id="b1", alias="Bob"))
+            db.commit()
+    SessionManager.save(
+        "Bob",
+        {"headers": {"foo": "bar"}, "player": {"id": "b1", "name": "Bob"}},
+    )
+    monkeypatch.setattr(
+        commands, "sync_catalog", lambda **kwargs: SyncResult(warnings=[])
+    )
+    seen_headers = []
+    monkeypatch.setattr(
+        commands,
+        "run_web_gift_claim",
+        lambda client, **kwargs: seen_headers.append(client.headers)
+        or commands.WebGiftClaimResult(account="Alice"),
+    )
+    commands.cmd_web_gift_claim(Namespace(account="Alice", dry_run=False, raw=False))
+    assert seen_headers == [{"x-auth-token": "t"}]
+    with pytest.raises(SessionNotFoundError) as exc:
+        commands.cmd_web_gift_claim(Namespace(account="Bob", dry_run=False, raw=False))
+    assert str(exc.value) == (
+        "Session not found for account 'Bob'. "
+        "Re-sync via auth-server/curl, then retry."
+    )
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_main_web_gift_claim_item_error_prints_stderr_error_once(
+    monkeypatch, capsys, raw
+):
+    from hw_genie import main as main_mod
+    from hw_genie.commands import web_gifts as commands
+    from hw_genie.core.web_gifts import SyncResult
+
+    _save_account("Alice")
+    monkeypatch.setattr(main_mod, "setup_logging", lambda *args, **kwargs: None)
+    monkeypatch.setattr("hw_genie.core.database.init_db", lambda **kwargs: None)
+    monkeypatch.setattr(
+        "hw_genie.core.database.install_token_masking_filter", lambda: None
+    )
+    monkeypatch.setattr("hw_genie.core.database.ensure_env_loaded", lambda: None)
+    monkeypatch.setattr(
+        commands, "sync_catalog", lambda **kwargs: SyncResult(warnings=[])
+    )
+    monkeypatch.setattr(commands, "HWClient", lambda headers: object())
+    monkeypatch.setattr(
+        commands,
+        "run_web_gift_claim",
+        lambda client, **kwargs: commands.WebGiftClaimResult(
+            account="Alice",
+            items=[commands.WebGiftClaimItem(gift_id="G1", status="error", error="boom")],
+        ),
+    )
+    argv = ["web-gift", "claim", "-a", "Alice"]
+    if raw:
+        argv.append("--raw")
+    with pytest.raises(SystemExit) as exc:
+        main_mod.main(argv)
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.err.count("1 claim(s) failed") == 1
+    assert captured.err.count(f"{commands.Emojis.ERROR}1 claim(s) failed") == 1
+    assert "Unexpected Error" not in captured.err
+    if raw:
+        payload = json.loads(captured.out)
+        assert payload["items"] == [
+            {"gift_id": "G1", "status": "error", "error": "boom"}
+        ]
+    else:
+        assert "| error | boom" in captured.out
+    capsys.readouterr()
+
+
+def test_preflight_web_gift_accounts_session_boundaries(monkeypatch):
+    from hw_genie import main
+    from hw_genie.commands import web_gifts as commands
+    from hw_genie.core.client import SessionNotFoundError
+    from hw_genie.core.database import Account, get_write_session_local
+
+    SessionManager.save(
+        "Alice",
+        {"headers": {"x-auth-token": "t"}, "player": {"id": "a1", "name": "Alice"}},
+    )
+    SessionManager.save(
+        "Bob",
+        {"headers": {"foo": "bar"}, "player": {"id": "b1", "name": "Bob"}},
+    )
+    for alias, pid in (("Alice", "a1"), ("Bob", "b1"), ("Carol", "c1")):
+        with get_write_session_local()() as db:
+            if db.query(Account).filter(Account.alias == alias).first() is None:
+                db.add(Account(player_id=pid, alias=alias))
+                db.commit()
+
+    ready, prefailed, canonical_by_input = main._preflight_web_gift_accounts(
+        ["Alice", "Bob", "Carol"], require_session=True
+    )
+    assert ready == ["Alice"]
+    assert canonical_by_input == {"Alice": "Alice", "Bob": "Bob", "Carol": "Carol"}
+    assert set(prefailed) == {"Bob", "Carol"}
+    for alias in ("Bob", "Carol"):
+        err = prefailed[alias][1]
+        assert isinstance(err, SessionNotFoundError)
+        assert str(err) == (
+            f"Session not found for account '{alias}'. "
+            "Re-sync via auth-server/curl, then retry."
+        )
+
+    def boom(account):
+        raise RuntimeError("db unavailable")
+
+    monkeypatch.setattr(commands, "load_session_headers", boom)
+    with pytest.raises(RuntimeError, match="db unavailable"):
+        main._preflight_web_gift_accounts(["Alice"], require_session=True)

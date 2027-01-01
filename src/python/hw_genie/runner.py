@@ -40,6 +40,8 @@ from hw_genie.core.client import (
     PlayerStatus,
     get_header,
     load_session_headers,
+    session_not_found_message,
+    strip_session_not_found_prefix,
 )
 from hw_genie.core.library import format_reward_key, id_label
 from hw_genie.core.session_manager import SessionManager
@@ -158,7 +160,7 @@ def preflight_multi_accounts(
     checked; no API call is made, so no extra rate-limit cost or worker is
     spent on accounts that cannot run. Missing accounts become failure
     entries with the same message the per-account runner reports
-    (``Session not found for account '<acc>'.``) so summaries and run-logs
+    (``session_not_found_message(acc)``) so summaries and run-logs
     stay consistent. A stored-but-expired session (dead signature) is
     *not* detectable here — expiry only surfaces at the first API call as
     :class:`HWAuthError` (see :func:`run_for_account`).
@@ -181,7 +183,7 @@ def preflight_multi_accounts(
         else:
             prefailed[acc] = (
                 None,
-                RuntimeError(f"Session not found for account '{acc}'."),
+                RuntimeError(session_not_found_message(acc)),
             )
     return ready, prefailed
 
@@ -419,7 +421,7 @@ def run_for_account(
     if getattr(routine, "requires_session", True):
         headers = load_session_headers(account)
         if not multi_headers_ready(headers) or headers is None:
-            err = RuntimeError(f"Session not found for account '{account}'.")
+            err = RuntimeError(session_not_found_message(account))
             logger.error("%s: %s", account, err)
             return account, None, err
     else:
@@ -1153,6 +1155,25 @@ def web_gift_status_routine(client: HWClient, account: str) -> object:
 
 
 setattr(web_gift_status_routine, "requires_session", False)
+
+
+def web_gift_claim_routine(
+    dry_run: bool = False,
+) -> Callable[[HWClient, str], object]:
+    """Claim pending Web Gift links for one account via direct RPCs."""
+    from hw_genie.commands.web_gifts import run_web_gift_claim
+    from hw_genie.core.client import resolve_registered_account
+
+    def run(client: HWClient, account: str) -> object:
+        return run_web_gift_claim(
+            client,
+            account_alias=resolve_registered_account(account),
+            dry_run=dry_run,
+        )
+
+    if dry_run:
+        setattr(run, "requires_session", False)
+    return run
 
 
 def full_routine(
@@ -3211,12 +3232,99 @@ def summarize_arena_watch(
 
 
 _WEB_GIFT_HEADERS = ["Account", "Pending gifts", "Reward / note"]
+_WEB_GIFT_CLAIM_HEADERS = ["Account", "Claimed", "Already", "Errors / note"]
+
+
+def _summarize_web_gift_claims(
+    results: Iterable[tuple[str, tuple[object | None, BaseException | None]]],
+    *,
+    dry_run: bool = False,
+) -> int:
+    from hw_genie.commands.web_gifts import (
+        WebGiftClaimResult,
+        sanitize_table_cell,
+    )
+
+    headers = (
+        ["Account", "Planned gifts", "Errors / note"]
+        if dry_run
+        else _WEB_GIFT_CLAIM_HEADERS
+    )
+    ok = 0
+    failed: list[str] = []
+    rows: list[list[str]] = []
+    for account, (res, err) in results:
+        safe_account = sanitize_table_cell(account)
+        if err is not None:
+            message = str(err).strip().splitlines()
+            note = message[0] if message else type(err).__name__
+            note = strip_session_not_found_prefix(note, account)
+            rows.append(
+                [safe_account, *(["-"] * (len(headers) - 2)), sanitize_table_cell(note)]
+            )
+            failed.append(safe_account)
+            continue
+        if not isinstance(res, WebGiftClaimResult):
+            rows.append(
+                [safe_account, *(["-"] * (len(headers) - 2)), "result unavailable"]
+            )
+            failed.append(safe_account)
+            continue
+        errors = "; ".join(
+            f"{item.gift_id}: {item.error or 'error'}"
+            for item in res.items
+            if item.status == "error"
+        )
+        note_parts = [part for part in (res.error, errors) if part]
+        note = sanitize_table_cell("; ".join(note_parts)) if note_parts else "-"
+        if dry_run:
+            planned = " ".join(
+                sanitize_table_cell(item.gift_id)
+                for item in res.items
+                if item.status == "planned"
+            )
+            rows.append([safe_account, planned or "-", note])
+        else:
+            rows.append(
+                [
+                    safe_account,
+                    str(res.claimed),
+                    str(res.already),
+                    note,
+                ]
+            )
+        if res.error or res.failed:
+            failed.append(safe_account)
+        else:
+            ok += 1
+
+    width = _table_layout(headers, rows)[1] if rows else 48
+    print("\n" + "=" * width)
+    print(
+        "📊 --- Multi web-gift claim summary"
+        + (" (dry-run)" if dry_run else "")
+        + " ---"
+    )
+    if rows:
+        print(_render_table(headers, rows))
+    if failed:
+        print("-" * width)
+        print(f"❌ Failed ({len(failed)}): {', '.join(failed)}")
+    print("=" * width)
+    verb = "planned" if dry_run else "succeeded"
+    print(f"✅ {ok} account(s) {verb}, ❌ {len(failed)} failed.\n")
+    return len(failed)
 
 
 def summarize_web_gifts(
     results: Iterable[tuple[str, tuple[object | None, BaseException | None]]],
+    *,
+    claim: bool = False,
+    dry_run: bool = False,
 ) -> int:
-    """Print a per-account Web Gift status summary and return the failed count."""
+    """Print a per-account Web Gift summary and return the failed count."""
+    if claim:
+        return _summarize_web_gift_claims(results, dry_run=dry_run)
     from hw_genie.commands.web_gifts import (
         WebGiftStatusResult,
         gift_row_cells,
@@ -3233,6 +3341,7 @@ def summarize_web_gifts(
         if err is not None:
             message = str(err).strip().splitlines()
             note = message[0] if message else type(err).__name__
+            note = strip_session_not_found_prefix(note, account)
             rows.append([safe_account, "error", sanitize_table_cell(note)])
             failed.append(safe_account)
             continue
@@ -3460,6 +3569,8 @@ __all__ = [
     "full_routine",
     "DailyRunResult",
     "battle_import_routine",
+    "web_gift_status_routine",
+    "web_gift_claim_routine",
     "quests_routine",
     "asgard_shop_routine",
     "asgard_raid_routine",
@@ -3483,6 +3594,7 @@ __all__ = [
     "summarize_fats_wish",
     "summarize_invasion",
     "summarize_consumable",
+    "summarize_web_gifts",
     "summarize_battle",
     "summarize_gift",
     "summarize_skill",

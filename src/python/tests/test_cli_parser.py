@@ -227,12 +227,27 @@ def test_web_gift_sync_leaf_rejects_account(parser):
     [
         ["web-gift", "-a", "Alice", "status"],
         ["web-gift", "-a", "Alice", "result"],
+        ["web-gift", "-a", "Alice", "claim"],
         ["web-gift", "status", "-a", "Alice"],
         ["web-gift", "result", "-a", "Alice"],
+        ["web-gift", "claim", "-a", "Alice"],
     ],
 )
-def test_web_gift_status_and_result_accept_account(parser, argv):
+def test_web_gift_subcommands_accept_account(parser, argv):
     assert _parse(parser, argv).account == "Alice"
+
+
+def test_web_gift_claim_and_multi_claim_flags(parser):
+    args = _parse(
+        parser,
+        ["web-gift", "claim", "-a", "Alice", "--dry-run", "--raw"],
+    )
+    assert args.web_gift_action == "claim"
+    assert args.account == "Alice"
+    assert args.dry_run is True
+    assert args.raw is True
+    assert _parse(parser, ["multi", "web-gift", "--claim"]).claim is True
+    assert _parse(parser, ["multi", "web-gift"]).claim is False
 
 
 @pytest.mark.parametrize(
@@ -898,7 +913,7 @@ def test_epilog_examples_parse(parser):
             tokens = shlex.split(_strip_trailing_comment(stripped))
             assert tokens and tokens[0] == "hw-genie"
             examples.append((sub.prog, tokens[1:]))
-    assert len(examples) == 114
+    assert len(examples) == 118
     failures = []
     for prog, argv in examples:
         try:
@@ -1153,6 +1168,7 @@ def test_runner_quiet_suppresses_progress_dashboard(capsys):
         (["gift", "status", "--json"], "raw"),
         (["web-gift", "status", "--json"], "raw"),
         (["web-gift", "result", "--json"], "raw"),
+        (["web-gift", "claim", "--json"], "raw"),
         (["skill", "status", "--json"], "raw"),
         (["inventory", "--json"], "raw"),
         (["arena", "top", "--json"], "raw"),

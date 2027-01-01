@@ -32,6 +32,8 @@ from hw_genie.core.client import (
     Emojis,
     get_header,
     resolve_account,
+    session_not_found_curl_message,
+    strip_session_not_found_prefix,
 )
 from hw_genie.core.auth import SessionData, load_session, update_session_with_headers, extract_headers_from_curl, extract_payload_from_curl
 from hw_genie.core.utils import JsonLogFormatter, format_number_with_suffix
@@ -42,9 +44,12 @@ from hw_genie.commands.hero_shopping import run_hero_shopping
 from hw_genie.commands.daily_raid import run_daily_raid
 from hw_genie.commands.auth_server import run_server
 from hw_genie.commands.web_gifts import (
+    cmd_web_gift_claim,
     cmd_web_gift_result,
     cmd_web_gift_status,
     cmd_web_gift_sync,
+    require_claim_session_headers,
+    sanitize_table_cell,
 )
 from hw_genie.commands.titan_arena import AUTO_RIVAL_SCORE_THRESHOLD
 from hw_genie.commands.hero_skill import SKILL_WATCH_DEFAULT_INTERVAL_MINUTES
@@ -210,10 +215,7 @@ def _ensure_session(args: argparse.Namespace, account: str | None = None) -> dic
     resolved = account if account is not None else resolve_account(args.account)
     headers = _load_session_headers(resolved)
     if not headers:
-        raise SessionNotFoundError(
-            f"Session not found for account '{resolved}'. "
-            "Please provide a valid curl with --curl."
-        )
+        raise SessionNotFoundError(session_not_found_curl_message(resolved))
     return headers
 
 
@@ -477,8 +479,7 @@ def cmd_auth(args: argparse.Namespace) -> None:
     loaded_session = load_session(resolved_account)
     if not loaded_session:
         raise SessionNotFoundError(
-            f"Session not found for account '{resolved_account}'. "
-            "Please provide a valid curl with --curl."
+            session_not_found_curl_message(resolved_account)
         )
 
     if args.info:
@@ -1875,10 +1876,7 @@ def _challenge_client(account: str) -> HWClient:
     """Build an authenticated client for an already-resolved account alias."""
     headers = _load_session_headers(account)
     if not headers:
-        raise SessionNotFoundError(
-            f"Session not found for account '{account}'. "
-            "Please provide a valid curl with --curl."
-        )
+        raise SessionNotFoundError(session_not_found_curl_message(account))
     return HWClient(headers)
 
 
@@ -2027,10 +2025,7 @@ def cmd_quests(args: argparse.Namespace) -> None:
         from hw_genie.core.session_manager import SessionManager
 
         if not SessionManager.load(account):
-            raise SessionNotFoundError(
-                f"Session not found for account '{account}'. "
-                "Please provide a valid curl with --curl."
-            )
+            raise SessionNotFoundError(session_not_found_curl_message(account))
         edit_quest_defaults_interactive(account)
         return
 
@@ -2311,17 +2306,25 @@ def _preflight_multi_accounts(
 
 def _preflight_web_gift_accounts(
     accounts: list[str],
+    *,
+    require_session: bool = False,
 ) -> tuple[
     list[str],
     dict[str, tuple[object | None, BaseException | None]],
     dict[str, str],
 ]:
-    """Preflight for ``web-gift``: resolve registered aliases without sessions.
+    """Single preflight for all ``web-gift`` modes.
 
-    ``web-gift`` only reads the local catalog and needs no game session headers,
-    so it validates that each alias is registered instead of requiring stored
-    session headers. Unregistered aliases become per-account failures. Returns
-    ``(ready_canonical_aliases, prefailed_by_trimmed_input,
+    Canonicalizes registered aliases and dedupes case variants. With
+    ``require_session=False`` (status and dry-run) no game session headers are
+    needed. With ``require_session=True`` (live claim) each resolved account
+    must have stored headers containing at least one ``x-auth-*`` key
+    (``commands.web_gifts.require_claim_session_headers``); missing headers or
+    headers without any ``x-auth-*`` key become per-account
+    ``SessionNotFoundError`` failures keyed by the canonical alias. Other
+    errors while loading the session propagate. Unregistered aliases become
+    per-account failures keyed by the trimmed input alias. Returns
+    ``(ready_canonical_aliases, prefailed,
     canonical_by_trimmed_input)`` so the caller preserves input order without
     re-resolving ambiguous case variants.
     """
@@ -2346,6 +2349,12 @@ def _preflight_web_gift_accounts(
         if canonical in seen_canonical:
             continue
         seen_canonical.add(canonical)
+        if require_session:
+            try:
+                require_claim_session_headers(canonical)
+            except SessionNotFoundError as exc:
+                prefailed[canonical] = (None, exc)
+                continue
         ready.append(canonical)
     return ready, prefailed, canonical_by_input
 
@@ -2625,6 +2634,7 @@ def cmd_multi(args: argparse.Namespace) -> None:
         summarize_toe,
         summarize_web_gifts,
         toe_routine,
+        web_gift_claim_routine,
         web_gift_status_routine,
     )
 
@@ -2857,7 +2867,10 @@ def cmd_multi(args: argparse.Namespace) -> None:
         )
         max_parallel = 1 if dry_run else args.parallel
     elif mode == "web-gift":
-        routine = web_gift_status_routine
+        if getattr(args, "claim", False):
+            routine = web_gift_claim_routine(dry_run=dry_run)
+        else:
+            routine = web_gift_status_routine
         max_parallel = 1 if dry_run else args.parallel
     elif mode == "asgard-shop":
         routine = asgard_shop_routine(gold_buffs=args.gold_buffs)
@@ -2976,18 +2989,19 @@ def cmd_multi(args: argparse.Namespace) -> None:
             ready_accounts,
             prefailed_results,
             canonical_by_input,
-        ) = _preflight_web_gift_accounts(accounts or [])
+        ) = _preflight_web_gift_accounts(
+            accounts or [],
+            require_session=bool(getattr(args, "claim", False)) and not dry_run,
+        )
         # Use canonical aliases for result keys and order (deduped).
         ordered_accounts: list[str] = []
         for acc in accounts or []:
             trimmed = str(acc).strip()
-            if trimmed in prefailed_results:
-                if trimmed not in ordered_accounts:
-                    ordered_accounts.append(trimmed)
-                continue
             canonical = canonical_by_input.get(trimmed)
-            if canonical and canonical not in ordered_accounts:
-                ordered_accounts.append(canonical)
+            key = canonical if canonical is not None else trimmed
+            if key in prefailed_results or canonical is not None:
+                if key not in ordered_accounts:
+                    ordered_accounts.append(key)
         for canonical in ready_accounts:
             if canonical not in ordered_accounts:
                 ordered_accounts.append(canonical)
@@ -3065,24 +3079,20 @@ def cmd_multi(args: argparse.Namespace) -> None:
             with capture:
                 results = dict(prefailed_results)
                 for acc, (_res, _err) in prefailed_results.items():
+                    lines = str(_err).strip().splitlines() if _err else []
+                    detail = lines[0] if lines else type(_err).__name__
+                    safe_account = sanitize_table_cell(acc)
                     if mode == "web-gift":
-                        from hw_genie.commands.web_gifts import sanitize_table_cell
-
-                        lines = str(_err).strip().splitlines() if _err else []
-                        detail = lines[0] if lines else type(_err).__name__
+                        detail = strip_session_not_found_prefix(detail, acc)
+                    safe_detail = sanitize_table_cell(detail)
+                    if mode == "web-gift":
                         print(
-                            f"{Emojis.WARNING}{sanitize_table_cell(acc)}: "
-                            f"{sanitize_table_cell(detail)}",
+                            f"{Emojis.WARNING}{safe_account}: {safe_detail}",
                             flush=True,
                         )
                     else:
-                        print(
-                            f"⚠️  Session not found for account '{acc}'. "
-                            "Skipping (re-sync via auth-server/curl, then retry).",
-                            flush=True,
-                        )
+                        print(f"{Emojis.WARNING}{safe_detail}", flush=True)
                 if mode == "web-gift" and not dry_run and ready_accounts:
-                    from hw_genie.commands.web_gifts import sanitize_table_cell
                     from hw_genie.core.web_gifts import sync_catalog
 
                     _sync = sync_catalog()
@@ -3184,7 +3194,11 @@ def cmd_multi(args: argparse.Namespace) -> None:
                         results.items(), dry_run=dry_run
                     )
                 elif mode == "web-gift":
-                    failed = summarize_web_gifts(results.items())
+                    failed = summarize_web_gifts(
+                        results.items(),
+                        claim=bool(getattr(args, "claim", False)),
+                        dry_run=dry_run,
+                    )
                 elif mode == "consumable":
                     failed = summarize_consumable(results.items(), dry_run=dry_run)
                 elif mode == "battle":
@@ -3492,10 +3506,17 @@ def _run_log_account_failure(
             return None
         return "invasion result unavailable"
     if mode == "web-gift":
-        from hw_genie.commands.web_gifts import WebGiftStatusResult
+        from hw_genie.commands.web_gifts import (
+            WebGiftClaimResult,
+            WebGiftStatusResult,
+        )
 
         if isinstance(result, WebGiftStatusResult):
             return result.error
+        if isinstance(result, WebGiftClaimResult):
+            if result.error:
+                return result.error
+            return f"{result.failed} claim(s) failed" if result.failed else None
         return "web-gift result unavailable"
     if mode == "power-tournament":
         from hw_genie.commands.power_tournament import PowerTournamentResult
@@ -6182,13 +6203,13 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_common_options(p_gift_reset)
     p_gift_reset.set_defaults(func=cmd_gift)
 
-    # Web Gift links (catalog sync / status / claim results)
+    # Web Gift links (catalog sync / status / direct RPC claim / claim results)
     p_web_gift = _subparser(
         subparsers,
         "web-gift",
-        help="Web Gift link catalog (sync / status / result)",
+        help="Web Gift link catalog (sync / status / claim / result)",
         usage='hw-genie web-gift [-h] <subcommand>',
-        description='Sync the Web Gift link catalog from public sources and show pending links for an account.',
+        description='Sync the Web Gift link catalog from public sources, show pending links, and claim them via direct RPC.',
     )
     _add_common_options(p_web_gift)
     web_gift_sub = p_web_gift.add_subparsers(
@@ -6232,6 +6253,27 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_common_options(p_web_gift_status)
     p_web_gift_status.set_defaults(func=cmd_web_gift_status)
+
+    p_web_gift_claim = _subparser(
+        web_gift_sub,
+        "claim",
+        help="Claim pending Web Gift links for an account",
+        description='Sync the catalog (unless --dry-run), then claim each valid, unclaimed Web Gift link via direct registration RPC and compare mailGetAll freebie mails before/after to record claimed or already.\nA live run requires stored session headers; headers are checked before syncing, and a missing session exits before sync.\nThe stored session headers are used as-is and registration does not invalidate them.\n--dry-run shows the planned links from the stored catalog without syncing, sending RPCs, writing, or requiring a session.',
+        epilog="examples:\n  hw-genie web-gift claim -a Alice --dry-run\n  hw-genie web-gift claim -a Alice",
+    )
+    _execution_group(p_web_gift_claim).add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show the planned links without syncing, RPCs, or database writes",
+    )
+    _output_group(p_web_gift_claim).add_argument(
+        "--raw",
+        "--json",
+        action="store_true",
+        help="Print the claim result as JSON",
+    )
+    _add_common_options(p_web_gift_claim)
+    p_web_gift_claim.set_defaults(func=cmd_web_gift_claim)
 
     p_web_gift_result = _subparser(
         web_gift_sub,
@@ -6608,14 +6650,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_multi_web_gift = _subparser(
         multi_sub,
         "web-gift",
-        help="Show pending Web Gift links for each account",
-        description="Sync the Web Gift catalog once and show valid, unclaimed links for each selected account.\nSource failures (including all sources failing) and best-effort sync warnings (expired-row deletion, protected-gift touch, retention pruning, sync-time load_catalog failures) are warnings only: the stored catalog is still shown and the command exits 0. Other errors (account resolution, upsert_catalog failures, unexpected sync failures, catalog reads while displaying status such as get_pending_gifts) exit 1.\n--dry-run reads the stored catalog without syncing or writing.",
-        epilog="examples:\n  hw-genie multi web-gift --dry-run\n  hw-genie multi web-gift Alice",
+        help="Show pending Web Gift links or claim them for each account",
+        description="Sync the Web Gift catalog once and show valid, unclaimed links for each selected account.\nWithout --claim, prints valid pending links and exits 0; source failures (including all sources failing) and best-effort sync warnings (expired-row deletion, protected-gift touch, retention pruning, sync-time load_catalog failures) are warnings only and the stored catalog is still shown.\nWith --claim, claims each pending link via direct registration RPC (requires stored session headers unless --dry-run) and prints the claim summary; source failures are still warnings only, but the exit code follows claim results (item, account, or session errors exit 1).\nStatus display errors (account resolution, upsert_catalog failures, unexpected sync failures, catalog reads such as get_pending_gifts) exit 1.\n--dry-run reads the stored catalog without syncing or writing (with --claim, shows the claim plan only and needs no session).",
+        epilog="examples:\n  hw-genie multi web-gift --dry-run\n  hw-genie multi web-gift Alice\n  hw-genie multi web-gift --claim --dry-run\n  hw-genie multi web-gift --claim",
     )
     _execution_group(p_multi_web_gift).add_argument(
         "--dry-run",
         action="store_true",
-        help="Read the stored catalog without syncing or writing",
+        help="Read the stored catalog without syncing or writing (with --claim, show the plan only)",
+    )
+    _execution_group(p_multi_web_gift).add_argument(
+        "--claim",
+        action="store_true",
+        help="Claim pending Web Gift links for each account via direct RPC (requires stored session headers unless --dry-run)",
     )
     _add_multi_common(
         p_multi_web_gift, parallel_help=_PARALLEL_HELP_DRY_RUN_SEQUENTIAL

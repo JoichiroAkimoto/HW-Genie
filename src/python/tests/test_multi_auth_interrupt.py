@@ -128,6 +128,69 @@ def test_preflight_all_missing_skips_workers_and_logs_failed(monkeypatch):
     assert "Session not found for account 'Bob'." in (records["error_summary"] or "")
 
 
+def test_cmd_multi_prefailed_warning_matches_run_log_error_summary(monkeypatch, capsys):
+    """非 web-gift モードの prefailed 警告は run-log のエラー文言と一致する。"""
+    from hw_genie import main
+
+    monkeypatch.setattr("hw_genie.runner.load_session_headers", lambda acc, **kwargs: None)
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", lambda *a, **k: {})
+    records = {}
+    monkeypatch.setattr(
+        "hw_genie.core.run_log.record_run_log", lambda **k: records.update(k)
+    )
+    args = _toe_args("Bob")
+    args.mode = "quests"
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+    assert exc.value.code == 1
+    detail = records["accounts"][0]["error"]
+    assert detail == (
+        "Session not found for account 'Bob'. "
+        "Re-sync via auth-server/curl, then retry."
+    )
+    assert detail in (records["error_summary"] or "")
+    out = capsys.readouterr().out
+    warning_lines = [line for line in out.splitlines() if "Session not found" in line]
+    assert warning_lines == [f"\u26a0\ufe0f  {detail}"]
+
+
+def test_cmd_multi_non_web_gift_prefailed_warning_sanitizes_control_chars(
+    monkeypatch, capsys
+):
+    """非 web-gift モードの prefailed 警告は ANSI/制御文字を除去する。"""
+    from hw_genie import main
+    from hw_genie.commands.web_gifts import sanitize_table_cell
+
+    bad_account = "Bob\x1b[31m"
+    error_line = f"Session not found for account '{bad_account}'.\x07\nsecond line"
+    monkeypatch.setattr(
+        main,
+        "_preflight_multi_accounts",
+        lambda accounts: (
+            [],
+            {bad_account: (None, RuntimeError(error_line))},
+        ),
+    )
+    monkeypatch.setattr("hw_genie.main.run_all_accounts", lambda *a, **k: {})
+    records = {}
+    monkeypatch.setattr(
+        "hw_genie.core.run_log.record_run_log", lambda **k: records.update(k)
+    )
+    args = _toe_args(bad_account)
+    args.mode = "quests"
+    with pytest.raises(SystemExit) as exc:
+        main.cmd_multi(args)
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    expected = f"\u26a0\ufe0f  {sanitize_table_cell(error_line.splitlines()[0])}"
+    warning_lines = [
+        line for line in out.splitlines() if "Session not found" in line
+    ]
+    assert warning_lines == [expected]
+    assert "\x1b" not in warning_lines[0]
+    assert "\x07" not in warning_lines[0]
+
+
 def test_preflight_docstring_notes_expiry_needs_api():
     """期限切れは API まで判定不能である旨が docstring に明記される。"""
     from hw_genie.main import _preflight_multi_accounts
@@ -317,7 +380,10 @@ def test_run_for_account_key_insufficient_is_missing(monkeypatch):
     acc, res, err = run_for_account("Alice", routine)
     assert acc == "Alice" and res is None
     assert isinstance(err, RuntimeError)
-    assert str(err) == "Session not found for account 'Alice'."
+    assert str(err) == (
+        "Session not found for account 'Alice'. "
+        "Re-sync via auth-server/curl, then retry."
+    )
     assert called == []
 
 
