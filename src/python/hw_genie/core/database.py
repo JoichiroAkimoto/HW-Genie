@@ -258,12 +258,13 @@ def replica_recovery_guidance(
 ) -> str | None:
     """Return recovery guidance for stale/corrupt replica errors.
 
-    ``ReplicaRecoveryError`` always returns rebuild guidance. Marker-based
-    errors (raw driver/SQLAlchemy messages) return shared Turso DB repair
-    guidance in remote-only mode, rebuild guidance when ``assume_replica`` is
-    true or a Turso Sync replica is configured, and restore-from-backup/
-    recreate guidance for corrupt plain local SQLite. Returns ``None`` for
-    unrelated errors.
+    ``ReplicaRecoveryError`` always returns rebuild guidance.
+    ``assume_replica=True`` forces rebuild guidance for marker-based errors
+    (raw driver/SQLAlchemy messages) before any environment check. Otherwise
+    marker-based errors return shared Turso DB repair guidance in remote-only
+    mode, rebuild guidance when a Turso Sync replica is configured, and
+    restore-from-backup/recreate guidance for corrupt plain local SQLite.
+    Returns ``None`` for unrelated errors.
     """
     if isinstance(exc, ReplicaRecoveryError):
         return _REPLICA_REBUILD_GUIDANCE
@@ -271,12 +272,14 @@ def replica_recovery_guidance(
     stale = is_stale_replica_error(exc)
     if not corrupt and not stale:
         return None
+    if assume_replica:
+        return _REPLICA_REBUILD_GUIDANCE
     if env is None:
         ensure_env_loaded()
         env = os.environ
     if _is_remote_only_configured(env):
         return _REMOTE_ONLY_SHARED_DB_GUIDANCE
-    if assume_replica or _has_configured_sync_replica(env):
+    if _has_configured_sync_replica(env):
         return _REPLICA_REBUILD_GUIDANCE
     if corrupt:
         return (
@@ -885,7 +888,10 @@ class TursoRemoteDialect(SQLiteDialect_pysqlite):
                 "sqlite+turso_remote requires a remote_url connect argument"
             )
         token = params.pop("auth_token", None)
-        isolation_level = params.pop("isolation_level", None) or "DEFERRED"
+        _unset = object()
+        isolation_level = params.pop("isolation_level", _unset)
+        if isolation_level is _unset:
+            isolation_level = "DEFERRED"
         import turso_serverless  # type: ignore[import-untyped]
 
         return turso_serverless.connect(
@@ -901,9 +907,13 @@ class TursoRemoteDialect(SQLiteDialect_pysqlite):
 
         ``turso_serverless`` raises
         ``ProgrammingError("Cannot operate on a closed connection")`` while the
-        inherited pysqlite dialect checks sqlite3's closed-database message;
-        accept both and no other errors.
+        inherited pysqlite dialect checks sqlite3's closed-database message.
+        Only the DBAPI ``ProgrammingError`` class with those closed messages is
+        treated as a disconnect; other exception classes are not.
         """
+        dbapi = getattr(self, "dbapi", None) or self.import_dbapi()
+        if not isinstance(e, dbapi.ProgrammingError):
+            return False
         message = str(e).lower()
         return (
             "cannot operate on a closed connection" in message
@@ -1831,8 +1841,9 @@ def _build_remote_only_config(
     parsed = _parse_url_parts(remote_url)
     db_url = f"sqlite+turso_remote://{parsed.netloc}{parsed.path}"
     connect_args: dict[str, Any] = {"remote_url": remote_url}
-    if auth_token:
-        connect_args["auth_token"] = auth_token
+    token = auth_token.strip() if auth_token else None
+    if token:
+        connect_args["auth_token"] = token
     return db_url, cast(DatabaseConfig, connect_args)
 
 
