@@ -1776,11 +1776,17 @@ test("default panel renders gift id, remaining, expiry and reward", async () => 
       const text = panel.textContent;
       assert.ok(text.includes("G1"));
       assert.ok(text.includes("4d 15h left"));
-      assert.ok(text.includes(formatExpiry("2027-01-05T02:00:00Z")));
-      assert.ok(text.includes("2027-01-05 02:00 UTC"));
       assert.ok(text.includes("Emeralds x2027"));
-      const openButton = doc.findAll("button").find((b) => b.textContent === "このタブで開く");
+      assert.ok(!text.includes("2027-01-05 02:00 UTC"));
+      const fullInfo = doc
+        .findAll("div")
+        .find((d) => typeof d.title === "string" && d.title.includes("2027-01-05 02:00 UTC"));
+      assert.ok(fullInfo);
+      assert.ok(fullInfo.title.includes(formatExpiry("2027-01-05T02:00:00Z")));
+      assert.ok(fullInfo.title.includes("Emeralds x2027"));
+      const openButton = doc.findAll("button").find((b) => b.textContent === "開く");
       assert.ok(openButton);
+      assert.strictEqual(openButton.title, "このタブで開く");
       openButton.click();
       assert.strictEqual(navigated, validGift().url);
       assert.strictEqual(readActiveClaim(session)?.gift_id, "G1");

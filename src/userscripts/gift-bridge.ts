@@ -1755,7 +1755,7 @@ export function installGiftBridge(
       panel = document.createElement("div");
       panel.id = "hw-genie-gift-panel";
       (panel as HTMLElement).style.cssText =
-        "position:fixed;right:12px;bottom:12px;z-index:2147483647;background:#111;color:#eee;padding:8px 10px;border-radius:6px;font:12px/1.4 system-ui,sans-serif;max-width:360px;";
+        "position:fixed;right:8px;bottom:8px;z-index:2147483647;background:#111;color:#eee;padding:6px 8px;border-radius:6px;font:11px/1.3 system-ui,sans-serif;max-width:min(300px,calc(100vw - 16px));box-shadow:0 2px 8px rgba(0,0,0,.35);";
       body.appendChild(panel);
     }
     panel.textContent = "";
@@ -1763,15 +1763,21 @@ export function installGiftBridge(
     header.style.display = "flex";
     header.style.justifyContent = "space-between";
     header.style.alignItems = "center";
-    header.style.marginBottom = "4px";
+    header.style.marginBottom = "2px";
+    header.style.gap = "8px";
     const title = document.createElement("div");
-    title.textContent = `HW-Genie Web Gifts (${gifts.length})`;
-    title.style.fontWeight = "bold";
+    title.textContent = `Web Gifts (${gifts.length})`;
+    title.style.fontWeight = "600";
     const close = document.createElement("button");
     close.textContent = "×";
     close.title = "Hide Web Gift panel for this tab session";
     close.setAttribute?.("aria-label", "Hide Web Gift panel");
     close.style.cursor = "pointer";
+    close.style.background = "transparent";
+    close.style.border = "none";
+    close.style.color = "#bbb";
+    close.style.font = "12px/1 system-ui,sans-serif";
+    close.style.padding = "0 2px";
     close.addEventListener("click", () => {
       panelDismissed = true;
       safeSet(session, GIFT_PANEL_DISMISSED_KEY, "1");
@@ -1782,12 +1788,30 @@ export function installGiftBridge(
     panel.appendChild(header);
     for (const gift of gifts) {
       const row = document.createElement("div");
-      row.style.marginTop = "4px";
+      row.style.display = "flex";
+      row.style.alignItems = "center";
+      row.style.gap = "6px";
+      row.style.marginTop = "2px";
+      row.style.minWidth = "0";
+      const remaining = formatRemaining(gift.remaining_seconds);
+      const reward = formatReward(gift.reward);
       const info = document.createElement("div");
-      info.textContent = `${gift.gift_id} | ${formatRemaining(gift.remaining_seconds)} left | ${formatExpiry(gift.expires_at)} | ${formatReward(gift.reward)}`;
+      info.textContent = `${gift.gift_id} · ${remaining} left · ${reward}`;
+      info.title = `${gift.gift_id} | ${remaining} left | ${formatExpiry(gift.expires_at)} | ${reward}`;
+      info.style.flex = "1";
+      info.style.minWidth = "0";
+      info.style.overflow = "hidden";
+      info.style.textOverflow = "ellipsis";
+      info.style.whiteSpace = "nowrap";
       row.appendChild(info);
       const button = document.createElement("button");
-      button.textContent = "このタブで開く";
+      button.textContent = "開く";
+      button.title = "このタブで開く";
+      button.setAttribute?.("aria-label", "このタブで開く");
+      button.style.flex = "none";
+      button.style.padding = "1px 6px";
+      button.style.font = "11px/1.4 system-ui,sans-serif";
+      button.style.cursor = "pointer";
       button.addEventListener("click", () => open(gift));
       row.appendChild(button);
       panel.appendChild(row);
