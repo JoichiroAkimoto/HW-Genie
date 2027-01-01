@@ -271,8 +271,10 @@ class SessionRepository:
     def resolve_alias_by_player_ref(self, ref: str) -> str | None:
         """Resolve an account alias by ``Account.player_id`` or unique player name.
 
-        Raises ``AccountAmbiguityError`` when multiple accounts share the given
-        player name; returns ``None`` when no account matches.
+        ``player_id`` and ``player_name`` are matched exactly (case-sensitive,
+        after trimming the reference). Blank or whitespace-only aliases are
+        ignored. Raises ``AccountAmbiguityError`` when multiple accounts share
+        the given player name; returns ``None`` when no account matches.
         """
         if not isinstance(ref, str) or not ref.strip():
             return None
@@ -286,19 +288,23 @@ class SessionRepository:
                     .order_by(Account.id)
                     .first()
                 )
-                if rec is not None and isinstance(rec.alias, str) and rec.alias:
-                    return rec.alias
+                if rec is not None and isinstance(rec.alias, str):
+                    alias = rec.alias.strip()
+                    if alias:
+                        return alias
                 rows = (
                     db.query(Account.alias)
                     .filter(Account.player_name == target)
                     .order_by(Account.id)
                     .all()
                 )
-                aliases = [
-                    row[0]
-                    for row in rows
-                    if isinstance(row[0], str) and row[0]
-                ]
+                aliases: list[str] = []
+                for row in rows:
+                    if not isinstance(row[0], str):
+                        continue
+                    alias = row[0].strip()
+                    if alias:
+                        aliases.append(alias)
                 if len(aliases) == 1:
                     return aliases[0]
                 if len(aliases) > 1:

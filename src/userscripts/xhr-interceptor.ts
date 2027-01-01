@@ -43,6 +43,69 @@ const HW_GENIE_RESPONSE_LISTENER = Symbol("hw-genie-response-listener");
 const HW_GENIE_SEND_WRAPPED = Symbol("hw-genie-wrapped-send");
 const HW_GENIE_REQUEST_INFO = Symbol("hw-genie-request-info");
 
+/** Maximum captured request-body size in UTF-8 bytes; larger bodies become null. */
+export const MAX_CAPTURED_REQUEST_BODY_BYTES = 64 * 1024;
+
+function utf8ByteLengthExceeds(text: string, limit: number): boolean {
+  if (text.length > limit) return true;
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+    if (bytes > limit) return true;
+  }
+  return false;
+}
+
+function urlSearchParamsLowerBoundExceeds(
+  params: URLSearchParams,
+  limit: number,
+): boolean {
+  // Serialized URLSearchParams is ASCII (percent-encoded), and each encoded
+  // name/value is at least as long as its decoded string plus "=" and "&".
+  let lowerBound = 0;
+  let entries = 0;
+  for (const [name, value] of params) {
+    lowerBound += (entries === 0 ? 0 : 1) + name.length + value.length + 1;
+    if (lowerBound > limit) return true;
+    entries += 1;
+  }
+  return false;
+}
+
+function captureRequestBody(body: unknown): string | null {
+  let text: string | null = null;
+  if (typeof body === "string") {
+    text = body;
+  } else if (body instanceof URLSearchParams) {
+    if (
+      urlSearchParamsLowerBoundExceeds(body, MAX_CAPTURED_REQUEST_BODY_BYTES)
+    ) {
+      return null;
+    }
+    text = body.toString();
+  }
+  if (text === null) return null;
+  if (utf8ByteLengthExceeds(text, MAX_CAPTURED_REQUEST_BODY_BYTES)) {
+    return null;
+  }
+  return text;
+}
+
 /** API リクエストの最小情報（gift-bridge の registration/mailGetAll 観測用）。 */
 export interface ApiRequestInfo {
   method: string;
@@ -166,12 +229,7 @@ export function installXhrInterceptor(
           if (selfForSend[HW_GENIE_ACTIVE]) {
             const info = selfForSend[HW_GENIE_REQUEST_INFO];
             if (info) {
-              info.body =
-                typeof body === "string"
-                  ? body
-                  : body instanceof URLSearchParams
-                    ? body.toString()
-                    : null;
+              info.body = captureRequestBody(body);
             }
           }
           return sendRef(body as XMLHttpRequestBodyInit | null | undefined);

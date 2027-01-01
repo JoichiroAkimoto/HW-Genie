@@ -20,6 +20,7 @@ import {
   decideGiftAction,
   enqueuePendingGiftResult,
   extractGiftObservation,
+  filterPanelGifts,
   filterPresentableGifts,
   formatExpiry,
   formatRemaining,
@@ -480,6 +481,368 @@ test("observer times out with error after 30s and clears active claim", () => {
   assert.strictEqual(readActiveClaim(session), null);
 });
 
+test("installGiftBridge redraws panel when registration observation creates an active claim", async () => {
+  const local = memoryStorage({
+    ...boundPlayer("Alice"),
+    [GIFT_PULL_MINUTES_KEY]: "60",
+  });
+  const session = memoryStorage();
+  const rendered = [];
+  const g2 = validGift({
+    gift_id: "G2",
+    url: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G2",
+  });
+  const controller = installGiftBridge({
+    authServerUrl: "http://127.0.0.1:8765",
+    now: () => NOW_MS,
+    fetchImpl: async (url) => {
+      if (url.includes("/gifts/latest")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ gifts: [validGift(), g2] }),
+        };
+      }
+      return { ok: true, status: 200 };
+    },
+    local,
+    session,
+    document: { visibilityState: "visible" },
+    location: null,
+    navigate: () => {},
+    renderPanel: (gifts) => rendered.push(gifts.map((g) => g.gift_id)),
+    log: () => {},
+  });
+  const requestBody = JSON.stringify({
+    calls: [{ name: "registration", args: { giftId: "G1" }, ident: "reg" }],
+  });
+  const responseText = JSON.stringify({
+    results: [{ ident: "reg", result: { response: { isNewUser: false } } }],
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepStrictEqual(rendered[rendered.length - 1], ["G1", "G2"]);
+    controller.handleApiResponse(200, responseText, {
+      method: "POST",
+      body: requestBody,
+    });
+    assert.strictEqual(readActiveClaim(session).gift_id, "G1");
+    assert.deepStrictEqual(rendered[rendered.length - 1], ["G2"]);
+  } finally {
+    controller.stop();
+  }
+});
+
+test("installGiftBridge removes claimed gift from panel after mail observation resolves active claim", async () => {
+  const local = memoryStorage({
+    ...boundPlayer("Alice"),
+    [GIFT_PULL_MINUTES_KEY]: "60",
+  });
+  const session = memoryStorage();
+  const rendered = [];
+  const g2 = validGift({
+    gift_id: "G2",
+    url: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G2",
+  });
+  const controller = installGiftBridge({
+    authServerUrl: "http://127.0.0.1:8765",
+    now: () => NOW_MS,
+    fetchImpl: async (url) => {
+      if (url.includes("/gifts/latest")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ gifts: [validGift(), g2] }),
+        };
+      }
+      return { ok: true, status: 200 };
+    },
+    local,
+    session,
+    document: { visibilityState: "visible" },
+    location: null,
+    navigate: () => {},
+    renderPanel: (gifts) => rendered.push(gifts.map((g) => g.gift_id)),
+    log: () => {},
+  });
+  const requestBody = JSON.stringify({
+    calls: [
+      { name: "registration", args: { giftId: "G1" }, ident: "reg" },
+      { name: "mailGetAll", args: {}, ident: "mail" },
+    ],
+  });
+  const responseText = JSON.stringify({
+    results: [
+      { ident: "reg", result: { response: { isNewUser: false } } },
+      {
+        ident: "mail",
+        result: {
+          response: {
+            mail: [
+              { id: "old", type: "freebie", senderId: -306, ctime: 1, reward: {} },
+            ],
+          },
+        },
+      },
+    ],
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepStrictEqual(rendered, [["G1", "G2"]]);
+    controller.handleApiResponse(200, responseText, {
+      method: "POST",
+      body: requestBody,
+    });
+    assert.strictEqual(readActiveClaim(session), null);
+    assert.deepStrictEqual(rendered, [["G1", "G2"], ["G2"]]);
+  } finally {
+    controller.stop();
+  }
+});
+
+test("installGiftBridge claimed resolution never redisplays the claimed gift", async () => {
+  const local = memoryStorage({
+    ...boundPlayer("Alice"),
+    [GIFT_PULL_MINUTES_KEY]: "60",
+  });
+  const session = memoryStorage();
+  const rendered = [];
+  const controller = installGiftBridge({
+    authServerUrl: "http://127.0.0.1:8765",
+    now: () => NOW_MS,
+    fetchImpl: async (url) => {
+      if (url.includes("/gifts/latest")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ gifts: [validGift()] }),
+        };
+      }
+      return { ok: true, status: 200 };
+    },
+    local,
+    session,
+    document: { visibilityState: "visible" },
+    location: null,
+    navigate: () => {},
+    renderPanel: (gifts) => rendered.push(gifts.map((g) => g.gift_id)),
+    log: () => {},
+  });
+  const requestBody = JSON.stringify({
+    calls: [
+      { name: "registration", args: { giftId: "G1" }, ident: "reg" },
+      { name: "mailGetAll", args: {}, ident: "mail" },
+    ],
+  });
+  const responseText = JSON.stringify({
+    results: [
+      { ident: "reg", result: { response: { isNewUser: false } } },
+      {
+        ident: "mail",
+        result: {
+          response: {
+            mail: [
+              { id: "old", type: "freebie", senderId: -306, ctime: 1, reward: {} },
+              {
+                id: "new",
+                type: "freebie",
+                senderId: -306,
+                ctime: NOW_MS / 1000,
+                reward: {},
+              },
+            ],
+          },
+        },
+      },
+    ],
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepStrictEqual(rendered, [["G1"]]);
+    controller.handleApiResponse(200, responseText, {
+      method: "POST",
+      body: requestBody,
+    });
+    assert.strictEqual(readActiveClaim(session), null);
+    assert.deepStrictEqual(rendered, [["G1"], []]);
+  } finally {
+    controller.stop();
+  }
+});
+
+test("installGiftBridge removes resolved gifts even when the account is unavailable", async () => {
+  const local = memoryStorage({
+    ...boundPlayer("Alice"),
+    [GIFT_PULL_MINUTES_KEY]: "60",
+  });
+  const session = memoryStorage();
+  const rendered = [];
+  const fetchCalls = [];
+  const controller = installGiftBridge({
+    authServerUrl: "http://127.0.0.1:8765",
+    now: () => NOW_MS,
+    fetchImpl: async (url) => {
+      fetchCalls.push(url);
+      if (url.includes("/gifts/latest")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ gifts: [validGift()] }),
+        };
+      }
+      return { ok: true, status: 200 };
+    },
+    local,
+    session,
+    document: { visibilityState: "visible" },
+    location: null,
+    navigate: () => {},
+    renderPanel: (gifts) => rendered.push(gifts.map((g) => g.gift_id)),
+    log: () => {},
+  });
+  const requestBody = JSON.stringify({
+    calls: [{ name: "mailGetAll", args: {}, ident: "mail" }],
+  });
+  const responseText = JSON.stringify({
+    results: [
+      { ident: "mail", result: { response: { mail: [] } } },
+    ],
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepStrictEqual(rendered, [["G1"]]);
+    delete local.data[AUTH_USER_ID_STORAGE_KEY];
+    delete local.data[PLAYER_NAME_STORAGE_KEY];
+    writeActiveClaim(session, {
+      account: "",
+      platform: "web",
+      gift_id: "G1",
+      url: validGift().url,
+      started_at: NOW_MS - 5000,
+      baseline: [],
+    });
+    controller.handleApiResponse(200, responseText, {
+      method: "POST",
+      body: requestBody,
+    });
+    assert.strictEqual(readActiveClaim(session), null);
+    assert.deepStrictEqual(rendered, [["G1"], []]);
+    assert.ok(!fetchCalls.some((url) => url.endsWith("/gifts/result")));
+  } finally {
+    controller.stop();
+  }
+});
+
+test("installGiftBridge redraws panel when active claim times out", async () => {
+  const local = memoryStorage({
+    ...boundPlayer("Alice"),
+    [GIFT_PULL_MINUTES_KEY]: "60",
+  });
+  const session = memoryStorage();
+  const rendered = [];
+  let now = NOW_MS;
+  const controller = installGiftBridge({
+    authServerUrl: "http://127.0.0.1:8765",
+    now: () => now,
+    fetchImpl: async (url) => {
+      if (url.includes("/gifts/latest")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ gifts: [validGift()] }),
+        };
+      }
+      return { ok: true, status: 200 };
+    },
+    local,
+    session,
+    document: { visibilityState: "visible" },
+    location: null,
+    navigate: () => {},
+    renderPanel: (gifts) => rendered.push(gifts.map((g) => g.gift_id)),
+    log: () => {},
+  });
+  const requestBody = JSON.stringify({
+    calls: [{ name: "registration", args: { giftId: "G1" }, ident: "reg" }],
+  });
+  const responseText = JSON.stringify({
+    results: [{ ident: "reg", result: { response: { isNewUser: false } } }],
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepStrictEqual(rendered[rendered.length - 1], ["G1"]);
+    controller.handleApiResponse(200, responseText, {
+      method: "POST",
+      body: requestBody,
+    });
+    assert.strictEqual(readActiveClaim(session).gift_id, "G1");
+    assert.deepStrictEqual(rendered[rendered.length - 1], []);
+    now += 31_000;
+    controller.checkTimeout();
+    assert.strictEqual(readActiveClaim(session), null);
+    assert.deepStrictEqual(rendered, [["G1"], [], ["G1"]]);
+  } finally {
+    controller.stop();
+  }
+});
+
+test("installGiftBridge redraws panel once when registration error clears active claim", async () => {
+  const local = memoryStorage({
+    ...boundPlayer("Alice"),
+    [GIFT_PULL_MINUTES_KEY]: "60",
+  });
+  const session = memoryStorage();
+  const rendered = [];
+  writeActiveClaim(session, {
+    account: "Alice",
+    userId: "12345",
+    platform: "web",
+    gift_id: "G1",
+    url: validGift().url,
+    started_at: NOW_MS - 5000,
+    baseline: [],
+  });
+  const controller = installGiftBridge({
+    authServerUrl: "http://127.0.0.1:8765",
+    now: () => NOW_MS,
+    fetchImpl: async (url) => {
+      if (url.includes("/gifts/latest")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ gifts: [validGift()] }),
+        };
+      }
+      return { ok: true, status: 200 };
+    },
+    local,
+    session,
+    document: { visibilityState: "visible" },
+    location: null,
+    navigate: () => {},
+    renderPanel: (gifts) => rendered.push(gifts.map((g) => g.gift_id)),
+    log: () => {},
+  });
+  const requestBody = JSON.stringify({
+    calls: [{ name: "registration", args: { giftId: "G1" }, ident: "reg" }],
+  });
+  const responseText = JSON.stringify({
+    results: [{ ident: "reg", error: { name: "GiftNotFound" } }],
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepStrictEqual(rendered, [[]]);
+    controller.handleApiResponse(200, responseText, {
+      method: "POST",
+      body: requestBody,
+    });
+    assert.strictEqual(readActiveClaim(session), null);
+    assert.deepStrictEqual(rendered, [[], ["G1"]]);
+  } finally {
+    controller.stop();
+  }
+});
+
 test("observer reports registration error with active claim platform and account", () => {
   const local = memoryStorage({ ...boundPlayer("Bob") });
   const session = memoryStorage();
@@ -630,6 +993,7 @@ test("installGiftBridge pulls, presents in normal build, and auto-claims only in
   const dev = await runMode(true);
   assert.deepStrictEqual(dev.navigated, [validGift().url]);
   assert.strictEqual(readActiveClaim(dev.session).gift_id, "G1");
+  assert.deepStrictEqual(dev.rendered[dev.rendered.length - 1], []);
 });
 
 test("installGiftBridge pause flag prevents auto-claim navigation", async () => {
@@ -1412,11 +1776,17 @@ test("default panel renders gift id, remaining, expiry and reward", async () => 
       const text = panel.textContent;
       assert.ok(text.includes("G1"));
       assert.ok(text.includes("4d 15h left"));
-      assert.ok(text.includes(formatExpiry("2027-01-05T02:00:00Z")));
-      assert.ok(text.includes("2027-01-05 02:00 UTC"));
       assert.ok(text.includes("Emeralds x2027"));
-      const openButton = doc.findAll("button").find((b) => b.textContent === "このタブで開く");
+      assert.ok(!text.includes("2027-01-05 02:00 UTC"));
+      const fullInfo = doc
+        .findAll("div")
+        .find((d) => typeof d.title === "string" && d.title.includes("2027-01-05 02:00 UTC"));
+      assert.ok(fullInfo);
+      assert.ok(fullInfo.title.includes(formatExpiry("2027-01-05T02:00:00Z")));
+      assert.ok(fullInfo.title.includes("Emeralds x2027"));
+      const openButton = doc.findAll("button").find((b) => b.textContent === "開く");
       assert.ok(openButton);
+      assert.strictEqual(openButton.title, "このタブで開く");
       openButton.click();
       assert.strictEqual(navigated, validGift().url);
       assert.strictEqual(readActiveClaim(session)?.gift_id, "G1");
@@ -1552,6 +1922,326 @@ test("default panel dismissal sets session key and removes panel", async () => {
       assert.ok(close);
       close.click();
       assert.strictEqual(session.data[GIFT_PANEL_DISMISSED_KEY], "1");
+      assert.strictEqual(doc.getElementById("hw-genie-gift-panel"), null);
+    } finally {
+      controller.stop();
+    }
+  });
+});
+
+test("filterPanelGifts excludes the current URL gift and active claim gift", () => {
+  const gifts = [
+    validGift(),
+    validGift({
+      gift_id: "G2",
+      url: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G2",
+    }),
+  ];
+  assert.deepStrictEqual(
+    filterPanelGifts(gifts, { urlGiftId: "G1" }).map((g) => g.gift_id),
+    ["G2"],
+  );
+  assert.deepStrictEqual(
+    filterPanelGifts(gifts, { activeGiftId: "G2" }).map((g) => g.gift_id),
+    ["G1"],
+  );
+  assert.deepStrictEqual(
+    filterPanelGifts(gifts, { urlGiftId: "G1", activeGiftId: "G2" }),
+    [],
+  );
+  assert.deepStrictEqual(filterPanelGifts(gifts, {}).map((g) => g.gift_id), [
+    "G1",
+    "G2",
+  ]);
+});
+
+test("filterPanelGifts matches platform and gift_id together", () => {
+  const webGift = validGift();
+  const fbGift = validGift({
+    platform: "facebook",
+    url: "https://www.facebook.com/?nx_source=group_posting&gift_id=G1",
+  });
+  const noPlatformGift = { ...validGift(), platform: undefined };
+
+  const excludedByUrl = filterPanelGifts([webGift, fbGift], {
+    urlGiftId: "G1",
+    urlPlatform: "facebook",
+  });
+  assert.deepStrictEqual(excludedByUrl, [webGift]);
+
+  const excludedByActive = filterPanelGifts([webGift, fbGift], {
+    activeGiftId: "G1",
+    activePlatform: "facebook",
+  });
+  assert.deepStrictEqual(excludedByActive, [webGift]);
+
+  assert.deepStrictEqual(
+    filterPanelGifts([webGift, fbGift], { urlGiftId: "G1" }).map(
+      (g) => g.platform,
+    ),
+    ["facebook"],
+  );
+  assert.deepStrictEqual(
+    filterPanelGifts([noPlatformGift, fbGift], {
+      urlGiftId: "G1",
+      urlPlatform: "WEB",
+    }).map((g) => g.platform),
+    ["facebook"],
+  );
+});
+
+test("installGiftBridge panel exclusion compares platform and gift_id", async () => {
+  const local = memoryStorage({
+    ...boundPlayer("Alice"),
+    [GIFT_PULL_MINUTES_KEY]: "60",
+  });
+  const session = memoryStorage();
+  writeActiveClaim(session, {
+    account: "Alice",
+    userId: "12345",
+    platform: "facebook",
+    gift_id: "G1",
+    url: "https://www.facebook.com/?nx_source=group_posting&gift_id=G1",
+    started_at: NOW_MS - 5000,
+    baseline: [],
+  });
+  const rendered = [];
+  const controller = installGiftBridge({
+    authServerUrl: "http://127.0.0.1:8765",
+    now: () => NOW_MS,
+    fetchImpl: async (url) => {
+      if (url.includes("/gifts/latest")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            gifts: [
+              validGift(),
+              validGift({
+                platform: "facebook",
+                url: "https://www.facebook.com/?nx_source=group_posting&gift_id=G1",
+              }),
+            ],
+          }),
+        };
+      }
+      return { ok: true, status: 200 };
+    },
+    local,
+    session,
+    document: { visibilityState: "visible" },
+    location: null,
+    navigate: () => {},
+    renderPanel: (gifts) =>
+      rendered.push(gifts.map((g) => `${g.platform}:${g.gift_id}`)),
+    log: () => {},
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepStrictEqual(rendered[rendered.length - 1], ["web:G1"]);
+  } finally {
+    controller.stop();
+  }
+});
+
+test("default panel is hidden when the current URL gift is already open in this tab", async () => {
+  await withFakeDocument(async (doc) => {
+    const local = memoryStorage({ ...boundPlayer("Alice") });
+    const session = memoryStorage();
+    const controller = installGiftBridge({
+      authServerUrl: "http://127.0.0.1:8765",
+      now: () => NOW_MS,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ gifts: [validGift()] }),
+      }),
+      local,
+      session,
+      document: doc,
+      location: {
+        href: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G1",
+        search: "?nx_source=group_posting&gift_id=G1",
+      },
+      navigate: () => {},
+      log: () => {},
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 0));
+      assert.strictEqual(doc.getElementById("hw-genie-gift-panel"), null);
+      assert.strictEqual(readActiveClaim(session)?.gift_id, "G1");
+    } finally {
+      controller.stop();
+    }
+  });
+});
+
+test("default panel keeps other gifts while excluding the URL gift", async () => {
+  await withFakeDocument(async (doc) => {
+    const local = memoryStorage({ ...boundPlayer("Alice") });
+    const session = memoryStorage();
+    const other = validGift({
+      gift_id: "G2",
+      url: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G2",
+    });
+    const controller = installGiftBridge({
+      authServerUrl: "http://127.0.0.1:8765",
+      now: () => NOW_MS,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ gifts: [validGift(), other] }),
+      }),
+      local,
+      session,
+      document: doc,
+      location: {
+        href: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G1",
+        search: "?nx_source=group_posting&gift_id=G1",
+      },
+      navigate: () => {},
+      log: () => {},
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 0));
+      const panel = doc.getElementById("hw-genie-gift-panel");
+      assert.ok(panel);
+      assert.ok(panel.textContent.includes("G2"));
+      assert.ok(!panel.textContent.includes("G1"));
+    } finally {
+      controller.stop();
+    }
+  });
+});
+
+test("default panel excludes the active claim gift", async () => {
+  await withFakeDocument(async (doc) => {
+    const local = memoryStorage({ ...boundPlayer("Alice") });
+    const session = memoryStorage();
+    const other = validGift({
+      gift_id: "G2",
+      url: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G2",
+    });
+    writeActiveClaim(session, {
+      account: "Alice",
+      userId: "12345",
+      platform: "web",
+      gift_id: "G2",
+      url: other.url,
+      started_at: NOW_MS - 1000,
+      baseline: [],
+    });
+    const controller = installGiftBridge({
+      authServerUrl: "http://127.0.0.1:8765",
+      now: () => NOW_MS,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          gifts: [
+            validGift(),
+            other,
+            validGift({
+              gift_id: "G3",
+              url: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=G3",
+            }),
+          ],
+        }),
+      }),
+      local,
+      session,
+      document: doc,
+      location: null,
+      navigate: () => {},
+      log: () => {},
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 0));
+      const panel = doc.getElementById("hw-genie-gift-panel");
+      assert.ok(panel);
+      assert.ok(panel.textContent.includes("G1"));
+      assert.ok(panel.textContent.includes("G3"));
+      assert.ok(!panel.textContent.includes("G2"));
+    } finally {
+      controller.stop();
+    }
+  });
+});
+
+test("dismissed panel stays hidden across later pulls", async () => {
+  await withFakeDocument(async (doc) => {
+    const local = memoryStorage({
+      ...boundPlayer("Alice"),
+      [GIFT_PULL_MINUTES_KEY]: "60",
+    });
+    const session = memoryStorage();
+    let now = NOW_MS;
+    const controller = installGiftBridge({
+      authServerUrl: "http://127.0.0.1:8765",
+      now: () => now,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ gifts: [validGift()] }),
+      }),
+      local,
+      session,
+      document: doc,
+      location: null,
+      navigate: () => {},
+      log: () => {},
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 0));
+      const close = doc.findAll("button").find((b) => b.textContent === "×");
+      assert.ok(close);
+      close.click();
+      assert.strictEqual(doc.getElementById("hw-genie-gift-panel"), null);
+      now += 60 * 60_000;
+      await controller.pull();
+      assert.strictEqual(doc.getElementById("hw-genie-gift-panel"), null);
+    } finally {
+      controller.stop();
+    }
+  });
+});
+
+test("dismissed panel stays hidden for the page when session storage writes fail", async () => {
+  await withFakeDocument(async (doc) => {
+    const local = memoryStorage({ ...boundPlayer("Alice") });
+    const session = {
+      getItem() {
+        return null;
+      },
+      setItem() {
+        throw new Error("quota exceeded");
+      },
+      removeItem() {},
+    };
+    let now = NOW_MS;
+    const controller = installGiftBridge({
+      authServerUrl: "http://127.0.0.1:8765",
+      now: () => now,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ gifts: [validGift()] }),
+      }),
+      local,
+      session,
+      document: doc,
+      location: null,
+      navigate: () => {},
+      log: () => {},
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 0));
+      const close = doc.findAll("button").find((b) => b.textContent === "×");
+      assert.ok(close);
+      close.click();
+      assert.strictEqual(doc.getElementById("hw-genie-gift-panel"), null);
+      now += 60 * 60_000;
+      await controller.pull();
       assert.strictEqual(doc.getElementById("hw-genie-gift-panel"), null);
     } finally {
       controller.stop();

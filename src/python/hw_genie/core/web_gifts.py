@@ -154,6 +154,140 @@ def _gift_ids_from_url(parsed: urllib.parse.ParseResult, host: str) -> list[str]
     return values
 
 
+def _has_official_source_marker(url: str, platform: str) -> bool:
+    """True when the gift URL carries an official ``nx_source`` marker.
+
+    Official community / Solfors / auxiliary gift links include ``nx_source``
+    in the query string (or inside the Facebook ``payload`` JSON). Requiring
+    the marker before creating a new catalog row keeps arbitrary or mistyped
+    ``?gift_id=...`` URLs from polluting the shared catalog.
+    """
+    parsed = urllib.parse.urlparse(url)
+    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    if any(str(value).strip() for value in query.get("nx_source", [])):
+        return True
+    if platform == "facebook":
+        for raw_payload in query.get("payload", []):
+            try:
+                payload = json.loads(raw_payload)
+            except (TypeError, ValueError):
+                continue
+            if (
+                isinstance(payload, dict)
+                and isinstance(payload.get("nx_source"), str)
+                and payload["nx_source"].strip()
+            ):
+                return True
+    return False
+
+
+def _with_nx_source(url: str, platform: str, *, default_nx_source: str) -> str:
+    """Return ``url`` with exactly one non-empty ``nx_source`` marker.
+
+    A URL whose only marker is a single non-empty ``nx_source`` is returned
+    unchanged. Blank or duplicate top-level ``nx_source`` parameters are
+    normalized, and for Facebook URLs an empty/whitespace ``payload``
+    ``nx_source`` is replaced with the chosen marker. A non-empty ``payload``
+    marker takes precedence so top-level duplicates are removed while the
+    order of the other query parameters is preserved.
+    """
+    platform_key = str(platform).strip().lower()
+    parsed = urllib.parse.urlparse(url)
+    raw_segments = parsed.query.split("&") if parsed.query else []
+
+    top_values: list[str] = []
+    has_top_nx = False
+    payload_entries: list[tuple[int, str, dict[str, Any]]] = []
+    payload_nx_values: list[Any] = []
+
+    for idx, segment in enumerate(raw_segments):
+        key_raw, sep, raw_value = segment.partition("=")
+        key = urllib.parse.unquote_plus(key_raw)
+        if key == "nx_source":
+            has_top_nx = True
+            top_values.append(
+                urllib.parse.unquote_plus(raw_value) if sep else ""
+            )
+            continue
+        if platform_key == "facebook" and key == "payload":
+            try:
+                decoded = urllib.parse.unquote_plus(raw_value) if sep else ""
+                payload_obj = json.loads(decoded)
+            except (TypeError, ValueError):
+                payload_obj = None
+            if isinstance(payload_obj, dict) and "nx_source" in payload_obj:
+                payload_nx_values.append(payload_obj.get("nx_source"))
+                payload_entries.append((idx, key_raw, payload_obj))
+
+    if len(top_values) + len(payload_nx_values) == 1:
+        if top_values:
+            if top_values[0].strip():
+                return url
+        else:
+            value = payload_nx_values[0]
+            if isinstance(value, str) and value.strip():
+                return url
+
+    top_marker = next(
+        (value for value in top_values if value.strip()),
+        None,
+    )
+    payload_marker = next(
+        (
+            value
+            for value in payload_nx_values
+            if isinstance(value, str) and value.strip()
+        ),
+        None,
+    )
+
+    modified_payloads: dict[int, dict[str, Any]] = {}
+    add_top_marker: str | None = None
+    if platform_key == "facebook" and payload_entries:
+        chosen = payload_marker or top_marker or default_nx_source
+        for position, (idx, _key_raw, payload_obj) in enumerate(payload_entries):
+            current = payload_obj.get("nx_source")
+            if position == 0:
+                if not (
+                    isinstance(current, str)
+                    and current.strip()
+                    and current == chosen
+                ):
+                    updated = dict(payload_obj)
+                    updated["nx_source"] = chosen
+                    modified_payloads[idx] = updated
+            else:
+                updated = dict(payload_obj)
+                updated.pop("nx_source", None)
+                modified_payloads[idx] = updated
+    else:
+        add_top_marker = top_marker or default_nx_source
+
+    rebuilt: list[str] = []
+    for idx, segment in enumerate(raw_segments):
+        key_raw, _sep, _raw_value = segment.partition("=")
+        key = urllib.parse.unquote_plus(key_raw)
+        if key == "nx_source":
+            continue
+        if idx in modified_payloads:
+            encoded_payload = urllib.parse.quote(
+                json.dumps(modified_payloads[idx], separators=(",", ":")),
+                safe="",
+            )
+            rebuilt.append(f"{key_raw}={encoded_payload}")
+        else:
+            rebuilt.append(segment)
+
+    if add_top_marker is not None:
+        marker = urllib.parse.urlencode({"nx_source": add_top_marker})
+        if has_top_nx:
+            rebuilt.append(marker)
+        else:
+            rebuilt.insert(0, marker)
+    query = "&".join(rebuilt)
+    return urllib.parse.urlunparse(parsed._replace(query=query))
+
+
 def gift_id_from_url(url: str) -> str | None:
     """Return the gift id encoded in a gift URL query or Facebook payload."""
     try:
@@ -499,12 +633,21 @@ def _strip_url_trailing_punctuation(url: str) -> str:
     return url.rstrip(URL_TRAILING_PUNCTUATION)
 
 
-def _validated_url_gift_id(url: str) -> str | None:
-    """Return the single valid gift id in an allowed URL, else ``None``."""
+def _validated_url_gift_id(url: str, *, require_marker: bool = True) -> str | None:
+    """Return the single valid gift id in an allowed gift URL, else ``None``.
+
+    When ``require_marker`` is true, URLs without an official ``nx_source``
+    marker are ignored.
+    """
     try:
         validated = validate_gift_url(url)
         parsed = urllib.parse.urlparse(validated)
         host = (parsed.hostname or "").lower()
+        platform = PLATFORM_BY_HOST.get(host)
+        if platform is None:
+            return None
+        if require_marker and not _has_official_source_marker(validated, platform):
+            return None
         gift_ids = _gift_ids_from_url(parsed, host)
         if len(gift_ids) != 1:
             return None
@@ -514,19 +657,22 @@ def _validated_url_gift_id(url: str) -> str | None:
 
 
 def _extract_gift_url_entries(
-    text: str, *, already_unescaped: bool = False
+    text: str,
+    *,
+    already_unescaped: bool = False,
+    require_marker: bool = True,
 ) -> list[tuple[int, int, str]]:
     """Return unique ``(start, end, url)`` gift URL matches in ``text``."""
     unescaped = text if already_unescaped else html_module.unescape(text)
     raw_entries: list[tuple[int, int, str]] = []
     for match in _HREF_RE.finditer(unescaped):
         candidate = _strip_url_trailing_punctuation(match.group(1).strip())
-        if _validated_url_gift_id(candidate) is None:
+        if _validated_url_gift_id(candidate, require_marker=require_marker) is None:
             continue
         raw_entries.append((match.start(), match.end(), candidate))
     for match in re.finditer(r"https://[^\s\"'<>]+", unescaped):
         candidate = _strip_url_trailing_punctuation(match.group(0))
-        if _validated_url_gift_id(candidate) is None:
+        if _validated_url_gift_id(candidate, require_marker=require_marker) is None:
             continue
         raw_entries.append((match.start(), match.end(), candidate))
     raw_entries.sort(key=lambda entry: (entry[0], entry[1]))
@@ -929,7 +1075,7 @@ def _parse_auxiliary_html(
         for match in _ANY_GIFT_ID_RE.finditer(unescaped)
     ]
     for start, end, url in _extract_gift_url_entries(
-        unescaped, already_unescaped=True
+        unescaped, already_unescaped=True, require_marker=False
     ):
         url_gift_id = gift_id_from_url(url)
         if not url_gift_id:
@@ -954,12 +1100,26 @@ def _parse_auxiliary_html(
         prefix = unescaped[block_start : match.end()]
         suffix = unescaped[match.end() : block_end]
         block_url = _find_block_gift_url(block, gift_id, already_unescaped=True)
-        url = block_url if block_url is not None else (
+        raw_url = block_url if block_url is not None else (
             f"https://www.hero-wars.com/?nx_source={default_nx_source}&gift_id={gift_id}"
         )
-        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        host = (urllib.parse.urlparse(raw_url).hostname or "").lower()
         platform = PLATFORM_BY_HOST.get(host, "web")
-        url = validate_gift_url(url, platform, gift_id=gift_id)
+        url = _with_nx_source(
+            raw_url, platform, default_nx_source=default_nx_source
+        )
+        if len(url) > GIFT_URL_MAX_LENGTH:
+            host = PLATFORM_GIFT_HOSTS[platform]
+            canonical_url = (
+                f"https://{host}/"
+                f"?nx_source={urllib.parse.quote(default_nx_source, safe='')}"
+                f"&gift_id={urllib.parse.quote(gift_id, safe='')}"
+            )
+            url = canonical_url
+        try:
+            url = validate_gift_url(url, platform, gift_id=gift_id)
+        except ValueError:
+            continue
         if (platform, gift_id) in seen:
             continue
         seen.add((platform, gift_id))
@@ -1818,7 +1978,13 @@ def register_observed_gift(
     now: datetime | None = None,
     _sync_read: bool = True,
 ) -> GiftRecord:
-    """Register a gift observed in the browser if it is not in the catalog yet."""
+    """Refresh an observed gift, creating it only for an official gift URL.
+
+    Existing catalog rows are updated (``seen_at``/``updated_at``, empty URL,
+    derived expiry). Unknown gift ids are registered only when the URL carries
+    an ``nx_source`` marker so arbitrary ``?gift_id=...`` URLs cannot add
+    catalog entries.
+    """
     now = now or utcnow_naive()
     gift_id = validate_gift_id(gift_id)
     platform = str(platform).strip().lower()
@@ -1845,6 +2011,10 @@ def register_observed_gift(
                         # An explicitly expired gift is intentionally not revived.
                     db.commit()
                     return _gift_from_row(existing, now=now)
+                if not _has_official_source_marker(url, platform):
+                    raise ValueError(
+                        "unknown gift URL must include an nx_source marker"
+                    )
                 record = GiftRecord(
                     platform=platform,
                     gift_id=gift_id,

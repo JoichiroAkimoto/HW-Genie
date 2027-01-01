@@ -17,6 +17,8 @@ dependencies = [
     "sqlalchemy~=2.0.49",
     "rich~=15.0",
     "ijson>=3.3,<4",
+    # Turso Sync replica support in core/database.py requires 0.9.0rc13+;
+    # future 0.9.x releases (including 0.9.0 stable) are adopted within <0.10.0.
     "pyturso[sqlalchemy]>=0.9.0rc13,<0.10.0",
 ]
 

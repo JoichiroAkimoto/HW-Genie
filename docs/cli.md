@@ -2114,7 +2114,8 @@ common options:
 usage: hw-genie web-gift sync [-h] [--dry-run] [--debug] [--quiet]
 
 Fetch the official community API, Solfors, and auxiliary sources, merge them, and update the
-catalog. --dry-run fetches and merges without writing to the database or pruning.
+catalog. --dry-run fetches and merges without writing to the database or pruning. Exits 1 when every
+source fails.
 
 options:
   -h, --help  show this help message and exit
@@ -2137,8 +2138,12 @@ examples:
 ```text
 usage: hw-genie web-gift status [-h] [--dry-run] [--raw] [--account ACCOUNT] [--debug] [--quiet]
 
-Sync the catalog (unless --dry-run) and show valid, unclaimed Web Gift links for the account. --raw
-prints the result as JSON.
+Sync the catalog (unless --dry-run) and show valid, unclaimed Web Gift links for the account. Source
+failures (including all sources failing) and best-effort sync warnings (expired-row deletion,
+protected-gift touch, retention pruning, sync-time load_catalog failures) are warnings only: the
+stored catalog is still shown and the command exits 0. Other errors (account resolution,
+upsert_catalog failures, unexpected sync failures, catalog reads while displaying status such as
+get_pending_gifts) exit 1. --raw prints the result as JSON.
 
 options:
   -h, --help            show this help message and exit
@@ -2795,8 +2800,12 @@ examples:
 usage: hw-genie multi web-gift [-h] [--dry-run] [--parallel PARALLEL] [--debug] [--quiet]
                                [accounts ...]
 
-Sync the Web Gift catalog once and show valid, unclaimed links for each selected account. --dry-run
-reads the stored catalog without syncing or writing.
+Sync the Web Gift catalog once and show valid, unclaimed links for each selected account. Source
+failures (including all sources failing) and best-effort sync warnings (expired-row deletion,
+protected-gift touch, retention pruning, sync-time load_catalog failures) are warnings only: the
+stored catalog is still shown and the command exits 0. Other errors (account resolution,
+upsert_catalog failures, unexpected sync failures, catalog reads while displaying status such as
+get_pending_gifts) exit 1. --dry-run reads the stored catalog without syncing or writing.
 
 positional arguments:
   accounts              Optional account aliases to limit the run (default: all)

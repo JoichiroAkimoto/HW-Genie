@@ -371,6 +371,38 @@ export function isAllowedGiftUrl(url: unknown, platform?: unknown): boolean {
   return true;
 }
 
+export function normalizeGiftPlatform(platform?: unknown): string {
+  return typeof platform === "string" && platform.trim()
+    ? platform.trim().toLowerCase()
+    : "web";
+}
+
+function giftPanelKey(platform: unknown, giftId: string): string {
+  return `${normalizeGiftPlatform(platform)}:${giftId}`;
+}
+
+export function filterPanelGifts(
+  gifts: GiftLink[],
+  opts: {
+    urlGiftId?: string | null;
+    urlPlatform?: string | null;
+    activeGiftId?: string | null;
+    activePlatform?: string | null;
+  },
+): GiftLink[] {
+  const excluded = new Set<string>();
+  if (opts.urlGiftId) {
+    excluded.add(giftPanelKey(opts.urlPlatform, opts.urlGiftId));
+  }
+  if (opts.activeGiftId) {
+    excluded.add(giftPanelKey(opts.activePlatform, opts.activeGiftId));
+  }
+  if (excluded.size === 0) return gifts;
+  return gifts.filter(
+    (gift) => !excluded.has(giftPanelKey(gift.platform, gift.gift_id)),
+  );
+}
+
 export function isGiftPresentable(gift: unknown, nowMs: number): gift is GiftLink {
   if (!gift || typeof gift !== "object") return false;
   const g = gift as GiftLink;
@@ -1112,11 +1144,47 @@ export function createGiftObserver(deps: {
   }) => void;
   log?: (message: string) => void;
   claimTimeoutMs?: number;
+  onActiveClaimChange?: () => void;
 }): GiftObserver {
   const nowFn = deps.now ?? Date.now;
   const logFn = deps.log ?? (() => {});
   const timeoutMs = deps.claimTimeoutMs ?? CLAIM_TIMEOUT_MS;
   let sawActiveRegistration = false;
+  let batchDepth = 0;
+  let pendingActiveClaimChange = false;
+
+  const emitActiveClaimChange = (): void => {
+    pendingActiveClaimChange = false;
+    try {
+      deps.onActiveClaimChange?.();
+    } catch {}
+  };
+  const notifyActiveClaimChange = (): void => {
+    if (batchDepth > 0) {
+      pendingActiveClaimChange = true;
+      return;
+    }
+    emitActiveClaimChange();
+  };
+  const runBatched = (fn: () => void): void => {
+    batchDepth += 1;
+    try {
+      fn();
+    } finally {
+      batchDepth -= 1;
+      if (batchDepth === 0 && pendingActiveClaimChange) {
+        emitActiveClaimChange();
+      }
+    }
+  };
+  const writeActiveClaimAndNotify = (claim: ActiveGiftClaim): void => {
+    writeActiveClaim(deps.session, claim);
+    notifyActiveClaimChange();
+  };
+  const clearActiveClaimAndNotify = (): void => {
+    clearActiveClaim(deps.session);
+    notifyActiveClaimChange();
+  };
 
   function resolveActiveClaim(
     claim: ActiveGiftClaim,
@@ -1153,131 +1221,136 @@ export function createGiftObserver(deps: {
         source,
       });
     } catch {}
+    notifyActiveClaimChange();
   }
 
   return {
     handleApiResponse(_status, responseText, request) {
-      sawActiveRegistration = false;
-      try {
-        const observation = extractGiftObservation(responseText, request?.body);
-        if (!observation) return;
-        let active = readActiveClaim(deps.session);
-        if (active && !activeClaimMatchesCurrentUser(active, deps.local)) {
-          clearActiveClaim(deps.session);
-          active = null;
-        }
-        if (observation.registration) {
-          const reg = observation.registration;
-          const regGiftId =
-            reg.giftId && isValidGiftId(reg.giftId) ? reg.giftId : null;
-          if (!reg.ok && active) {
-            if (!regGiftId || regGiftId === active.gift_id) {
-              const err = reg.errorName || "registration error";
-              const errorAccount = active.account || deps.getAccount();
-              const errorPlatform = active.platform || "web";
-              const errorSource = sourceForOrigin(active.origin);
-              clearActiveClaim(deps.session);
-              sawActiveRegistration = false;
-              logFn(`Gift ${active.gift_id}: error (${err})`);
-              try {
-                void deps.report({
-                  giftId: active.gift_id,
-                  status: "error",
-                  error: err,
-                  platform: errorPlatform,
-                  account: errorAccount,
-                  url: active.url,
-                  source: errorSource,
-                });
-              } catch {}
-              return;
+      runBatched(() => {
+        sawActiveRegistration = false;
+        try {
+          const observation = extractGiftObservation(responseText, request?.body);
+          if (!observation) return;
+          let active = readActiveClaim(deps.session);
+          if (active && !activeClaimMatchesCurrentUser(active, deps.local)) {
+            clearActiveClaimAndNotify();
+            active = null;
+          }
+          if (observation.registration) {
+            const reg = observation.registration;
+            const regGiftId =
+              reg.giftId && isValidGiftId(reg.giftId) ? reg.giftId : null;
+            if (!reg.ok && active) {
+              if (!regGiftId || regGiftId === active.gift_id) {
+                const err = reg.errorName || "registration error";
+                const errorAccount = active.account || deps.getAccount();
+                const errorPlatform = active.platform || "web";
+                const errorSource = sourceForOrigin(active.origin);
+                clearActiveClaimAndNotify();
+                sawActiveRegistration = false;
+                logFn(`Gift ${active.gift_id}: error (${err})`);
+                try {
+                  void deps.report({
+                    giftId: active.gift_id,
+                    status: "error",
+                    error: err,
+                    platform: errorPlatform,
+                    account: errorAccount,
+                    url: active.url,
+                    source: errorSource,
+                  });
+                } catch {}
+                return;
+              }
             }
-          }
-          if (
-            reg.ok &&
-            regGiftId &&
-            (active === null || active.gift_id !== regGiftId)
-          ) {
-            const account = deps.getAccount();
-            if (account) {
-              const url = observeUrlForGift(deps.location, regGiftId);
-              const platform = platformForObserveUrl(url);
-              active = {
-                account,
-                userId: currentGiftUserId(deps.local),
-                platform,
-                gift_id: regGiftId,
-                url,
-                started_at: nowFn(),
-                baseline: readMailBaseline(deps.local, account),
-                origin: "registration",
-              };
-              writeActiveClaim(deps.session, active);
-              try {
-                deps.observe?.({
-                  giftId: regGiftId,
-                  platform,
-                  url,
-                  source: "registration",
-                  account,
-                });
-              } catch {}
-            }
-          }
-          if (active && regGiftId && regGiftId === active.gift_id) {
-            sawActiveRegistration = true;
-          }
-        }
-        if (observation.mails) {
-          if (active) {
-            const rawRegGift = observation.registration?.giftId ?? null;
-            const regGift =
-              rawRegGift && isValidGiftId(rawRegGift) ? rawRegGift : null;
             if (
-              regGift === null ||
-              regGift === active.gift_id ||
-              sawActiveRegistration
+              reg.ok &&
+              regGiftId &&
+              (active === null || active.gift_id !== regGiftId)
             ) {
-              resolveActiveClaim(active, observation.mails);
+              const account = deps.getAccount();
+              if (account) {
+                const url = observeUrlForGift(deps.location, regGiftId);
+                const platform = platformForObserveUrl(url);
+                active = {
+                  account,
+                  userId: currentGiftUserId(deps.local),
+                  platform,
+                  gift_id: regGiftId,
+                  url,
+                  started_at: nowFn(),
+                  baseline: readMailBaseline(deps.local, account),
+                  origin: "registration",
+                };
+                writeActiveClaimAndNotify(active);
+                try {
+                  deps.observe?.({
+                    giftId: regGiftId,
+                    platform,
+                    url,
+                    source: "registration",
+                    account,
+                  });
+                } catch {}
+              }
             }
-          } else {
-            const account = deps.getAccount();
-            if (account) {
-              writeMailBaseline(deps.local, account, freebieMailKeys(observation.mails));
+            if (active && regGiftId && regGiftId === active.gift_id) {
+              sawActiveRegistration = true;
             }
           }
+          if (observation.mails) {
+            if (active) {
+              const rawRegGift = observation.registration?.giftId ?? null;
+              const regGift =
+                rawRegGift && isValidGiftId(rawRegGift) ? rawRegGift : null;
+              if (
+                regGift === null ||
+                regGift === active.gift_id ||
+                sawActiveRegistration
+              ) {
+                resolveActiveClaim(active, observation.mails);
+              }
+            } else {
+              const account = deps.getAccount();
+              if (account) {
+                writeMailBaseline(deps.local, account, freebieMailKeys(observation.mails));
+              }
+            }
+          }
+        } catch (e) {
+          logFn(`Gift observation ignored: ${String(e)}`);
         }
-      } catch (e) {
-        logFn(`Gift observation ignored: ${String(e)}`);
-      }
+      });
     },
     checkTimeout(nowMs) {
-      const active = readActiveClaim(deps.session);
-      if (!active) return;
-      if (!activeClaimMatchesCurrentUser(active, deps.local)) {
-        clearActiveClaim(deps.session);
+      runBatched(() => {
+        const active = readActiveClaim(deps.session);
+        if (!active) return;
+        if (!activeClaimMatchesCurrentUser(active, deps.local)) {
+          clearActiveClaimAndNotify();
+          sawActiveRegistration = false;
+          return;
+        }
+        const now = nowMs ?? nowFn();
+        if (now - active.started_at < timeoutMs) return;
+        const account = active.account || deps.getAccount();
+        const platform = active.platform || "web";
+        clearActiveClaimAndNotify();
         sawActiveRegistration = false;
-        return;
-      }
-      const now = nowMs ?? nowFn();
-      if (now - active.started_at < timeoutMs) return;
-      const account = active.account || deps.getAccount();
-      const platform = active.platform || "web";
-      clearActiveClaim(deps.session);
-      sawActiveRegistration = false;
-      logFn(`Gift ${active.gift_id}: observation timed out`);
-      const source = sourceForOrigin(active.origin);
-      try {
-        void deps.report({
-          giftId: active.gift_id,
-          status: "error",
-          error: "gift result observation timed out",
-          platform,
-          account,
-          url: active.url,
-          source,
-        });
-      } catch {}
+        logFn(`Gift ${active.gift_id}: observation timed out`);
+        const source = sourceForOrigin(active.origin);
+        try {
+          void deps.report({
+            giftId: active.gift_id,
+            status: "error",
+            error: "gift result observation timed out",
+            platform,
+            account,
+            url: active.url,
+            source,
+          });
+        } catch {}
+      });
     },
   };
 }
@@ -1340,6 +1413,8 @@ export function installGiftBridge(
   let stopped = false;
   let pulling = false;
   let lastPullAt = 0;
+  let panelDismissed = false;
+  let lastPresentableGifts: GiftLink[] = [];
   let timer: ReturnType<typeof setInterval> | null = null;
   let claimTimer: ReturnType<typeof setTimeout> | null = null;
   let flushPromise: Promise<void> | null = null;
@@ -1617,11 +1692,23 @@ export function installGiftBridge(
     now: nowFn,
     log: logFn,
     observe: (payload) => observeGiftOnce(payload),
+    onActiveClaimChange: () => {
+      if (!stopped) refreshPanel();
+    },
     report: (payload) => {
       if (stopped) return;
+      const platform = normalizeGiftPlatform(payload.platform);
+      if (payload.status === "claimed" || payload.status === "already") {
+        lastPresentableGifts = lastPresentableGifts.filter(
+          (gift) =>
+            !(
+              gift.gift_id === payload.giftId &&
+              normalizeGiftPlatform(gift.platform) === platform
+            ),
+        );
+      }
       const account = payload.account || resolveGiftAccount(local);
       if (!account) return;
-      const platform = payload.platform || "web";
       const key = observeKey(account, platform, payload.giftId);
       const observeRequest = observePayloads.get(key);
       const entry: PendingGiftResult = {
@@ -1655,7 +1742,11 @@ export function installGiftBridge(
     if (typeof document === "undefined") return;
     const body = (doc as { body?: { appendChild?: (el: unknown) => void } } | null)?.body;
     if (!body || typeof body.appendChild !== "function" || typeof document.createElement !== "function") return;
-    if (safeGet(session, GIFT_PANEL_DISMISSED_KEY) === "1" || gifts.length === 0) {
+    if (
+      panelDismissed ||
+      safeGet(session, GIFT_PANEL_DISMISSED_KEY) === "1" ||
+      gifts.length === 0
+    ) {
       document.getElementById("hw-genie-gift-panel")?.remove();
       return;
     }
@@ -1664,7 +1755,7 @@ export function installGiftBridge(
       panel = document.createElement("div");
       panel.id = "hw-genie-gift-panel";
       (panel as HTMLElement).style.cssText =
-        "position:fixed;right:12px;bottom:12px;z-index:2147483647;background:#111;color:#eee;padding:8px 10px;border-radius:6px;font:12px/1.4 system-ui,sans-serif;max-width:360px;";
+        "position:fixed;right:8px;bottom:8px;z-index:2147483647;background:#111;color:#eee;padding:6px 8px;border-radius:6px;font:11px/1.3 system-ui,sans-serif;max-width:min(300px,calc(100vw - 16px));box-shadow:0 2px 8px rgba(0,0,0,.35);";
       body.appendChild(panel);
     }
     panel.textContent = "";
@@ -1672,14 +1763,23 @@ export function installGiftBridge(
     header.style.display = "flex";
     header.style.justifyContent = "space-between";
     header.style.alignItems = "center";
-    header.style.marginBottom = "4px";
+    header.style.marginBottom = "2px";
+    header.style.gap = "8px";
     const title = document.createElement("div");
-    title.textContent = `HW-Genie Web Gifts (${gifts.length})`;
-    title.style.fontWeight = "bold";
+    title.textContent = `Web Gifts (${gifts.length})`;
+    title.style.fontWeight = "600";
     const close = document.createElement("button");
     close.textContent = "×";
     close.title = "Hide Web Gift panel for this tab session";
+    close.setAttribute?.("aria-label", "Hide Web Gift panel");
+    close.style.cursor = "pointer";
+    close.style.background = "transparent";
+    close.style.border = "none";
+    close.style.color = "#bbb";
+    close.style.font = "12px/1 system-ui,sans-serif";
+    close.style.padding = "0 2px";
     close.addEventListener("click", () => {
+      panelDismissed = true;
       safeSet(session, GIFT_PANEL_DISMISSED_KEY, "1");
       panel?.remove();
     });
@@ -1688,12 +1788,30 @@ export function installGiftBridge(
     panel.appendChild(header);
     for (const gift of gifts) {
       const row = document.createElement("div");
-      row.style.marginTop = "4px";
+      row.style.display = "flex";
+      row.style.alignItems = "center";
+      row.style.gap = "6px";
+      row.style.marginTop = "2px";
+      row.style.minWidth = "0";
+      const remaining = formatRemaining(gift.remaining_seconds);
+      const reward = formatReward(gift.reward);
       const info = document.createElement("div");
-      info.textContent = `${gift.gift_id} | ${formatRemaining(gift.remaining_seconds)} left | ${formatExpiry(gift.expires_at)} | ${formatReward(gift.reward)}`;
+      info.textContent = `${gift.gift_id} · ${remaining} left · ${reward}`;
+      info.title = `${gift.gift_id} | ${remaining} left | ${formatExpiry(gift.expires_at)} | ${reward}`;
+      info.style.flex = "1";
+      info.style.minWidth = "0";
+      info.style.overflow = "hidden";
+      info.style.textOverflow = "ellipsis";
+      info.style.whiteSpace = "nowrap";
       row.appendChild(info);
       const button = document.createElement("button");
-      button.textContent = "このタブで開く";
+      button.textContent = "開く";
+      button.title = "このタブで開く";
+      button.setAttribute?.("aria-label", "このタブで開く");
+      button.style.flex = "none";
+      button.style.padding = "1px 6px";
+      button.style.font = "11px/1.4 system-ui,sans-serif";
+      button.style.cursor = "pointer";
       button.addEventListener("click", () => open(gift));
       row.appendChild(button);
       panel.appendChild(row);
@@ -1701,6 +1819,24 @@ export function installGiftBridge(
   }
 
   const renderPanel = opts.renderPanel ?? renderDefaultPanel;
+
+  function panelGifts(gifts: GiftLink[]): GiftLink[] {
+    const active = readActiveClaim(session);
+    const activeClaim =
+      active && activeClaimMatchesCurrentUser(active, local) ? active : null;
+    const locHref = typeof loc?.href === "string" ? loc.href : "";
+    return filterPanelGifts(gifts, {
+      urlGiftId: giftIdFromLocation(loc),
+      urlPlatform: locHref ? platformForObserveUrl(locHref) : "web",
+      activeGiftId: activeClaim ? activeClaim.gift_id : null,
+      activePlatform: activeClaim ? activeClaim.platform : null,
+    });
+  }
+
+  function refreshPanel(gifts?: GiftLink[]): void {
+    if (gifts) lastPresentableGifts = gifts;
+    renderPanel(panelGifts(lastPresentableGifts), openGift);
+  }
 
   function openGift(gift: GiftLink): void {
     const account = resolveGiftAccount(local);
@@ -1711,6 +1847,7 @@ export function installGiftBridge(
       account,
       "manual",
     );
+    refreshPanel();
   }
 
   function adoptCurrentUrlGift(): void {
@@ -1724,6 +1861,7 @@ export function installGiftBridge(
     const account = resolveGiftAccount(local);
     if (existing && existing.gift_id === giftId) {
       rememberBounded(adoptedUrlGiftIds, giftId);
+      refreshPanel();
       const observeAccount = existing.account || account;
       if (!observeAccount) return;
       const url = observeUrlForGift(loc, giftId);
@@ -1746,6 +1884,7 @@ export function installGiftBridge(
       baseline: readMailBaseline(local, account),
       origin: "url",
     });
+    refreshPanel();
     observeGiftOnce({ giftId, platform, url, source: "url", account });
     logFn(`Gift ${giftId}: detected in current URL`);
   }
@@ -1819,7 +1958,7 @@ export function installGiftBridge(
       lastPullAt = nowFn();
       const gifts = filterPresentableGifts(rawGifts, nowFn());
       if (stopped) return;
-      renderPanel(gifts, openGift);
+      refreshPanel(gifts);
       if (stopped) return;
       const active = readActiveClaim(session);
       const action = decideGiftAction({
@@ -1833,12 +1972,13 @@ export function installGiftBridge(
       });
       if (action.kind === "auto-claim") {
         if (stopped) return;
-        beginGiftClaim(
+        const started = beginGiftClaim(
           action.gift,
           { local, session, now: nowFn, navigate, log: logFn },
           account,
           "auto",
         );
+        if (started) refreshPanel();
       }
     } catch (e) {
       if (!stopped) logFn(`Gift pull failed: ${String(e)}`);

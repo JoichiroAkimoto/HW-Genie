@@ -38,7 +38,6 @@ from hw_genie.core.reload_schedule import build_reload_schedule
 from hw_genie.core.run_log import get_run_log, list_run_logs
 from hw_genie.core.session_manager import SessionManager
 from hw_genie.core.web_gifts import (
-    CLAIM_STATUSES,
     get_pending_gifts,
     record_claim,
     register_observed_gift,
@@ -707,15 +706,15 @@ def create_app(on_auth_success: Callable[[], None] | None = None) -> FastAPI:
         platform = _validate_gift_platform(request_body.get("platform"))
         gift_id = _require_gift_id(request_body.get("gift_id"))
         status = request_body.get("status")
-        if not isinstance(status, str) or status not in CLAIM_STATUSES:
-            raise HTTPException(
-                status_code=400,
-                detail=f"status must be one of: {', '.join(_GIFT_RESULT_STATUSES)}",
-            )
         if status == "expired":
             raise HTTPException(
                 status_code=400,
                 detail="expired is not accepted via /gifts/result; catalog expiry is handled by sync",
+            )
+        if not isinstance(status, str) or status not in _GIFT_RESULT_STATUSES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"status must be one of: {', '.join(_GIFT_RESULT_STATUSES)}",
             )
         raw_error = request_body.get("error")
         error: str | None = None
@@ -766,13 +765,16 @@ def create_app(on_auth_success: Callable[[], None] | None = None) -> FastAPI:
                     detail="source must be one of: userscript, url, registration, result",
                 )
         now = utcnow_naive()
-        record = register_observed_gift(
-            platform=platform,
-            gift_id=gift_id,
-            url=url,
-            source=source,
-            now=now,
-        )
+        try:
+            record = register_observed_gift(
+                platform=platform,
+                gift_id=gift_id,
+                url=url,
+                source=source,
+                now=now,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
             "status": "ok",
             "account": resolved,

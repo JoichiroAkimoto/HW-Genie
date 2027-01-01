@@ -195,13 +195,13 @@ Unique constraint: `(account_id, boss, slot)`
 
 ### `web_gift`
 
-Web Gift リンクのカタログ。外部ソース（公式コミュニティ API / Solfors / levvvel / hw-simulator）または userscript の `/gifts/observe` から登録されます。主キーは `(platform, gift_id)`、`platform` は `web` / `facebook`（facebook は記録・識別のみで Web タブには配布しません）。
+Web Gift リンクのカタログ。外部ソース（公式コミュニティ API / Solfors / levvvel / hw-simulator）または userscript の `/gifts/observe` から登録されます。同期ソースは公式コミュニティ API の投稿で URL に `nx_source` マーカーを必須とし、補助ソース（levvvel / hw-simulator）の bare URL は `nx_source` 付きの公式 URL へ正規化します（既存クエリは保持し、単一の非空 `nx_source` のみを持つ URL は変更しません。空・空白のみの `nx_source` や重複マーカーは既定値または既存の非空マーカーに整理し、Facebook URL では `payload` 内の空・空白 `nx_source` を既定値へ置換し、`payload` に非空マーカーがあればトップレベルの重複マーカーを除去します。正規化後に URL 長上限（1024 文字）を超える場合は追加クエリを省略した最短の正規 URL にフォールバックします）。`/gifts/observe` は既存行を `nx_source` 無し URL でも更新し、未知の gift は URL（Facebook は `payload` 内）に `nx_source` マーカーがある場合のみ新規登録します（無い場合は 400）。主キーは `(platform, gift_id)`、`platform` は `web` / `facebook`（facebook は記録・識別のみで Web タブには配布しません）。
 
 | カラム | 型 | 制約 | 説明 |
 |--------|----|------|------|
 | `platform` | VARCHAR(16) | PK, NOT NULL | `web` / `facebook` |
 | `gift_id` | VARCHAR(128) | PK, NOT NULL | ギフト ID（URL の `gift_id`） |
-| `url` | VARCHAR(1024) | NOT NULL | 適用 URL（公式 API の `nx_source` を保持） |
+| `url` | VARCHAR(1024) | NOT NULL | 適用 URL（公式 API の `nx_source` を保持し、補助ソースの bare URL は正規化して `nx_source` を補完。正規化後に 1024 文字を超える場合は最短の正規 URL にフォールバック） |
 | `source` | VARCHAR(128) | NOT NULL | 寄与したソース名（カンマ区切り） |
 | `primary_source` | VARCHAR(64) | NOT NULL | 優先ソース（`community` / `solfors` / `levvvel` / `hw_simulator` / `observe`） |
 | `created_at` | DATETIME | | ソースの作成日時（UTC） |
@@ -213,7 +213,7 @@ Web Gift リンクのカタログ。外部ソース（公式コミュニティ A
 | `seen_at` | DATETIME | NOT NULL, INDEX | 最後にソースで確認した時刻（UTC）。retention の基準 |
 | `updated_at` | DATETIME | NOT NULL | 更新日時（UTC） |
 
-`HW_GIFT_KEEP_DAYS`（既定 7、0 で経過日数による削除を無効化）より古い `seen_at` の行は `core/web_gifts.py::prune_web_gifts` が別トランザクション・best-effort で物理削除します。期限切れ行は `HW_GIFT_KEEP_DAYS` に関わらず即時削除されます。`web_gift` 行を削除しても `web_gift_claim` は削除しません。
+`HW_GIFT_KEEP_DAYS`（既定 7、0 で経過日数による削除を無効化）より古い `seen_at` の行は `core/web_gifts.py::prune_web_gifts` が別トランザクション・best-effort で物理削除します。期限切れ行は `HW_GIFT_KEEP_DAYS` に関わらず即時削除されます。`web_gift` 行を削除しても `web_gift_claim` は削除しません。同期中の期限切れ削除・保護対象 gift の更新・保護対象 gift 判定用の `load_catalog` 読み出し・retention prune は best-effort で、失敗しても警告のみで同期を継続し exit 0 です。
 
 ---
 

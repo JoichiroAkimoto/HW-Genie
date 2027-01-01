@@ -192,6 +192,34 @@ def test_resolve_alias_by_player_ref_missing_and_ambiguous():
         SessionManager.resolve_alias_by_player_ref("Shared")
 
 
+def test_resolve_alias_by_player_ref_ignores_blank_alias_and_name_is_case_sensitive():
+    from hw_genie.core.database import Account, get_write_session_local
+    from hw_genie.core.session_manager import SessionManager
+
+    with get_write_session_local()() as db:
+        db.add(Account(player_id="p-blank", alias="   ", player_name="BlankAlias"))
+        db.add(Account(player_id="p-ok", alias=" Bob ", player_name="MixedCase"))
+        db.commit()
+
+    assert SessionManager.resolve_alias_by_player_ref("p-blank") is None
+    assert SessionManager.resolve_alias_by_player_ref("BlankAlias") is None
+    assert SessionManager.resolve_alias_by_player_ref("p-ok") == "Bob"
+    assert SessionManager.resolve_alias_by_player_ref("MixedCase") == "Bob"
+    assert SessionManager.resolve_alias_by_player_ref("mixedcase") is None
+
+
+def test_resolve_alias_by_player_ref_falls_back_to_player_name_when_player_id_alias_is_blank():
+    from hw_genie.core.database import Account, get_write_session_local
+    from hw_genie.core.session_manager import SessionManager
+
+    with get_write_session_local()() as db:
+        db.add(Account(player_id="p-fallback", alias="  \t ", player_name="Other"))
+        db.add(Account(player_id="other-id", alias=" Carol ", player_name="p-fallback"))
+        db.commit()
+
+    assert SessionManager.resolve_alias_by_player_ref("p-fallback") == "Carol"
+
+
 # --- Account.update_from_dict (player_name の strip) ---
 
 

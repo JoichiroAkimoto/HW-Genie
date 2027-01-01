@@ -941,6 +941,36 @@ class TestWebGifts:
         )
         assert ghost.status_code == 404
 
+    def test_observe_rejects_unknown_gift_without_nx_source_but_updates_existing(self, client):
+        self._register()
+        rejected = client.post(
+            "/gifts/observe",
+            json={
+                "account": "Alice",
+                "gift_id": "G1",
+                "url": "https://www.hero-wars.com/?gift_id=G1",
+                "source": "url",
+            },
+        )
+        assert rejected.status_code == 400
+        assert "nx_source" in rejected.json()["detail"]
+        from hw_genie.core.database import WebGift, get_session_local
+
+        with get_session_local()() as db:
+            assert db.get(WebGift, ("web", "G1")) is None
+
+        self._add_gift("G1")
+        updated = client.post(
+            "/gifts/observe",
+            json={
+                "account": "Alice",
+                "gift_id": "G1",
+                "url": "https://www.hero-wars.com/?gift_id=G1",
+                "source": "url",
+            },
+        )
+        assert updated.status_code == 200, updated.text
+
     @pytest.mark.parametrize(
         "method,path,payload",
         [
@@ -1101,7 +1131,7 @@ class TestWebGifts:
             json={
                 "account": "Alice",
                 "gift_id": "FB1",
-                "url": "https://www.facebook.com/?gift_id=FB1",
+                "url": "https://www.facebook.com/?nx_source=group_posting&gift_id=FB1",
                 "platform": "facebook",
             },
         )
@@ -1112,7 +1142,54 @@ class TestWebGifts:
         with get_session_local()() as db:
             row = db.get(WebGift, ("facebook", "FB1"))
             assert row is not None
-            assert row.url == "https://www.facebook.com/?gift_id=FB1"
+            assert row.url == "https://www.facebook.com/?nx_source=group_posting&gift_id=FB1"
+
+    def test_observe_facebook_payload_requires_nx_source_for_unknown_gift(self, client):
+        import json as _json
+        import urllib.parse
+
+        self._register()
+
+        def fb_url(payload):
+            encoded = urllib.parse.quote(
+                _json.dumps(payload, separators=(",", ":")), safe=""
+            )
+            return (
+                "https://www.facebook.com/gaming/play/1701433570146040/"
+                f"?context_type=SOLO&source=fb_gg_url&payload={encoded}"
+            )
+
+        rejected = client.post(
+            "/gifts/observe",
+            json={
+                "account": "Alice",
+                "gift_id": "FB_NO_NX",
+                "platform": "facebook",
+                "url": fb_url({"gift_id": "FB_NO_NX"}),
+                "source": "userscript",
+            },
+        )
+        assert rejected.status_code == 400
+        assert "nx_source" in rejected.json()["detail"]
+        from hw_genie.core.database import WebGift, get_session_local
+
+        with get_session_local()() as db:
+            assert db.get(WebGift, ("facebook", "FB_NO_NX")) is None
+
+        accepted = client.post(
+            "/gifts/observe",
+            json={
+                "account": "Alice",
+                "gift_id": "FB_WITH_NX",
+                "platform": "facebook",
+                "url": fb_url(
+                    {"nx_source": "group_posting", "gift_id": "FB_WITH_NX"}
+                ),
+                "source": "userscript",
+            },
+        )
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json()["gift"]["gift_id"] == "FB_WITH_NX"
 
     def test_gifts_ambiguous_case_alias_is_409(self, client):
         self._register("Carol", "c1")
@@ -1229,7 +1306,7 @@ class TestWebGifts:
             json={
                 "account": "Alice",
                 "gift_id": "OBS_RYW",
-                "url": "https://www.hero-wars.com/?gift_id=OBS_RYW",
+                "url": "https://www.hero-wars.com/?nx_source=group_posting&gift_id=OBS_RYW",
                 "source": "userscript",
             },
         )
@@ -1326,7 +1403,7 @@ class TestWebGifts:
             json={
                 "account": "Alice",
                 "gift_id": "OBS_NONE",
-                "url": "https://www.hero-wars.com/?gift_id=OBS_NONE",
+                "url": "https://www.hero-wars.com/?nx_source=group_posting&gift_id=OBS_NONE",
                 "platform": None,
             },
         )
