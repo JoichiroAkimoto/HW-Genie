@@ -431,15 +431,17 @@ TURSO_AUTH_TOKEN=[your-token]
 
 `sync` はスキーマバージョン判定をスキップして実行されるため、他のコマンドが `SchemaVersionError` で fail closed している状態のうち、**権威値を確認できない／ローカルスナップショットが古い**場合の復旧手段として使えます。sync 成功後は通常のコマンドを再実行してください。保存値が `SCHEMA_VERSION` より新しすぎる場合はクライアントが古いため、sync では復旧せず HW-Genie の更新が必要です。
 
-スキーマ更新後に `TURSO_SYNC_ON_CONNECT=false`（`--no-sync`）を使うと、レプリカが `SCHEMA_VERSION` に追従できず **fail closed（`SchemaVersionError`、exit code 1）** になることがあります。その場合は先に `uv run hw-genie sync` でレプリカを最新化してください。`SCHEMA_VERSION` を下げた（ダウングレード）場合も通常起動は fail closed になりますが、`sync` 自体はバージョン判定をスキップして実行できるため、対象 DB の `schema_meta.version` を下げた後に `uv run hw-genie sync` を実行して復旧できます。レプリカ構成（`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL`）では**共有 DB（Turso）側**の版を下げてください（ローカルレプリカだけを下げても `sync` で戻ります）。ローカル専用 DB の場合は `data/hw_genie.db` を直接下げます。
+スキーマ更新後に `TURSO_SYNC_ON_CONNECT=false`（`--no-sync`）を使うと、レプリカが `SCHEMA_VERSION` に追従できず **fail closed（`SchemaVersionError`、exit code 1）** になることがあります。その場合は先に `uv run hw-genie sync` でレプリカを最新化してください。`SCHEMA_VERSION` を下げた（ダウングレード）場合も通常起動は fail closed になりますが、`sync` 自体はバージョン判定をスキップして実行できるため、対象 DB の `schema_meta.version` を下げた後に `uv run hw-genie sync` を実行して復旧できます。レプリカ構成（`TURSO_SYNC_URL` またはリモート URL 形式の `DATABASE_URL`）では**共有 DB（Turso）側**の版を下げてください（ローカル Turso Sync レプリカを stdlib `sqlite3` で直接編集せず、ローカルレプリカだけを下げても `sync` で戻ります）。plain local SQLite の場合は `data/hw_genie.db` を直接下げます。
 
-ローカル Turso Sync レプリカの WAL checkpoint が失敗し続け、pull が `unable to checkpoint synced portion of WAL` で恒久失敗する（stale replica）ことがあります。検知時は `hw-genie sync --rebuild` を案内する警告が出て、明示 `sync` では `✗ Sync failed: local Turso Sync replica is stale ... hw-genie sync --rebuild ...` が表示され exit code 1 になります。この場合は次のコマンドでローカルレプリカを再作成してください:
+ローカル Turso Sync レプリカの WAL checkpoint が失敗し続け、pull が `unable to checkpoint synced portion of WAL` で恒久失敗する（stale replica）ことがあります。また pyturso がローカルレプリカの b-tree / freelist 破損を検知すると、`freelist leaf page 13406 is in use by a b-tree`、`database disk image is malformed`、`2nd reference to page 13406`（例: `Tree 8 page 8 cell 0: 2nd reference to page 14096`）、`parent should have a rightmost pointer` などのエラー（corrupt replica）が発生します。どちらも検知時は `hw-genie sync --rebuild` を案内する警告が出てローカルキャッシュで継続するか失敗し、明示 `sync` では `✗ Sync failed: local Turso Sync replica is stale ...` または `✗ Sync failed: local Turso Sync replica appears corrupt ...` に `hw-genie sync --rebuild` の案内が付いて表示され exit code 1 になります。トップレベルまで到達した stale/corrupt エラーでも同じ復旧手順を表示して exit code 1 で終了します。ローカル Turso Sync レプリカの stale/corrupt の場合は次のコマンドでローカルレプリカを再作成してください:
 
 ```bash
 uv run hw-genie sync --rebuild
 ```
 
-`--rebuild` はローカル Turso Sync レプリカ（embedded replica のみ。隔離ライター/リモート用の `<stem>.write.db` / `<stem>.remote.db` も含む）とサイドカー（`-wal` / `-shm` / `-info` / `-changes` / `-wal-revert` 等）を衝突しない `*.stale-replica.bak` 名（既存と衝突する場合は `.bak.1`, `.bak.2` … の連番）へ退避し、エンジンキャッシュをリセットしてから空レプリカを Turso から再 bootstrap します。退避先のパスはコマンド出力に表示されます。plain local SQLite は対象外で、ファイルを退避・削除することはありません。`<path>-info.lock` はプロセス間ロック取得用で退避対象に含めません。実行前に auth-server や別 CLI などレプリカを使う他プロセスを停止してください。
+plain local SQLite の破損（`database disk image is malformed` 等）は `hw-genie sync --rebuild` の対象ではありません。バックアップから復元するか、DB ファイルを作り直してください。
+
+`--rebuild` はローカル Turso Sync レプリカ（embedded replica のみ。隔離ライター/リモート用の `<stem>.write.db` / `<stem>.remote.db` も含む）とサイドカー（`-wal` / `-shm` / `-info` / `-changes` / `-wal-revert` 等）を衝突しない `*.stale-replica.bak` 名へ退避し、エンジンキャッシュをリセットしてから空レプリカを Turso から再 bootstrap します。世代は `<source.name>.stale-replica.bak` を 0、`.1`, `.2` … を 1, 2 … として数えます。バックアップは各レプリカファイルごとに `mtime` が新しい順（同一 `mtime` は世代番号が大きい方、`stat` 失敗時は世代番号の降順にフォールバック）で `HW_SYNC_BACKUP_KEEP`（既定 3、0 以下で削除無効、不正値は 3）件だけを残し、古いバックアップを自動削除します。削除は best-effort で、`OSError` 時は警告を出して rebuild を継続します。対象は設定済みレプリカの正確なファイル名と世代パターンに一致するバックアップのみで、無関係なファイルやロックファイルは削除しません。退避先のパスはコマンド出力に表示されます。plain local SQLite は対象外で、ファイルを退避・削除することはありません。`<path>-info.lock` はプロセス間ロック取得用で退避対象に含めません。実行前に auth-server や別 CLI などレプリカを使う他プロセスを停止してください。古いバックアップを手動で整理する場合は、同じく他プロセスを停止してから `rm data/*.stale-replica.bak*` のように削除してください。
 
 #### 実行ログの確認
 
@@ -460,6 +462,9 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 - 自動同期 (`TURSO_SYNC_ON_CONNECT=true`、既定) では、レプリカ接続のたびに `pull()` をブロック実行し、commit のたびに `push()` を実行します。`false` にすると自動の pull/push を止めますが、明示 `hw-genie sync` は実行できます。
 - 書き込みの隔離 (`TURSO_WRITE_REMOTE=true`): ローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成で `TURSO_READ_REMOTE` が無効な場合のみ、`SessionRepository` の書き込み系メソッド（`update_config` 等）は読み取り用レプリカとは別の隔離ライターレプリカ（`<stem>.write.db`、例: `data/hw_genie.write.db`）を使い、commit のたびに push します。読み取りは引き続きローカルレプリカ（`TURSO_SYNC_ON_CONNECT` で最新化）を使用します。`TURSO_READ_REMOTE=true` 併用時およびリモート URL 形式の `DATABASE_URL` 構成では読み書きとも隔離レプリカ `<stem>.remote.db` を共有し、`TURSO_WRITE_REMOTE` は効果を持ちません（リモート URL では `TURSO_SYNC_URL` も無視されます）。`TURSO_WRITE_REMOTE` 未設定時は読み書きとも同じレプリカ経由で動作します。
 - WAL 競合の自動リトライ: 同一プロセス内では接続時 pull / commit 時 push と書き込みトランザクションが共有ロック（RLock）で直列化され、プロセス間の競合のみ指数バックオフ付きで自動リトライされます（非競合エラーは即時失敗）。頻発する場合は `TURSO_READ_REMOTE=true` の隔離レプリカ構成（`<stem>.remote.db` を使い、チェックアウトごとに pull、ホスト CLI のレプリカとは別ファイル）に切り替えることで構造的に回避できます。
+- ローカルレプリカを直接変更しない: ローカル Turso Sync レプリカを stdlib `sqlite3` で操作・変更（スキーマ修復やダウングレードを含む）しないでください。スキーマ修復やダウングレードは共有 Turso DB を `turso db shell hw-genie-db` で修正し、各端末で `hw-genie sync` を実行します。plain local SQLite は共有 Turso DB と別のローカル専用構成で、直接編集の対象は plain local SQLite のみです。ローカルレプリカの破損・stale からの復旧は `hw-genie sync --rebuild` を使います。参照時も書き込み・スキーマ変更は禁止で、他プロセスを停止してから行ってください。
+- 破損検知と `PRAGMA quick_check`: 起動ごとの `PRAGMA quick_check` は実行しません（全ページ走査のコストと、破損 b-tree に対するネイティブ側パニックのリスクを避けるため）。破損検知はエラー駆動です。設定済みの Turso Sync レプリカで stale/corrupt エラーを検知したら `hw-genie sync --rebuild` を案内し、plain local SQLite の破損ではバックアップから復元するか DB ファイルを作り直すよう案内します。
+- pyturso のバージョン方針: 依存制約は `>=0.9.0rc13,<0.10.0` です。現時点では `0.9.0rc13` を継続使用し、上流の 0.9.x 修正リリースと freelist / b-tree 破損の追跡（`tursodatabase/turso`）を確認して、整合性・回帰テストを検証したうえでアップグレードします。
 
 <details>
 <summary>実装メモ・パス解決の詳細（クリックで展開）</summary>
@@ -478,6 +483,7 @@ uv run hw-genie log show 42     # ID 指定で詳細（メタデータ + 出力�
 | `HWGENIE_TZ` | `UTC` | `auth --list` の `Last update` 列の表示タイムゾーン（IANA 名、例: `Asia/Tokyo`）。DB には常に UTC で保存され、表示時のみ変換されます。 |
 | `HW_LOG_KEEP_DAYS` | `7` | DB 上の実行ログ（`run_logs` テーブル）の保持日数。`hw-genie multi <mode>` 実行が記録のたびに古い行を削除します。`0` で削除を無効化。 |
 | `HW_GIFT_KEEP_DAYS` | `7` | Web Gift カタログ（`web_gift`）の保持日数。`0` で経過日数による削除を無効化、不正値は既定 7 にフォールバック。期限切れ行は同期時に即時物理削除します（`/gifts/result` は `expired` を受け付けません）。`web_gift_claim` は受取履歴として保持され、gift 行削除では削除しません。 |
+| `HW_SYNC_BACKUP_KEEP` | `3` | `sync --rebuild` がレプリカファイルごとに保持する `*.stale-replica.bak*` バックアップの件数。保持順は `mtime` が新しい順（同一 `mtime` は世代番号が大きい方、`stat` 失敗時は世代番号降順にフォールバック）。`0` 以下で自動削除を無効化、不正値は既定 3 にフォールバック。 |
 
 ### 認証方法
 

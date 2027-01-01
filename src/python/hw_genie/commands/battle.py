@@ -104,19 +104,28 @@ def _sync_replica_once() -> bool:
     """Sync the local Turso replica once (push then pull), warning on stderr when it fails.
 
     The lazy import of ``main`` avoids a module cycle. Quiet mode keeps stdout
-    JSON-clean for ``--json`` callers; this helper owns the failure message so
-    every terminal sync reports the same way.
+    JSON-clean for ``--json`` callers; ``_sync_replica`` reports masked failure
+    detail and recovery guidance to stderr and retains the masked failure
+    message per thread. This helper consumes that failure to avoid duplicate
+    output. When ``_sync_replica`` returns ``False`` without a recorded failure
+    message, this helper prints a generic warning on stderr; when a failure
+    message was recorded, it was already reported by ``_sync_replica`` itself.
     """
     try:
-        from hw_genie.main import _sync_replica
+        from hw_genie.main import _sync_replica, consume_sync_replica_failure
     except Exception as exc:  # pragma: no cover - main is normally loaded
         print(
             f"{Emojis.WARNING}replica sync unavailable ({exc}); run `hw-genie sync`.",
             file=sys.stderr,
         )
         return False
+    consume_sync_replica_failure()
     if _sync_replica(quiet=True):
         return True
+    failure = consume_sync_replica_failure()
+    if failure is not None:
+        # _sync_replica already printed the masked detail and recovery guidance.
+        return False
     print(
         f"{Emojis.WARNING}replica sync failed; the local snapshot may be stale "
         "until the next successful `hw-genie sync`",

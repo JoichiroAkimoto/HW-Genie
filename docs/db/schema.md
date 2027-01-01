@@ -47,7 +47,11 @@ select CAST(value AS INTEGER) from schema_meta where key='version';
 
 sync に失敗した場合、権威値が実際より古い可能性があります。レプリカ構成で同期が成立せずローカル値が現在の版と異なる場合、`init_db` は migration を実行せず `SchemaVersionError` で停止します（fail closed）。plain SQLite では従来どおりローカル migration を実行し、DDL は `IF NOT EXISTS` / 重複許容です。
 
-ローカル Turso Sync レプリカの WAL が `unable to checkpoint synced portion of WAL` や `frame_watermark ... is smaller than WAL backfill amount ...` で固まり pull が恒久失敗する（stale replica）場合、`hw-genie sync` では復旧できません。その場合は `hw-genie sync --rebuild` で embedded replica とサイドカーを `*.stale-replica.bak`（衝突時は `.bak.1`, `.bak.2` … の連番）へ退避し、空レプリカから再 bootstrap します（plain local SQLite は対象外）。`<path>-info.lock` はロック保持用で退避せず、実行前に他プロセスを停止してください。
+ローカル Turso Sync レプリカの WAL が `unable to checkpoint synced portion of WAL` や `frame_watermark ... is smaller than WAL backfill amount ...` で固まり pull が恒久失敗する（stale replica）場合、`hw-genie sync` では復旧できません。また pyturso がローカルレプリカの b-tree / freelist 破損を検知すると、`freelist leaf page 13406 is in use by a b-tree`、`database disk image is malformed`、`2nd reference to page 13406`（例: `Tree 8 page 8 cell 0: 2nd reference to page 14096`）、`parent should have a rightmost pointer` などのエラー（corrupt replica）が発生します。どちらも `hw-genie sync --rebuild` で embedded replica とサイドカーを `*.stale-replica.bak` へ退避し、空レプリカから再 bootstrap します（plain local SQLite は対象外）。明示 `sync` では stale/corrupt のエラーメッセージと `hw-genie sync --rebuild` の案内を表示して exit code 1 になり、接続時 pull や commit 時 push など best-effort 同期では警告を出してローカルキャッシュで継続します。plain local SQLite の破損は `hw-genie sync --rebuild` の対象ではなく、バックアップから復元するか DB ファイルを作り直します。`<path>-info.lock` はロック保持用で退避せず、実行前に他プロセスを停止してください。
+
+`--rebuild` のバックアップは `<source.name>.stale-replica.bak` を世代 0、`.1`, `.2` … を以降の世代として数え、設定済みの各レプリカファイルごとに `mtime` が新しい順（同一 `mtime` は世代番号が大きい方、`stat` 失敗時は世代番号の降順にフォールバック）で `HW_SYNC_BACKUP_KEEP`（既定 3、0 以下で削除無効、不正値は 3）件だけを残して古いものを自動削除します。削除は best-effort（`OSError` 時は警告して rebuild 継続）で、対象は設定済みレプリカの正確なファイル名と世代パターンに一致するファイルのみです。無関係なファイルや `<path>-info.lock` は削除しません。手動整理は他プロセスを停止してから `rm data/*.stale-replica.bak*` のように行います。
+
+ローカル Turso Sync レプリカを stdlib `sqlite3` で操作・変更（スキーマ修復やダウングレードを含む）してはいけません。スキーマ修復やダウングレードは共有 Turso DB を `turso db shell hw-genie-db` で修正し、各端末で `hw-genie sync` を実行します。stdlib `sqlite3` での直接編集は plain local SQLite のみに許可され、Turso Sync レプリカは対象外です。起動ごとの `PRAGMA quick_check` は実行しません（全ページ走査のコストと、破損 b-tree でのネイティブパニックのリスクを避けるため）。破損検知はエラー駆動です。設定済みの Turso Sync レプリカで stale/corrupt エラーを検知したら `hw-genie sync --rebuild` を案内し、plain local SQLite の破損ではバックアップから復元するか DB ファイルを作り直すよう案内します。pyturso の依存制約は `>=0.9.0rc13,<0.10.0` で、現時点では `0.9.0rc13` を継続使用します。上流 `tursodatabase/turso` の 0.9.x 修正リリースおよび freelist / b-tree 破損の追跡を確認し、整合性・回帰テストを検証したうえでアップグレードします。
 
 `hw-genie sync` で復旧できるのは、**権威値を確認できない／ローカルが古い**場合です（ネットワーク回復後に再起動）。保存値が `SCHEMA_VERSION` より**新しすぎる**場合はクライアント側が古いので、sync では直らず **HW-Genie の更新が必要**です。
 
@@ -55,12 +59,12 @@ sync に失敗した場合、権威値が実際より古い可能性がありま
 
 保証範囲は構成で異なります。read/write が同一のローカルレプリカなら「バージョン書き込み→同一ファイルへの反映と commit 時 push」まで、`TURSO_WRITE_REMOTE=true` の隔離ライターレプリカ構成なら「ライターへの書き込みと commit 時 push→読み取りレプリカの post-sync pull」までを `init_db` が行い、post-sync の失敗は `SchemaVersionError` にします。`--no-sync` または同期失敗時にレプリカが現在の版でなければ migration を実行せず fail closed です（次回 `hw-genie sync` 後に再起動してください）。plain SQLite のみの構成ではローカル migration がそのまま適用されます。
 
-ダウングレードは非対応です。`SCHEMA_VERSION` を下げると、保存値の方が新しいため通常の起動は `SchemaVersionError` で止まります。`hw-genie sync` は**バージョン判定をスキップして実行できる**ため、復旧手順はこれを前提にします。共有 DB は `turso db shell hw-genie-db`、ローカル専用 DB は `sqlite3 data/hw_genie.db` で `schema_meta` の `version` を下げ、その後 `hw-genie sync` を実行してから起動し直してください（共有 DB を直さずローカルレプリカだけを下げると、sync で新しい値に戻ります）。sync は「確認不能／古いローカル」の復旧手段であり、保存値が新しすぎる場合はクライアント更新が必要です。
+ダウングレードは非対応です。`SCHEMA_VERSION` を下げると、保存値の方が新しいため通常の起動は `SchemaVersionError` で止まります。`hw-genie sync` は**バージョン判定をスキップして実行できる**ため、復旧手順はこれを前提にします。共有 DB は `turso db shell hw-genie-db`、plain local SQLite のみ `sqlite3 data/hw_genie.db` で `schema_meta` の `version` を下げ、その後 `hw-genie sync` を実行してから起動し直してください（Turso Sync レプリカは stdlib `sqlite3` で直接編集せず、共有 DB を修正します。共有 DB を直さずローカルレプリカだけを下げると、sync で新しい値に戻ります）。sync は「確認不能／古いローカル」の復旧手段であり、保存値が新しすぎる場合はクライアント更新が必要です。
 
 `schema_meta` が存在するのに `key` / `value` 列が無い、PRIMARY KEY が `key` 1列だけでない（複合 PK を含む）、`key` がテキスト系でも無型でもない（`INTEGER PRIMARY KEY` は rowid 別名で `datatype mismatch`、BLOB 等も不可）、`value` が数値として読めない型（BLOB）、または `key` / `value` 以外に `NOT NULL` かつデフォルト無しの列がある異常形は、毎起動 migration を繰り返す恒久ループや INSERT 失敗を避けるため、**`SchemaVersionError` で起動を止めます**（`value` は `CAST` で読むため INTEGER 等も有効です）。復旧手順:
 
 1. 該当 DB をリストアする。
-2. リストアできない場合は、異常な `schema_meta` を持つ DB で作り直す。共有 DB（レプリカ構成の Turso）は `turso db shell hw-genie-db`、プレーンなローカル DB は `sqlite3 data/hw_genie.db` で実行する（既存の版情報は失われるため、必要なら手動で `version` 行を再作成する）。
+2. リストアできない場合は、異常な `schema_meta` を持つ DB で作り直す。共有 DB（レプリカ構成の Turso）は `turso db shell hw-genie-db`、plain local SQLite のみ `sqlite3 data/hw_genie.db` で実行する（Turso Sync レプリカは stdlib `sqlite3` で編集せず共有 DB を直す。既存の版情報は失われるため、必要なら手動で `version` 行を再作成する）。
 
 ```sql
 DROP TABLE schema_meta;
@@ -69,7 +73,7 @@ CREATE TABLE schema_meta (key VARCHAR PRIMARY KEY NOT NULL, value VARCHAR NOT NU
 -- INSERT INTO schema_meta(key, value) VALUES('version', '3');
 ```
 
-共有 DB を直した場合は、各端末で `hw-genie sync` を実行してから起動し直してください。プレーンなローカル DB は作り直してから起動すれば、`init_db` が `schema_meta` と各テーブルを作成します（バックアップからリストアできる場合はそちらを優先してください）。
+共有 DB を直した場合は、各端末で `hw-genie sync` を実行してから起動し直してください。plain local SQLite は作り直してから起動すれば、`init_db` が `schema_meta` と各テーブルを作成します（バックアップからリストアできる場合はそちらを優先してください）。Turso Sync レプリカは `sqlite3` で修復・編集せず、共有 DB の修正と `hw-genie sync`、または破損・stale 時は `hw-genie sync --rebuild` で復旧してください。
 
 `key='version'` 行が無ければ、次回起動時の `init_db` が現在の `SCHEMA_VERSION` で作成します。
 

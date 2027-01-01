@@ -6,6 +6,7 @@ import random
 import re
 import signal
 import sqlite3
+import stat
 import threading
 import time
 import weakref
@@ -159,11 +160,117 @@ def is_stale_replica_error(exc: BaseException) -> bool:
     return any(pattern.search(msg) for pattern in _STALE_REPLICA_PATTERNS)
 
 
-class StaleReplicaError(RuntimeError):
-    """The local Turso Sync replica cannot checkpoint its WAL and is stale.
+# Corrupt local Turso Sync replica errors reported by pyturso / SQLite when the
+# b-tree or freelist metadata is damaged. The local replica cannot be repaired
+# in place; rebuild it from the remote with ``hw-genie sync --rebuild``.
+_CORRUPT_REPLICA_PATTERNS = (
+    re.compile(r"database disk image is malformed", re.IGNORECASE),
+    re.compile(
+        r"freelist (?:leaf|trunk) page \d+ is in use by a b-tree",
+        re.IGNORECASE,
+    ),
+    re.compile(r"2nd reference to page \d+", re.IGNORECASE),
+    re.compile(r"parent should have a rightmost pointer", re.IGNORECASE),
+)
+
+
+def is_corrupt_replica_error(exc: BaseException) -> bool:
+    """True when ``exc`` indicates a corrupt local Turso Sync replica."""
+    msg = str(exc)
+    return any(pattern.search(msg) for pattern in _CORRUPT_REPLICA_PATTERNS)
+
+
+class ReplicaRecoveryError(RuntimeError):
+    """Base for errors that require rebuilding the local Turso Sync replica.
 
     Recovery is to rebuild the local replica with ``hw-genie sync --rebuild``.
     """
+
+
+class StaleReplicaError(ReplicaRecoveryError):
+    """The local Turso Sync replica cannot checkpoint its WAL and is stale."""
+
+
+class CorruptReplicaError(ReplicaRecoveryError):
+    """The local Turso Sync replica is corrupt and cannot be used safely."""
+
+
+def _has_configured_sync_replica(
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """True when a Turso Sync replica is configured in the environment."""
+    if env is None:
+        ensure_env_loaded()
+        env = os.environ
+    try:
+        return bool(_configured_replica_paths(env))
+    except Exception:
+        return False
+
+
+_REPLICA_REBUILD_COMMAND = "hw-genie sync --rebuild"
+_REPLICA_REBUILD_GUIDANCE = (
+    f"Rebuild it with `{_REPLICA_REBUILD_COMMAND}`."
+)
+
+
+def replica_recovery_guidance(
+    exc: BaseException,
+    env: Mapping[str, str] | None = None,
+    *,
+    assume_replica: bool = False,
+) -> str | None:
+    """Return recovery guidance for stale/corrupt replica errors.
+
+    ``ReplicaRecoveryError`` always returns rebuild guidance. Marker-based
+    errors (raw driver/SQLAlchemy messages) also return rebuild guidance when
+    ``assume_replica`` is true or a Turso Sync replica is configured; corrupt
+    plain local SQLite gets restore-from-backup/recreate guidance without that
+    command. Returns ``None`` for unrelated errors.
+    """
+    if isinstance(exc, ReplicaRecoveryError):
+        return _REPLICA_REBUILD_GUIDANCE
+    corrupt = is_corrupt_replica_error(exc)
+    stale = is_stale_replica_error(exc)
+    if not corrupt and not stale:
+        return None
+    if assume_replica or _has_configured_sync_replica(env):
+        return _REPLICA_REBUILD_GUIDANCE
+    if corrupt:
+        return (
+            "Restore the database from a backup or recreate it "
+            "(plain local SQLite is not a Turso Sync replica)."
+        )
+    return None
+
+
+def append_replica_recovery_guidance(
+    message: str,
+    exc: BaseException,
+    *,
+    env: Mapping[str, str] | None = None,
+    assume_replica: bool = False,
+) -> str:
+    """Append recovery guidance when it (and its rebuild command) is absent.
+
+    Suppresses duplicate guidance when the full guidance is already in
+    ``message``, or when rebuild guidance contains ``hw-genie sync --rebuild``
+    and that command is already in ``message``. Plain-SQLite restore guidance
+    is still appended even if the message mentions the rebuild command.
+    """
+    guidance = replica_recovery_guidance(
+        exc, env=env, assume_replica=assume_replica
+    )
+    if guidance is None:
+        return message
+    if guidance in message or (
+        _REPLICA_REBUILD_COMMAND in guidance
+        and _REPLICA_REBUILD_COMMAND in message
+    ):
+        return message
+    if not message:
+        return guidance
+    return f"{message} {guidance}"
 
 
 @contextmanager
@@ -327,13 +434,23 @@ def _pull_best_effort(conn: Any, *, label: str) -> bool:
         _run_sync_method(conn, "pull")
     except _BEST_EFFORT_SYNC_ERRORS as exc:
         if is_stale_replica_error(exc):
-            logger.warning(
+            message = append_replica_recovery_guidance(
                 "Turso Sync replica is stale: pull() is blocked by a WAL "
-                "checkpoint error %s: %s; continuing with locally cached data. "
-                "Rebuild the local replica with `hw-genie sync --rebuild`.",
-                label,
+                f"checkpoint error {label}: {exc}; continuing with locally "
+                "cached data.",
                 exc,
+                assume_replica=True,
             )
+            logger.warning("%s", message)
+            return False
+        if is_corrupt_replica_error(exc):
+            message = append_replica_recovery_guidance(
+                "The local Turso Sync replica appears corrupt: pull() failed "
+                f"{label}: {exc}; continuing with locally cached data.",
+                exc,
+                assume_replica=True,
+            )
+            logger.warning("%s", message)
             return False
         logger.warning(
             "Turso replica pull() failed %s; continuing with locally cached data.",
@@ -355,7 +472,18 @@ def _push_after_commit(conn: Any) -> bool:
     """
     try:
         _run_sync_method(conn, "push", attempts=1)
-    except _BEST_EFFORT_SYNC_ERRORS:
+    except _BEST_EFFORT_SYNC_ERRORS as exc:
+        guidance = replica_recovery_guidance(exc, assume_replica=True)
+        if guidance is not None:
+            message = append_replica_recovery_guidance(
+                "Turso replica push() failed after commit: "
+                f"{exc}; local changes remain pending until the next "
+                "successful push.",
+                exc,
+                assume_replica=True,
+            )
+            logger.warning("%s", message)
+            return False
         logger.warning(
             "Turso replica push() failed after commit; local changes remain "
             "pending until the next successful push.",
@@ -369,7 +497,7 @@ def _unique_backup_path(path: Path, suffix: str = "pre-pyturso.bak") -> Path:
     """Return a non-existing sibling backup path for ``path``."""
     candidate = path.with_name(f"{path.name}.{suffix}")
     counter = 1
-    while candidate.exists():
+    while os.path.lexists(candidate):
         candidate = path.with_name(f"{path.name}.{suffix}.{counter}")
         counter += 1
     return candidate
@@ -2035,6 +2163,241 @@ def _dispose_runtime_engines() -> bool:
         return True
 
 
+_DEFAULT_SYNC_BACKUP_KEEP = 3
+
+
+def sync_backup_keep_count(env: Mapping[str, str] | None = None) -> int:
+    """Backup generations retained per replica file (``HW_SYNC_BACKUP_KEEP``).
+
+    Uses ``_DEFAULT_SYNC_BACKUP_KEEP`` when unset or invalid; 0 or negative
+    disables pruning. When ``env`` is None, ``.env`` is loaded and
+    ``os.environ`` is used.
+    """
+    if env is None:
+        ensure_env_loaded()
+        env = os.environ
+    try:
+        return int(
+            env.get("HW_SYNC_BACKUP_KEEP", str(_DEFAULT_SYNC_BACKUP_KEEP))
+        )
+    except (TypeError, ValueError):
+        return _DEFAULT_SYNC_BACKUP_KEEP
+
+
+def _configured_replica_paths(
+    env: Mapping[str, str] | None = None,
+) -> list[Path]:
+    """Return local paths of configured Turso Sync replica engines.
+
+    Reuses ``build_database_config`` / ``build_write_database_config`` to detect
+    embedded replicas (``sqlite+turso_sync``) without opening engines or
+    touching files. When ``env`` is None, ``.env`` is loaded and
+    ``os.environ`` is used.
+    """
+    if env is None:
+        ensure_env_loaded()
+        env = os.environ
+    replica_paths: list[Path] = []
+    for builder in (build_database_config, build_write_database_config):
+        db_url, _ = builder(env)
+        parsed = _parse_url_parts(db_url)
+        if parsed.scheme.lower() != "sqlite+turso_sync":
+            continue
+        path = _resolve_local_db_path(db_url)
+        if os.name != "nt":
+            raw_path = str(path)
+            if raw_path.startswith("//") and not raw_path.startswith("///"):
+                path = Path("/" + raw_path.lstrip("/"))
+        if path not in replica_paths:
+            replica_paths.append(path)
+    return replica_paths
+
+
+def _cached_directory_entries(
+    parent: Path, cache: dict[Path, list[Path] | None]
+) -> list[Path] | None:
+    """Return entries for ``parent``, scanning the directory at most once.
+
+    A missing directory (``FileNotFoundError``) is cached as an empty list.
+    Any other ``OSError`` (e.g. permission failure) logs a warning, caches
+    ``None``, and returns ``None``; callers must not treat that as an empty
+    directory. Both states are cached per parent so listing is attempted once.
+    """
+    if parent in cache:
+        return cache[parent]
+    try:
+        entries = list(parent.iterdir())
+    except FileNotFoundError:
+        cache[parent] = []
+        return cache[parent]
+    except OSError:
+        logger.warning(
+            "Failed to list replica backup directory %s.",
+            parent,
+            exc_info=True,
+        )
+        cache[parent] = None
+        return None
+    cache[parent] = entries
+    return entries
+
+
+def _stale_replica_backup_pattern(source: Path) -> re.Pattern[str]:
+    """Regex matching exact stale-replica backup names for ``source``."""
+    base_name = f"{source.name}.stale-replica.bak"
+    return re.compile(re.escape(base_name) + r"(?:\.([1-9][0-9]*))?")
+
+
+def _next_stale_replica_backup_path(
+    source: Path,
+    directory_entries: dict[Path, list[Path] | None] | None = None,
+) -> Path:
+    """Return the next monotonic generation backup path for ``source``.
+
+    Base ``<source.name>.stale-replica.bak`` is generation 0 and ``.1``, ``.2``
+    ... are later generations. Monotonic selection (``.<max_generation+1>``) is
+    used when the directory listing succeeds, then advances while
+    ``os.path.lexists`` reports the candidate taken (case-insensitive collision
+    or dangling symlink included) so an existing backup is never overwritten.
+    When listing fails, falls back to existence-based non-overwriting free-name
+    selection; the chosen generation may move backward in that fallback, but an
+    existing backup is never overwritten.
+    """
+    cache = {} if directory_entries is None else directory_entries
+    entries = _cached_directory_entries(source.parent, cache)
+    if entries is None:
+        return _unique_backup_path(source, "stale-replica.bak")
+    pattern = _stale_replica_backup_pattern(source)
+    max_generation: int | None = None
+    for child in entries:
+        match = pattern.fullmatch(child.name)
+        if match is None:
+            continue
+        generation = (
+            int(match.group(1)) if match.group(1) is not None else 0
+        )
+        if max_generation is None or generation > max_generation:
+            max_generation = generation
+    base_name = f"{source.name}.stale-replica.bak"
+    generation = 0 if max_generation is None else max_generation + 1
+    while True:
+        candidate = (
+            source.with_name(base_name)
+            if generation == 0
+            else source.with_name(f"{base_name}.{generation}")
+        )
+        if not os.path.lexists(candidate):
+            return candidate
+        generation += 1
+
+
+def _prune_stale_replica_backups(
+    replica_paths: Sequence[Path],
+    *,
+    keep: int,
+    protected: Iterable[Path] = (),
+    directory_entries: dict[Path, list[Path] | None] | None = None,
+) -> list[Path]:
+    """Prune old ``*.stale-replica.bak*`` backups for configured replica files.
+
+    Each configured replica path and ``_REPLICA_FILE_SUFFIXES`` source file has
+    its own generation sequence: ``<source.name>.stale-replica.bak`` is
+    generation 0 and ``.1`` / ``.2`` ... are later generations. ``keep`` newest
+    backups per source file are retained using file ``st_mtime_ns`` (ties
+    broken by higher generation); if any stat fails for a source group that
+    group falls back to generation order. ``keep <= 0`` disables pruning. Only
+    exact backup names for the configured sources are considered (no unrelated
+    files or lock files). Paths in ``protected`` (newly created backups) are
+    never deleted. Deletion is best-effort: an ``OSError`` is logged and
+    pruning continues.
+    """
+    if keep <= 0:
+        return []
+    cache = {} if directory_entries is None else directory_entries
+    protected_set = set(protected)
+    pruned: list[Path] = []
+    for path in replica_paths:
+        for suffix in _REPLICA_FILE_SUFFIXES:
+            source = Path(f"{path}{suffix}")
+            pattern = _stale_replica_backup_pattern(source)
+            source_entries = _cached_directory_entries(source.parent, cache)
+            if source_entries is None:
+                continue
+            entries: list[tuple[int, Path]] = []
+            for child in source_entries:
+                match = pattern.fullmatch(child.name)
+                if match is None:
+                    continue
+                generation = (
+                    int(match.group(1)) if match.group(1) is not None else 0
+                )
+                entries.append((generation, child))
+            if not entries:
+                continue
+            try:
+                with_mtime: list[tuple[int, int, Path]] = []
+                for generation, child in entries:
+                    file_stat = child.stat()
+                    if not stat.S_ISREG(file_stat.st_mode):
+                        continue
+                    with_mtime.append(
+                        (file_stat.st_mtime_ns, generation, child)
+                    )
+                ordered = [
+                    child
+                    for _mtime, _generation, child in sorted(
+                        with_mtime,
+                        key=lambda item: (item[0], item[1]),
+                        reverse=True,
+                    )
+                ]
+            except OSError:
+                fallback = [
+                    (generation, child)
+                    for generation, child in entries
+                    if os.path.isfile(child)
+                ]
+                ordered = [
+                    child
+                    for _generation, child in sorted(
+                        fallback, key=lambda item: item[0], reverse=True
+                    )
+                ]
+            if len(ordered) <= keep:
+                continue
+            kept = set(ordered[:keep])
+            kept |= {child for child in ordered if child in protected_set}
+            if len(kept) > keep:
+                for child in reversed(ordered):
+                    if len(kept) <= keep:
+                        break
+                    if child in protected_set:
+                        continue
+                    if child in kept:
+                        kept.remove(child)
+            for child in ordered:
+                if child in kept:
+                    continue
+                try:
+                    child.unlink()
+                except OSError:
+                    logger.warning(
+                        "Failed to prune old replica backup %s; leaving it in "
+                        "place.",
+                        child,
+                        exc_info=True,
+                    )
+                    continue
+                logger.info(
+                    "Pruned old replica backup %s (retaining up to %d "
+                    "generations per source file).",
+                    child,
+                    keep,
+                )
+                pruned.append(child)
+    return pruned
+
+
 def rebuild_local_replica(
     env: Mapping[str, str] | None = None,
 ) -> list[tuple[Path, Path]]:
@@ -2054,19 +2417,7 @@ def rebuild_local_replica(
     if env is None:
         ensure_env_loaded()
         env = os.environ
-    replica_paths: list[Path] = []
-    for builder in (build_database_config, build_write_database_config):
-        db_url, _ = builder(env)
-        parsed = _parse_url_parts(db_url)
-        if parsed.scheme.lower() != "sqlite+turso_sync":
-            continue
-        path = _resolve_local_db_path(db_url)
-        if os.name != "nt":
-            raw_path = str(path)
-            if raw_path.startswith("//") and not raw_path.startswith("///"):
-                path = Path("/" + raw_path.lstrip("/"))
-        if path not in replica_paths:
-            replica_paths.append(path)
+    replica_paths = _configured_replica_paths(env)
     if not replica_paths:
         raise ValueError(
             "no local Turso Sync replica is configured; --rebuild only "
@@ -2078,6 +2429,7 @@ def rebuild_local_replica(
             "refusing to rebuild the local replica"
         )
     moved: list[tuple[Path, Path]] = []
+    keep = sync_backup_keep_count(env)
     with _wal_io_lock:
         # Serialise with other processes via each replica's ``<path>-info.lock``
         # (the lock file itself is not in ``_REPLICA_FILE_SUFFIXES`` and is
@@ -2092,12 +2444,15 @@ def rebuild_local_replica(
                     "background Turso replica sync thread did not stop; "
                     "refusing to rebuild the local replica"
                 )
+            directory_entries: dict[Path, list[Path] | None] = {}
             for path in replica_paths:
                 for suffix in _REPLICA_FILE_SUFFIXES:
                     source = Path(f"{path}{suffix}")
                     if not source.exists():
                         continue
-                    backup = _unique_backup_path(source, "stale-replica.bak")
+                    backup = _next_stale_replica_backup_path(
+                        source, directory_entries
+                    )
                     try:
                         source.replace(backup)
                     except FileNotFoundError:
@@ -2116,6 +2471,15 @@ def rebuild_local_replica(
                                 )
                         raise
                     moved.append((source, backup))
+                    cached_parent = directory_entries.get(backup.parent)
+                    if cached_parent is not None:
+                        cached_parent.append(backup)
+            _prune_stale_replica_backups(
+                replica_paths,
+                keep=keep,
+                protected=[backup for _source, backup in moved],
+                directory_entries=directory_entries,
+            )
     return moved
 
 
@@ -3046,13 +3410,24 @@ def sync_engine_once(
         )
     except Exception as exc:
         if is_stale_replica_error(exc):
-            message = (
+            message = append_replica_recovery_guidance(
                 "local Turso Sync replica is stale: its WAL cannot be "
-                f"checkpointed ({exc}). Rebuild the local replica with "
-                "`hw-genie sync --rebuild`."
+                f"checkpointed ({exc}).",
+                exc,
+                assume_replica=True,
             )
             if raise_errors:
                 raise StaleReplicaError(message) from exc
+            logger.warning("%s", message)
+            return False
+        if is_corrupt_replica_error(exc):
+            message = append_replica_recovery_guidance(
+                f"local Turso Sync replica appears corrupt ({exc}).",
+                exc,
+                assume_replica=True,
+            )
+            if raise_errors:
+                raise CorruptReplicaError(message) from exc
             logger.warning("%s", message)
             return False
         if raise_errors:
@@ -3097,13 +3472,24 @@ def pull_engine_once(
         )
     except Exception as exc:
         if is_stale_replica_error(exc):
-            message = (
+            message = append_replica_recovery_guidance(
                 "local Turso Sync replica is stale: its WAL cannot be "
-                f"checkpointed ({exc}). Rebuild the local replica with "
-                "`hw-genie sync --rebuild`."
+                f"checkpointed ({exc}).",
+                exc,
+                assume_replica=True,
             )
             if raise_errors:
                 raise StaleReplicaError(message) from exc
+            logger.warning("%s", message)
+            return False
+        if is_corrupt_replica_error(exc):
+            message = append_replica_recovery_guidance(
+                f"local Turso Sync replica appears corrupt ({exc}).",
+                exc,
+                assume_replica=True,
+            )
+            if raise_errors:
+                raise CorruptReplicaError(message) from exc
             logger.warning("%s", message)
             return False
         if raise_errors:

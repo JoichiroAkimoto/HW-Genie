@@ -40,6 +40,8 @@ Turso Cloud (hw-genie-db)  ←→  ローカルレプリカ
 
 **確認対象のローカル DB ファイル**: 既定のレプリカは `data/hw_genie.db`。リモート URL 形式の `DATABASE_URL` または `TURSO_READ_REMOTE=true` の隔離レプリカは一般には `<stem>.remote.db`（既定の `hw_genie.db` の場合は `data/hw_genie.remote.db`）です（両構成では読み書きとも同じ `remote.db` を共有し、`TURSO_WRITE_REMOTE` は効果を持ちません。リモート URL では `TURSO_SYNC_URL` も無視されます）。`TURSO_WRITE_REMOTE=true` の隔離ライターレプリカは、ローカル `DATABASE_URL` + `TURSO_SYNC_URL` かつ `TURSO_READ_REMOTE` 無効時のみ一般には `<stem>.write.db`（既定の `hw_genie.db` の場合は `data/hw_genie.write.db`）です。`sqlite3` で見る対象を設定に合わせて選んでください（カスタム `DATABASE_URL` の場合は `<stem>` を読み替えてください）:
 
+> **警告**: Turso Sync レプリカを stdlib `sqlite3` で書き込み・変更（`UPDATE` / `DELETE` / DDL / `PRAGMA` によるスキーマ変更や修復・ダウングレードを含む）しないでください。pyturso の同期 WAL 状態と競合してレプリカを破損・stale にします。共有 DB のスキーマ修復は `turso db shell hw-genie-db` で行い、各端末で `uv run hw-genie sync` を実行します。ローカル Turso Sync レプリカの破損・stale からの復旧は `uv run hw-genie sync --rebuild` を使います。`sqlite3` は読み取り専用の確認手段としてのみ使い、他プロセスがレプリカを使用していないときに実行してください（plain local SQLite だけは直接編集の対象です）。
+
 ```bash
 # 同期してから（Turso Sync レプリカ engine が無ければ何もせず終了）
 uv run hw-genie sync
@@ -48,7 +50,7 @@ uv run hw-genie sync
 # （カスタム DATABASE_URL の場合は <stem>.remote.db に読み替える）
 DB=data/hw_genie.db
 
-# sqlite3 で参照
+# sqlite3 で参照（読み取りのみ。書き込み・スキーマ変更は禁止）
 sqlite3 "$DB" "SELECT * FROM accounts;"
 sqlite3 "$DB" ".tables"
 sqlite3 "$DB" ".schema accounts"
@@ -71,7 +73,9 @@ turso db shell hw-genie-db "SELECT * FROM account_configs WHERE account_id = 1;"
 
 `schema_meta` の `version` は上記「1.」の `hw-genie sync` でローカルへ取り込みます。`hw-genie sync` は明示同期（非空レプリカは `push()`→`pull()`、空/未作成レプリカは bootstrap の `pull()`→`push()`）を実行し、失敗すると exit code 1 で終了します（接続時 pull の成否に依存しません）。またバージョン判定をスキップして実行されるため、他のコマンドが `SchemaVersionError` で fail closed している状態のうち、**権威値を確認できない／ローカルが古い**場合に限り復旧に使えます（保存値が新しすぎる場合はクライアント更新が必要です）。
 
-ローカル Turso Sync レプリカの pull が `unable to checkpoint synced portion of WAL` や `frame_watermark ... is smaller than WAL backfill amount ...` で恒久失敗する（stale replica）場合は、`hw-genie sync --rebuild` で embedded replica とサイドカーを `*.stale-replica.bak`（衝突時は `.bak.1`, `.bak.2` … の連番）へ退避し、空レプリカから再 bootstrap します（plain local SQLite は対象外。バックアップ先は出力に表示されます。`<path>-info.lock` は退避対象外なので、実行前に他プロセスを停止してください）。
+ローカル Turso Sync レプリカの pull が `unable to checkpoint synced portion of WAL` や `frame_watermark ... is smaller than WAL backfill amount ...` で恒久失敗する（stale replica）場合、または pyturso が b-tree / freelist 破損（`database disk image is malformed`、`freelist leaf page 13406 is in use by a b-tree`、`2nd reference to page 13406`、`parent should have a rightmost pointer` 等。corrupt replica）を検知した場合は、`hw-genie sync --rebuild` で embedded replica とサイドカーを `*.stale-replica.bak` へ退避し、空レプリカから再 bootstrap します（plain local SQLite は対象外。バックアップ先は出力に表示されます。`<path>-info.lock` は退避対象外なので、実行前に他プロセスを停止してください）。
+
+`--rebuild` のバックアップは `<source.name>.stale-replica.bak` を世代 0、`.1`, `.2` … を以降の世代として、設定済みレプリカファイルごとに `HW_SYNC_BACKUP_KEEP`（既定 3、0 以下で削除無効、不正値は 3）件だけを残し、古いものを best-effort で自動削除します（保持順は `mtime` が新しい順、同一 `mtime` は世代番号が大きい方、`stat` 失敗時は世代番号降順。削除失敗時は警告して rebuild 継続）。無関係なファイルやロックファイルは削除しません。手動で古いバックアップを整理する場合は、他プロセスを停止してから `rm data/*.stale-replica.bak*` のように削除します。破損検知はエラー駆動で、起動ごとの `PRAGMA quick_check` は実行しません（走査コストと破損 b-tree でのネイティブパニック回避のため）。pyturso は `>=0.9.0rc13,<0.10.0` 制約で `0.9.0rc13` を継続使用し、上流 0.9.x 修正と整合性・回帰テストを確認してから更新します。
 
 ```bash
 # ローカルスナップショットのバージョン（隔離レプリカ構成では DB=data/hw_genie.remote.db。
@@ -108,7 +112,7 @@ uv run hw-genie sync
 #           ※ カスタム DATABASE_URL の場合は <stem> を読み替える
 DB=data/hw_genie.db
 
-# 2. スキーマ確認
+# 2. スキーマ確認（参照のみ。Turso Sync レプリカへの書き込み・スキーマ変更は禁止）
 sqlite3 "$DB" ".schema"
 
 # 3. データ確認
@@ -122,6 +126,6 @@ sqlite3 "$DB" "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='version
 `schema_meta` の行が無い、または `schema_meta` テーブル自体が `.tables` に出ない場合は、sync が未了（`--no-sync` や sync 失敗を含む）か、隔離ライターレプリカ構成（`TURSO_WRITE_REMOTE=true`）で読み取りレプリカへの反映がまだ済んでいない可能性があります。
 まず `uv run hw-genie sync` でレプリカを最新化してください（`sync` はバージョン判定をスキップするため、他のコマンドが `SchemaVersionError` で fail closed していても実行できます）。その後、任意の `hw-genie` コマンド（例: `uv run hw-genie auth --list`）で `init_db` を通します。
 
-この SQL はローカルスナップショットの値です。他端末の更新を見るには先に `hw-genie sync` を実行してください。
+この SQL はローカルスナップショットの値です。他端末の更新を見るには先に `hw-genie sync` を実行してください。Turso Sync レプリカの修復・スキーマ変更は `turso db shell hw-genie-db` と `hw-genie sync`、破損・stale 時は `hw-genie sync --rebuild` を使い、stdlib `sqlite3` で書き換えないでください。
 
 スキーマ（テーブル・カラム・索引）を変更した場合は、`src/python/hw_genie/core/database.py` の `SCHEMA_VERSION` を +1 してください。一致したままにするとマイグレーションがスキップされ、既存 DB に変更が適用されません（[docs/db/schema.md](../../../docs/db/schema.md#スキーマバージョン)）。

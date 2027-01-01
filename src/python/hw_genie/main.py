@@ -11,6 +11,7 @@ import shutil
 import signal
 import sys
 import textwrap
+import threading
 import json
 from contextlib import contextmanager
 from functools import partial
@@ -2136,19 +2137,37 @@ def cmd_daily(args: argparse.Namespace) -> None:
     )
 
 
+_sync_failure_state = threading.local()
+
+
+def consume_sync_replica_failure() -> str | None:
+    """Return and clear the last masked ``_sync_replica`` failure message."""
+    failure = getattr(_sync_failure_state, "last_failure", None)
+    _sync_failure_state.last_failure = None
+    return failure if isinstance(failure, str) else None
+
+
 def _sync_replica(quiet: bool = False) -> bool:
     """Sync the local Turso replica with the remote cloud database.
 
-    Never raises or calls ``sys.exit``: returns ``True`` when a replica was
-    synced (or the engine has nothing to sync) and ``False`` when the replica
-    sync failed. ``quiet`` suppresses both the success line and the failure
-    message, so the caller that owns the output (``commands/battle.py``'s
-    ``_sync_replica_once``, which wraps the deferred terminal sync of
-    ``battle import`` / ``battle import-hwa`` with ``--no-sync``) can keep
-    stdout JSON-clean and report the failure itself on stderr.
+    Returns ``True`` when a replica was synced (or the engine has nothing to
+    sync) and ``False`` when sync processing failed. Failures during sync
+    processing are reported to stderr (stdout stays clean) with the masked
+    exception detail passed through ``append_replica_recovery_guidance`` using
+    sync-context replica assumptions, so stale/corrupt errors include
+    ``hw-genie sync --rebuild`` guidance. Failures in imports or
+    ``ensure_env_loaded()`` propagate as exceptions before the sync try block.
+    ``quiet`` suppresses only success/status stdout lines, so callers such as
+    ``commands/battle.py``'s ``_sync_replica_once`` keep stdout JSON-clean. The
+    last masked failure message is retained per thread as a string (raw
+    exceptions and tokens are never stored) and cleared at the very start of
+    each call before imports/env loading; ``consume_sync_replica_failure``
+    retrieves and clears it.
     """
+    _sync_failure_state.last_failure = None
     from hw_genie.core.database import (
         _remote_url_from_database_url,
+        append_replica_recovery_guidance,
         ensure_env_loaded,
         mask_sensitive,
     )
@@ -2187,11 +2206,13 @@ def _sync_replica(quiet: bool = False) -> bool:
             label = mask_sensitive(source)
             suffix = f" ({label})" if label else ""
     except Exception as e:
-        if not quiet:
-            print(
-                f"✗ Sync failed: {mask_sensitive(str(e))}",
-                file=sys.stderr,
-            )
+        message = append_replica_recovery_guidance(
+            f"✗ Sync failed: {mask_sensitive(str(e))}",
+            e,
+            assume_replica=True,
+        )
+        _sync_failure_state.last_failure = message
+        print(message, file=sys.stderr)
         return False
 
     if not synced:
@@ -2216,7 +2237,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
                 f"replica rebuild failed: {mask_sensitive(str(e))}"
             ) from e
         if moved:
-            print(f"✓ Moved {len(moved)} stale replica file(s) to backup:")
+            print(f"✓ Moved {len(moved)} replica file(s) to backup:")
             for source, backup in moved:
                 print(f"  {source} -> {backup}")
         else:
@@ -6273,12 +6294,12 @@ def _build_parser() -> argparse.ArgumentParser:
         subparsers,
         "sync",
         help="Sync local Turso replica with cloud",
-        description='Sync the local Turso replica with the cloud database.\nRun this when the replica is behind the client SCHEMA_VERSION.\n--rebuild backs up and resets a stale embedded replica before syncing.',
+        description='Sync the local Turso replica with the cloud database.\nRun this when the replica is behind the client SCHEMA_VERSION.\n--rebuild backs up and recreates a stale or corrupt embedded replica before syncing and prunes old backups according to backup retention.',
     )
     p_sync.add_argument(
         "--rebuild",
         action="store_true",
-        help="Back up the local Turso Sync replica and sidecars, reset caches, and bootstrap a fresh replica before syncing (plain SQLite is never touched)",
+        help="Back up the local Turso Sync replica and sidecars, prune old backups per HW_SYNC_BACKUP_KEEP, reset caches, and bootstrap a fresh replica before syncing (plain SQLite is never touched)",
     )
     _add_common_options(p_sync, account=False)
     p_sync.set_defaults(func=cmd_sync)
@@ -6962,7 +6983,13 @@ def main(argv: Iterable[str] | None = None) -> None:
     from hw_genie.core.battle_log import BattleLogError
     from hw_genie.commands.challenge import ChallengeError
     from hw_genie.core.client import HWAuthError
-    from hw_genie.core.database import SchemaVersionError, init_db
+    from hw_genie.core.database import (
+        ReplicaRecoveryError,
+        SchemaVersionError,
+        append_replica_recovery_guidance,
+        init_db,
+        replica_recovery_guidance,
+    )
     from hw_genie.core.library import LibraryError
 
     setup_logging(getattr(args, "debug", False), quiet=getattr(args, "quiet", False))
@@ -7022,11 +7049,25 @@ def main(argv: Iterable[str] | None = None) -> None:
             file=sys.stderr,
         )
         sys.exit(1)
+    except ReplicaRecoveryError as e:
+        print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
+        guidance = replica_recovery_guidance(e)
+        if guidance is not None and append_replica_recovery_guidance(
+            str(e), e
+        ) != str(e):
+            print(f"  • {guidance}", file=sys.stderr)
+        sys.exit(1)
     except KeyboardInterrupt:
         print("\nInterrupted (Ctrl+C).", file=sys.stderr)
         sys.exit(130)
     except Exception as e:
-        print(f"\n{Emojis.ERROR}Unexpected Error: {e}", file=sys.stderr)
+        guidance = replica_recovery_guidance(e)
+        if guidance is not None:
+            print(f"\n{Emojis.ERROR}{e}", file=sys.stderr)
+            if append_replica_recovery_guidance(str(e), e) != str(e):
+                print(f"  • {guidance}", file=sys.stderr)
+        else:
+            print(f"\n{Emojis.ERROR}Unexpected Error: {e}", file=sys.stderr)
         sys.exit(1)
 
 

@@ -2281,12 +2281,14 @@ examples:
 usage: hw-genie sync [-h] [--rebuild] [--debug] [--quiet]
 
 Sync the local Turso replica with the cloud database. Run this when the replica is behind the client
-SCHEMA_VERSION. --rebuild backs up and resets a stale embedded replica before syncing.
+SCHEMA_VERSION. --rebuild backs up and recreates a stale or corrupt embedded replica before syncing
+and prunes old backups according to backup retention.
 
 options:
   -h, --help  show this help message and exit
-  --rebuild   Back up the local Turso Sync replica and sidecars, reset caches, and bootstrap a fresh
-              replica before syncing (plain SQLite is never touched)
+  --rebuild   Back up the local Turso Sync replica and sidecars, prune old backups per
+              HW_SYNC_BACKUP_KEEP, reset caches, and bootstrap a fresh replica before syncing (plain
+              SQLite is never touched)
 
 common options:
   --debug     Enable debug logging
