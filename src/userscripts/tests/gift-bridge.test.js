@@ -1796,6 +1796,56 @@ test("default panel renders gift id, remaining, expiry and reward", async () => 
   });
 });
 
+test("openGift refreshes only when beginGiftClaim succeeds", async () => {
+  const local = memoryStorage({ ...boundPlayer("Alice") });
+  const session = memoryStorage();
+  let openFn = null;
+  let renders = 0;
+  const controller = installGiftBridge({
+    authServerUrl: "http://127.0.0.1:8765",
+    now: () => NOW_MS,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ gifts: [validGift()] }),
+    }),
+    local,
+    session,
+    document: { visibilityState: "visible" },
+    location: null,
+    navigate: () => {},
+    renderPanel: (_gifts, open) => {
+      renders += 1;
+      openFn = open;
+    },
+    log: () => {},
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    assert.strictEqual(renders, 1);
+    assert.ok(openFn);
+    writeActiveClaim(session, {
+      account: "Alice",
+      userId: "12345",
+      platform: "web",
+      gift_id: "OTHER",
+      url: "https://www.hero-wars.com/?nx_source=group_posting&gift_id=OTHER",
+      started_at: NOW_MS - 1000,
+      baseline: [],
+    });
+    openFn(validGift());
+    assert.strictEqual(renders, 1);
+    assert.strictEqual(readActiveClaim(session)?.gift_id, "OTHER");
+
+    clearActiveClaim(session);
+    openFn(validGift());
+    assert.strictEqual(renders, 2);
+    assert.strictEqual(readActiveClaim(session)?.gift_id, "G1");
+  } finally {
+    controller.stop();
+  }
+});
+
 test("periodic timer pulls when visible and clears on stop", async () => {
   const local = memoryStorage({ ...boundPlayer("Alice") });
   const session = memoryStorage();

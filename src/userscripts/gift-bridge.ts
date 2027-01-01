@@ -1841,13 +1841,13 @@ export function installGiftBridge(
   function openGift(gift: GiftLink): void {
     const account = resolveGiftAccount(local);
     if (!account) return;
-    beginGiftClaim(
+    const started = beginGiftClaim(
       gift,
       { local, session, now: nowFn, navigate, log: logFn },
       account,
       "manual",
     );
-    refreshPanel();
+    if (started) refreshPanel();
   }
 
   function adoptCurrentUrlGift(): void {

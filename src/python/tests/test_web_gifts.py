@@ -1423,10 +1423,10 @@ def test_auxiliary_replaces_blank_nx_source_without_duplicating():
     )
     parsed = {g.gift_id: g for g in parse_levvvel_html(html, now=NOW)}
     assert parsed["AUX_EMPTY"].url == (
-        "https://www.hero-wars.com/?gift_id=AUX_EMPTY&nx_source=group_posting"
+        "https://www.hero-wars.com/?nx_source=group_posting&gift_id=AUX_EMPTY"
     )
     assert parsed["AUX_SPACE"].url == (
-        "https://www.hero-wars.com/?gift_id=AUX_SPACE&extra=1&nx_source=group_posting"
+        "https://www.hero-wars.com/?nx_source=group_posting&gift_id=AUX_SPACE&extra=1"
     )
     assert parsed["AUX_KEEP"].url == (
         "https://www.hero-wars.com/?nx_source=group_posting_boxweb&gift_id=AUX_KEEP&extra=2"
@@ -1465,7 +1465,7 @@ def test_auxiliary_normalizes_duplicate_top_level_nx_source():
     parsed = parse_levvvel_html(html, now=NOW)
     assert len(parsed) == 1
     assert parsed[0].url == (
-        "https://www.hero-wars.com/?gift_id=AUX_DUP&nx_source=one"
+        "https://www.hero-wars.com/?nx_source=one&gift_id=AUX_DUP"
     )
 
 

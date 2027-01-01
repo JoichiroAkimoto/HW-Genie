@@ -864,6 +864,65 @@ test("request body capture rejects huge URLSearchParams without serializing them
   assert.strictEqual(xhr._sentBody, withinLimit);
 });
 
+test("URLSearchParams capture streams multibyte percent-encoded length without serializing oversized bodies", () => {
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+  const xhr = new XHRClass();
+
+  const hugeMultibyte = new URLSearchParams();
+  hugeMultibyte.append("x", "あ".repeat(25000));
+  let hugeToStringCalls = 0;
+  hugeMultibyte.toString = () => {
+    hugeToStringCalls += 1;
+    throw new Error("must not serialize oversized multibyte URLSearchParams");
+  };
+  xhr.open("POST", API_URL);
+  xhr.send(hugeMultibyte);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[0].body, null);
+  assert.strictEqual(hugeToStringCalls, 0);
+  assert.strictEqual(xhr._sentBody, hugeMultibyte);
+
+  const encodedCharsPerChar = 9;
+  const fitsCount = Math.floor(
+    (MAX_CAPTURED_REQUEST_BODY_BYTES - 2) / encodedCharsPerChar,
+  );
+  const within = new URLSearchParams();
+  within.append("x", "あ".repeat(fitsCount));
+  xhr.open("POST", API_URL);
+  xhr.send(within);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[1].body, within.toString());
+  assert.strictEqual(xhr._sentBody, within);
+
+  const overByOne = new URLSearchParams();
+  overByOne.append("x", "あ".repeat(fitsCount + 1));
+  let overToStringCalls = 0;
+  overByOne.toString = () => {
+    overToStringCalls += 1;
+    throw new Error("must not serialize URLSearchParams over byte limit");
+  };
+  xhr.open("POST", API_URL);
+  xhr.send(overByOne);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[2].body, null);
+  assert.strictEqual(overToStringCalls, 0);
+  assert.strictEqual(xhr._sentBody, overByOne);
+});
+
 test("request body byte limit counts UTF-8 bytes without TextEncoder", () => {
   const original = Object.getOwnPropertyDescriptor(globalThis, "TextEncoder");
   Object.defineProperty(globalThis, "TextEncoder", {
