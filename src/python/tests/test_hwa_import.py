@@ -1042,7 +1042,9 @@ def test_sync_replica_quiet_is_silent_on_success(monkeypatch, capsys):
     assert "Local replica synced" in capsys.readouterr().out
 
 
-def test_sync_replica_failure_is_stderr_only_when_not_quiet(monkeypatch, capsys):
+def test_sync_replica_quiet_failure_reports_masked_detail_on_stderr(
+    monkeypatch, capsys
+):
     from hw_genie import main as cli
     import hw_genie.core.database as database
 
@@ -1059,12 +1061,309 @@ def test_sync_replica_failure_is_stderr_only_when_not_quiet(monkeypatch, capsys)
     assert cli._sync_replica(quiet=True) is False
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == ""
+    assert "Sync failed" in captured.err
+    assert "remote down" in captured.err
 
     assert cli._sync_replica(quiet=False) is False
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "Sync failed" in captured.err
+    assert "remote down" in captured.err
+
+
+def test_sync_replica_failure_state_is_masked_cleared_and_thread_local(
+    monkeypatch, capsys
+):
+    import threading
+
+    from hw_genie import main as cli
+    import hw_genie.core.database as database
+
+    monkeypatch.setattr(database, "ensure_env_loaded", lambda: None)
+    engine = object()
+    monkeypatch.setattr(database, "get_engine", lambda: engine)
+    monkeypatch.setattr(database, "get_write_engine", lambda: engine)
+    state = {"fail": True}
+
+    def fake_sync(*args, **kwargs):
+        if state["fail"]:
+            raise RuntimeError(
+                "failed https://user:SECRET_USER@host.turso.io?auth_token=SECRET_QUERY"
+            )
+        return True
+
+    monkeypatch.setattr(database, "sync_engine_once", fake_sync)
+
+    assert cli._sync_replica(quiet=True) is False
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "SECRET_USER" not in captured.err
+    assert "SECRET_QUERY" not in captured.err
+    stored = getattr(cli._sync_failure_state, "last_failure", None)
+    assert isinstance(stored, str)
+    assert "SECRET" not in stored
+    consumed = cli.consume_sync_replica_failure()
+    assert isinstance(consumed, str)
+    assert "SECRET" not in consumed
+    assert "Sync failed" in consumed
+    assert cli.consume_sync_replica_failure() is None
+
+    assert cli._sync_replica(quiet=True) is False
+    seen_in_thread: list[object] = []
+
+    def worker():
+        seen_in_thread.append(cli.consume_sync_replica_failure())
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    assert seen_in_thread == [None]
+    assert cli.consume_sync_replica_failure() is not None
+
+    assert cli._sync_replica(quiet=True) is False
+    state["fail"] = False
+    assert cli._sync_replica(quiet=True) is True
+    assert cli.consume_sync_replica_failure() is None
+
+
+def test_sync_replica_clears_failure_state_before_ensure_env_loaded(monkeypatch):
+    from hw_genie import main as cli
+    import hw_genie.core.database as database
+
+    cli._sync_failure_state.last_failure = "previous failure"
+
+    def boom():
+        raise RuntimeError("env load failed")
+
+    monkeypatch.setattr(database, "ensure_env_loaded", boom)
+    with pytest.raises(RuntimeError, match="env load failed"):
+        cli._sync_replica(quiet=True)
+    assert getattr(cli._sync_failure_state, "last_failure", None) is None
+    assert cli.consume_sync_replica_failure() is None
+
+
+def test_sync_replica_existing_rebuild_command_not_duplicated(
+    monkeypatch, capsys
+):
+    from hw_genie import main as cli
+    import hw_genie.core.database as database
+
+    monkeypatch.setattr(database, "ensure_env_loaded", lambda: None)
+    engine = object()
+    monkeypatch.setattr(database, "get_engine", lambda: engine)
+    monkeypatch.setattr(database, "get_write_engine", lambda: engine)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError(
+            "database disk image is malformed; use hw-genie sync --rebuild manually"
+        )
+
+    monkeypatch.setattr(database, "sync_engine_once", boom)
+
+    assert cli._sync_replica(quiet=True) is False
+    captured = capsys.readouterr()
+    assert captured.err.count("hw-genie sync --rebuild") == 1
+    assert captured.err.count("Rebuild it with") == 0
+    assert "plain local SQLite" not in captured.err
+
+
+def test_sync_replica_real_sync_engine_corrupt_guidance_once(monkeypatch, capsys):
+    from sqlalchemy.engine.url import make_url
+
+    from hw_genie import main as cli
+    import hw_genie.core.database as database
+
+    class Raw:
+        @staticmethod
+        def push():
+            raise database.TursoError(
+                "freelist leaf page 13406 is in use by a b-tree"
+            )
+
+        @staticmethod
+        def pull():
+            raise database.TursoError(
+                "freelist leaf page 13406 is in use by a b-tree"
+            )
+
+    class Conn:
+        connection = SimpleNamespace(dbapi_connection=Raw())
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class Engine:
+        url = make_url("sqlite+turso_sync:////tmp/replica.db")
+
+        def connect(self):
+            return Conn()
+
+    engine = Engine()
+    monkeypatch.setattr(database, "ensure_env_loaded", lambda: None)
+    monkeypatch.delenv("TURSO_SYNC_URL", raising=False)
+    monkeypatch.setattr(database, "get_engine", lambda: engine)
+    monkeypatch.setattr(database, "get_write_engine", lambda: engine)
+
+    assert cli._sync_replica(quiet=True) is False
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "appears corrupt" in captured.err
+    assert captured.err.count("hw-genie sync --rebuild") == 1
+    assert "plain local SQLite" not in captured.err
+
+
+@pytest.mark.parametrize("exc_cls", ["CorruptReplicaError", "StaleReplicaError"])
+def test_sync_replica_quiet_failure_reports_replica_recovery(
+    monkeypatch, capsys, exc_cls
+):
+    from hw_genie import main as cli
+    import hw_genie.core.database as database
+
+    monkeypatch.setattr(database, "ensure_env_loaded", lambda: None)
+    monkeypatch.delenv("TURSO_SYNC_URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./data/hw_genie.db")
+    engine = object()
+    monkeypatch.setattr(database, "get_engine", lambda: engine)
+    monkeypatch.setattr(database, "get_write_engine", lambda: engine)
+    exc_type = getattr(database, exc_cls)
+
+    def boom(*args, **kwargs):
+        raise exc_type("local Turso Sync replica failure")
+
+    monkeypatch.setattr(database, "sync_engine_once", boom)
+
+    assert cli._sync_replica(quiet=True) is False
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "local Turso Sync replica failure" in captured.err
+    assert captured.err.count("hw-genie sync --rebuild") == 1
+    assert "plain local SQLite" not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("exc_name", "message"),
+    [
+        (
+            "CorruptReplicaError",
+            "local Turso Sync replica appears corrupt (database disk image is malformed).",
+        ),
+        (
+            "StaleReplicaError",
+            "local Turso Sync replica is stale: its WAL cannot be checkpointed.",
+        ),
+    ],
+)
+def test_import_hwa_no_sync_battle_reports_replica_recovery_once(
+    monkeypatch, capsys, tmp_path, exc_name, message
+):
+    import hw_genie.core.database as database
+    from hw_genie.commands import battle as battle_mod
+    from hw_genie.core.hwa_log import HwaImportStats
+
+    path = tmp_path / "snapshot.json.gz"
+    path.write_bytes(b"placeholder")
+    monkeypatch.setattr(
+        battle_mod,
+        "import_hwa_file",
+        lambda *args, **kwargs: HwaImportStats(inserted=1, total=1),
+    )
+    monkeypatch.setattr(database, "ensure_env_loaded", lambda: None)
+    monkeypatch.delenv("TURSO_SYNC_URL", raising=False)
+    engine = object()
+    monkeypatch.setattr(database, "get_engine", lambda: engine)
+    monkeypatch.setattr(database, "get_write_engine", lambda: engine)
+    exc_type = getattr(database, exc_name)
+
+    def boom(*args, **kwargs):
+        raise exc_type(message)
+
+    monkeypatch.setattr(database, "sync_engine_once", boom)
+
+    stats = battle_mod.run_battle_import_hwa(
+        "Alice",
+        str(path),
+        types=("arena",),
+        no_sync=True,
+        as_json=True,
+    )
+
+    assert stats.inserted == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["inserted"] == 1
+    assert captured.err.count(message) == 1
+    assert captured.err.count("hw-genie sync --rebuild") == 1
+    assert "plain local SQLite" not in captured.err
+    assert "replica sync failed" not in captured.err
+
+
+def test_import_hwa_no_sync_battle_real_sync_engine_corrupt_once(
+    monkeypatch, capsys, tmp_path
+):
+    from sqlalchemy.engine.url import make_url
+
+    import hw_genie.core.database as database
+    from hw_genie.commands import battle as battle_mod
+    from hw_genie.core.hwa_log import HwaImportStats
+
+    class Raw:
+        @staticmethod
+        def push():
+            raise database.TursoError(
+                "freelist leaf page 13406 is in use by a b-tree"
+            )
+
+        @staticmethod
+        def pull():
+            raise database.TursoError(
+                "freelist leaf page 13406 is in use by a b-tree"
+            )
+
+    class Conn:
+        connection = SimpleNamespace(dbapi_connection=Raw())
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class Engine:
+        url = make_url("sqlite+turso_sync:////tmp/replica.db")
+
+        def connect(self):
+            return Conn()
+
+    path = tmp_path / "snapshot.json.gz"
+    path.write_bytes(b"placeholder")
+    monkeypatch.setattr(
+        battle_mod,
+        "import_hwa_file",
+        lambda *args, **kwargs: HwaImportStats(inserted=1, total=1),
+    )
+    engine = Engine()
+    monkeypatch.setattr(database, "ensure_env_loaded", lambda: None)
+    monkeypatch.delenv("TURSO_SYNC_URL", raising=False)
+    monkeypatch.setattr(database, "get_engine", lambda: engine)
+    monkeypatch.setattr(database, "get_write_engine", lambda: engine)
+
+    stats = battle_mod.run_battle_import_hwa(
+        "Alice",
+        str(path),
+        types=("arena",),
+        no_sync=True,
+        as_json=True,
+    )
+
+    assert stats.inserted == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["inserted"] == 1
+    assert "appears corrupt" in captured.err
+    assert captured.err.count("hw-genie sync --rebuild") == 1
+    assert "plain local SQLite" not in captured.err
+    assert "replica sync failed" not in captured.err
 
 
 def test_import_hwa_json_no_sync_keeps_stdout_clean(monkeypatch, capsys):
@@ -1132,7 +1431,8 @@ def test_import_hwa_no_sync_syncs_once_quietly_after_import(
     captured = capsys.readouterr()
     assert json.loads(captured.out)["inserted"] == 1
     assert sync_calls == [True]
-    assert "replica sync failed" in captured.err
+    assert captured.err.count("replica sync failed") == 1
+    assert "hw-genie sync --rebuild" not in captured.err
 
 
 def test_cmd_battle_import_hwa_propagates_battle_log_error(monkeypatch, capsys):

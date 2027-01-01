@@ -16,6 +16,13 @@ from hw_genie.core.database import build_database_config
 _real_get_engine = database.get_engine
 
 
+@pytest.fixture
+def sync_replica_env(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./data/hw_genie.db")
+    monkeypatch.setenv("TURSO_SYNC_URL", "libsql://example.turso.io")
+    monkeypatch.setenv("TURSO_AUTH_TOKEN", "token")
+
+
 @pytest.fixture(autouse=True)
 def mock_no_env():
     # .env ファイルが存在しないと判定させて、実際の .env の読み込みを防ぐ
@@ -3504,7 +3511,386 @@ def test_is_stale_replica_error_markers():
     )
 
 
-def test_pull_best_effort_stale_replica_warns_with_rebuild(caplog):
+def test_is_corrupt_replica_error_markers():
+    env = {
+        "DATABASE_URL": "sqlite:///./data/hw_genie.db",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+    }
+    messages = [
+        "database disk image is malformed",
+        "freelist leaf page 13406 is in use by a b-tree",
+        "freelist trunk page 12 is in use by a b-tree",
+        "2nd reference to page 13406",
+        "Tree 8 page 8 cell 0: 2nd reference to page 14096",
+        "parent should have a rightmost pointer",
+    ]
+    for message in messages:
+        exc = database.TursoError(message)
+        assert database.is_corrupt_replica_error(exc) is True
+        guidance = database.replica_recovery_guidance(exc, env=env)
+        assert guidance == "Rebuild it with `hw-genie sync --rebuild`."
+
+
+def test_is_corrupt_replica_error_ignores_normal_errors():
+    env = {
+        "DATABASE_URL": "sqlite:///./data/hw_genie.db",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+    }
+    for message in (
+        "network error: timed out",
+        "database is locked",
+        "some unrelated error",
+    ):
+        exc = database.TursoError(message)
+        assert database.is_corrupt_replica_error(exc) is False
+        assert database.replica_recovery_guidance(exc, env=env) is None
+    stale = database.TursoError("unable to checkpoint synced portion of WAL")
+    assert database.is_corrupt_replica_error(stale) is False
+    stale_guidance = database.replica_recovery_guidance(stale, env=env)
+    assert stale_guidance == "Rebuild it with `hw-genie sync --rebuild`."
+
+
+def test_plain_sqlite_malformed_guidance_restores_without_rebuild():
+    exc = database.TursoError("database disk image is malformed")
+    env = {"DATABASE_URL": "sqlite:///./data/hw_genie.db"}
+    guidance = database.replica_recovery_guidance(exc, env=env)
+    assert guidance is not None
+    assert "hw-genie sync --rebuild" not in guidance
+    assert "Restore the database from a backup or recreate it" in guidance
+    assert "plain local SQLite" in guidance
+
+
+def test_plain_sqlite_stale_guidance_does_not_suggest_rebuild():
+    exc = database.TursoError("unable to checkpoint synced portion of WAL")
+    env = {"DATABASE_URL": "sqlite:///./data/hw_genie.db"}
+    assert database.replica_recovery_guidance(exc, env=env) is None
+
+
+def test_replica_guidance_loads_dotenv_before_reading_environ(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./data/hw_genie.db")
+    monkeypatch.delenv("TURSO_SYNC_URL", raising=False)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(database, "_env_loaded", False)
+    calls: list[str] = []
+
+    def fake_ensure_env_loaded():
+        calls.append("ensure")
+        monkeypatch.setenv("TURSO_SYNC_URL", "libsql://example.turso.io")
+        monkeypatch.setenv("TURSO_AUTH_TOKEN", "token")
+        monkeypatch.setattr(database, "_env_loaded", True)
+
+    monkeypatch.setattr(database, "ensure_env_loaded", fake_ensure_env_loaded)
+    guidance = database.replica_recovery_guidance(
+        database.TursoError("database disk image is malformed")
+    )
+    assert calls == ["ensure"]
+    assert guidance == "Rebuild it with `hw-genie sync --rebuild`."
+
+
+def test_replica_recovery_error_hierarchy():
+    env = {
+        "DATABASE_URL": "sqlite:///./data/hw_genie.db",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+    }
+    assert issubclass(database.ReplicaRecoveryError, RuntimeError)
+    assert issubclass(database.StaleReplicaError, database.ReplicaRecoveryError)
+    assert issubclass(database.CorruptReplicaError, database.ReplicaRecoveryError)
+    assert isinstance(database.StaleReplicaError("stale"), RuntimeError)
+    guidance = database.replica_recovery_guidance(
+        database.CorruptReplicaError("corrupt"), env=env
+    )
+    assert guidance == "Rebuild it with `hw-genie sync --rebuild`."
+
+
+def test_replica_recovery_error_guidance_ignores_env_for_exception_types():
+    for exc in (
+        database.CorruptReplicaError("database disk image is malformed"),
+        database.StaleReplicaError("unable to checkpoint synced portion of WAL"),
+    ):
+        for env in ({}, {"DATABASE_URL": "sqlite:///./data/hw_genie.db"}):
+            guidance = database.replica_recovery_guidance(exc, env=env)
+            assert guidance == "Rebuild it with `hw-genie sync --rebuild`."
+
+
+def test_base_replica_recovery_error_guidance_always_rebuild():
+    exc = database.ReplicaRecoveryError("arbitrary message")
+    for env in ({}, {"DATABASE_URL": "sqlite:///./data/hw_genie.db"}):
+        guidance = database.replica_recovery_guidance(exc, env=env)
+        assert guidance == "Rebuild it with `hw-genie sync --rebuild`."
+
+
+def test_assume_replica_forces_rebuild_guidance_without_replica_env(
+    caplog, monkeypatch
+):
+    import hw_genie.core.database as db_module
+
+    monkeypatch.setattr(db_module, "_env_loaded", True)
+    monkeypatch.delenv("TURSO_SYNC_URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./data/hw_genie.db")
+    for message in (
+        "unable to checkpoint synced portion of WAL",
+        "database disk image is malformed",
+    ):
+        exc = database.TursoError(message)
+        assert (
+            database.replica_recovery_guidance(
+                exc, env={"DATABASE_URL": "sqlite:///./data/hw_genie.db"},
+                assume_replica=True,
+            )
+            == "Rebuild it with `hw-genie sync --rebuild`."
+        )
+        wrapped = database.append_replica_recovery_guidance(
+            f"detail: {message}", exc, assume_replica=True
+        )
+        assert wrapped.count("hw-genie sync --rebuild") == 1
+        assert "plain local SQLite" not in wrapped
+
+    stale_conn = _FakeSyncConn(
+        pull_error=database.TursoError(
+            "unable to checkpoint synced portion of WAL"
+        )
+    )
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        assert database._pull_best_effort(stale_conn, label="on connect") is False
+    assert "hw-genie sync --rebuild" in caplog.text
+    assert "plain local SQLite" not in caplog.text
+    caplog.clear()
+
+    corrupt_conn = _FakeSyncConn(
+        push_error=database.TursoError("database disk image is malformed")
+    )
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        assert database._push_after_commit(corrupt_conn) is False
+    assert "hw-genie sync --rebuild" in caplog.text
+    assert "plain local SQLite" not in caplog.text
+
+    corrupt_error = database.TursoError("database disk image is malformed")
+    engine = _corrupt_replica_engine(corrupt_error)
+    with pytest.raises(database.CorruptReplicaError) as excinfo:
+        database.sync_engine_once(engine, raise_errors=True)
+    assert "hw-genie sync --rebuild" in str(excinfo.value)
+    assert "plain local SQLite" not in str(excinfo.value)
+
+    stale_engine = _corrupt_replica_engine(
+        database.TursoError("unable to checkpoint synced portion of WAL")
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        assert database.pull_engine_once(stale_engine) is False
+    assert "hw-genie sync --rebuild" in caplog.text
+    assert "plain local SQLite" not in caplog.text
+
+
+def test_plain_sqlite_message_with_rebuild_command_still_gets_restore_guidance():
+    exc = database.TursoError(
+        "database disk image is malformed; do not run hw-genie sync --rebuild"
+    )
+    env = {"DATABASE_URL": "sqlite:///./data/hw_genie.db"}
+    message = database.append_replica_recovery_guidance(
+        str(exc), exc, env=env
+    )
+    assert "Restore the database from a backup or recreate it" in message
+    assert message.count("hw-genie sync --rebuild") == 1
+    assert "Rebuild it with" not in message
+
+
+def test_pull_best_effort_existing_rebuild_command_not_duplicated(
+    caplog, sync_replica_env
+):
+    message = (
+        "database disk image is malformed; operator may run "
+        "hw-genie sync --rebuild manually"
+    )
+    conn = _FakeSyncConn(pull_error=database.TursoError(message))
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        assert database._pull_best_effort(conn, label="on connect") is False
+    assert "appears corrupt" in caplog.text
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+    assert caplog.text.count("Rebuild it with") == 0
+
+
+def test_push_after_commit_existing_rebuild_command_not_duplicated(
+    caplog, sync_replica_env
+):
+    message = (
+        "unable to checkpoint synced portion of WAL; see "
+        "hw-genie sync --rebuild for recovery"
+    )
+    conn = _FakeSyncConn(push_error=database.TursoError(message))
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        assert database._push_after_commit(conn) is False
+    assert "push() failed after commit" in caplog.text
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+    assert caplog.text.count("Rebuild it with") == 0
+
+
+def test_sync_engine_once_existing_rebuild_command_not_duplicated(
+    caplog, sync_replica_env
+):
+    error = database.TursoError(
+        "freelist leaf page 13406 is in use by a b-tree; try "
+        "hw-genie sync --rebuild manually"
+    )
+    engine = _corrupt_replica_engine(error)
+    with pytest.raises(database.CorruptReplicaError) as exc:
+        database.sync_engine_once(engine, raise_errors=True)
+    assert str(exc.value).count("hw-genie sync --rebuild") == 1
+    assert str(exc.value).count("Rebuild it with") == 0
+
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        assert database.sync_engine_once(engine) is False
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+    assert caplog.text.count("Rebuild it with") == 0
+
+
+def test_pull_engine_once_existing_rebuild_command_not_duplicated(
+    caplog, sync_replica_env
+):
+    error = database.TursoError(
+        "database disk image is malformed; use hw-genie sync --rebuild"
+    )
+    engine = _corrupt_replica_engine(error)
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        assert database.pull_engine_once(engine) is False
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+    assert caplog.text.count("Rebuild it with") == 0
+
+    with pytest.raises(database.CorruptReplicaError) as exc:
+        database.pull_engine_once(engine, raise_errors=True)
+    assert str(exc.value).count("hw-genie sync --rebuild") == 1
+    assert str(exc.value).count("Rebuild it with") == 0
+
+
+def test_pull_best_effort_corrupt_replica_warns_with_rebuild(
+    caplog, sync_replica_env
+):
+    conn = _FakeSyncConn(
+        pull_error=database.TursoError(
+            "freelist leaf page 13406 is in use by a b-tree"
+        )
+    )
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        assert database._pull_best_effort(conn, label="on connect") is False
+    assert "appears corrupt" in caplog.text
+    assert "pull() failed" in caplog.text
+    assert "hw-genie sync --rebuild" in caplog.text
+    assert "continuing with locally cached data" in caplog.text
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+    assert caplog.text.count("appears corrupt") == 1
+
+
+def test_push_after_commit_corrupt_replica_warns_with_rebuild(
+    caplog, sync_replica_env
+):
+    conn = _FakeSyncConn(
+        push_error=database.TursoError("database disk image is malformed")
+    )
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        assert database._push_after_commit(conn) is False
+    assert "push() failed after commit" in caplog.text
+    assert "hw-genie sync --rebuild" in caplog.text
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+
+
+def test_push_after_commit_stale_replica_warns_with_rebuild(
+    caplog, sync_replica_env
+):
+    conn = _FakeSyncConn(
+        push_error=database.TursoError(
+            "unable to checkpoint synced portion of WAL"
+        )
+    )
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        assert database._push_after_commit(conn) is False
+    assert "push() failed after commit" in caplog.text
+    assert "unable to checkpoint synced portion of WAL" in caplog.text
+    assert "hw-genie sync --rebuild" in caplog.text
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+
+
+def _corrupt_replica_engine(error):
+    class _Conn:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        connection = type(
+            "C",
+            (),
+            {
+                "dbapi_connection": type(
+                    "DBAPI",
+                    (),
+                    {
+                        "pull": staticmethod(
+                            lambda: (_ for _ in ()).throw(error)
+                        ),
+                        "push": staticmethod(
+                            lambda: (_ for _ in ()).throw(error)
+                        ),
+                    },
+                )()
+            },
+        )()
+
+    class _Engine:
+        url = make_url("sqlite+turso_sync:////tmp/replica.db")
+
+        def connect(self):
+            return _Conn()
+
+    return _Engine()
+
+
+def test_sync_engine_once_corrupt_replica_raises_corrupt_replica_error(
+    caplog, sync_replica_env
+):
+    error = database.TursoError(
+        "freelist leaf page 13406 is in use by a b-tree"
+    )
+    engine = _corrupt_replica_engine(error)
+    with pytest.raises(database.CorruptReplicaError) as exc:
+        database.sync_engine_once(engine, raise_errors=True)
+    assert isinstance(exc.value, database.ReplicaRecoveryError)
+    assert isinstance(exc.value, RuntimeError)
+    assert "appears corrupt" in str(exc.value)
+    assert "hw-genie sync --rebuild" in str(exc.value)
+    assert str(exc.value).count("appears corrupt") == 1
+    assert str(exc.value).count("hw-genie sync --rebuild") == 1
+
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        assert database.sync_engine_once(engine) is False
+    assert "appears corrupt" in caplog.text
+    assert "hw-genie sync --rebuild" in caplog.text
+    assert caplog.text.count("appears corrupt") == 1
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+
+
+def test_pull_engine_once_corrupt_replica_raises_corrupt_replica_error(
+    caplog, sync_replica_env
+):
+    error = database.TursoError(
+        "Tree 8 page 8 cell 0: 2nd reference to page 14096"
+    )
+    engine = _corrupt_replica_engine(error)
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        assert database.pull_engine_once(engine) is False
+    assert "appears corrupt" in caplog.text
+    assert "hw-genie sync --rebuild" in caplog.text
+    assert caplog.text.count("appears corrupt") == 1
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+
+    with pytest.raises(database.CorruptReplicaError) as exc:
+        database.pull_engine_once(engine, raise_errors=True)
+    assert "appears corrupt" in str(exc.value)
+    assert "hw-genie sync --rebuild" in str(exc.value)
+    assert str(exc.value).count("appears corrupt") == 1
+    assert str(exc.value).count("hw-genie sync --rebuild") == 1
+
+
+def test_pull_best_effort_stale_replica_warns_with_rebuild(
+    caplog, sync_replica_env
+):
     import logging as _logging
 
     conn = _FakeSyncConn(
@@ -3522,9 +3908,12 @@ def test_pull_best_effort_stale_replica_warns_with_rebuild(caplog):
     assert "unable to checkpoint synced portion of WAL" in caplog.text
     assert "on connect" in caplog.text
     assert "pull() failed on connect" not in caplog.text
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
 
 
-def test_sync_engine_once_stale_replica_raises_stale_replica_error(caplog):
+def test_sync_engine_once_stale_replica_raises_stale_replica_error(
+    caplog, sync_replica_env
+):
     import logging as _logging
 
     def boom():
@@ -3568,7 +3957,9 @@ def test_sync_engine_once_stale_replica_raises_stale_replica_error(caplog):
     assert "hw-genie sync --rebuild" in caplog.text
 
 
-def test_frame_watermark_backfill_error_is_stale_everywhere(caplog):
+def test_frame_watermark_backfill_error_is_stale_everywhere(
+    caplog, sync_replica_env
+):
     import logging as _logging
 
     message = (
@@ -3633,6 +4024,732 @@ def test_rebuild_local_replica_backs_up_replica_and_sidecars(tmp_path):
     first_backup = tmp_path / "hw_genie.db.stale-replica.bak"
     assert first_backup.exists()
     assert first_backup.read_text() == "content"
+
+
+def test_sync_backup_keep_count_mapping():
+    assert database.sync_backup_keep_count({}) == 3
+    assert database.sync_backup_keep_count({"HW_SYNC_BACKUP_KEEP": "5"}) == 5
+    assert database.sync_backup_keep_count({"HW_SYNC_BACKUP_KEEP": "0"}) == 0
+    assert database.sync_backup_keep_count({"HW_SYNC_BACKUP_KEEP": "-2"}) == -2
+    assert database.sync_backup_keep_count({"HW_SYNC_BACKUP_KEEP": "abc"}) == 3
+
+
+def test_sync_backup_keep_count_reads_environ(monkeypatch):
+    monkeypatch.setenv("HW_SYNC_BACKUP_KEEP", "4")
+    assert database.sync_backup_keep_count() == 4
+
+
+def test_rebuild_local_replica_prunes_old_backups_to_keep_count(tmp_path, caplog):
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("current")
+    for name in (
+        "hw_genie.db.stale-replica.bak",
+        "hw_genie.db.stale-replica.bak.1",
+        "hw_genie.db.stale-replica.bak.2",
+    ):
+        (tmp_path / name).write_text(name)
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "2",
+    }
+    with caplog.at_level(logging.INFO, logger=database.__name__):
+        moved = database.rebuild_local_replica(env)
+    assert len(moved) == 1
+    assert moved[0][1].name == "hw_genie.db.stale-replica.bak.3"
+    remaining = sorted(
+        path.name
+        for path in tmp_path.glob("hw_genie.db.stale-replica.bak*")
+    )
+    assert remaining == [
+        "hw_genie.db.stale-replica.bak.2",
+        "hw_genie.db.stale-replica.bak.3",
+    ]
+    assert "Pruned old replica backup" in caplog.text
+
+
+def test_rebuild_local_replica_keep_zero_disables_pruning(tmp_path):
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("current")
+    for name in (
+        "hw_genie.db.stale-replica.bak",
+        "hw_genie.db.stale-replica.bak.1",
+        "hw_genie.db.stale-replica.bak.2",
+    ):
+        (tmp_path / name).write_text(name)
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "0",
+    }
+    moved = database.rebuild_local_replica(env)
+    assert len(moved) == 1
+    remaining = sorted(
+        path.name
+        for path in tmp_path.glob("hw_genie.db.stale-replica.bak*")
+    )
+    assert remaining == [
+        "hw_genie.db.stale-replica.bak",
+        "hw_genie.db.stale-replica.bak.1",
+        "hw_genie.db.stale-replica.bak.2",
+        "hw_genie.db.stale-replica.bak.3",
+    ]
+
+
+def test_rebuild_local_replica_invalid_keep_falls_back_to_three(tmp_path):
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("current")
+    for name in (
+        "hw_genie.db.stale-replica.bak",
+        "hw_genie.db.stale-replica.bak.1",
+        "hw_genie.db.stale-replica.bak.2",
+    ):
+        (tmp_path / name).write_text(name)
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "not-an-int",
+    }
+    moved = database.rebuild_local_replica(env)
+    assert len(moved) == 1
+    assert moved[0][1].name == "hw_genie.db.stale-replica.bak.3"
+    remaining = sorted(
+        path.name
+        for path in tmp_path.glob("hw_genie.db.stale-replica.bak*")
+    )
+    assert remaining == [
+        "hw_genie.db.stale-replica.bak.1",
+        "hw_genie.db.stale-replica.bak.2",
+        "hw_genie.db.stale-replica.bak.3",
+    ]
+
+
+def test_rebuild_local_replica_generations_never_reused_and_newest_kept(
+    tmp_path,
+):
+    db_path = tmp_path / "hw_genie.db"
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "2",
+    }
+    created: list[str] = []
+    for _ in range(5):
+        db_path.write_text("current")
+        moved = database.rebuild_local_replica(env)
+        assert len(moved) == 1
+        created.append(moved[0][1].name)
+    assert created == [
+        "hw_genie.db.stale-replica.bak",
+        "hw_genie.db.stale-replica.bak.1",
+        "hw_genie.db.stale-replica.bak.2",
+        "hw_genie.db.stale-replica.bak.3",
+        "hw_genie.db.stale-replica.bak.4",
+    ]
+    remaining = sorted(
+        path.name
+        for path in tmp_path.glob("hw_genie.db.stale-replica.bak*")
+    )
+    assert remaining == [
+        "hw_genie.db.stale-replica.bak.3",
+        "hw_genie.db.stale-replica.bak.4",
+    ]
+
+
+def test_rebuild_local_replica_negative_keep_disables_pruning(tmp_path):
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("current")
+    for name in (
+        "hw_genie.db.stale-replica.bak",
+        "hw_genie.db.stale-replica.bak.1",
+        "hw_genie.db.stale-replica.bak.2",
+    ):
+        (tmp_path / name).write_text(name)
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "-1",
+    }
+    moved = database.rebuild_local_replica(env)
+    assert len(moved) == 1
+    remaining = sorted(
+        path.name
+        for path in tmp_path.glob("hw_genie.db.stale-replica.bak*")
+    )
+    assert remaining == [
+        "hw_genie.db.stale-replica.bak",
+        "hw_genie.db.stale-replica.bak.1",
+        "hw_genie.db.stale-replica.bak.2",
+        "hw_genie.db.stale-replica.bak.3",
+    ]
+
+
+def test_stale_replica_backup_pattern_full_match_exactness(tmp_path):
+    source = tmp_path / "hw_genie.db"
+    pattern = database._stale_replica_backup_pattern(source)
+    assert pattern.fullmatch("hw_genie.db.stale-replica.bak") is not None
+    assert pattern.fullmatch("hw_genie.db.stale-replica.bak.1") is not None
+    assert pattern.fullmatch("hw_genie.db.stale-replica.bak.23") is not None
+    for name in (
+        "hw_genie.db.stale-replica.bak.0",
+        "hw_genie.db.stale-replica.bak.01",
+        "hw_genie.db.stale-replica.bak.١",
+        "hw_genie.db.stale-replica.bak.1\n",
+        "hw_genie.db.stale-replica.bak.1.2",
+        "hw_genie.db.stale-replica.bak.notes",
+    ):
+        assert pattern.fullmatch(name) is None
+
+
+def test_rebuild_local_replica_prune_leaves_unrelated_files(tmp_path):
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("current")
+    preserved = (
+        "hw_genie.db.stale-replica.bak.0",
+        "hw_genie.db.stale-replica.bak.01",
+        "hw_genie.db.stale-replica.bak.١",
+        "hw_genie.db.stale-replica.bak.notes",
+        "other.db.stale-replica.bak",
+        "other.db.stale-replica.bak.1",
+        "hw_genie.db-info.lock",
+    )
+    for name in (
+        "hw_genie.db.stale-replica.bak",
+        "hw_genie.db.stale-replica.bak.1",
+        *preserved,
+    ):
+        (tmp_path / name).write_text(name)
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "1",
+    }
+    moved = database.rebuild_local_replica(env)
+    assert len(moved) == 1
+    assert moved[0][1].name == "hw_genie.db.stale-replica.bak.2"
+    assert not (tmp_path / "hw_genie.db.stale-replica.bak").exists()
+    assert not (tmp_path / "hw_genie.db.stale-replica.bak.1").exists()
+    for name in preserved:
+        assert (tmp_path / name).exists()
+
+
+def test_rebuild_local_replica_prunes_sidecars_and_isolated_replicas(
+    tmp_path,
+):
+    read_path = tmp_path / "hw_genie.db"
+    write_path = tmp_path / "hw_genie.write.db"
+    sources = [
+        read_path,
+        tmp_path / "hw_genie.db-wal",
+        tmp_path / "hw_genie.db-shm",
+        write_path,
+        tmp_path / "hw_genie.write.db-wal",
+    ]
+    for source in sources:
+        source.write_text("current")
+        base = tmp_path / f"{source.name}.stale-replica.bak"
+        gen1 = tmp_path / f"{source.name}.stale-replica.bak.1"
+        base.write_text("old")
+        gen1.write_text("old")
+    env = {
+        "DATABASE_URL": f"sqlite:///{read_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "TURSO_WRITE_REMOTE": "true",
+        "HW_SYNC_BACKUP_KEEP": "1",
+    }
+    moved = database.rebuild_local_replica(env)
+    assert len(moved) == len(sources)
+    assert {backup.name for _source, backup in moved} == {
+        f"{source.name}.stale-replica.bak.2" for source in sources
+    }
+    for source in sources:
+        assert (
+            tmp_path / f"{source.name}.stale-replica.bak.2"
+        ).exists()
+        assert not (
+            tmp_path / f"{source.name}.stale-replica.bak"
+        ).exists()
+        assert not (
+            tmp_path / f"{source.name}.stale-replica.bak.1"
+        ).exists()
+
+
+def test_rebuild_local_replica_prunes_remote_replica_backups(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        database, "DEFAULT_DB_PATH", str(tmp_path / "hw_genie.db")
+    )
+    remote = tmp_path / "hw_genie.remote.db"
+    remote_wal = tmp_path / "hw_genie.remote.db-wal"
+    for source in (remote, remote_wal):
+        source.write_text("current")
+        (tmp_path / f"{source.name}.stale-replica.bak").write_text("old")
+        (tmp_path / f"{source.name}.stale-replica.bak.1").write_text("old")
+    env = {
+        "DATABASE_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "1",
+    }
+    moved = database.rebuild_local_replica(env)
+    assert {backup.name for _source, backup in moved} == {
+        "hw_genie.remote.db.stale-replica.bak.2",
+        "hw_genie.remote.db-wal.stale-replica.bak.2",
+    }
+    for source in (remote, remote_wal):
+        assert (
+            tmp_path / f"{source.name}.stale-replica.bak.2"
+        ).exists()
+        assert not (
+            tmp_path / f"{source.name}.stale-replica.bak"
+        ).exists()
+        assert not (
+            tmp_path / f"{source.name}.stale-replica.bak.1"
+        ).exists()
+
+
+def test_rebuild_local_replica_keep_uses_passed_env_mapping(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HW_SYNC_BACKUP_KEEP", "0")
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("current")
+    for name in (
+        "hw_genie.db.stale-replica.bak",
+        "hw_genie.db.stale-replica.bak.1",
+    ):
+        (tmp_path / name).write_text(name)
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "1",
+    }
+    moved = database.rebuild_local_replica(env)
+    assert len(moved) == 1
+    assert moved[0][1].name == "hw_genie.db.stale-replica.bak.2"
+    remaining = sorted(
+        path.name
+        for path in tmp_path.glob("hw_genie.db.stale-replica.bak*")
+    )
+    assert remaining == ["hw_genie.db.stale-replica.bak.2"]
+
+
+def test_rebuild_local_replica_prune_oserror_warns_and_succeeds(
+    tmp_path, monkeypatch, caplog
+):
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("current")
+    old_backups = [
+        tmp_path / "hw_genie.db.stale-replica.bak",
+        tmp_path / "hw_genie.db.stale-replica.bak.1",
+        tmp_path / "hw_genie.db.stale-replica.bak.2",
+    ]
+    for backup in old_backups:
+        backup.write_text("old")
+    failed_backup = old_backups[2]
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "1",
+    }
+    original_unlink = Path.unlink
+    failed: list[str] = []
+
+    def failing_unlink(self, *args, **kwargs):
+        if self == failed_backup and not failed:
+            failed.append(self.name)
+            raise OSError("permission denied")
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        moved = database.rebuild_local_replica(env)
+    assert len(moved) == 1
+    assert moved[0][1].name == "hw_genie.db.stale-replica.bak.3"
+    assert moved[0][1].exists()
+    assert failed == [failed_backup.name]
+    assert failed_backup.exists()
+    assert not old_backups[0].exists()
+    assert not old_backups[1].exists()
+    assert "Failed to prune old replica backup" in caplog.text
+    assert failed_backup.name in caplog.text
+
+
+def test_unique_backup_path_skips_dangling_symlink(tmp_path):
+    source = tmp_path / "replica.db"
+    source.write_text("content")
+    dangling = tmp_path / "replica.db.pre-pyturso.bak"
+    os.symlink(tmp_path / "missing-target", dangling)
+    path = database._unique_backup_path(source)
+    assert path.name == "replica.db.pre-pyturso.bak.1"
+    assert os.path.lexists(dangling)
+
+
+def test_rebuild_local_replica_preserves_case_variant_backup(tmp_path):
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("current")
+    uppercase = tmp_path / "HW_GENIE.DB.STALE-REPLICA.BAK"
+    uppercase.write_text("upper-content")
+    collision = os.path.lexists(tmp_path / "hw_genie.db.stale-replica.bak")
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+    }
+    moved = database.rebuild_local_replica(env)
+    assert len(moved) == 1
+    assert uppercase.exists()
+    assert uppercase.read_text() == "upper-content"
+    expected = (
+        "hw_genie.db.stale-replica.bak.1"
+        if collision
+        else "hw_genie.db.stale-replica.bak"
+    )
+    assert moved[0][1].name == expected
+
+
+def test_rebuild_local_replica_prune_uses_mtime_after_fallback_regression(
+    tmp_path, monkeypatch
+):
+    import time
+
+    db_path = tmp_path / "hw_genie.db"
+    old1 = tmp_path / "hw_genie.db.stale-replica.bak.1"
+    old2 = tmp_path / "hw_genie.db.stale-replica.bak.2"
+    old1.write_text("old1")
+    old2.write_text("old2")
+    now = time.time_ns()
+    os.utime(old1, ns=(now - 5_000_000_000, now - 5_000_000_000))
+    os.utime(old2, ns=(now - 1_000_000_000, now - 1_000_000_000))
+    db_path.write_text("first")
+    original_iterdir = Path.iterdir
+
+    def failing_iterdir(self):
+        if self == tmp_path:
+            raise OSError("permission denied")
+        return original_iterdir(self)
+
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "2",
+    }
+    with monkeypatch.context() as m:
+        m.setattr(Path, "iterdir", failing_iterdir)
+        first = database.rebuild_local_replica(env)
+    base = tmp_path / "hw_genie.db.stale-replica.bak"
+    assert first[0][1] == base
+    mid = time.time_ns()
+    os.utime(base, ns=(mid, mid))
+    db_path.write_text("second")
+    second = database.rebuild_local_replica(env)
+    assert second[0][1].name == "hw_genie.db.stale-replica.bak.3"
+    remaining = sorted(
+        path.name
+        for path in tmp_path.glob("hw_genie.db.stale-replica.bak*")
+    )
+    assert remaining == [
+        "hw_genie.db.stale-replica.bak",
+        "hw_genie.db.stale-replica.bak.3",
+    ]
+    assert base.read_text() == "first"
+    assert second[0][1].read_text() == "second"
+
+
+def test_rebuild_local_replica_stat_failure_falls_back_to_generation_order(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "hw_genie.db"
+    old_base = tmp_path / "hw_genie.db.stale-replica.bak"
+    old1 = tmp_path / "hw_genie.db.stale-replica.bak.1"
+    old2 = tmp_path / "hw_genie.db.stale-replica.bak.2"
+    for path in (old_base, old1, old2):
+        path.write_text(path.name)
+    db_path.write_text("current")
+    original_stat = Path.stat
+
+    def failing_stat(self, *args, **kwargs):
+        if self == old_base:
+            raise OSError("stat failed")
+        return original_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", failing_stat)
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "1",
+    }
+    moved = database.rebuild_local_replica(env)
+    assert len(moved) == 1
+    assert moved[0][1].name == "hw_genie.db.stale-replica.bak.3"
+    remaining = sorted(
+        path.name
+        for path in tmp_path.glob("hw_genie.db.stale-replica.bak*")
+    )
+    assert remaining == ["hw_genie.db.stale-replica.bak.3"]
+
+
+def test_rebuild_local_replica_prune_equal_mtime_tie_breaks_by_generation(
+    tmp_path,
+):
+    db_path = tmp_path / "hw_genie.db"
+    old_base = tmp_path / "hw_genie.db.stale-replica.bak"
+    old1 = tmp_path / "hw_genie.db.stale-replica.bak.1"
+    old2 = tmp_path / "hw_genie.db.stale-replica.bak.2"
+    for path in (old_base, old1, old2):
+        path.write_text(path.name)
+    same_ns = 1_700_000_000_000_000_000
+    for path in (old_base, old1, old2):
+        os.utime(path, ns=(same_ns, same_ns))
+    db_path.write_text("current")
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "2",
+    }
+    moved = database.rebuild_local_replica(env)
+    assert moved[0][1].name == "hw_genie.db.stale-replica.bak.3"
+    remaining = sorted(
+        path.name
+        for path in tmp_path.glob("hw_genie.db.stale-replica.bak*")
+    )
+    assert remaining == [
+        "hw_genie.db.stale-replica.bak.2",
+        "hw_genie.db.stale-replica.bak.3",
+    ]
+
+
+def test_rebuild_local_replica_prune_excludes_directories_and_dangling_symlinks(
+    tmp_path,
+):
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("current")
+    directory = tmp_path / "hw_genie.db.stale-replica.bak"
+    directory.mkdir()
+    dangling = tmp_path / "hw_genie.db.stale-replica.bak.1"
+    os.symlink(tmp_path / "missing-target", dangling)
+    old2 = tmp_path / "hw_genie.db.stale-replica.bak.2"
+    old2.write_text("old2")
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "1",
+    }
+    moved = database.rebuild_local_replica(env)
+    assert moved[0][1].name == "hw_genie.db.stale-replica.bak.3"
+    assert not old2.exists()
+    assert directory.is_dir()
+    assert os.path.lexists(dangling)
+
+
+def test_next_stale_replica_backup_path_checks_lexists_for_case_alias(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "hw_genie.db"
+    uppercase = tmp_path / "HW_GENIE.DB.STALE-REPLICA.BAK"
+
+    def fake_lexists(path):
+        return Path(path).name.lower() == "hw_genie.db.stale-replica.bak"
+
+    monkeypatch.setattr(database.os.path, "lexists", fake_lexists)
+    candidate = database._next_stale_replica_backup_path(
+        source, {tmp_path: [uppercase]}
+    )
+    assert candidate.name == "hw_genie.db.stale-replica.bak.1"
+
+
+def test_rebuild_local_replica_listing_failure_skips_dangling_symlinks(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("current")
+    dangling_base = tmp_path / "hw_genie.db.stale-replica.bak"
+    dangling_gen1 = tmp_path / "hw_genie.db.stale-replica.bak.1"
+    os.symlink(tmp_path / "missing-base", dangling_base)
+    os.symlink(tmp_path / "missing-gen1", dangling_gen1)
+    original_iterdir = Path.iterdir
+
+    def failing_iterdir(self):
+        if self == tmp_path:
+            raise OSError("permission denied")
+        return original_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", failing_iterdir)
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "2",
+    }
+    moved = database.rebuild_local_replica(env)
+    assert moved[0][1].name == "hw_genie.db.stale-replica.bak.2"
+    assert moved[0][1].read_text() == "current"
+    assert os.path.lexists(dangling_base)
+    assert os.path.lexists(dangling_gen1)
+
+
+def test_cached_directory_entries_missing_dir_is_empty(tmp_path, caplog):
+    cache: dict[Path, list[Path] | None] = {}
+    missing = tmp_path / "missing"
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        assert database._cached_directory_entries(missing, cache) == []
+    assert cache[missing] == []
+    assert caplog.text == ""
+
+
+def test_cached_directory_entries_permission_error_returns_none_cached(
+    tmp_path, monkeypatch, caplog
+):
+    calls: list[Path] = []
+    original_iterdir = Path.iterdir
+
+    def failing_iterdir(self):
+        if self == tmp_path:
+            calls.append(self)
+            raise PermissionError("denied")
+        return original_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", failing_iterdir)
+    cache: dict[Path, list[Path] | None] = {}
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        assert database._cached_directory_entries(tmp_path, cache) is None
+        assert database._cached_directory_entries(tmp_path, cache) is None
+    assert calls == [tmp_path]
+    assert cache[tmp_path] is None
+    assert "Failed to list replica backup directory" in caplog.text
+
+
+def test_rebuild_local_replica_listing_oserror_warns_and_continues(
+    tmp_path, monkeypatch, caplog
+):
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("current")
+    calls: list[Path] = []
+    original_iterdir = Path.iterdir
+
+    def failing_iterdir(self):
+        calls.append(self)
+        if self == tmp_path:
+            raise OSError("permission denied")
+        return original_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", failing_iterdir)
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "1",
+    }
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        moved = database.rebuild_local_replica(env)
+    assert len(moved) == 1
+    assert moved[0][1].name == "hw_genie.db.stale-replica.bak"
+    assert moved[0][1].exists()
+    assert calls == [tmp_path]
+    assert "Failed to list replica backup directory" in caplog.text
+    assert str(tmp_path) in caplog.text
+
+
+def test_rebuild_local_replica_listing_oserror_preserves_existing_backup(
+    tmp_path, monkeypatch, caplog
+):
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("current")
+    old_backup = tmp_path / "hw_genie.db.stale-replica.bak"
+    old_backup.write_text("old-content")
+    original_iterdir = Path.iterdir
+
+    def failing_iterdir(self):
+        if self == tmp_path:
+            raise OSError("permission denied")
+        return original_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", failing_iterdir)
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "1",
+    }
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        moved = database.rebuild_local_replica(env)
+    assert len(moved) == 1
+    assert moved[0][1].name == "hw_genie.db.stale-replica.bak.1"
+    assert moved[0][1].read_text() == "current"
+    assert old_backup.exists()
+    assert old_backup.read_text() == "old-content"
+    assert "Failed to list replica backup directory" in caplog.text
+
+
+def test_rebuild_local_replica_listing_oserror_fallback_never_overwrites_gap(
+    tmp_path, monkeypatch, caplog
+):
+    db_path = tmp_path / "hw_genie.db"
+    db_path.write_text("current")
+    old_backup = tmp_path / "hw_genie.db.stale-replica.bak.2"
+    old_backup.write_text("old-content")
+    original_iterdir = Path.iterdir
+
+    def failing_iterdir(self):
+        if self == tmp_path:
+            raise OSError("permission denied")
+        return original_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", failing_iterdir)
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+        "HW_SYNC_BACKUP_KEEP": "1",
+    }
+    with caplog.at_level(logging.WARNING, logger=database.__name__):
+        moved = database.rebuild_local_replica(env)
+    assert len(moved) == 1
+    assert moved[0][1].name == "hw_genie.db.stale-replica.bak"
+    assert moved[0][1].read_text() == "current"
+    assert old_backup.exists()
+    assert old_backup.read_text() == "old-content"
+    assert "Failed to list replica backup directory" in caplog.text
+
+
+def test_rebuild_local_replica_scans_parent_directory_once(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "hw_genie.db"
+    for suffix in ("", "-wal", "-shm"):
+        (tmp_path / f"hw_genie.db{suffix}").write_text("content")
+        (tmp_path / f"hw_genie.db{suffix}.stale-replica.bak").write_text(
+            "old"
+        )
+    calls = []
+    original_iterdir = Path.iterdir
+
+    def counting_iterdir(self):
+        calls.append(self)
+        return original_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", counting_iterdir)
+    env = {
+        "DATABASE_URL": f"sqlite:///{db_path}",
+        "TURSO_SYNC_URL": "libsql://example.turso.io",
+        "TURSO_AUTH_TOKEN": "token",
+    }
+    moved = database.rebuild_local_replica(env)
+    assert len(moved) == 3
+    assert calls.count(tmp_path) == 1
 
 
 def test_rebuild_local_replica_never_touches_plain_sqlite(tmp_path):

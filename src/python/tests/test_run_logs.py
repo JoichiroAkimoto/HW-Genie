@@ -175,6 +175,339 @@ def test_record_best_effort_on_db_error():
         )
 
 
+def test_record_best_effort_corrupt_replica_logs_rebuild_guidance(
+    caplog, monkeypatch
+):
+    import hw_genie.core.database as db_module
+    import hw_genie.core.run_log as run_log
+
+    monkeypatch.setattr(db_module, "_env_loaded", True)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./data/hw_genie.db")
+    monkeypatch.setenv("TURSO_SYNC_URL", "libsql://example.turso.io")
+    monkeypatch.setenv("TURSO_AUTH_TOKEN", "token")
+    message = "freelist leaf page 13406 is in use by a b-tree"
+
+    def boom():
+        raise RuntimeError(message)
+
+    with caplog.at_level(logging.WARNING, logger=run_log.__name__):
+        with patch.object(run_log, "get_write_session_local", boom):
+            assert (
+                record_run_log(
+                    started_at=datetime.now(timezone.utc),
+                    finished_at=datetime.now(timezone.utc),
+                    mode="daily",
+                    status="ok",
+                    exit_code=0,
+                    accounts=[_run_entry("Alice")],
+                    error_summary=None,
+                    log_text=None,
+                )
+                is None
+            )
+    assert f"Failed to record run log: {message}" in caplog.text
+    assert "hw-genie sync --rebuild" in caplog.text
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+
+
+def test_record_best_effort_plain_sqlite_malformed_guidance(
+    caplog, monkeypatch
+):
+    import hw_genie.core.database as db_module
+    import hw_genie.core.run_log as run_log
+
+    monkeypatch.setattr(db_module, "_env_loaded", True)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./data/hw_genie.db")
+    monkeypatch.delenv("TURSO_SYNC_URL", raising=False)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    message = "database disk image is malformed"
+
+    def boom():
+        raise RuntimeError(message)
+
+    with caplog.at_level(logging.WARNING, logger=run_log.__name__):
+        with patch.object(run_log, "get_write_session_local", boom):
+            assert (
+                record_run_log(
+                    started_at=datetime.now(timezone.utc),
+                    finished_at=datetime.now(timezone.utc),
+                    mode="daily",
+                    status="ok",
+                    exit_code=0,
+                    accounts=[_run_entry("Alice")],
+                    error_summary=None,
+                    log_text=None,
+                )
+                is None
+            )
+    assert f"Failed to record run log: {message}" in caplog.text
+    assert "hw-genie sync --rebuild" not in caplog.text
+    assert "Restore the database from a backup or recreate it" in caplog.text
+
+
+def test_prune_old_rows_corrupt_replica_logs_rebuild_guidance(
+    caplog, monkeypatch
+):
+    import hw_genie.core.database as db_module
+    import hw_genie.core.run_log as run_log
+
+    monkeypatch.setattr(db_module, "_env_loaded", True)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./data/hw_genie.db")
+    monkeypatch.setenv("TURSO_SYNC_URL", "libsql://example.turso.io")
+    monkeypatch.setenv("TURSO_AUTH_TOKEN", "token")
+    monkeypatch.setattr(run_log, "log_keep_days", lambda: 7)
+    message = "freelist leaf page 13406 is in use by a b-tree"
+
+    def boom():
+        raise RuntimeError(message)
+
+    with caplog.at_level(logging.WARNING, logger=run_log.__name__):
+        with patch.object(run_log, "get_write_session_local", boom):
+            run_log._prune_old_rows()
+    assert f"Failed to prune old run logs: {message}" in caplog.text
+    assert "hw-genie sync --rebuild" in caplog.text
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+
+
+def test_prune_old_rows_plain_sqlite_malformed_guidance(
+    caplog, monkeypatch
+):
+    import hw_genie.core.database as db_module
+    import hw_genie.core.run_log as run_log
+
+    monkeypatch.setattr(db_module, "_env_loaded", True)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./data/hw_genie.db")
+    monkeypatch.delenv("TURSO_SYNC_URL", raising=False)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(run_log, "log_keep_days", lambda: 7)
+    message = "database disk image is malformed"
+
+    def boom():
+        raise RuntimeError(message)
+
+    with caplog.at_level(logging.WARNING, logger=run_log.__name__):
+        with patch.object(run_log, "get_write_session_local", boom):
+            run_log._prune_old_rows()
+    assert f"Failed to prune old run logs: {message}" in caplog.text
+    assert "hw-genie sync --rebuild" not in caplog.text
+    assert "Restore the database from a backup or recreate it" in caplog.text
+
+
+def test_record_best_effort_replica_error_guidance_not_duplicated(
+    caplog, monkeypatch
+):
+    import hw_genie.core.database as db_module
+    import hw_genie.core.run_log as run_log
+
+    monkeypatch.setattr(db_module, "_env_loaded", True)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./data/hw_genie.db")
+    monkeypatch.delenv("TURSO_SYNC_URL", raising=False)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    guidance = "Rebuild it with `hw-genie sync --rebuild`."
+    message = (
+        f"local Turso Sync replica appears corrupt. {guidance}"
+    )
+
+    def boom():
+        raise db_module.CorruptReplicaError(message)
+
+    with caplog.at_level(logging.WARNING, logger=run_log.__name__):
+        with patch.object(run_log, "get_write_session_local", boom):
+            assert (
+                record_run_log(
+                    started_at=datetime.now(timezone.utc),
+                    finished_at=datetime.now(timezone.utc),
+                    mode="daily",
+                    status="ok",
+                    exit_code=0,
+                    accounts=[_run_entry("Alice")],
+                    error_summary=None,
+                    log_text=None,
+                )
+                is None
+            )
+    assert f"Failed to record run log: {message}" in caplog.text
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+
+
+def test_record_best_effort_base_replica_recovery_error_guidance(
+    caplog, monkeypatch
+):
+    import hw_genie.core.database as db_module
+    import hw_genie.core.run_log as run_log
+
+    monkeypatch.setattr(db_module, "_env_loaded", True)
+    message = "arbitrary replica failure"
+
+    def boom():
+        raise db_module.ReplicaRecoveryError(message)
+
+    with caplog.at_level(logging.WARNING, logger=run_log.__name__):
+        with patch.object(run_log, "get_write_session_local", boom):
+            assert (
+                record_run_log(
+                    started_at=datetime.now(timezone.utc),
+                    finished_at=datetime.now(timezone.utc),
+                    mode="daily",
+                    status="ok",
+                    exit_code=0,
+                    accounts=[_run_entry("Alice")],
+                    error_summary=None,
+                    log_text=None,
+                )
+                is None
+            )
+    assert f"Failed to record run log: {message}" in caplog.text
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+
+
+def test_record_best_effort_existing_rebuild_command_not_duplicated(
+    caplog, monkeypatch
+):
+    import hw_genie.core.database as db_module
+    import hw_genie.core.run_log as run_log
+
+    monkeypatch.setattr(db_module, "_env_loaded", True)
+    message = (
+        "database disk image is malformed; operator may run "
+        "hw-genie sync --rebuild manually"
+    )
+
+    def boom():
+        raise db_module.CorruptReplicaError(message)
+
+    with caplog.at_level(logging.WARNING, logger=run_log.__name__):
+        with patch.object(run_log, "get_write_session_local", boom):
+            assert (
+                record_run_log(
+                    started_at=datetime.now(timezone.utc),
+                    finished_at=datetime.now(timezone.utc),
+                    mode="daily",
+                    status="ok",
+                    exit_code=0,
+                    accounts=[_run_entry("Alice")],
+                    error_summary=None,
+                    log_text=None,
+                )
+                is None
+            )
+    assert f"Failed to record run log: {message}" in caplog.text
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+    assert caplog.text.count("Rebuild it with") == 0
+
+
+def test_prune_old_rows_replica_error_guidance_not_duplicated(
+    caplog, monkeypatch
+):
+    import hw_genie.core.database as db_module
+    import hw_genie.core.run_log as run_log
+
+    monkeypatch.setattr(db_module, "_env_loaded", True)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./data/hw_genie.db")
+    monkeypatch.delenv("TURSO_SYNC_URL", raising=False)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(run_log, "log_keep_days", lambda: 7)
+    guidance = "Rebuild it with `hw-genie sync --rebuild`."
+    message = (
+        f"local Turso Sync replica is stale. {guidance}"
+    )
+
+    def boom():
+        raise db_module.StaleReplicaError(message)
+
+    with caplog.at_level(logging.WARNING, logger=run_log.__name__):
+        with patch.object(run_log, "get_write_session_local", boom):
+            run_log._prune_old_rows()
+    assert f"Failed to prune old run logs: {message}" in caplog.text
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+
+
+def test_prune_old_rows_existing_rebuild_command_not_duplicated(
+    caplog, monkeypatch
+):
+    import hw_genie.core.database as db_module
+    import hw_genie.core.run_log as run_log
+
+    monkeypatch.setattr(db_module, "_env_loaded", True)
+    monkeypatch.setattr(run_log, "log_keep_days", lambda: 7)
+    message = (
+        "local Turso Sync replica is stale; try hw-genie sync --rebuild manually"
+    )
+
+    def boom():
+        raise db_module.StaleReplicaError(message)
+
+    with caplog.at_level(logging.WARNING, logger=run_log.__name__):
+        with patch.object(run_log, "get_write_session_local", boom):
+            run_log._prune_old_rows()
+    assert f"Failed to prune old run logs: {message}" in caplog.text
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+    assert caplog.text.count("Rebuild it with") == 0
+
+
+def test_record_best_effort_plain_sqlite_message_with_command_keeps_restore(
+    caplog, monkeypatch
+):
+    import hw_genie.core.database as db_module
+    import hw_genie.core.run_log as run_log
+
+    monkeypatch.setattr(db_module, "_env_loaded", True)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./data/hw_genie.db")
+    monkeypatch.delenv("TURSO_SYNC_URL", raising=False)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    message = (
+        "database disk image is malformed; do not run hw-genie sync --rebuild"
+    )
+
+    def boom():
+        raise RuntimeError(message)
+
+    with caplog.at_level(logging.WARNING, logger=run_log.__name__):
+        with patch.object(run_log, "get_write_session_local", boom):
+            assert (
+                record_run_log(
+                    started_at=datetime.now(timezone.utc),
+                    finished_at=datetime.now(timezone.utc),
+                    mode="daily",
+                    status="ok",
+                    exit_code=0,
+                    accounts=[_run_entry("Alice")],
+                    error_summary=None,
+                    log_text=None,
+                )
+                is None
+            )
+    assert f"Failed to record run log: {message}" in caplog.text
+    assert "Restore the database from a backup or recreate it" in caplog.text
+    assert caplog.text.count("hw-genie sync --rebuild") == 1
+    assert "Rebuild it with" not in caplog.text
+
+
+def test_record_best_effort_generic_error_has_no_rebuild_guidance(caplog):
+    import hw_genie.core.run_log as run_log
+
+    def boom():
+        raise RuntimeError("boom")
+
+    with caplog.at_level(logging.WARNING, logger=run_log.__name__):
+        with patch.object(run_log, "get_write_session_local", boom):
+            assert (
+                record_run_log(
+                    started_at=datetime.now(timezone.utc),
+                    finished_at=datetime.now(timezone.utc),
+                    mode="daily",
+                    status="ok",
+                    exit_code=0,
+                    accounts=[_run_entry("Alice")],
+                    error_summary=None,
+                    log_text=None,
+                )
+                is None
+            )
+    assert "Failed to record run log: boom" in caplog.text
+    assert "hw-genie sync --rebuild" not in caplog.text
+
+
 def test_build_run_log_summary_quests_failure():
     from hw_genie.main import _build_run_log_summary
 

@@ -22,6 +22,7 @@ from typing import Any, Callable, Iterable, TypeVar
 from .database import (
     RunLog,
     _wal_io_lock,
+    append_replica_recovery_guidance,
     get_session_local,
     get_write_session_local,
     retry_on_transient_db_error,
@@ -166,7 +167,12 @@ def _prune_old_rows() -> None:
     try:
         retry_on_wal_contention(_attempt, logger=logger)
     except Exception as exc:  # pragma: no cover - best-effort
-        logger.warning("Failed to prune old run logs: %s", exc)
+        logger.warning(
+            "%s",
+            append_replica_recovery_guidance(
+                f"Failed to prune old run logs: {exc}", exc
+            ),
+        )
 
 
 def record_run_log(
@@ -215,7 +221,12 @@ def record_run_log(
         _prune_old_rows()
         return run_id
     except Exception as exc:  # pragma: no cover - best-effort
-        logger.warning("Failed to record run log: %s", exc)
+        logger.warning(
+            "%s",
+            append_replica_recovery_guidance(
+                f"Failed to record run log: {exc}", exc
+            ),
+        )
         return None
 
 

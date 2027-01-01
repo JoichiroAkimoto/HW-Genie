@@ -1434,6 +1434,269 @@ def test_main_reports_schema_version_error_and_exits(
     assert "Upgrade HW-Genie" in captured.err
 
 
+def _set_replica_env_for_guidance(monkeypatch):
+    monkeypatch.setattr(db_module, "_env_loaded", True)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./data/hw_genie.db")
+    monkeypatch.setenv("TURSO_SYNC_URL", "libsql://example.turso.io")
+    monkeypatch.setenv("TURSO_AUTH_TOKEN", "token")
+
+
+def test_main_reports_corrupt_replica_error_and_exits(
+    monkeypatch, capsys
+):
+    """``ReplicaRecoveryError`` は main で復旧手順を出して exit code 1 にする。"""
+    import sys
+
+    from hw_genie import main as main_module
+    from hw_genie.core.database import CorruptReplicaError
+
+    _set_replica_env_for_guidance(monkeypatch)
+    message = (
+        "local Turso Sync replica appears corrupt "
+        "(database disk image is malformed)."
+    )
+
+    def boom(*, enforce_version=True):
+        raise CorruptReplicaError(message)
+
+    monkeypatch.setattr(db_module, "init_db", boom)
+    monkeypatch.setattr(
+        main_module, "setup_logging", lambda debug=False, quiet=False: None
+    )
+    monkeypatch.setattr(db_module, "install_token_masking_filter", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["hw-genie", "auth", "--list"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        main_module.main()
+
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert message in captured.err
+    assert "hw-genie sync --rebuild" in captured.err
+    assert captured.err.count("hw-genie sync --rebuild") == 1
+    assert "Unexpected Error" not in captured.err
+
+
+def test_main_reports_stale_replica_error_and_exits(monkeypatch, capsys):
+    import sys
+
+    from hw_genie import main as main_module
+    from hw_genie.core.database import StaleReplicaError
+
+    _set_replica_env_for_guidance(monkeypatch)
+    message = (
+        "local Turso Sync replica is stale: its WAL cannot be checkpointed."
+    )
+
+    def boom(*, enforce_version=True):
+        raise StaleReplicaError(message)
+
+    monkeypatch.setattr(db_module, "init_db", boom)
+    monkeypatch.setattr(
+        main_module, "setup_logging", lambda debug=False, quiet=False: None
+    )
+    monkeypatch.setattr(db_module, "install_token_masking_filter", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["hw-genie", "auth", "--list"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        main_module.main()
+
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert message in captured.err
+    assert "hw-genie sync --rebuild" in captured.err
+    assert captured.err.count("hw-genie sync --rebuild") == 1
+    assert "Unexpected Error" not in captured.err
+
+
+def test_main_replica_error_does_not_duplicate_guidance(
+    monkeypatch, capsys
+):
+    import sys
+
+    from hw_genie import main as main_module
+    from hw_genie.core.database import CorruptReplicaError
+
+    _set_replica_env_for_guidance(monkeypatch)
+    message = (
+        "local Turso Sync replica appears corrupt "
+        "(database disk image is malformed). "
+        "Rebuild it with `hw-genie sync --rebuild`."
+    )
+
+    def boom(*, enforce_version=True):
+        raise CorruptReplicaError(message)
+
+    monkeypatch.setattr(db_module, "init_db", boom)
+    monkeypatch.setattr(
+        main_module, "setup_logging", lambda debug=False, quiet=False: None
+    )
+    monkeypatch.setattr(db_module, "install_token_masking_filter", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["hw-genie", "auth", "--list"])
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    captured = capsys.readouterr()
+    assert captured.err.count("hw-genie sync --rebuild") == 1
+    assert captured.err.count("Rebuild it with") == 1
+
+
+def test_main_corrupt_replica_exception_prints_rebuild_guidance(
+    monkeypatch, capsys
+):
+    import sys
+
+    from hw_genie import main as main_module
+
+    _set_replica_env_for_guidance(monkeypatch)
+
+    def boom(*, enforce_version=True):
+        raise RuntimeError(
+            "freelist leaf page 13406 is in use by a b-tree"
+        )
+
+    monkeypatch.setattr(db_module, "init_db", boom)
+    monkeypatch.setattr(
+        main_module, "setup_logging", lambda debug=False, quiet=False: None
+    )
+    monkeypatch.setattr(db_module, "install_token_masking_filter", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["hw-genie", "auth", "--list"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        main_module.main()
+
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert "freelist leaf page 13406 is in use by a b-tree" in captured.err
+    assert "hw-genie sync --rebuild" in captured.err
+    assert captured.err.count("hw-genie sync --rebuild") == 1
+
+
+def test_main_reports_base_replica_recovery_error(monkeypatch, capsys):
+    import sys
+
+    from hw_genie import main as main_module
+    from hw_genie.core.database import ReplicaRecoveryError
+
+    message = "arbitrary replica failure"
+
+    def boom(*, enforce_version=True):
+        raise ReplicaRecoveryError(message)
+
+    monkeypatch.setattr(db_module, "init_db", boom)
+    monkeypatch.setattr(
+        main_module, "setup_logging", lambda debug=False, quiet=False: None
+    )
+    monkeypatch.setattr(db_module, "install_token_masking_filter", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["hw-genie", "auth", "--list"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        main_module.main()
+
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert message in captured.err
+    assert "hw-genie sync --rebuild" in captured.err
+    assert captured.err.count("hw-genie sync --rebuild") == 1
+    assert "Unexpected Error" not in captured.err
+
+
+def test_main_existing_rebuild_command_not_duplicated(monkeypatch, capsys):
+    import sys
+
+    from hw_genie import main as main_module
+
+    _set_replica_env_for_guidance(monkeypatch)
+
+    def boom(*, enforce_version=True):
+        raise RuntimeError(
+            "database disk image is malformed; run hw-genie sync --rebuild manually"
+        )
+
+    monkeypatch.setattr(db_module, "init_db", boom)
+    monkeypatch.setattr(
+        main_module, "setup_logging", lambda debug=False, quiet=False: None
+    )
+    monkeypatch.setattr(db_module, "install_token_masking_filter", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["hw-genie", "auth", "--list"])
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    captured = capsys.readouterr()
+    assert "database disk image is malformed" in captured.err
+    assert captured.err.count("hw-genie sync --rebuild") == 1
+    assert captured.err.count("Rebuild it with") == 0
+
+
+def test_main_plain_sqlite_message_with_rebuild_command_keeps_restore_advice(
+    monkeypatch, capsys
+):
+    import sys
+
+    from hw_genie import main as main_module
+
+    monkeypatch.setattr(db_module, "_env_loaded", True)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./data/hw_genie.db")
+    monkeypatch.delenv("TURSO_SYNC_URL", raising=False)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    message = (
+        "database disk image is malformed; do not run hw-genie sync --rebuild"
+    )
+
+    def boom(*, enforce_version=True):
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(db_module, "init_db", boom)
+    monkeypatch.setattr(
+        main_module, "setup_logging", lambda debug=False, quiet=False: None
+    )
+    monkeypatch.setattr(db_module, "install_token_masking_filter", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["hw-genie", "auth", "--list"])
+
+    with pytest.raises(SystemExit):
+        main_module.main()
+
+    captured = capsys.readouterr()
+    assert message in captured.err
+    assert "Restore the database from a backup or recreate it" in captured.err
+    assert captured.err.count("hw-genie sync --rebuild") == 1
+    assert "Rebuild it with" not in captured.err
+
+
+def test_main_plain_sqlite_corrupt_error_does_not_suggest_rebuild(
+    monkeypatch, capsys
+):
+    import sys
+
+    from hw_genie import main as main_module
+
+    monkeypatch.setattr(db_module, "_env_loaded", True)
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///./data/hw_genie.db")
+    monkeypatch.delenv("TURSO_SYNC_URL", raising=False)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+
+    def boom(*, enforce_version=True):
+        raise RuntimeError("database disk image is malformed")
+
+    monkeypatch.setattr(db_module, "init_db", boom)
+    monkeypatch.setattr(
+        main_module, "setup_logging", lambda debug=False, quiet=False: None
+    )
+    monkeypatch.setattr(db_module, "install_token_masking_filter", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["hw-genie", "auth", "--list"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        main_module.main()
+
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert "database disk image is malformed" in captured.err
+    assert "hw-genie sync --rebuild" not in captured.err
+    assert "Restore the database from a backup or recreate it" in captured.err
+
+
 def test_main_sync_recovers_from_fail_closed_schema_version(
     monkeypatch, tmp_path
 ):
