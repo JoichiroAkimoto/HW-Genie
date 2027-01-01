@@ -923,6 +923,143 @@ test("URLSearchParams capture streams multibyte percent-encoded length without s
   assert.strictEqual(xhr._sentBody, overByOne);
 });
 
+test("URLSearchParams capture matches native percent-encoded length per character", () => {
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+  const xhr = new XHRClass();
+
+  const cases = [
+    [" ", 1],
+    ["*", 1],
+    ["-", 1],
+    [".", 1],
+    ["_", 1],
+    ["~", 3],
+    ["!", 3],
+    ["'", 3],
+    ["(", 3],
+    [")", 3],
+    ["+", 3],
+    ["&", 3],
+    ["=", 3],
+    ["%", 3],
+    ["\u007f", 3],
+    ["é", 6],
+    ["あ", 9],
+    ["😀", 12],
+    ["\uD800", 9],
+  ];
+  for (const [char, expectedEncodedLength] of cases) {
+    const params = new URLSearchParams();
+    params.append("x", char);
+    const serialized = params.toString();
+    assert.strictEqual(
+      serialized.length,
+      2 + expectedEncodedLength,
+      `unexpected URLSearchParams encoding length for ${JSON.stringify(char)}`,
+    );
+
+    xhr.open("POST", API_URL);
+    xhr.send(params);
+    xhr.status = 200;
+    xhr.responseText = "{}";
+    xhr.fire("load");
+    assert.strictEqual(
+      infos[infos.length - 1].body,
+      serialized,
+      `captured body should match URLSearchParams.toString() for ${JSON.stringify(char)}`,
+    );
+    assert.strictEqual(xhr._sentBody, params);
+  }
+});
+
+test("URLSearchParams capture enforces the exact byte limit at every encoded character length", () => {
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+  const xhr = new XHRClass();
+
+  const cases = [
+    [" ", 1],
+    ["*", 1],
+    ["-", 1],
+    [".", 1],
+    ["_", 1],
+    ["~", 3],
+    ["!", 3],
+    ["'", 3],
+    ["(", 3],
+    [")", 3],
+    ["+", 3],
+    ["&", 3],
+    ["=", 3],
+    ["%", 3],
+    ["\u007f", 3],
+    ["é", 6],
+    ["あ", 9],
+    ["😀", 12],
+    ["\uD800", 9],
+  ];
+  for (const [char, encodedLength] of cases) {
+    // "x=" is 2 bytes; pad with safe ASCII to land exactly on the limit.
+    const paddingForLimit = MAX_CAPTURED_REQUEST_BODY_BYTES - 2 - encodedLength;
+    const atLimit = new URLSearchParams();
+    atLimit.append("x", char + "a".repeat(paddingForLimit));
+    const expectedAtLimit = atLimit.toString();
+    assert.strictEqual(expectedAtLimit.length, MAX_CAPTURED_REQUEST_BODY_BYTES);
+
+    xhr.open("POST", API_URL);
+    xhr.send(atLimit);
+    xhr.status = 200;
+    xhr.responseText = "{}";
+    xhr.fire("load");
+    assert.strictEqual(
+      infos[infos.length - 1].body,
+      expectedAtLimit,
+      `body at limit should be captured for ${JSON.stringify(char)}`,
+    );
+    assert.strictEqual(xhr._sentBody, atLimit);
+
+    const overLimit = new URLSearchParams();
+    overLimit.append("x", char + "a".repeat(paddingForLimit + 1));
+    assert.strictEqual(
+      overLimit.toString().length,
+      MAX_CAPTURED_REQUEST_BODY_BYTES + 1,
+    );
+    let overLimitToStringCalls = 0;
+    overLimit.toString = () => {
+      overLimitToStringCalls += 1;
+      throw new Error("must not serialize URLSearchParams over byte limit");
+    };
+
+    xhr.open("POST", API_URL);
+    xhr.send(overLimit);
+    xhr.status = 200;
+    xhr.responseText = "{}";
+    xhr.fire("load");
+    assert.strictEqual(
+      infos[infos.length - 1].body,
+      null,
+      `body over limit should be rejected for ${JSON.stringify(char)}`,
+    );
+    assert.strictEqual(overLimitToStringCalls, 0);
+    assert.strictEqual(xhr._sentBody, overLimit);
+  }
+});
+
 test("request body byte limit counts UTF-8 bytes without TextEncoder", () => {
   const original = Object.getOwnPropertyDescriptor(globalThis, "TextEncoder");
   Object.defineProperty(globalThis, "TextEncoder", {
