@@ -8,8 +8,8 @@ description: HW-Genie のデータベース（Turso クラウド / ローカル�
 ## 前提条件
 
 - 本プロジェクトのルートディレクトリにいること
-- Turso 構成の DB を確認する場合は、`.env` に `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`（またはリモート URL 形式の `DATABASE_URL`）が設定されていること（plain local SQLite のみの構成では設定不要で、`data/hw_genie.db` を直接参照する）
-- ローカル Turso Sync レプリカ構成は opt-in であり、通常運用のデフォルト推奨ではない（単一マシンなら plain local SQLite を推奨、複数端末共有では用途を踏まえて判断）。接続時 pull・commit 時 push・明示 `sync`・`TURSO_SYNC_INTERVAL` による周期同期、特に全量再取得の `sync --rebuild` が Turso の sync(s) 枠を消費する。真のリモート専用接続は未提供（[#326](https://github.com/JoichiroAkimoto/HW-Genie/issues/326)）
+- Turso 構成の DB を確認する場合は、`.env` に `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`（またはリモート URL 形式の `DATABASE_URL`）が設定されていること（plain local SQLite のみの構成では設定不要で、`DATABASE_URL` のローカルファイル（既定は `data/hw_genie.db`、カスタム `DATABASE_URL` ではそのパス）を直接参照する）
+- Turso Sync レプリカ構成（ローカル `DATABASE_URL` + `TURSO_SYNC_URL`、またはリモート URL 形式の `DATABASE_URL`）は opt-in であり、通常運用のデフォルト推奨ではない（単一マシンなら plain local SQLite を推奨、複数端末共有では用途を踏まえて判断）。接続時 pull・commit 時 push・明示 `sync`・`TURSO_SYNC_INTERVAL` による周期同期が Turso の sync(s) の枠を消費する。特に全量再取得の `sync --rebuild` は Turso の sync(s) の枠を大きく消費する。真のリモート専用接続は未提供（[#326](https://github.com/JoichiroAkimoto/HW-Genie/issues/326)）
 - **worktree / 新規クローンで動かす場合**: `.env` は `.gitignore` 済みのため checkout に含まれない。linked worktree では `./scripts/setup_worktree.sh` を実行するか main worktree の `.env` へのシンボリックリンクを張る。新規クローンでは `.env.example` から `.env` を作成するか環境変数として注入する（`.env` が存在すると `.env` に記載された `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN` が優先されるため、これらを注入で上書きするのは `.env` が無い場合のみ。`.env` に無いキーは注入可能。下記「worktree / 新規クローンでの準備」）
 
 ## DB 構成
@@ -17,8 +17,8 @@ description: HW-Genie のデータベース（Turso クラウド / ローカル�
 ```
 Turso Cloud (hw-genie-db)  ←→  ローカルレプリカ
     　　　| 常に最新                     ↑ uv run hw-genie sync で最新化
-    　　　| Turso アカウント所有者のみ       通常: ローカル DATABASE_URL のファイル自体（既定 data/hw_genie.db）
-    　　　└ turso db shell で直接アクセス可能   TURSO_READ_REMOTE=true + TURSO_SYNC_URL: <stem>.remote.db / リモート URL DATABASE_URL: 常に data/hw_genie.remote.db
+    　　　| Turso アカウント所有者のみ       パスは設定により異なる（下記「確認対象のローカル DB ファイル」参照）
+    　　　└ turso db shell で直接アクセス可能   通常: data/hw_genie.db（既定）
 ```
 
 | テーブル | 用途 |
@@ -35,16 +35,16 @@ Turso Cloud (hw-genie-db)  ←→  ローカルレプリカ
 
 ## 操作方法
 
-### 1. ローカルレプリカの確認（推奨・全員可能）
+### 1. ローカル DB（Turso Sync レプリカ / plain local SQLite）の確認（推奨・全員可能）
 
-`.env` の `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`（またはリモート URL 形式の `DATABASE_URL`）があれば、Turso CLI のセットアップなしで DB を確認できます。plain local SQLite のみの構成では Turso 設定は不要で、`data/hw_genie.db` をそのまま参照します（`uv run hw-genie sync` は何もせず終了します）。
+`.env` の `TURSO_SYNC_URL` / `TURSO_AUTH_TOKEN`（またはリモート URL 形式の `DATABASE_URL`）があれば、Turso CLI のセットアップなしで DB を確認できます。plain local SQLite のみの構成では Turso 設定は不要で、既定の `DATABASE_URL` では `data/hw_genie.db` を、カスタム `DATABASE_URL` ではそのパスをそのまま参照します（`uv run hw-genie sync` は何もせず終了します）。
 
-**確認対象のローカル DB ファイル**: 既定のレプリカは `data/hw_genie.db`。レプリカのパスは設定で異なります:
+**確認対象のローカル DB ファイル**: plain local SQLite では `DATABASE_URL` のローカルファイル自体（既定 `data/hw_genie.db`、カスタム `DATABASE_URL` ではそのパス）を参照する。ローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成（`TURSO_READ_REMOTE` 無効）でも同じくそのローカルファイル（既定 `data/hw_genie.db`、カスタム `DATABASE_URL` ではそのパス）を参照する。レプリカ構成のパスは設定で異なります:
 
-- リモート URL 形式の `DATABASE_URL`: 常に `data/hw_genie.remote.db`（カスタム `DATABASE_URL` のパスは反映されません）。
-- `TURSO_READ_REMOTE=true`: `TURSO_SYNC_URL` 設定時にローカル `DATABASE_URL` の `<stem>.remote.db`（既定の `hw_genie.db` の場合は `data/hw_genie.remote.db`）。`TURSO_SYNC_URL` 未設定時は警告を出してローカルファイルにフォールバックします。
-- ローカル `DATABASE_URL` + `TURSO_SYNC_URL`（`TURSO_READ_REMOTE` 無効）: そのローカルファイル自体（既定の `hw_genie.db` の場合は `data/hw_genie.db`、カスタム `DATABASE_URL` ではそのパス）。
-- `TURSO_WRITE_REMOTE=true`: ローカル `DATABASE_URL` + `TURSO_SYNC_URL` かつ `TURSO_READ_REMOTE` 無効時のみ書き込み用に `<stem>.write.db`（既定の `hw_genie.db` の場合は `data/hw_genie.write.db`）。
+- リモート URL 形式の `DATABASE_URL`: 常に `data/hw_genie.remote.db`（カスタム `DATABASE_URL` のパスは反映されません。`TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` は無視されます）。
+- `TURSO_READ_REMOTE=true`: ローカル `DATABASE_URL` + `TURSO_SYNC_URL` 構成で `<stem>.remote.db`（既定 `data/hw_genie.remote.db`）。`TURSO_SYNC_URL` 未設定時は警告を出してローカルファイルにフォールバックします（リモート URL 形式の `DATABASE_URL` 使用時を除く）。
+- ローカル `DATABASE_URL` + `TURSO_SYNC_URL`（`TURSO_READ_REMOTE` 無効）: そのローカルファイル自体（既定 `data/hw_genie.db`、カスタム `DATABASE_URL` ではそのパス）。
+- `TURSO_WRITE_REMOTE=true`: ローカル `DATABASE_URL` + `TURSO_SYNC_URL` かつ `TURSO_READ_REMOTE` 無効時のみ書き込み用に `<stem>.write.db`（既定 `data/hw_genie.write.db`。リモート URL 形式の `DATABASE_URL` 使用時を除く）。
 
 リモート URL 形式の `DATABASE_URL` 構成（常に `data/hw_genie.remote.db`）と、`TURSO_SYNC_URL` 設定時の `TURSO_READ_REMOTE=true` 構成（ローカル `DATABASE_URL` の `<stem>.remote.db`）では読み書きとも同じ `remote.db` を共有し、`TURSO_WRITE_REMOTE` は効果を持ちません（リモート URL では `TURSO_SYNC_URL` も無視されます）。`sqlite3` で見る対象を設定に合わせて選んでください（`<stem>` の読み替えはローカル `DATABASE_URL` + `TURSO_READ_REMOTE` / `TURSO_WRITE_REMOTE` の経路にのみ適用され、リモート URL 形式の `DATABASE_URL` には適用されません）:
 
@@ -57,8 +57,8 @@ uv run hw-genie sync
 # 確認対象のローカル DB ファイル（設定により異なる）:
 #   リモート URL DATABASE_URL: 常に data/hw_genie.remote.db
 #   ローカル DATABASE_URL + TURSO_SYNC_URL（TURSO_READ_REMOTE 無効）: そのローカルファイル自体（既定 data/hw_genie.db）
-#   TURSO_READ_REMOTE=true: TURSO_SYNC_URL 設定時に <stem>.remote.db（未設定時は警告してローカルファイルにフォールバック）
-#   TURSO_WRITE_REMOTE=true: ローカル DATABASE_URL + TURSO_SYNC_URL かつ TURSO_READ_REMOTE 無効時のみ <stem>.write.db
+#   TURSO_READ_REMOTE=true: ローカル DATABASE_URL + TURSO_SYNC_URL 構成で <stem>.remote.db（未設定時は警告してローカルファイルにフォールバック。リモート URL DATABASE_URL では無視）
+#   TURSO_WRITE_REMOTE=true: ローカル DATABASE_URL + TURSO_SYNC_URL かつ TURSO_READ_REMOTE 無効時のみ <stem>.write.db（リモート URL DATABASE_URL では無視）
 #   <stem> の読み替えはローカル DATABASE_URL の TURSO_READ_REMOTE / TURSO_WRITE_REMOTE 経路のみ（リモート URL には適用しない）
 DB=data/hw_genie.db
 
@@ -100,7 +100,7 @@ sqlite3 "$DB" "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='version
 turso db shell hw-genie-db "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='version';"
 ```
 
-`SchemaVersionError` が出た場合はメッセージとヒントに従ってください。保存値が新しすぎる場合は HW-Genie を更新します（`hw-genie sync` では復旧しません）。共有スキーマを確認できない／ローカルが古い場合は、ネットワークを確認して `uv run hw-genie sync` を実行してから再起動します。`schema_meta` に `value` 列が無い、`key` が PRIMARY KEY でない、`key` がテキスト系（TEXT / CLOB / CHAR / VARCHAR）でも無型でもない（`INTEGER PRIMARY KEY` は rowid 別名で `datatype mismatch`）、または `value` が数値として読めない型（BLOB 等）の場合は、**共有 DB（レプリカ構成）なら `turso db shell hw-genie-db` で `schema_meta` を直してから各端末で `hw-genie sync`**、**プレーンなローカル DB ならリストアまたは再作成**を行います（[docs/db/schema.md](../../../docs/db/schema.md#スキーマバージョン)）。
+`SchemaVersionError` が出た場合はメッセージとヒントに従ってください。保存値が新しすぎる場合は HW-Genie を更新します（`hw-genie sync` では復旧しません）。共有スキーマを確認できない／ローカルが古い場合は、ネットワークを確認して `uv run hw-genie sync` を実行してから再起動します。`schema_meta` に `value` 列が無い、`key` が PRIMARY KEY でない、`key` がテキスト系（TEXT / CLOB / CHAR / VARCHAR）でも無型でもない（`INTEGER PRIMARY KEY` は rowid 別名で `datatype mismatch`）、または `value` が数値として読めない型（BLOB 等）の場合は、**共有 DB（レプリカ構成）なら `turso db shell hw-genie-db` で `schema_meta` を直してから各端末で `hw-genie sync`**、**plain local SQLite ならリストアまたは再作成**を行います（[docs/db/schema.md](../../../docs/db/schema.md#スキーマバージョン)）。
 
 ### 4. 壊れた config JSON の確認（db-check）
 
@@ -120,8 +120,8 @@ uv run hw-genie sync
 
 # 確認対象: 既定 / ローカル DATABASE_URL + TURSO_SYNC_URL（TURSO_READ_REMOTE 無効）はそのローカルファイル自体（既定 data/hw_genie.db）
 #           リモート URL DATABASE_URL は常に data/hw_genie.remote.db
-#           TURSO_READ_REMOTE=true は TURSO_SYNC_URL 設定時に <stem>.remote.db（未設定時は警告してローカルファイルにフォールバック）
-#           TURSO_WRITE_REMOTE=true はローカル DATABASE_URL + TURSO_SYNC_URL かつ TURSO_READ_REMOTE 無効時のみ <stem>.write.db
+#           TURSO_READ_REMOTE=true はローカル DATABASE_URL + TURSO_SYNC_URL 構成で <stem>.remote.db（未設定時は警告してローカルファイルにフォールバック。リモート URL DATABASE_URL では無視）
+#           TURSO_WRITE_REMOTE=true はローカル DATABASE_URL + TURSO_SYNC_URL かつ TURSO_READ_REMOTE 無効時のみ <stem>.write.db（リモート URL DATABASE_URL では無視）
 #           ※ <stem> の読み替えはローカル DATABASE_URL の TURSO_READ_REMOTE / TURSO_WRITE_REMOTE 経路のみ（リモート URL には適用しない）
 DB=data/hw_genie.db
 
