@@ -63,7 +63,7 @@ RUN mkdir -p /opt/launcher /opt/empty-data \
 # no shell/package manager, and nonroot (65532) as its image default user.
 # Copy zoneinfo from the Debian builder because the Chainguard image omits
 # tzdata but the app relies on ZoneInfo("Asia/Tokyo").
-FROM cgr.dev/chainguard/python:latest@sha256:13cbd50081a43ebafdd75a287f6a05de939b11dc2bd21f1ecfbe269d58fb8776
+FROM cgr.dev/chainguard/python:latest@sha256:6a6c98d31abfcdfe7c2af1ff6195ef4288fcdf803dafdbd13069308e2bad2b89
 
 ARG PYTHON_VERSION
 
