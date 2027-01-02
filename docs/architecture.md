@@ -50,7 +50,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | [main.py][main] | CLI ツリーの定義（`_build_parser`）、共通オプションの正規化、`init_db()`、`args.func` へのディスパッチ、単一アカウント向けハンドラ、`multi`（`cmd_multi`）のモード分岐と `run_logs` 記録 | `commands/*`, `runner.py`, `battle/engine.py`, `core/*` |
 | [runner.py][runner] | `multi` の実行基盤。並列度は `main.cmd_multi` がモード別に決定した `max_parallel`（未指定時は通常 `runner` 側で `HW_MAX_PARALLEL` を解決するが、`multi asgard-raid` は `main` 側で既定 1 を設定し環境変数を適用しない。詳細は実行フロー参照）でアカウントごとの routine をスレッドプールで実行し、要約表・キャンセル・認証再取得を担う | `commands/*`, `battle/engine.py`, `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, `core/library.py` |
-| [commands/*][commands] | 機能単位の実装。`HWClient` を受け取り、RPC の組み立てと表示を行う。CLI と `multi` の双方から呼ばれる | `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, `core/library.py`, 機能別の `core/*`（`shop` / `inventory` / `consumables` / `hwa_log` / `utils` / `web_gifts`）, `core/database.py`（一部）, `runner.py`（`is_cancelled` の遅延 import により commands ↔ runner は相互依存） |
+| [commands/*][commands] | 機能単位の実装。`HWClient` を受け取り、RPC の組み立てと表示を行う。CLI と `multi` の双方から呼ばれる | `core/client.py`, `core/session_manager.py`, `core/battle_log.py`, `core/library.py`, 機能別の `core/*`（`shop` / `inventory` / `consumables` / `hwa_log` / `utils` / `web_gifts`）, `core/database.py`（一部）, `runner.py`（`is_cancelled` と `commands/web_gifts.py` による `runner.multi_headers_ready` の遅延 import により commands ↔ runner は相互依存） |
 | [core/client.py][client] | `HWClient.call`（payload の前処理・リトライ・署名付き送信）、`sleep()`（レート制限）、`ResponseStatus` / `Emojis` / `HWAuthError`、アカウント解決 | `core/signing.py`, `core/session_manager.py` |
 | [core/signing.py][signing] | 送信するバイト列に対するリクエスト署名の計算 | なし |
 | [core/session_manager.py][session_manager] | アカウント単位のヘッダー・設定の保存と読み出し。署名ヘッダーの除去など境界の正規化 | `core/repository.py`, `core/signing.py` |
@@ -67,7 +67,7 @@ flowchart LR
 | [core/utils.py][utils] | 表示幅・色・タイムゾーンなどの表示ユーティリティ、パッケージルート解決（`find_pkg_root` / `PKG_ROOT`） | なし |
 | [core/reload_schedule.py][reload_schedule] | Userscript に返すリロード時刻の計算 | なし |
 | [battle/engine.py][battle_engine] | 戦闘の推定・シミュレーション（ToE の live 対戦用ブリッジ / Invasion の progress 計算 / Playwright エンジンを含む） | `runner.py`（`is_cancelled` の遅延 import により engine ↔ runner は相互依存）。`main.py` / `runner.py` から定数・エンジン取得の import は engine への一方向 |
-| [commands/auth_server.py][auth_server] + [`src/userscripts/`][userscripts] | ブラウザ側で認証ヘッダーを捕捉して DB に渡す経路、ToE / Invasion のジョブキュー、Web Gift の `/gifts/*` 配布。`gift-bridge.ts` は両版で registration/mailGetAll を観測して `/gifts/observe` と結果報告を行い、通常版は pull/提示のみ（自動遷移なし）、DEV 版はオプトインで経路 A の自動受取 | `core/auth.py`, `core/client.py`, `core/database.py`, `core/reload_schedule.py`, `core/web_gifts.py` |
+| [commands/auth_server.py][auth_server] + [`src/userscripts/`][userscripts] | ブラウザ側で認証ヘッダーを捕捉して DB に渡す経路、ToE / Invasion のジョブキュー、Web Gift の `/gifts/*` 配布。`gift-bridge.ts` は両版で registration/mailGetAll を観測して `/gifts/observe` と結果報告を行い、通常版は pull/提示のみ（自動遷移なし）、DEV 版はオプトインで経路 A の自動受取。`commands/web_gifts.py` の `web-gift claim` は保存済みセッションで `registration` / `mailGetAll` を直接 RPC 実行して受取結果を記録する | `core/auth.py`, `core/client.py`, `core/database.py`, `core/reload_schedule.py`, `core/web_gifts.py` |
 
 ## 実行フロー
 
@@ -105,7 +105,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | 認証ヘッダー・プレイヤー情報・アカウント設定・Asgard チーム | `accounts`（プレイヤー情報）/ `account_configs`（headers・設定）/ `asgard_raid_teams` | `SessionManager` / `SessionRepository` |
 | 実行履歴 | `run_logs` | `core/run_log.py` |
-| Web Gift カタログ・受取結果 | `web_gift` / `web_gift_claim` | `core/web_gifts.py`, `commands/auth_server.py` |
+| Web Gift カタログ・受取結果 | `web_gift` / `web_gift_claim` | `core/web_gifts.py`, `commands/web_gifts.py`, `commands/auth_server.py` |
 | 戦闘ログ・チーム構成 | `battle_records` / `battle_comparisons` / `team_configs` / `team_config_heroes` | `core/battle_log.py` |
 | スキーマ版 | `schema_meta` | `core/database.py` |
 | Library ID 名称マスタ | `data/library.json`（git 追跡され checkout に含まれる。Turso 同期対象外。手動同期＋差分コミット） | `core/library.py`（`hw-genie library sync`） |

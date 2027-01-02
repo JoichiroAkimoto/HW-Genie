@@ -12,6 +12,7 @@ from hw_genie.core.client import (
     HWCliError,
     SessionNotFoundError,
     SessionUpdateError,
+    session_not_found_message,
 )
 from hw_genie.core.session_manager import SessionManager
 from hw_genie.main import cmd_auth
@@ -99,7 +100,7 @@ def test_refresh_all_accounts_missing_session():
     ) as mock_save:
         results = auth_module.refresh_all_accounts(["Ghost"])
 
-    assert results == [("Ghost", "Session not found for account 'Ghost'.")]
+    assert results == [("Ghost", session_not_found_message("Ghost"))]
     mock_fetch.assert_not_called()
     mock_save.assert_not_called()
 

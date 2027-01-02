@@ -10,6 +10,7 @@ from hw_genie.core.client import (
     _refillable_energy,
     _safe_int,
     load_session_headers,
+    session_not_found_message,
 )
 from hw_genie.core.repository import AccountData
 from hw_genie.core.session_manager import SessionManager
@@ -218,7 +219,7 @@ def _refresh_one(account: str) -> str | None:
     """Fetch fresh status for a single account; returns an error message or None."""
     headers = load_session_headers(account)
     if not headers:
-        return f"Session not found for account '{account}'."
+        return session_not_found_message(account)
     info = get_user_info(headers)
     if info["status"] != "success":
         return f"{account}: {info.get('message', 'API error')}"

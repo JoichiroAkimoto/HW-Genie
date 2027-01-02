@@ -776,6 +776,321 @@ test("request body capture supports string and URLSearchParams, and onApiRespons
   assert.strictEqual(xhr._sentBody, params);
 });
 
+test("request body capture decodes ArrayBuffer and typed array views as UTF-8", () => {
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+
+  const json = '{"calls":[{"name":"registration","args":{"giftId":"J1jX40Ybf3"}}]}';
+  const bytes = new TextEncoder().encode(json);
+  const xhr = new XHRClass();
+
+  xhr.open("POST", API_URL);
+  const arrayBuffer = bytes.buffer.slice(0);
+  xhr.send(arrayBuffer);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[0].body, json);
+  assert.strictEqual(xhr._sentBody, arrayBuffer);
+
+  xhr.open("POST", API_URL);
+  const padded = new Uint8Array(bytes.length + 6);
+  padded.set([0xff, 0xfe, 0xfd], 0);
+  padded.set(bytes, 3);
+  const view = new Uint8Array(padded.buffer, 3, bytes.length);
+  xhr.send(view);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[1].body, json);
+  assert.strictEqual(xhr._sentBody, view);
+
+  xhr.open("POST", API_URL);
+  const dataView = new DataView(bytes.buffer.slice(0));
+  xhr.send(dataView);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[2].body, json);
+  assert.strictEqual(xhr._sentBody, dataView);
+
+  xhr.open("POST", API_URL);
+  const atLimitBytes = new Uint8Array(MAX_CAPTURED_REQUEST_BODY_BYTES);
+  atLimitBytes.fill(0x61);
+  xhr.send(atLimitBytes.buffer);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[3].body, "a".repeat(MAX_CAPTURED_REQUEST_BODY_BYTES));
+
+  xhr.open("POST", API_URL);
+  const overLimitBytes = new Uint8Array(MAX_CAPTURED_REQUEST_BODY_BYTES + 1);
+  xhr.send(overLimitBytes.buffer);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[4].body, null);
+  assert.strictEqual(xhr._sentBody, overLimitBytes.buffer);
+});
+
+test("request body capture decodes in-limit binary bodies with invalid UTF-8 as U+FFFD", () => {
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+
+  const invalidBytes = new Uint8Array([0x61, 0xff, 0x62, 0x80]);
+  const xhr = new XHRClass();
+  xhr.open("POST", API_URL);
+  xhr.send(invalidBytes.buffer);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[0].body, "a\uFFFDb\uFFFD");
+  assert.strictEqual(xhr._sentBody, invalidBytes.buffer);
+});
+
+test("request body capture returns null for binary bodies when TextDecoder is unavailable", () => {
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+
+  const originalTextDecoder = globalThis.TextDecoder;
+  delete globalThis.TextDecoder;
+  try {
+    const bytes = new Uint8Array([0x61, 0x62]);
+    const xhr = new XHRClass();
+    xhr.open("POST", API_URL);
+    xhr.send(bytes.buffer);
+    xhr.status = 200;
+    xhr.responseText = "{}";
+    xhr.fire("load");
+    assert.strictEqual(infos[0].body, null);
+    assert.strictEqual(xhr._sentBody, bytes.buffer);
+  } finally {
+    globalThis.TextDecoder = originalTextDecoder;
+  }
+});
+
+test("request body capture never throws when body introspection throws and still sends", () => {
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+  const xhr = new XHRClass();
+
+  const throwingTag = {
+    get [Symbol.toStringTag]() {
+      throw new Error("boom");
+    },
+  };
+  xhr.open("POST", API_URL);
+  xhr.send(throwingTag);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[0].body, null);
+  assert.strictEqual(xhr._sentBody, throwingTag);
+
+  const throwingProxy = new Proxy(
+    {},
+    {
+      getPrototypeOf() {
+        throw new Error("boom");
+      },
+    },
+  );
+  xhr.open("POST", API_URL);
+  xhr.send(throwingProxy);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[1].body, null);
+  assert.strictEqual(xhr._sentBody, throwingProxy);
+});
+
+test("request body capture returns null when byteLength getter throws and still sends", () => {
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+  const throwingByteLength = {
+    get [Symbol.toStringTag]() {
+      return "ArrayBuffer";
+    },
+    get byteLength() {
+      throw new Error("byteLength boom");
+    },
+  };
+  const xhr = new XHRClass();
+  xhr.open("POST", API_URL);
+  xhr.send(throwingByteLength);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[0].body, null);
+  assert.strictEqual(xhr._sentBody, throwingByteLength);
+});
+
+test("request body capture returns null when TextDecoder decode throws", () => {
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+
+  const originalTextDecoder = globalThis.TextDecoder;
+  globalThis.TextDecoder = class {
+    decode() {
+      throw new Error("decode boom");
+    }
+  };
+  try {
+    const bytes = new Uint8Array([0x61, 0x62]);
+    const xhr = new XHRClass();
+    xhr.open("POST", API_URL);
+    xhr.send(bytes.buffer);
+    xhr.status = 200;
+    xhr.responseText = "{}";
+    xhr.fire("load");
+    assert.strictEqual(infos[0].body, null);
+    assert.strictEqual(xhr._sentBody, bytes.buffer);
+  } finally {
+    globalThis.TextDecoder = originalTextDecoder;
+  }
+});
+
+test("request body capture decodes cross-realm ArrayBuffer via toString fallback", async () => {
+  const { runInNewContext } = await import("node:vm");
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+
+  const json = '{"calls":[{"name":"mailGetAll"}]}';
+  const bytes = new TextEncoder().encode(json);
+  const crossRealm = runInNewContext(
+    "(bytes) => { const out = new ArrayBuffer(bytes.length); new Uint8Array(out).set(bytes); return out; }",
+  )(bytes);
+  assert.strictEqual(crossRealm instanceof ArrayBuffer, false);
+  assert.strictEqual(Object.prototype.toString.call(crossRealm), "[object ArrayBuffer]");
+  const xhr = new XHRClass();
+  xhr.open("POST", API_URL);
+  xhr.send(crossRealm);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[0].body, json);
+  assert.strictEqual(xhr._sentBody, crossRealm);
+});
+
+test("request body capture decodes an in-limit view of an oversized backing buffer", () => {
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+
+  const json = '{"calls":[{"name":"registration","args":{"giftId":"J1jX40Ybf3"}}]}';
+  const bytes = new TextEncoder().encode(json);
+  const backing = new Uint8Array(MAX_CAPTURED_REQUEST_BODY_BYTES + 16);
+  backing.set([0xff, 0xfe], 0);
+  backing.set(bytes, 4);
+  const view = new Uint8Array(backing.buffer, 4, bytes.length);
+  assert.strictEqual(view.byteLength <= MAX_CAPTURED_REQUEST_BODY_BYTES, true);
+  assert.strictEqual(backing.buffer.byteLength > MAX_CAPTURED_REQUEST_BODY_BYTES, true);
+
+  const xhr = new XHRClass();
+  xhr.open("POST", API_URL);
+  xhr.send(view);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[0].body, json);
+  assert.strictEqual(xhr._sentBody, view);
+});
+
+test("request body capture decodes cross-realm typed array views", async () => {
+  const { runInNewContext } = await import("node:vm");
+  class BodyXHR extends EventedXHR {
+    send(body) {
+      this._sentBody = body;
+    }
+  }
+  const XHRClass = class extends BodyXHR {};
+  const captured = [];
+  const infos = [];
+  installGenieWithResponse(XHRClass, captured, (s, t, req) => infos.push(req));
+
+  const json = '{"calls":[{"name":"mailGetAll"}]}';
+  const bytes = new TextEncoder().encode(json);
+  const crossRealmView = runInNewContext(
+    "(bytes) => { const out = new Uint8Array(bytes.length); out.set(bytes); return out; }",
+  )(bytes);
+  assert.strictEqual(crossRealmView instanceof Uint8Array, false);
+  assert.strictEqual(ArrayBuffer.isView(crossRealmView), true);
+
+  const xhr = new XHRClass();
+  xhr.open("POST", API_URL);
+  xhr.send(crossRealmView);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[0].body, json);
+  assert.strictEqual(xhr._sentBody, crossRealmView);
+
+  const spoofed = new Uint8Array(bytes);
+  Object.defineProperty(spoofed, Symbol.toStringTag, { value: "ArrayBuffer" });
+  xhr.open("POST", API_URL);
+  xhr.send(spoofed);
+  xhr.status = 200;
+  xhr.responseText = "{}";
+  xhr.fire("load");
+  assert.strictEqual(infos[1].body, json);
+  assert.strictEqual(xhr._sentBody, spoofed);
+});
+
 test("request body capture rejects bodies larger than the byte limit but still sends them", () => {
   class BodyXHR extends EventedXHR {
     send(body) {

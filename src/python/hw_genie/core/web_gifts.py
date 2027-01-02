@@ -110,6 +110,32 @@ MAX_GIFT_KEEP_DAYS = 36500
 DEFAULT_GIFT_KEEP_DAYS = 7
 GIFT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 GIFT_SOURCE_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+DEFAULT_NX_SOURCE = "group_posting"
+
+
+def nx_source_from_url(url: str | None) -> str:
+    """Return the first non-blank ``nx_source`` query value if valid.
+
+    Query values are percent-decoded with ``urllib.parse.parse_qs`` (so ``+``
+    becomes a space) and are not trimmed. Only empty or whitespace-only
+    decoded values are skipped. The first non-blank decoded value is validated
+    raw against ``GIFT_SOURCE_PATTERN`` (padded non-blank values fail). If it
+    does not match, or no non-blank value exists, ``DEFAULT_NX_SOURCE`` is
+    returned. Later duplicate ``nx_source`` values after the first non-blank
+    one are not inspected.
+    """
+    if not url:
+        return DEFAULT_NX_SOURCE
+    try:
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    except ValueError:
+        return DEFAULT_NX_SOURCE
+    for value in query.get("nx_source", []):
+        if value.strip():
+            if GIFT_SOURCE_PATTERN.fullmatch(value):
+                return value
+            return DEFAULT_NX_SOURCE
+    return DEFAULT_NX_SOURCE
 
 
 def validate_gift_id(value: Any) -> str:
@@ -840,7 +866,7 @@ def _scan_gift_objects(text: str) -> list[dict[str, Any]]:
 
 def _facebook_gift_url(gift_id: str) -> str:
     payload = json.dumps(
-        {"nx_source": "group_posting", "gift_id": gift_id},
+        {"nx_source": DEFAULT_NX_SOURCE, "gift_id": gift_id},
         separators=(",", ":"),
     )
     return (
@@ -927,7 +953,7 @@ def parse_solfors_html(html: str, *, now: datetime | None = None) -> list[Parsed
         url = (
             _facebook_gift_url(code)
             if platform == "facebook"
-            else "https://www.hero-wars.com/?nx_source=group_posting&gift_id="
+            else f"https://www.hero-wars.com/?nx_source={DEFAULT_NX_SOURCE}&gift_id="
             + urllib.parse.quote(code, safe="")
         )
         try:
@@ -1064,7 +1090,7 @@ def _parse_auxiliary_html(
     *,
     source: str,
     now: datetime | None = None,
-    default_nx_source: str = "group_posting",
+    default_nx_source: str = DEFAULT_NX_SOURCE,
 ) -> list[ParsedGift]:
     now = now or utcnow_naive()
     results: list[ParsedGift] = []

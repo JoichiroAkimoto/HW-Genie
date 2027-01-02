@@ -50,7 +50,7 @@ positional arguments:
     daily               Daily routine
     quests              Quest status (daily quests)
     gift                Element gift batch operations (status / up / reset)
-    web-gift            Web Gift link catalog (sync / status / result)
+    web-gift            Web Gift link catalog (sync / status / claim / result)
     skill               Hero skill upgrades (status / up)
     sync                Sync local Turso replica with cloud
     db-check            Scan account_configs for broken config JSON rows (exit 1 if any)
@@ -2088,12 +2088,14 @@ examples:
 ```text
 usage: hw-genie web-gift [-h] <subcommand>
 
-Sync the Web Gift link catalog from public sources and show pending links for an account.
+Sync the Web Gift link catalog from public sources, show pending links, and claim them via direct
+RPC.
 
 positional arguments:
   <subcommand>
     sync                Sync the Web Gift catalog from all sources
     status              Show pending Web Gift links for an account
+    claim               Claim pending Web Gift links for an account
     result              Show recorded Web Gift claim results
 
 options:
@@ -2165,6 +2167,40 @@ common options:
 examples:
   hw-genie web-gift status -a Alice
   hw-genie web-gift status -a Alice --raw
+```
+
+## `hw-genie web-gift claim`
+
+```text
+usage: hw-genie web-gift claim [-h] [--dry-run] [--raw] [--account ACCOUNT] [--debug] [--quiet]
+
+Sync the catalog (unless --dry-run), then claim each valid, unclaimed Web Gift link via direct
+registration RPC and compare mailGetAll freebie mails before/after to record claimed or already. A
+live run requires stored session headers; headers are checked before syncing, and a missing session
+exits before sync. The stored session headers are used as-is and registration does not invalidate
+them. --dry-run shows the planned links from the stored catalog without syncing, sending RPCs,
+writing, or requiring a session.
+
+options:
+  -h, --help            show this help message and exit
+
+execution control:
+  --dry-run             Show the planned links without syncing, RPCs, or database writes
+
+output:
+  --raw, --json         Print the claim result as JSON
+
+common options:
+  --account, -a ACCOUNT
+                        Account alias
+  --debug               Enable debug logging
+  --quiet               Suppress progress/step logs (result summaries and errors are still shown;
+                        step logs printed inside routines are not suppressed; has no effect when
+                        --debug is also given)
+
+examples:
+  hw-genie web-gift claim -a Alice --dry-run
+  hw-genie web-gift claim -a Alice
 ```
 
 ## `hw-genie web-gift result`
@@ -2338,7 +2374,7 @@ positional arguments:
     fates-wish          Spin all Wish Coins and play all Treasure of Fate games for each account
     invasion            Clear Invasion chapter 1 for each account
     power-tournament    Power Tournament status and claimable rewards for each account
-    web-gift            Show pending Web Gift links for each account
+    web-gift            Show pending Web Gift links or claim them for each account
     gift-up             Max element gifts for each account (requires --yes)
     gift-reset          Drop low-power element gifts for each account (requires --yes)
     skill-up            Spend leftover skill points for each account (requires --yes)
@@ -2799,15 +2835,19 @@ examples:
 ## `hw-genie multi web-gift`
 
 ```text
-usage: hw-genie multi web-gift [-h] [--dry-run] [--parallel PARALLEL] [--debug] [--quiet]
+usage: hw-genie multi web-gift [-h] [--dry-run] [--claim] [--parallel PARALLEL] [--debug] [--quiet]
                                [accounts ...]
 
-Sync the Web Gift catalog once and show valid, unclaimed links for each selected account. Source
-failures (including all sources failing) and best-effort sync warnings (expired-row deletion,
-protected-gift touch, retention pruning, sync-time load_catalog failures) are warnings only: the
-stored catalog is still shown and the command exits 0. Other errors (account resolution,
-upsert_catalog failures, unexpected sync failures, catalog reads while displaying status such as
-get_pending_gifts) exit 1. --dry-run reads the stored catalog without syncing or writing.
+Sync the Web Gift catalog once and show valid, unclaimed links for each selected account. Without
+--claim, prints valid pending links and exits 0; source failures (including all sources failing) and
+best-effort sync warnings (expired-row deletion, protected-gift touch, retention pruning, sync-time
+load_catalog failures) are warnings only and the stored catalog is still shown. With --claim, claims
+each pending link via direct registration RPC (requires stored session headers unless --dry-run) and
+prints the claim summary; source failures are still warnings only, but the exit code follows claim
+results (item, account, or session errors exit 1). Status display errors (account resolution,
+upsert_catalog failures, unexpected sync failures, catalog reads such as get_pending_gifts) exit 1.
+--dry-run reads the stored catalog without syncing or writing (with --claim, shows the claim plan
+only and needs no session).
 
 positional arguments:
   accounts              Optional account aliases to limit the run (default: all)
@@ -2816,7 +2856,10 @@ options:
   -h, --help            show this help message and exit
 
 execution control:
-  --dry-run             Read the stored catalog without syncing or writing
+  --dry-run             Read the stored catalog without syncing or writing (with --claim, show the
+                        plan only)
+  --claim               Claim pending Web Gift links for each account via direct RPC (requires
+                        stored session headers unless --dry-run)
 
 common options:
   --parallel, -p PARALLEL
@@ -2830,6 +2873,8 @@ common options:
 examples:
   hw-genie multi web-gift --dry-run
   hw-genie multi web-gift Alice
+  hw-genie multi web-gift --claim --dry-run
+  hw-genie multi web-gift --claim
 ```
 
 ## `hw-genie multi gift-up`

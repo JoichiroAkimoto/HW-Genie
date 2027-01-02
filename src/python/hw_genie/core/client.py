@@ -128,6 +128,49 @@ class SessionNotFoundError(AccountResolutionError):
     """Raised when no stored session headers exist for the resolved account."""
 
 
+def _session_not_found_prefix(account: str) -> str:
+    """Return the shared ``Session not found for account`` message prefix."""
+    return f"Session not found for account '{account}'. "
+
+
+def session_not_found_message(account: str) -> str:
+    """Return the shared missing-session message for ``account``.
+
+    Used by multi preflight/runner paths, Web Gift claim, and ``auth --fresh``
+    (``core/auth.py`` refresh paths), where the stored session is missing or
+    lacks ``x-auth-*`` headers and recovery is via auth-server/curl.
+    """
+    return f"{_session_not_found_prefix(account)}Re-sync via auth-server/curl, then retry."
+
+
+def strip_session_not_found_prefix(message: str, account: str) -> str:
+    """Return ``message`` without leading account-specific prefixes.
+
+    Strips the missing-session prefix emitted by
+    :func:`session_not_found_message` and a leading
+    ``Account '<account>' `` prefix (for example an unregistered-account
+    error). Multi summaries and warnings that already display the account
+    separately call this so the account name is shown once.
+    """
+    prefixes = (
+        _session_not_found_prefix(account),
+        f"Account '{account}' ",
+    )
+    changed = True
+    while changed:
+        changed = False
+        for prefix in prefixes:
+            if message.startswith(prefix):
+                message = message[len(prefix):]
+                changed = True
+    return message
+
+
+def session_not_found_curl_message(account: str) -> str:
+    """Return the missing-session message for CLI ``--curl`` recovery paths."""
+    return f"{_session_not_found_prefix(account)}Please provide a valid curl with --curl."
+
+
 def resolve_registered_account(account_alias: str | None = None) -> str:
     """Resolve an account alias to a canonical alias registered in the DB.
 

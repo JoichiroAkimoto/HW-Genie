@@ -61,6 +61,22 @@ def test_ensure_session_raises_session_not_found(monkeypatch):
         _ensure_session(SimpleNamespace(account=None), account="Alice")
 
 
+def test_session_not_found_helpers_cover_distinct_recovery_paths():
+    from hw_genie.core.client import (
+        session_not_found_curl_message,
+        session_not_found_message,
+    )
+
+    assert session_not_found_message("Alice") == (
+        "Session not found for account 'Alice'. "
+        "Re-sync via auth-server/curl, then retry."
+    )
+    assert session_not_found_curl_message("Alice") == (
+        "Session not found for account 'Alice'. "
+        "Please provide a valid curl with --curl."
+    )
+
+
 def test_main_missing_session_exits_1_to_stderr(capsys):
     """main() は SessionNotFoundError を終了コード1+stderrへ変換する（stdoutを汚染しない）。"""
     from hw_genie.main import main

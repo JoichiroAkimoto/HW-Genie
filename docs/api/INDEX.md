@@ -127,11 +127,48 @@ Hero WarsのAPIは、**「機能ごとに独立したメソッド (`xxxGetAll` �
 - エラーは `results[].error`（`{"name": "..."}` または文字列）と、単一 `result` ラッパー内の `result.error` を認識します（トップレベル `error` にもフォールバックします）。
 
 ### `registration`
-- リクエスト `args.giftId`（または `args.gift_id`）: ギフト ID。`args.user.referrer.type` は現状使用しません。
+- リクエスト `args.giftId`（または `args.gift_id`）: ギフト ID。`args.user.referrer.type` は userscript の観測では使用しません。Python の `web-gift claim` は `registration` を次のペイロードで送信します（ブラウザ専用のコンテキスト cookie は含めません）。
+
+```json
+{
+  "calls": [
+    {
+      "name": "registration",
+      "args": {
+        "giftId": "<giftId>",
+        "user": {
+          "sex": "male",
+          "email": null,
+          "firstName": "",
+          "lastName": "",
+          "birthday": null,
+          "photoUrl": null,
+          "referrer": {
+            "type": "<gift URL の nx_source または group_posting>",
+            "id": null,
+            "urlCustomParams": null
+          },
+          "locale": "en",
+          "timeZone": 9,
+          "isDelayedUser": false,
+          "deviceType": "desktop"
+        }
+      },
+      "ident": "body"
+    }
+  ]
+}
+```
+
+- `args.user.referrer.type` はギフト URL のクエリ `nx_source` から取得します。クエリ値は `urllib.parse.parse_qs` でパーセントデコードしてから（`+` は空白になる）扱い、値は trim しません。空または空白のみのデコード値だけを除いた最初の非空白値をデコード後の生の値のまま `GIFT_SOURCE_PATTERN`（`^[A-Za-z0-9_.:-]{1,64}$`）で検査します。無い・空白のみ・その最初の非空白値が一致しない場合（前後に空白がある非空白値も含む）は `group_posting` にフォールバックします（最初の非空白値より後ろの重複値は検査しません）。
 - レスポンス成功形状: `results[].result.response`（例: `{"isNewUser": false, "userId": "..."}`）。`error` が無い場合は成功として扱います。
-- `error` がある場合は失敗として扱い、`errorName` に `error.name`（オブジェクト形式）または文字列を保持します。active claim があれば `error` として結果報告します。
+- `error` がある場合は失敗として扱い、`errorName` に `error.name`（オブジェクト形式）または文字列を trim した非空値を保持します。trim 後が空の文字列・空白のみの文字列・空白のみの `error.name`・名前の無いオブジェクトなどは `registration error` にフォールバックします。active claim があれば `error` として結果報告します。
 
 ### `mailGetAll`
-- レスポンス形状: `results[].ident` で対応する `result.response.mail[]`（要素は `id` / `type` / `senderId` / `ctime` / `reward` などを持つメールオブジェクト）。`mail` / `mails` / `messages` / `list` 配列も探索します。
+- レスポンス形状: `results[].ident` で対応する `result.response.mail[]` または `result.response.letters[]`（要素は `id` / `type` / `senderId` / `ctime` / `reward` などを持つメールオブジェクト）。`mail` / `mails` / `messages` / `list` / `letters` 配列も探索します。Python パーサーも `mail` / `mails` / `messages` / `list` / `letters` を受け付けます。`null` 要素は無視し、メールオブジェクトを1件以上含む配列だけを非空のメール一覧として採用します（空配列・`null` のみの配列は後続の有効な一覧に譲る空候補です）。
+- パーサー契約（Python / userscript 共通）: 受け付けるメールリストキーは `mail` / `mails` / `messages` / `list` / `letters` で、メールリストキー経由で到達した配列だけをメール一覧として扱います。無関係な配列は無視/拒否し、`results` / `result` / `response` などのラッパー dict は走査して入れ子のメールリストキーを探しますが、メールキー配下の非メールキーやリスト要素へ走査を移すときはメールキー文脈を引き継ぎません。要素は `id` / `type` / `senderId` / `ctime` / `reward` のいずれかを少なくとも1つ持つ dict である必要があり（`result` / `ident` を持つ dict は除外）、`None` 要素は無視/除外します。非 null の非オブジェクト要素や非メール dict 要素は malformed です。空配列または `None` のみの配列は後続の有効な非空一覧に譲る空候補です。malformed のみのペイロードは Python では `ValueError`、userscript ではメール一覧が取得できず `observation.mails` が設定されません（`registration` 観測も無い応答では `null`）。深さ 6 を超える入れ子はメール一覧として受け付けず、走査を止めても malformed にはしません（無関係な深い兄弟は無視されますが、深すぎるメール一覧しか無いペイロードは found/empty 候補が無いため Python では `ValueError`、userscript では `null` になります）。
+- Python `web-gift claim` の `mailGetAll` 失敗の定義（`_fetch_freebie_mail_keys`）: ステータスが SUCCESS 以外、detail error（`detail.error`、`detail.result.error`、または `detail.results[]` の各 dict 要素の `error` / `result.error` が非 null）、または malformed なレスポンス形状は `_fetch_freebie_mail_keys` が例外を送出し、`run_web_gift_claim` がそれを `mailGetAll failed: ...` のアカウント単位またはアイテム単位エラーに変換します（`_fetch_freebie_mail_keys` 自体は変換しません）。`_fetch_freebie_mail_keys` が送出する例外は SUCCESS 以外の応答、SUCCESS 応答内の detail error、malformed なレスポンス形状、`call_rpc` からの例外（認証エラーを含む）です。ステータスが SUCCESS 以外の場合のエラー名は `error_name` が文字列なら trim した非空値、空/空白のみ/`None`/非文字列なら `mailGetAll error` です。detail error のエラー名は文字列またはオブジェクトの `error.name` を trim した非空値（`results[]` は先頭から順に検査して最初の非 null エラーを採用）、trim 後が空/空白のみ・非文字列・名前欠落の場合は呼び出しに応じたフォールバック（`registration` は `registration error`、`mailGetAll` は `mailGetAll error`）です。この失敗定義は Python 専用で、userscript は HTTP ステータスや detail error を `mailGetAll` 失敗として扱いません（レスポンス JSON からメール一覧を抽出できた場合だけ `observation.mails` を設定します）。
+- `registration` の非 SUCCESS 応答（`ERROR` / `UNEXPECTED` など）は失敗として扱い、エラー名は `error_name` が文字列なら trim した非空値、空/空白のみ/`None`/非文字列なら `registration error` です。
 - freebie 判定: `type` が大文字小文字を無視して `"freebie"`、または `senderId` が `-306`（文字列 `"-306"` も可）のメールを freebie とみなします。
-- `ctime`（秒）は baseline が無い場合の新着判定に使い、`id`（無ければ `ctime` と `reward`）をメールキーとして baseline と比較します。
+- 新着判定は userscript と Python で baseline の扱いが異なります。userscript は baseline が無い場合に `ctime`（秒）が claim 開始時刻付近以降の freebie メールを新着とみなします。Python の `web-gift claim` は常に claim 前に baseline を取得し（`ctime` フォールバックは使いません）、初期 baseline 取得に失敗した場合は最初の `registration` より前のアカウント単位エラーにして何も記録せず残りのリンクも送信しません。処理済みアイテムの後に baseline が無効化された場合（`registration` 失敗または受取後の `mailGetAll` 失敗）は、次アイテムの baseline 再取得失敗をアカウント単位エラーにし、残りの未試行リンクは停止しますが処理済みアイテムの記録は残ります。
+- メールキーは双方とも `id` があれば `id`、無ければ `ctime` と `reward` から生成しますが、baseline と比較するキー形式は実装ごとに異なり、baseline を含めて共有されません。Python の `_mail_key` は `ctime` が `None` のとき `""` を使い（`ctime:`）、`reward` はキーソート済みのコンパクト JSON にします。userscript の `mailKey` は `ctime` が `null` または未定義（欠落）のとき `""` を使い（`ctime:`）、`reward` は挿入順の `JSON.stringify` にします。baseline との比較も異なり、userscript は baseline のキーを `Set` にして新規キーの有無だけを見るため、同一キーの重複追加（特に `id` のない同じ `ctime`/`reward` のメールが2件になるケース）は検出できません。Python は `Counter` の多重集合差分（`after_counter - baseline`）で比較するため、同じキーの件数増加も新着として検出します。
